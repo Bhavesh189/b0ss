@@ -1,0 +1,113 @@
+.library-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 44px;
+  padding: 0 var(--space-4);
+  margin-bottom: var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-faint);
+}
+
+.library-search:focus-within {
+  border-color: var(--accent);
+}
+
+.library-search input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+}
+
+.library-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.library-item {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.library-item + .library-item {
+  border-top: 1px solid var(--border);
+}
+
+.library-item:hover {
+  background: var(--surface-muted);
+}
+
+.library-item__badge {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--radius-sm);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #fff;
+}
+
+.library-item__badge--pdf {
+  background: #e5534b;
+}
+
+.library-item__badge--doc {
+  background: #3b82f6;
+}
+
+.library-item__badge--sheet {
+  background: #2f9e6a;
+}
+
+.library-item__badge--slides {
+  background: #f59e0b;
+}
+
+.library-item__badge--video {
+  background: var(--boss-3);
+}
+
+.library-item__name {
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.library-item__size,
+.library-item__date {
+  font-size: 0.85rem;
+  color: var(--text-faint);
+}
+
+.library-empty {
+  padding: var(--space-5);
+  text-align: center;
+  color: var(--text-muted);
+}
+
+@media (max-width: 560px) {
+  .library-item {
+    grid-template-columns: auto 1fr auto;
+  }
+
+  .library-item__size {
+    display: none;
+  }
+}

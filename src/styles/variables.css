@@ -1,0 +1,76 @@
+/*
+  Design tokens. Every colour in the app comes from here, so a theme
+  is just a different set of values for the same names.
+*/
+
+:root {
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 22px;
+  --radius-pill: 999px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  --sidebar-width: 264px;
+  --content-max: 760px;
+  --bottom-nav-height: 64px;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Brand gradient used by the orb, logo and primary accents */
+  --boss-1: #ffd29e;
+  --boss-2: #ff7a59;
+  --boss-3: #7b5cff;
+  --boss-gradient: linear-gradient(135deg, var(--boss-2), var(--boss-3));
+}
+
+[data-theme='light'] {
+  --bg: #f6f5f2;
+  --bg-elevated: #ffffff;
+  --surface: #ffffff;
+  --surface-muted: #efede8;
+  --surface-hover: #e9e6df;
+  --border: #e2ded6;
+  --text: #1c1b19;
+  --text-muted: #6d6a63;
+  --text-faint: #9a968d;
+  --accent: #6a4cf0;
+  --accent-soft: #ece7ff;
+  --on-accent: #ffffff;
+  --bubble-user: #1c1b19;
+  --bubble-user-text: #f6f5f2;
+  --danger: #d64545;
+  --success: #2f9e6a;
+  --shadow: 0 1px 2px rgba(28, 27, 25, 0.04), 0 8px 24px rgba(28, 27, 25, 0.06);
+  --overlay: rgba(28, 27, 25, 0.35);
+}
+
+[data-theme='dark'] {
+  --bg: #0f1115;
+  --bg-elevated: #15181e;
+  --surface: #181b22;
+  --surface-muted: #1f232b;
+  --surface-hover: #262a33;
+  --border: #2a2e37;
+  --text: #eceae6;
+  --text-muted: #9ea2ab;
+  --text-faint: #6b707a;
+  --accent: #a593ff;
+  --accent-soft: #2a2442;
+  --on-accent: #120f1f;
+  --bubble-user: #eceae6;
+  --bubble-user-text: #0f1115;
+  --danger: #ff6b6b;
+  --success: #4cc38a;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.35);
+  --overlay: rgba(0, 0, 0, 0.55);
+}

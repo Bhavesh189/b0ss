@@ -1,0 +1,98 @@
+.boss-orb {
+  position: relative;
+  display: inline-block;
+  flex-shrink: 0;
+  width: var(--orb-size);
+  height: var(--orb-size);
+}
+
+.boss-orb__core,
+.boss-orb__glow {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+}
+
+.boss-orb__core {
+  background:
+    radial-gradient(circle at 32% 28%, var(--boss-1) 0%, transparent 45%),
+    radial-gradient(circle at 70% 75%, var(--boss-3) 0%, transparent 60%),
+    var(--boss-gradient);
+  background-size: 160% 160%;
+  animation: orb-drift 8s ease-in-out infinite;
+}
+
+.boss-orb__glow {
+  background: var(--boss-gradient);
+  filter: blur(calc(var(--orb-size) * 0.25));
+  opacity: 0.45;
+  transform: scale(0.9);
+}
+
+.boss-orb--listening .boss-orb__core {
+  animation: orb-drift 4s ease-in-out infinite, orb-breathe 2.4s ease-in-out infinite;
+}
+
+.boss-orb--listening .boss-orb__glow {
+  animation: glow-pulse 2.4s ease-in-out infinite;
+}
+
+.boss-orb--speaking .boss-orb__core {
+  animation: orb-drift 2.5s ease-in-out infinite, orb-talk 0.9s ease-in-out infinite;
+}
+
+.boss-orb--speaking .boss-orb__glow {
+  animation: glow-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes orb-drift {
+  0%,
+  100% {
+    background-position: 0% 0%;
+  }
+  50% {
+    background-position: 100% 100%;
+  }
+}
+
+@keyframes orb-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.05);
+  }
+}
+
+@keyframes orb-talk {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  30% {
+    transform: scale(1.09);
+  }
+  60% {
+    transform: scale(0.97);
+  }
+}
+
+@keyframes glow-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 0.7;
+    transform: scale(1.2);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boss-orb__core,
+  .boss-orb__glow {
+    animation: none !important;
+  }
+}

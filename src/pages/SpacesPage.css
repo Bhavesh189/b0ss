@@ -1,0 +1,57 @@
+.spaces-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: var(--space-4);
+}
+
+.space-card {
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 0.2s var(--ease-out), box-shadow 0.2s ease;
+}
+
+.space-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow);
+}
+
+/* A tiny abstract "screenshot" of the app, tinted with its accent colour */
+.space-card__preview {
+  display: grid;
+  gap: 8px;
+  height: 110px;
+  padding: var(--space-4);
+  background: color-mix(in srgb, var(--space-accent) 16%, var(--surface));
+}
+
+.space-card__preview span {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--space-accent) 45%, transparent);
+}
+
+.space-card__preview span:nth-child(1) {
+  width: 55%;
+}
+
+.space-card__preview span:nth-child(2) {
+  width: 85%;
+  opacity: 0.6;
+}
+
+.space-card__preview span:nth-child(3) {
+  width: 40%;
+  opacity: 0.4;
+}
+
+.space-card__info {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-4);
+}
+
+.space-card__info p {
+  font-size: 0.9rem;
+}

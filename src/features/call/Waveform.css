@@ -1,0 +1,36 @@
+.waveform {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+}
+
+.waveform span {
+  width: 4px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--text-faint);
+  transition: background-color 0.2s ease;
+}
+
+.waveform--active span {
+  background: var(--accent);
+  animation: wave 0.9s ease-in-out infinite;
+}
+
+@keyframes wave {
+  0%,
+  100% {
+    height: 6px;
+  }
+  50% {
+    height: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .waveform--active span {
+    animation: none;
+    height: 14px;
+  }
+}

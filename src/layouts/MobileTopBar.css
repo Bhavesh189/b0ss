@@ -1,0 +1,32 @@
+.mobile-top-bar {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .mobile-top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 56px;
+    padding: 0 var(--space-2);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+    flex-shrink: 0;
+  }
+
+  .mobile-top-bar__brand {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-weight: 650;
+  }
+
+  .mobile-top-bar__button {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
+  }
+}
