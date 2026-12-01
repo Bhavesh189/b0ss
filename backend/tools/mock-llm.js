@@ -1,0 +1,185 @@
+/**
+ * Mock OpenAI-compatible LLM server — for tests only.
+ *
+ * Deterministic, scripted responses (no real AI, no network, no key needed):
+ *  - title / summary / memory-extraction prompts get canned JSON/text answers
+ *  - "recon" turns: web_search + http_fetch, then a final summary
+ *  - "login"/"vault" turns: request a vault secret, then fetch with it
+ *  - "sub-agent" turns: spawn a sub-agent, then summarise its result
+ *  - "remember" turns: echo the memories the agent injected into the prompt
+ *  - anything else: a short generic reply
+ *
+ * Also serves a canned web-search endpoint at GET /search?q= (used when
+ * WEB_SEARCH_URL points here) and records every request at GET /__requests.
+ *
+ * Run: `node tools/mock-llm.js` (port MOCK_LLM_PORT, default 11434).
+ */
+import http from 'node:http';
+
+const PORT = Number(process.env.MOCK_LLM_PORT ?? 11434);
+export const requests = [];
+export const searchRequests = [];
+
+const TARGET = 'http://127.0.0.1:11435/target-page';
+const PROTECTED = 'http://127.0.0.1:11435/protected';
+
+function lastUserText(messages) {
+  const m = [...messages].reverse().find((x) => x.role === 'user');
+  return m?.content ?? '';
+}
+function systemText(messages) {
+  return messages.find((x) => x.role === 'system')?.content ?? '';
+}
+function hasToolCall(messages, name) {
+  return messages.some((m) => m.role === 'assistant' && (m.tool_calls ?? []).some((tc) => tc.function?.name === name));
+}
+function toolResultsText(messages) {
+  return messages.filter((m) => m.role === 'tool').map((m) => String(m.content)).join('\n');
+}
+
+function decide(messages) {
+  const system = systemText(messages);
+  const user = lastUserText(messages);
+
+  if (system.includes('Extract durable facts')) {
+    return { content: JSON.stringify(['Prefers reports in English with CVSS 3.1 scores', 'Uses HackerOne for bug bounty programs']), toolCalls: [] };
+  }
+  if (system.includes('Write a 3-6 word title')) {
+    return { content: 'Recon on the target', toolCalls: [] };
+  }
+  if (system.includes('Summarise this hunt conversation')) {
+    return { content: 'Earlier: the user asked for recon; tools ran; findings were recorded.', toolCalls: [] };
+  }
+  if (system.includes('You are a sub-agent')) {
+    return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
+  }
+  if (/remember|recall/i.test(user)) {
+    const memLines = (system.match(/^- .+$/gm) ?? []).slice(0, 3);
+    return { content: memLines.length ? `From memory: ${memLines.join('; ')}` : 'I do not remember anything about that yet.', toolCalls: [] };
+  }
+  if (/sub-agent|subagent|delegate/i.test(user) && !hasToolCall(messages, 'spawn_subagent')) {
+    return {
+      content: '',
+      toolCalls: [{ id: 'call_sub1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'Subdomain scan', brief: 'Run a subdomain scan and report what you find.' }) }],
+    };
+  }
+  if (hasToolCall(messages, 'spawn_subagent')) {
+    // Parent is waiting; the resume message carries the sub-agent result.
+    const resumed = messages.some((m) => m.role === 'user' && /Sub-agent .* finished/.test(m.content));
+    if (!resumed) return { content: '', toolCalls: [] };
+    return { content: 'The sub-agent found 3 subdomains (api, app, dev) and no open critical ports. Recon summary complete.', toolCalls: [] };
+  }
+  if (/log\s?in|sign in|vault/i.test(user) && !hasToolCall(messages, 'request_vault_secret')) {
+    return {
+      content: '',
+      toolCalls: [{ id: 'call_vault1', name: 'request_vault_secret', arguments: JSON.stringify({ label: 'Login for the target dashboard', allowedHosts: ['127.0.0.1'], fields: ['username', 'password'] }) }],
+    };
+  }
+  if (hasToolCall(messages, 'request_vault_secret')) {
+    const approved = messages.some((m) => m.role === 'user' && /approved your request/.test(m.content));
+    const vaultRef = (JSON.stringify(messages).match(/vault:[a-f0-9]{24}/) ?? [null])[0];
+    if (approved && vaultRef) {
+      if (!hasToolCall(messages, 'http_fetch')) {
+        return { content: '', toolCalls: [{ id: 'call_fetch2', name: 'http_fetch', arguments: JSON.stringify({ url: PROTECTED, vaultRef }) }] };
+      }
+      return { content: 'Logged in with the vault secret. Profile found: tester account, member since 2024, 3 reports submitted.', toolCalls: [] };
+    }
+    return { content: '', toolCalls: [] };
+  }
+  if (/recon/i.test(user)) {
+    if (!hasToolCall(messages, 'web_search')) {
+      return {
+        content: 'Starting recon.',
+        toolCalls: [
+          { id: 'call_search1', name: 'web_search', arguments: JSON.stringify({ query: 'target recon subdomains' }) },
+          { id: 'call_fetch1', name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) },
+        ],
+      };
+    }
+    const fetchResult = toolResultsText(messages);
+    const ok = fetchResult.includes('"ok":true') || fetchResult.includes('Example target page');
+    return {
+      content: ok
+        ? 'Recon complete. Found 14 subdomains via search and confirmed the target page responds (Example target page, server nginx). I saved notes to the workspace.'
+        : 'Recon complete with partial results: web search worked, but the target page could not be fetched directly.',
+      toolCalls: [],
+    };
+  }
+  return { content: 'Done. I looked into that and recorded what I found.', toolCalls: [] };
+}
+
+function toOpenAIChoice(decision, streaming) {
+  return {
+    index: 0,
+    message: streaming ? undefined : { role: 'assistant', content: decision.content, tool_calls: decision.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } })) },
+    finish_reason: decision.toolCalls.length ? 'tool_calls' : 'stop',
+  };
+}
+
+export function createMockLlmServer() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (req.method === 'GET' && url.pathname === '/__requests') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(requests));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/__reset') {
+      requests.length = 0;
+      searchRequests.length = 0;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/search') {
+      searchRequests.push(url.searchParams.get('q'));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ results: [{ title: 'Target recon notes', url: 'https://example.com/recon', snippet: 'Found 14 subdomains' }] }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'mock-model' }] }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          res.writeHead(400).end('bad json');
+          return;
+        }
+        requests.push(parsed);
+        const decision = decide(parsed.messages ?? []);
+        if (parsed.stream) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+          const send = (delta) => res.write(`data: ${JSON.stringify({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
+          if (decision.content) {
+            for (const word of decision.content.split(/(?<=\s)/)) send({ content: word });
+          }
+          decision.toolCalls.forEach((tc, i) => {
+            send({ tool_calls: [{ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } }] });
+          });
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: decision.toolCalls.length ? 'tool_calls' : 'stop' }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'chatcmpl-mock', object: 'chat.completion', model: parsed.model, choices: [toOpenAIChoice(decision, false)], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } }));
+        }
+      });
+      return;
+    }
+    res.writeHead(404).end('not found');
+  });
+  return server;
+}
+
+// Run standalone: `node tools/mock-llm.js`
+if (import.meta.url === `file://${process.argv[1]}`) {
+  createMockLlmServer().listen(PORT, () => console.log(`mock LLM on :${PORT}`));
+}

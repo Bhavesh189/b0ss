@@ -1,0 +1,156 @@
+/**
+ * Environment configuration.
+ *
+ * Every setting the server reads lives here, parsed and validated once at
+ * start-up. If something required is missing we fail fast with a clear message
+ * instead of crashing later in the middle of a request.
+ *
+ * Optional integrations (AI provider, TTS, payments, connectors) are simply
+ * "not configured" when their variables are empty — the matching endpoints then
+ * answer with an honest "unavailable" error instead of faking anything.
+ */
+import { z } from 'zod';
+
+const bool = (fallback) =>
+  z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? fallback : ['1', 'true', 'yes', 'on'].includes(v.toLowerCase())));
+
+const int = (fallback) =>
+  z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? fallback : Number.parseInt(v, 10)))
+    .pipe(z.number().int());
+
+const str = (fallback = '') => z.string().optional().transform((v) => (v === undefined ? fallback : v));
+
+const schema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: int(8080),
+  // Public URL of this API including /v1, used to build signed download links.
+  PUBLIC_API_URL: str('http://localhost:8080/v1'),
+  CORS_ORIGINS: str('https://hackwithai.xyz,http://localhost:5173'),
+  TRUST_PROXY: int(1),
+  LOG_LEVEL: str('info'),
+
+  // --- Database (account-level data only) ---
+  MONGODB_URI: str(''),
+
+  // --- Per-user storage (hunts, messages, memory, files, activity) ---
+  STORAGE_DRIVER: z.enum(['fs']).default('fs'),
+  DATA_DIR: str('./data'),
+  USER_QUOTA_BYTES: int(1024 * 1024 * 1024),
+
+  // --- Auth ---
+  JWT_SECRET: str(''),
+  ACCESS_TOKEN_TTL_SECONDS: int(60 * 60 * 24 * 7),
+  SESSION_TTL_DAYS: int(30),
+  AUTH_ENABLED: bool(true),
+
+  // --- Encryption for Armory credentials, vault secrets and connector tokens ---
+  // 32 bytes as base64 or hex. Several keys can be given as "1:<key>,2:<key>"; the
+  // highest version encrypts, every listed version can still decrypt (rotation).
+  ENCRYPTION_KEY: str(''),
+  // Signs short-lived download URLs.
+  URL_SIGNING_SECRET: str(''),
+
+  // --- AI provider (any OpenAI-compatible chat completions API) ---
+  AI_BASE_URL: str(''),
+  AI_API_KEY: str(''),
+  AI_MODEL: str(''),
+  // Cheaper model for small jobs (titles, memory extraction, summaries). Falls back to AI_MODEL.
+  AI_FAST_MODEL: str(''),
+  AI_EMBEDDING_MODEL: str(''),
+  AI_CONTEXT_TOKENS: int(64000),
+  AI_MAX_OUTPUT_TOKENS: int(4096),
+  AI_REQUEST_TIMEOUT_MS: int(120000),
+
+  // --- Agent limits (cost and safety) ---
+  AGENT_MAX_STEPS: int(40),
+  AGENT_MAX_SUBAGENT_DEPTH: int(2),
+  AGENT_MAX_CONCURRENT_JOBS_PER_USER: int(3),
+  AGENT_TOKEN_BUDGET_PER_HUNT: int(2_000_000),
+
+  // --- Job worker ---
+  // "inline" runs the worker inside the API process (handy for dev / single box).
+  WORKER_MODE: z.enum(['inline', 'separate']).default('inline'),
+  WORKER_CONCURRENCY: int(4),
+  JOB_LEASE_MS: int(60000),
+
+  // --- Web tools ---
+  WEB_SEARCH_PROVIDER: z.enum(['', 'searxng', 'brave']).default(''),
+  WEB_SEARCH_URL: str(''),
+  WEB_SEARCH_API_KEY: str(''),
+  HTTP_TOOL_TIMEOUT_MS: int(20000),
+  HTTP_TOOL_MAX_BYTES: int(2 * 1024 * 1024),
+  // Only for tests/dev: lets the HTTP tool reach 127.0.0.1 mock targets.
+  ALLOW_PRIVATE_NETWORK_TARGETS: bool(false),
+
+  // --- Sandboxed command execution (recon tooling) ---
+  SANDBOX_DRIVER: z.enum(['', 'docker']).default(''),
+  SANDBOX_IMAGE: str('b0ss/hunter-tools:latest'),
+  SANDBOX_TIMEOUT_MS: int(10 * 60 * 1000),
+
+  // --- Bug bounty platform API bases (overridable so tests can use local mocks) ---
+  HACKERONE_API_BASE: str('https://api.hackerone.com/v1'),
+  BUGCROWD_API_BASE: str('https://hacker-api.bugcrowd.com/v1'),
+
+  // --- Voice ---
+  KOKORO_URL: str(''),
+  PIPER_URL: str(''),
+  STT_URL: str(''),
+
+  // --- Payments ---
+  RAZORPAY_KEY_ID: str(''),
+  RAZORPAY_KEY_SECRET: str(''),
+  RAZORPAY_WEBHOOK_SECRET: str(''),
+  STRIPE_SECRET_KEY: str(''),
+  STRIPE_WEBHOOK_SECRET: str(''),
+  WALLET_CURRENCY: str('INR'),
+
+  // --- OAuth connectors (each becomes "available" once its client id/secret are set) ---
+  GITHUB_CLIENT_ID: str(''),
+  GITHUB_CLIENT_SECRET: str(''),
+  GOOGLE_CLIENT_ID: str(''),
+  GOOGLE_CLIENT_SECRET: str(''),
+  SLACK_CLIENT_ID: str(''),
+  SLACK_CLIENT_SECRET: str(''),
+  NOTION_CLIENT_ID: str(''),
+  NOTION_CLIENT_SECRET: str(''),
+});
+
+function load() {
+  const parsed = schema.safeParse(process.env);
+  if (!parsed.success) {
+    const lines = parsed.error.issues.map((i) => `  ${i.path.join('.')}: ${i.message}`);
+    throw new Error(`Invalid environment configuration:\n${lines.join('\n')}`);
+  }
+  const env = parsed.data;
+
+  // Secrets must be real in production. In dev/test we generate throwaway ones so
+  // the server can start without any setup (they change on every restart).
+  if (env.NODE_ENV === 'production') {
+    const missing = ['MONGODB_URI', 'JWT_SECRET', 'ENCRYPTION_KEY', 'URL_SIGNING_SECRET'].filter((k) => !env[k]);
+    if (missing.length) throw new Error(`Missing required production settings: ${missing.join(', ')}`);
+    if (env.JWT_SECRET.length < 32) throw new Error('JWT_SECRET must be at least 32 characters');
+    if (env.ALLOW_PRIVATE_NETWORK_TARGETS) throw new Error('ALLOW_PRIVATE_NETWORK_TARGETS must be off in production');
+  }
+
+  return {
+    ...env,
+    isProd: env.NODE_ENV === 'production',
+    isTest: env.NODE_ENV === 'test',
+    corsOrigins: env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean),
+    aiConfigured: Boolean(env.AI_BASE_URL && env.AI_MODEL),
+  };
+}
+
+export const config = load();
+
+/** Re-read process.env. Only used by tests that tweak variables between suites. */
+export function reloadConfig() {
+  Object.assign(config, load());
+  return config;
+}

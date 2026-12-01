@@ -1,0 +1,38 @@
+import { ApiError } from '../http/errors';
+import { mockAccountApi, mockConnectorsApi, mockDataApi, mockPermissionsApi, mockSupportApi, mockWalletApi } from './account';
+import { mockAgentApis } from './agent';
+import { mockAuthApi } from './auth';
+import { mockArmoryApi } from './armory';
+import { mockCallApi } from './call';
+import { mockChatsApi } from './chats';
+import { mockFeedApi, mockGoalsApi, mockSpacesApi } from './content';
+import { mockLibraryApi } from './library';
+import { mockSettingsApi } from './settings';
+
+// Same shape as createRestApi() in ../rest/index.js
+export function createMockApi() {
+  return {
+    auth: { ...mockAuthApi, ...mockAccountApi },
+    chats: mockChatsApi,
+    call: mockCallApi,
+    goals: mockGoalsApi,
+    feed: mockFeedApi,
+    armory: mockArmoryApi,
+    library: mockLibraryApi,
+    spaces: mockSpacesApi,
+    settings: mockSettingsApi,
+    connectors: mockConnectorsApi,
+    wallet: mockWalletApi,
+    permissions: mockPermissionsApi,
+    data: mockDataApi,
+    support: mockSupportApi,
+    // No TTS provider in local dev: the UI falls back to the browser's device voices
+    voices: {
+      list: async () => ({ items: [], ttsAvailable: false }),
+      speak: async () => {
+        throw new ApiError({ code: 'tts_unavailable', status: 503, message: 'Text to speech is not configured' });
+      },
+    },
+    ...mockAgentApis,
+  };
+}

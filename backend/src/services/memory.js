@@ -1,0 +1,175 @@
+/**
+ * Long-term memory and per-user tasks.
+ *
+ * Memory is how B0SS becomes personal: durable facts, preferences, decisions
+ * and project state, each with a source (the hunt/message it came from), a
+ * timestamp and a confidence. The agent retrieves relevant memories before
+ * every reply and checks them before acting, so it never contradicts or
+ * redoes earlier work.
+ *
+ * Embeddings: the provider's embedding model when configured, otherwise a
+ * deterministic local hash embedder (bag-of-words over 256 buckets) with
+ * cosine similarity. The local one is good enough for short factual memories
+ * and keeps memory working with no provider at all.
+ */
+import { id } from '../lib/crypto.js';
+import { errors } from '../lib/errors.js';
+import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { userData } from '../storage/userData.js';
+import { chatCompletions, pickModel, llmConfigured } from './llm.js';
+import { logger } from '../lib/logger.js';
+
+export const EMBED_DIM = 256;
+
+// ---- local hash embedding -------------------------------------------------
+
+export function embedLocal(text) {
+  const vec = new Array(EMBED_DIM).fill(0);
+  for (const word of String(text).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2)) {
+    let h = 2166136261;
+    for (const ch of word) {
+      h ^= ch.charCodeAt(0);
+      h = Math.imul(h, 16777619);
+    }
+    vec[Math.abs(h) % EMBED_DIM] += 1;
+  }
+  const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0)) || 1;
+  return vec.map((v) => v / norm);
+}
+
+function cosine(a, b) {
+  if (!a?.length || !b?.length || a.length !== b.length) return 0;
+  let dot = 0;
+  for (let i = 0; i < a.length; i += 1) dot += a[i] * b[i];
+  return dot; // vectors are normalised
+}
+
+// ---- public shapes ----------------------------------------------------------
+
+export function toMemory(m) {
+  return { id: m.id, content: m.content, source: m.source ?? null, createdAt: m.createdAt, updatedAt: m.updatedAt };
+}
+
+export async function listMemories(userId, { q, cursor, limit }) {
+  let items = (await userData(userId).memories.all()).filter((m) => !m.superseded);
+  if (q) {
+    const needle = String(q).toLowerCase();
+    items = items.filter((m) => m.content.toLowerCase().includes(needle));
+  }
+  items.sort((a, b) => newestFirst(`${a.updatedAt}|${a.id}`, `${b.updatedAt}|${b.id}`));
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (m) => `${m.updatedAt}|${m.id}`, compare: newestFirst });
+  return { items: page.items.map(toMemory), nextCursor: page.nextCursor };
+}
+
+export async function updateMemory(userId, memoryId, content) {
+  const updated = await userData(userId).memories.patch(memoryId, { content, embedding: embedLocal(content), updatedAt: new Date().toISOString() });
+  if (!updated) throw errors.notFound('Memory');
+  return toMemory(updated);
+}
+
+export async function deleteMemory(userId, memoryId) {
+  if (!(await userData(userId).memories.remove(memoryId))) throw errors.notFound('Memory');
+}
+
+// ---- retrieval ------------------------------------------------------------
+
+export async function searchMemories(userId, query, limit = 8) {
+  const items = (await userData(userId).memories.all()).filter((m) => !m.superseded);
+  if (!items.length) return [];
+  const qVec = embedLocal(query);
+  const terms = String(query).toLowerCase().split(/\s+/).filter((t) => t.length > 2);
+  const scored = items.map((m) => {
+    const sim = cosine(qVec, m.embedding ?? embedLocal(m.content));
+    const words = m.content.toLowerCase().split(/[^a-z0-9]+/);
+    // Exact match, or a shared 5-letter prefix ("report" ~ "reports", "prefer" ~ "prefers").
+    const keyword =
+      terms.reduce((s, t) => {
+        if (m.content.toLowerCase().includes(t)) return s + 1;
+        if (t.length >= 5 && words.some((w) => w.length >= 5 && (w.startsWith(t.slice(0, 5)) || t.startsWith(w.slice(0, 5))))) return s + 0.7;
+        return s;
+      }, 0) / Math.max(terms.length, 1);
+    return { memory: m, score: sim * 0.7 + keyword * 0.3 };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.filter((s) => s.score > 0.08).slice(0, limit).map((s) => s.memory);
+}
+
+// ---- extraction (after a hunt turn, cheap model) ---------------------------
+
+const EXTRACT_SYSTEM = `Extract durable facts about the user from this conversation that are worth remembering long-term: preferences, decisions, project state, constraints, names, tools they use. Ignore one-off questions and anything already stated as a fact below. Reply with a JSON array of short factual sentences (max 12 words each), or [] if there is nothing durable. No other text.`;
+
+/** Pulls new facts out of a turn and stores them (superseding near-duplicates). */
+export async function extractMemories(userId, chatId, messages) {
+  if (!llmConfigured()) return [];
+  const existing = (await userData(userId).memories.all()).filter((m) => !m.superseded);
+  const transcript = messages.slice(-12).map((m) => `${m.role}: ${m.content}`).join('\n').slice(0, 6000);
+  let facts = [];
+  try {
+    const res = await chatCompletions({
+      model: pickModel('fast'),
+      messages: [
+        { role: 'system', content: EXTRACT_SYSTEM },
+        { role: 'user', content: `Existing memories:\n${existing.map((m) => `- ${m.content}`).join('\n') || '(none)'}\n\nConversation:\n${transcript}` },
+      ],
+      temperature: 0,
+      useCache: true,
+    });
+    const parsed = JSON.parse(res.content.replace(/```json|```/g, '').trim());
+    if (Array.isArray(parsed)) facts = parsed.filter((f) => typeof f === 'string' && f.trim().length > 3).slice(0, 6);
+  } catch (err) {
+    logger.debug({ err: err.message }, 'memory extraction skipped');
+    return [];
+  }
+  const now = new Date().toISOString();
+  const added = [];
+  for (const fact of facts) {
+    const vec = embedLocal(fact);
+    // Supersede rather than duplicate: a near-identical memory is updated in place.
+    const near = existing.find((m) => cosine(vec, m.embedding ?? embedLocal(m.content)) > 0.85);
+    if (near) {
+      await userData(userId).memories.patch(near.id, { content: fact, embedding: vec, updatedAt: now, confidence: Math.min(1, (near.confidence ?? 0.5) + 0.1) });
+      continue;
+    }
+    const item = { id: id('mem'), content: fact, source: chatId, confidence: 0.6, embedding: vec, createdAt: now, updatedAt: now };
+    await userData(userId).memories.insert(item);
+    existing.push(item);
+    added.push(toMemory(item));
+  }
+  return added;
+}
+
+/** Short system-prompt block of the memories relevant to `query`. */
+export async function memoryContextBlock(userId, query) {
+  const hits = await searchMemories(userId, query, 6);
+  if (!hits.length) return '';
+  return `Things you remember about this user (from earlier conversations; trust them over guesses):\n${hits.map((m) => `- ${m.content}`).join('\n')}`;
+}
+
+// ---- tasks ------------------------------------------------------------------
+
+export function toTask(t) {
+  return { id: t.id, title: t.title, status: t.status, chatId: t.chatId ?? null, createdAt: t.createdAt, updatedAt: t.updatedAt };
+}
+
+export async function listTasks(userId, { status } = {}) {
+  let items = await userData(userId).tasks.all();
+  if (status) items = items.filter((t) => t.status === status);
+  items.sort((a, b) => newestFirst(a.createdAt, b.createdAt));
+  return items.map(toTask);
+}
+
+export async function createTask(userId, { title, chatId = null }) {
+  const now = new Date().toISOString();
+  const task = { id: id('task'), title, status: 'open', chatId, createdAt: now, updatedAt: now };
+  await userData(userId).tasks.insert(task);
+  return toTask(task);
+}
+
+export async function updateTask(userId, taskId, changes) {
+  const allowed = {};
+  if (changes.status && ['open', 'in_progress', 'done', 'blocked'].includes(changes.status)) allowed.status = changes.status;
+  if (typeof changes.title === 'string') allowed.title = changes.title.slice(0, 200);
+  const updated = await userData(userId).tasks.patch(taskId, { ...allowed, updatedAt: new Date().toISOString() });
+  if (!updated) throw errors.notFound('Task');
+  return toTask(updated);
+}

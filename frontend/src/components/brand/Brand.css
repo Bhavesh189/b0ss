@@ -1,0 +1,77 @@
+.brand-mark {
+  flex-shrink: 0;
+  display: block;
+  overflow: visible;
+}
+
+.brand-mark__tile {
+  fill: var(--logo-tile);
+  stroke: var(--logo-outline);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.brand-mark__glyph {
+  stroke: var(--logo-glyph);
+}
+
+.brand-mark__glyph-fill {
+  fill: var(--logo-glyph);
+}
+
+.brand-mark__accent {
+  fill: var(--brand);
+}
+
+.brand-mark__accent-stroke {
+  stroke: var(--brand);
+}
+
+.brand-mark__cursor {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+}
+
+/* The cursor blinks like a terminal while B0SS is thinking */
+.brand-mark--thinking .brand-mark__cursor {
+  animation: cursor-blink 1.05s steps(1, end) infinite;
+}
+
+.brand-mark--listening .brand-mark__cursor {
+  animation: cursor-breathe 1.8s ease-in-out infinite;
+}
+
+.brand-mark--speaking .brand-mark__cursor {
+  animation: cursor-talk 0.5s ease-in-out infinite alternate;
+}
+
+@keyframes cursor-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes cursor-breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes cursor-talk {
+  from {
+    transform: scaleY(0.45);
+  }
+  to {
+    transform: scaleY(1.08);
+  }
+}
+
+.wordmark {
+  display: block;
+  flex-shrink: 0;
+  fill: currentColor;
+}
+
+.wordmark__zero {
+  fill: currentColor;
+}

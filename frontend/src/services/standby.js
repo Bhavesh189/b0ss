@@ -1,0 +1,100 @@
+/*
+  Pre-launch adapter, used by production builds when VITE_API_BASE_URL is
+  empty. The full product shell renders with clean empty states: reads
+  return nothing (no sample data), and anything that would need the server
+  throws ApiError('not_live'), which the UI shows as a calm "opens soon" note.
+  Appearance settings are kept on this device so the shell still feels yours.
+*/
+import { DEFAULT_PERMISSIONS, DEFAULT_SETTINGS } from '../config/app';
+import { CONNECTOR_CATALOG, PLATFORM_CATALOG } from './catalog';
+import { ApiError } from './http/errors';
+
+const SETTINGS_KEY = 'b0ss.localSettings';
+
+const notLive = () => {
+  throw new ApiError({ code: 'not_live', status: 503, message: 'B0SS is getting ready. This opens at launch.' });
+};
+const emptyPage = async () => ({ items: [], nextCursor: null });
+const emptyList = async () => [];
+
+function readLocalSettings() {
+  try {
+    return JSON.parse(localStorage.getItem(SETTINGS_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+export function createStandbyApi() {
+  return {
+    auth: {
+      getCurrentUser: async () => ({ id: 'guest', name: '', email: '', avatarUrl: null, isGuest: true }),
+      signup: notLive,
+      login: notLive,
+      logout: async () => {},
+      updateProfile: notLive,
+      uploadAvatar: notLive,
+      changePassword: notLive,
+      listSessions: emptyList,
+      revokeSession: notLive,
+      revokeOtherSessions: notLive,
+      getUsage: async () => null,
+    },
+    chats: {
+      list: emptyPage,
+      get: notLive,
+      create: notLive,
+      rename: notLive,
+      remove: notLive,
+      listMessages: emptyPage,
+      events: async () => {},
+      cancel: async () => {},
+      sendMessage: notLive,
+      regenerate: notLive,
+      setFeedback: notLive,
+      getSuggestions: emptyList,
+    },
+    call: { connect: notLive },
+    goals: { list: emptyList, create: notLive, update: notLive, remove: notLive },
+    feed: { list: emptyPage },
+    library: { list: emptyPage, upload: notLive, remove: notLive, getDownloadUrl: notLive },
+    spaces: { list: emptyList, create: notLive },
+    settings: {
+      get: async () => ({ ...DEFAULT_SETTINGS, ...readLocalSettings() }),
+      async update(changes) {
+        const next = { ...readLocalSettings(), ...changes };
+        try {
+          localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore: settings just won't survive a reload
+        }
+        return { ...DEFAULT_SETTINGS, ...next };
+      },
+    },
+    armory: {
+      listPlatforms: async () => PLATFORM_CATALOG.map((item) => ({ ...item, status: 'disconnected', account: null, maskedKey: null, connectedAt: null, lastSyncedAt: null, lastError: null, counts: null })),
+      connect: notLive,
+      test: notLive,
+      disconnect: notLive,
+      listPrograms: emptyPage,
+      getProgram: notLive,
+      listReports: emptyPage,
+      getReport: notLive,
+    },
+    connectors: {
+      list: async () => CONNECTOR_CATALOG.map((item) => ({ ...item, status: 'disconnected', account: null, connectedAt: null })),
+      connect: notLive,
+      disconnect: notLive,
+    },
+    wallet: { get: async () => null, createTopup: notLive, listTransactions: emptyPage },
+    permissions: { get: async () => ({ toggles: { ...DEFAULT_PERMISSIONS }, grants: [] }), update: notLive, revokeGrant: notLive },
+    data: { requestExport: notLive, getExport: notLive, importMemory: notLive, reset: notLive },
+    support: { sendFeedback: notLive, reportIssue: notLive },
+    voices: { list: async () => ({ items: [], ttsAvailable: false }), speak: notLive },
+    approvals: { list: emptyPage, approve: notLive, deny: notLive },
+    jobs: { list: emptyPage },
+    schedules: { list: emptyPage, create: notLive, update: notLive, remove: notLive },
+    notifications: { list: async () => ({ items: [], nextCursor: null, unreadCount: 0 }), markRead: async () => {}, markAllRead: async () => {} },
+    memories: { list: emptyPage, update: notLive, remove: notLive },
+  };
+}

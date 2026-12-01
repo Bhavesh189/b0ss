@@ -1,7 +1,29 @@
-node_modules
-dist
-.DS_Store
-*.log
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+.nyc_output/
+
+# Runtime data (per-user storage, uploads, exports, job checkpoints)
+data/
+uploads/
+
+# Environment and secrets — never commit these
 .env
 .env.*
 !.env.example
+
+# Logs
+*.log
+
+# TTS voice models (large, downloaded separately)
+models/
+
+# QA output lives outside the repo
+screenshots/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

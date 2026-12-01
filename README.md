@@ -1,139 +1,99 @@
-# B0SS — personal assistant frontend
+# B0SS — AI Bug Bounty Agent
 
-The web frontend for **B0SS**, a personal AI assistant: streaming chat, voice calls,
-goals, a personal feed, ideas, a file library, mini-app "spaces" and settings.
+B0SS is an AI bug bounty hunter that works like a real security researcher, not a
+script. You give it a target; it plans the hunt itself, follows the leads it finds,
+and works through recon, detection, verification and reporting — while remembering
+you, your programs and your past hunts.
 
-React 19 + Vite + **plain CSS** (no UI library). Every screen talks to a service layer
-that has two interchangeable adapters:
+**Status: pre-launch.** The frontend is live at https://hackwithai.xyz and the
+backend is built and tested locally. The backend goes live once an AI key, a
+database and a host are connected (see [Go-live checklist](#go-live-checklist)).
 
-- **mock**: in-memory sample data, so the whole app works with no backend (demo mode)
-- **rest**: the real Node.js API, described endpoint by endpoint in [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md)
+## What B0SS does
 
-Components never know which one they're using.
+- **Non-scripted hunting** — the agent plans each hunt itself, chooses its own
+  tools, follows leads, and asks you when it needs something (a login, a decision,
+  an approval). No predefined playbooks.
+- **Full-strength toolset** — web search and fetch, a headless browser, sandboxed
+  command execution for recon tooling, file read/write in its own workspace, and
+  Markdown → PDF report generation.
+- **One guardrail: scope** — it only tests targets in scope of a program you are
+  enrolled in, or assets you have verified you own, and it respects each program's
+  rules and rate limits. That keeps your HackerOne / Bugcrowd accounts safe.
+- **Memory like a teammate** — short-term context with automatic compaction, plus
+  long-term memory of facts, preferences and decisions. Before acting it looks back
+  at past hunts, jobs and memory, so it never redoes or contradicts earlier work.
+- **Sub-agents** — the main agent spawns recon, analysis and report-writer
+  sub-agents and folds their results back into the hunt.
+- **Server-side hunts** — a hunt keeps running on the backend even if you close
+  the tab. Reopen it and the hunt replays its events and continues live.
+- **Armory** — HackerOne and Bugcrowd connect with official API tokens only
+  (never platform passwords). Tokens are encrypted at rest (AES-256-GCM) and never
+  shown again. Programs, scopes and your reports sync from the platforms.
+- **Secure Vault requests** — when the agent needs a login or secret, it asks
+  through a secure card. You enter the secret there; the agent only ever uses it
+  by reference, never sees it in prompts or logs.
+- **Approvals** — consequential actions pause for your Approve / Deny inside the hunt.
+- **Per-user workspace** — each user gets their own backend workspace for hunt
+  files, reports and notes; files the agent shares appear in the Library.
+- **Scheduling & notifications** — scheduled hunts and watchers, in-app
+  notifications when a hunt finishes or fails, and a Feed the agent writes from
+  your activity.
+- **Voice & avatar** — a 3D hacker avatar that lip-syncs, stays alive, and shows
+  what it is doing (Searching, Scanning, Writing report…), plus free voices only
+  (device voices + open-source Kokoro / Piper TTS).
+- **Simple, calm UI** — clean light and dark themes with nine colour themes,
+  resizable sidebar, full Settings (account, connectors, wallet, Armory,
+  permissions, data controls, voice & avatar, help, legal), fully responsive.
 
-![Chat, dark](docs/screenshots/desktop-dark-chat.png)
+## Security model
 
-## Getting started
+The **platform** is hardened (OWASP ASVS L2, per-resource authorisation, encrypted
+credentials, SSRF guards, sandboxed job execution, audit log — see
+`backend/docs/SECURITY.md`). The **agent's hunting power is not restricted** — it is
+built to replace manual bug bounty hunters. The only limit is scope, above.
 
-Requires Node.js 18+.
+## Repo layout
+
+```
+frontend/   React + Vite app (deployed to GitHub Pages → https://hackwithai.xyz)
+backend/    Node.js + Express API + agent + durable job worker (see backend/README.md)
+```
+
+## Frontend
 
 ```bash
+cd frontend
 npm install
-npm run dev       # http://localhost:5173, demo mode by default
-npm run build     # production build into dist/
-npm run preview   # serve the production build
+npm run dev        # http://localhost:5173
+npm run build      # production build
 ```
 
-## Environment variables
+Set `VITE_API_BASE_URL` to the backend (e.g. `http://localhost:18080/v1`) to run
+against a real backend; leave it empty for the pre-launch shell with clean empty
+states. Full API contract: `frontend/docs/API_CONTRACT.md`.
 
-Copy `.env.example` to `.env.local`. Vite reads these at build time.
+## Backend
 
-| Variable | Default | What it does |
-| --- | --- | --- |
-| `VITE_API_BASE_URL` | empty | Backend base URL, e.g. `https://api.hackwithai.xyz/v1`. Empty means demo mode. |
-| `VITE_USE_MOCKS` | auto | `true` forces demo mode, `false` forces the real API. Empty means demo mode only when there's no API URL. |
-| `VITE_VOICE_WS_URL` | derived | WebSocket URL for calls. Defaults to the API URL with `ws(s)://` and `/voice`. |
-| `VITE_AUTH_ENABLED` | on with a backend | Sign-in page + route guard. Set `false` while the backend has no auth. Always off in demo mode. |
-| `VITE_REQUEST_TIMEOUT_MS` | `20000` | REST request timeout. Streams only time out until the first byte. |
-| `VITE_BASE` | `/` | Sub-path the site is served from. `/` for hackwithai.xyz; `/b0ss-frontend/` for a GitHub Pages project URL. |
-
-## Mock vs real mode
-
-**Demo mode** (no `VITE_API_BASE_URL`) loads `src/services/mock/`. It streams fake
-replies word by word, fakes upload progress, simulates a voice call, and keeps
-settings and your profile name in `localStorage` (the only place the app writes there,
-apart from the auth token). Everything else resets on reload. A "Demo mode" badge sits in the sidebar.
-
-**Real mode** uses `src/services/rest/` and one HTTP client (`src/services/http/client.js`):
-
-- adds the `Authorization: Bearer` header
-- applies timeouts and `AbortController` cancellation
-- normalises every failure into an `ApiError` with a stable `code`
-- calls `/login` on a 401
-
-Chat replies stream over SSE (`http/sse.js`), voice goes over a WebSocket (`http/socket.js`),
-and uploads use XHR so progress can be shown.
-
-The mock adapter is loaded with a dynamic `import()`, so it isn't part of the main bundle in real mode.
-
-To build the backend, follow [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md):
-endpoints, request/response JSON, stream and WebSocket events, error format,
-pagination and suggested MongoDB models.
-
-## Features
-
-| Screen | Route | Highlights |
-| --- | --- | --- |
-| New chat | `/` | Greeting, starter prompts from the API; the chat is created on first send |
-| Chat | `/chat/:chatId` | Streaming replies with stop, message grouping, day dividers, timestamps, Markdown with copyable code blocks, edit last message, regenerate, thumbs up/down, read aloud, dictation, file attachments with progress, scroll-to-latest button, rename/delete |
-| Voice call | `/call` | Animated orb, live captions, timer, mute, speaker, hang-up, mic-blocked handling |
-| Goals | `/goals` | Progress cards, New goal dialog |
-| Feed | `/feed` | Paged reads, "Ask about this" opens a chat with the question ready |
-| Ideas | `/ideas` | Build (opens a chat and starts it) or dismiss |
-| Library | `/library` | Server-side search, upload with progress, delete |
-| Spaces | `/spaces` | Mini-app cards, New space dialog |
-| Settings | `/settings` | Profile name, assistant name, voice, reply language, theme, notifications, sign out (when auth is on) |
-| Login | `/login` | Placeholder sign-in, only active when auth is enabled |
-
-Every data screen has a loading skeleton, an empty state, and an error state with **Try again**.
-
-**Keyboard:** `Ctrl/⌘ + K` command palette (actions, pages, chats) ·
-`Ctrl/⌘ + Shift + O` new chat · `/` focus the message box ·
-`Enter` send, `Shift + Enter` new line · `Esc` closes dialogs.
-
-**Accessibility:** a skip link, visible focus rings, ARIA roles for the log, menus,
-dialogs, combobox, switches and progress bars, touch-friendly targets, contrast checked in
-both themes, and `prefers-reduced-motion` turns animation off. The theme follows the device
-until you pick one.
-
-## Project structure
-
-```
-src/
-├── main.jsx                 # Providers + router (basename = Vite base)
-├── App.jsx                  # Routes, auth guard
-├── config/
-│   ├── env.js               # The only place that reads import.meta.env
-│   └── app.js               # App name, routes, nav, limits, feature flags, shortcuts, defaults
-├── i18n/
-│   ├── en.js                # Every user-facing string
-│   └── index.js             # t('chat.send'), t('goals.due', { date })
-├── services/
-│   ├── index.js             # `api`: picks the mock or rest adapter
-│   ├── http/                # client, errors, SSE reader, WebSocket wrapper, token store
-│   ├── rest/                # One file per domain: auth, chats, call, goals, feed, ideas, library, spaces, settings
-│   └── mock/                # Same interface, in memory
-│       └── fixtures/        # Sample data (never imported by components)
-├── context/                 # Toast, Auth, Settings, Chats (shared chat list)
-├── hooks/                   # useAsync, usePagedList, useHotkeys, useStickToBottom, speech hooks
-├── components/              # Button, IconButton, Field, Modal, Menu, Toaster, Skeleton,
-│   └── markdown/            #   StateMessage, AsyncContent, Avatar, Kbd, BossOrb, Icon…
-├── layouts/                 # AppLayout, Sidebar, MobileTopBar, BottomNav, CommandPalette
-├── features/
-│   ├── chat/                # useChat, ChatPage, NewChat, ExistingChat, MessageList, MessageBubble, Composer…
-│   └── call/                # CallScreen, useCallSession, Waveform
-├── pages/                   # Goals, Feed, Ideas, Library, Spaces, Settings, Login, 404
-├── styles/                  # variables.css (design tokens, light/dark), base.css
-└── utils/                   # date, format, errors
+```bash
+cd backend
+cp .env.example .env   # fill in MongoDB URI, AI provider, encryption key
+npm install
+npm test               # 31 tests against a self-built mock LLM + mock platforms
+npm start              # API on :18080
+npm run worker         # durable hunt worker (separate process)
 ```
 
-Conventions:
+MongoDB holds account data only (users, settings, sessions, encrypted Armory
+credentials, wallet, permissions). Hunts, messages, memory, activity, jobs and files
+live in a separate per-user storage layer (filesystem by default, S3-compatible
+driver optional) — see `backend/docs/ARCHITECTURE.md`. The filesystem driver needs
+a persistent disk on the host; ephemeral filesystems lose data.
 
-- Each component keeps its own `.css` file next to it, with BEM-style class names.
-- Colours, spacing, radii, type sizes, durations and z-indices are CSS variables in `styles/variables.css`.
-- To add a language, copy `i18n/en.js` (e.g. `hi.js`) and register it in `i18n/index.js`.
-- To add a screen, add a route in `config/app.js` and `App.jsx`, and a nav entry in `NAV_ITEMS` if needed.
+## Go-live checklist
 
-More docs:
-
-- [`docs/AUDIT.md`](docs/AUDIT.md): what was hardcoded or missing before the refactor, and what changed
-- [`docs/screenshots/`](docs/screenshots/): desktop and mobile, light and dark
-
-## Deployment
-
-`.github/workflows/deploy.yml` builds on every push to `main` and publishes `dist/` to
-GitHub Pages, copying `index.html` to `404.html` so deep links work. The site is served
-at the root of **hackwithai.xyz**, so the workflow builds with `VITE_BASE: /`.
-
-To use a real backend in production, add `VITE_API_BASE_URL` (and friends) to that
-build step's `env`, or as repository variables.
+- [ ] MongoDB Atlas URI (via secure link)
+- [ ] AI API key + provider/model — any OpenAI-compatible API (via secure link)
+- [ ] Host with a persistent disk for the backend (Railway / Render / VPS — not Vercel)
+- [ ] Set `VITE_API_BASE_URL` (and `VITE_VOICE_WS_URL`) as repository variables
+- [ ] Optional: Kokoro / Piper TTS sidecars, Razorpay / Stripe for wallet top-ups

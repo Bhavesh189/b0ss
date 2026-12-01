@@ -1,0 +1,346 @@
+/*
+  Avatar.css
+  ---------------------------------------------------------------------------
+  Styles for the B0SS avatar (3D canvas wrapper, SVG fallback, status line
+  and the compact dock). Colours come from the theme tokens; the bright
+  visor colour arrives as --avatar-glow (set inline from the live theme).
+*/
+
+/* ------------------------------------------------------------------ */
+/* Layout                                                             */
+/* ------------------------------------------------------------------ */
+
+.b0ss-avatar {
+  --avatar-glow: var(--brand);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  box-sizing: border-box;
+}
+
+.b0ss-avatar__visual {
+  position: relative;
+  flex: none;
+  max-width: 100%;
+  aspect-ratio: 1;
+}
+
+.b0ss-avatar__scene {
+  /* Fade the cloak out at the bottom instead of a hard canvas edge. */
+  -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+}
+
+.b0ss-avatar__scene,
+.b0ss-avatar__scene canvas {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
+}
+
+/* ------------------------------------------------------------------ */
+/* Status line                                                        */
+/* ------------------------------------------------------------------ */
+
+.b0ss-avatar__status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.b0ss-avatar__name {
+  font-weight: var(--weight-semibold, 600);
+  font-size: var(--text-sm, 0.8125rem);
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+
+.b0ss-avatar__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs, 0.6875rem);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.b0ss-avatar__dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent);
+  animation: b0ss-dot-pulse 1.8s ease-out infinite;
+}
+
+/* Idle feels calm: slower pulse. Working/speaking: quicker. */
+.b0ss-avatar__label[data-state='idle'] .b0ss-avatar__dot {
+  animation-duration: 3s;
+}
+
+.b0ss-avatar__label:not([data-state='idle']) .b0ss-avatar__dot {
+  animation-duration: 1.1s;
+}
+
+@keyframes b0ss-dot-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Dock (compact pill)                                                */
+/* ------------------------------------------------------------------ */
+
+.b0ss-avatar-dock {
+  --avatar-glow: var(--brand);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  padding: 3px var(--space-3) 3px 3px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+button.b0ss-avatar-dock {
+  cursor: pointer;
+  transition: border-color var(--duration-fast, 120ms) ease;
+}
+
+button.b0ss-avatar-dock:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+button.b0ss-avatar-dock:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.b0ss-avatar-dock .b0ss-avatar__visual {
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.b0ss-avatar-dock__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.2;
+}
+
+.b0ss-avatar-dock .b0ss-avatar__name {
+  font-size: var(--text-xs, 0.75rem);
+}
+
+/* ------------------------------------------------------------------ */
+/* SVG avatar                                                         */
+/* ------------------------------------------------------------------ */
+
+.b0ss-avatar2d {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.b0ss-avatar2d__halo {
+  fill: none;
+  stroke: var(--avatar-glow);
+  stroke-width: 1;
+  stroke-dasharray: 3 5;
+  opacity: 0.35;
+}
+
+.b0ss-avatar2d__hood,
+.b0ss-avatar2d__cloak {
+  stroke: color-mix(in srgb, var(--avatar-glow) 55%, transparent);
+  stroke-width: 1.2;
+}
+
+.b0ss-avatar2d__seam {
+  stroke: var(--avatar-glow);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  opacity: 0.8;
+}
+
+.b0ss-avatar2d__visor {
+  fill: color-mix(in srgb, var(--avatar-glow) 10%, #050608);
+  stroke: color-mix(in srgb, var(--avatar-glow) 35%, transparent);
+  stroke-width: 0.8;
+}
+
+.b0ss-avatar2d__eyes path {
+  fill: var(--avatar-glow);
+}
+
+.b0ss-avatar2d__mouth rect {
+  fill: var(--avatar-glow);
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0.55;
+}
+
+.b0ss-avatar2d__terminal {
+  opacity: 0;
+  transition: opacity var(--duration-slow, 320ms) ease;
+}
+
+.b0ss-avatar2d__terminal > rect:first-child {
+  fill: rgba(6, 8, 10, 0.82);
+  stroke: var(--avatar-glow);
+  stroke-width: 1;
+}
+
+.b0ss-avatar2d__code {
+  fill: var(--avatar-glow);
+  opacity: 0.7;
+}
+
+/* --- state styling (works with and without motion) --- */
+
+.b0ss-avatar2d[data-working] .b0ss-avatar2d__terminal {
+  opacity: 1;
+}
+
+.b0ss-avatar2d[data-state='listening'] .b0ss-avatar2d__eyes,
+.b0ss-avatar2d[data-state='speaking'] .b0ss-avatar2d__eyes {
+  filter: brightness(1.3);
+}
+
+.b0ss-avatar2d[data-state='listening'] .b0ss-avatar2d__halo {
+  opacity: 0.6;
+}
+
+/* --- motion (skipped for reduced motion) --- */
+
+.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__figure {
+  transform-origin: 100px 200px;
+  animation: b0ss-breathe 4.2s ease-in-out infinite;
+}
+
+.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__head {
+  transform-origin: 100px 130px;
+  transition: transform 500ms var(--ease-out, ease);
+}
+
+.b0ss-avatar2d:not([data-reduced])[data-state='listening'] .b0ss-avatar2d__head {
+  transform: rotate(-6deg);
+}
+
+.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__head {
+  transform: translateY(3px) scale(0.98);
+}
+
+.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: b0ss-blink 5.5s infinite;
+}
+
+.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__halo {
+  transform-origin: 100px 80px;
+  animation: b0ss-spin 40s linear infinite;
+}
+
+.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: b0ss-type 1.4s steps(6) infinite;
+}
+
+.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code:nth-child(3) {
+  animation-delay: 0.35s;
+}
+
+.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code:nth-child(4) {
+  animation-delay: 0.7s;
+}
+
+.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code:nth-child(5) {
+  animation-delay: 1.05s;
+}
+
+/* Reduced motion: a static glow that gently changes opacity only. */
+.b0ss-avatar2d[data-reduced] .b0ss-avatar2d__eyes {
+  animation: b0ss-glow-soft 4s ease-in-out infinite;
+}
+
+@keyframes b0ss-breathe {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  50% {
+    transform: scale(1.006, 1.014);
+  }
+}
+
+@keyframes b0ss-blink {
+  0%,
+  46%,
+  50%,
+  100% {
+    transform: scaleY(1);
+  }
+  48% {
+    transform: scaleY(0.1);
+  }
+}
+
+@keyframes b0ss-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes b0ss-type {
+  from {
+    transform: scaleX(0.15);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes b0ss-glow-soft {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.8;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .b0ss-avatar__dot {
+    animation: b0ss-glow-soft 3s ease-in-out infinite;
+    box-shadow: none;
+  }
+}

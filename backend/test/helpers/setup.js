@@ -1,0 +1,140 @@
+/**
+ * Test harness: in-memory Mongo, mock LLM + mock platforms, a real HTTP
+ * server with the inline worker running. No real keys, no internet.
+ *
+ * Env must be set BEFORE importing the app (config loads at import time), so
+ * this module sets env first and dynamically imports everything.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+
+export async function setup({ allowPrivateTargets = true, startWorker = true } = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'b0ss-test-'));
+  process.env.NODE_ENV = 'test';
+  process.env.PORT = '0';
+  process.env.DATA_DIR = path.join(tmpDir, 'data');
+  process.env.JWT_SECRET = 'test-jwt-secret-that-is-long-enough-123456';
+  process.env.ENCRYPTION_KEY = crypto.randomBytes(32).toString('base64');
+  process.env.URL_SIGNING_SECRET = 'test-signing-secret-long-enough';
+  process.env.AI_BASE_URL = 'http://127.0.0.1:11434/v1';
+  process.env.AI_MODEL = 'mock-model';
+  process.env.AI_API_KEY = 'mock-key';
+  process.env.AI_FAST_MODEL = 'mock-model';
+  process.env.HACKERONE_API_BASE = 'http://127.0.0.1:11435/v1';
+  process.env.BUGCROWD_API_BASE = 'http://127.0.0.1:11436/v1';
+  process.env.WEB_SEARCH_URL = 'http://127.0.0.1:11434/search';
+  process.env.ALLOW_PRIVATE_NETWORK_TARGETS = allowPrivateTargets ? 'true' : 'false';
+  process.env.WORKER_MODE = 'inline';
+  process.env.CORS_ORIGINS = 'http://localhost:5173';
+
+  const { MongoMemoryServer } = await import('mongodb-memory-server');
+  // Keep mongod's files inside the test tmp dir so teardown removes them
+  // (/tmp is a small tmpfs; stray mongo-mem-* dirs fill it up).
+  const mongoPath = path.join(tmpDir, 'mongo');
+  fs.mkdirSync(mongoPath, { recursive: true });
+  const mongod = await MongoMemoryServer.create({ instance: { dbPath: mongoPath } });
+  process.env.MONGODB_URI = mongod.getUri();
+
+  const { createMockLlmServer } = await import('../../tools/mock-llm.js');
+  const { createHackerOneMock, createBugcrowdMock } = await import('../../tools/mock-platforms.js');
+  const mockLlm = createMockLlmServer();
+  const mockH1 = createHackerOneMock();
+  const mockBc = createBugcrowdMock();
+  await Promise.all([
+    new Promise((r) => mockLlm.listen(11434, r)),
+    new Promise((r) => mockH1.listen(11435, r)),
+    new Promise((r) => mockBc.listen(11436, r)),
+  ]);
+
+  const { connectMongo, disconnectMongo } = await import('../../src/db/mongo.js');
+  await connectMongo();
+  const { createApp } = await import('../../src/app.js');
+  const { attachVoiceServer } = await import('../../src/services/voice.js');
+  const { runWorkerLoop } = await import('../../src/services/jobs.js');
+  const { jobHandlers, setInlineWorker } = await import('../../src/services/agent.js');
+  const { runExport } = await import('../../src/services/integrations.js');
+
+  const app = createApp();
+  const server = http.createServer(app);
+  attachVoiceServer(server);
+  const worker = startWorker ? runWorkerLoop({ ...jobHandlers, export: runExport }, { pollMs: 200 }) : null;
+  if (worker) setInlineWorker(worker);
+  await new Promise((r) => server.listen(0, r));
+  const port = server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  // Signed URLs (downloads, exports, voice socket) are built from the public
+  // API URL, so point it at this test server now that the port is known.
+  process.env.PUBLIC_API_URL = `${base}/v1`;
+  const { reloadConfig } = await import('../../src/config/env.js');
+  reloadConfig();
+
+  const { default: supertest } = await import('supertest');
+  const request = supertest(app);
+
+  async function signup(name = 'Test User', email = `test-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`) {
+    const res = await request.post('/v1/auth/signup').send({ name, email, password: 'correct-horse-battery' });
+    if (res.status !== 201) throw new Error(`signup failed: ${res.status} ${JSON.stringify(res.body)}`);
+    return { token: res.body.token, user: res.body.user, refreshToken: res.body.refreshToken };
+  }
+
+  const auth = (token) => ({ Authorization: `Bearer ${token}` });
+
+  /** Reads an SSE stream until a `done`/`error` event, returns all events. */
+  async function readStream(url, token, { method = 'POST', body = null, timeoutMs = 30000 } = {}) {
+    const res = await fetch(`${base}${url}`, {
+      method,
+      headers: { ...auth(token), 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok && res.headers.get('content-type')?.includes('application/json')) {
+      const err = await res.json();
+      throw new Error(`stream request failed ${res.status}: ${JSON.stringify(err)}`);
+    }
+    const events = [];
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (Date.now() > deadline) throw new Error(`stream timed out after ${timeoutMs}ms; got: ${JSON.stringify(events.map((e) => e.type))}`);
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const splitAt = buf.lastIndexOf('\n\n');
+      if (splitAt === -1) continue;
+      const chunk = buf.slice(0, splitAt);
+      buf = buf.slice(splitAt + 2);
+      for (const block of chunk.split('\n\n')) {
+        let type = 'message';
+        let data = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) type = line.slice(6).trim();
+          if (line.startsWith('data:')) data = line.slice(5).trim();
+        }
+        if (!data) continue;
+        events.push({ type, data: JSON.parse(data) });
+        if (type === 'done' || type === 'error') {
+          reader.cancel().catch(() => {});
+          return events;
+        }
+      }
+    }
+    return events;
+  }
+
+  async function teardown() {
+    worker?.stop();
+    await new Promise((r) => server.close(r));
+    await disconnectMongo();
+    await mongod.stop();
+    mockLlm.close();
+    mockH1.close();
+    mockBc.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  return { app, request, base, port, signup, auth, readStream, teardown, tmpDir };
+}

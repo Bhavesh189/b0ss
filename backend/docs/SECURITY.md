@@ -1,0 +1,93 @@
+# B0SS server — security
+
+Read this before touching auth, the agent, the sandbox, or anything that
+handles a secret. The short version:
+
+> **The platform is locked down. The hunting agent is not.**
+> Security here means nobody can capture B0SS's resources — no account
+> takeover, no stolen keys, no server hijack, no sandbox escape. It does
+> **not** mean limiting what the agent may do to an in-scope target: the
+> agent has full free will and a full-strength toolset for recon, detection,
+> verification and reporting, and is built to replace bug bounty hunters.
+
+## The one guardrail: scope / authorisation
+
+The agent may only touch a target that is:
+
+1. **in scope of a program the user is enrolled in** (via Armory — HackerOne /
+   Bugcrowd structured scopes, synced from the platform), or
+2. **an asset the user verified they own** (DNS TXT / file verification).
+
+`src/services/scope.js` resolves the allowed set per user and the tools refuse
+out-of-scope targets (`scope guard` — tested). Program rules and rate limits
+are respected: this protects the user's platform accounts from bans and the
+user from legal trouble. There are **no** predefined playbooks or forbidden
+techniques inside scope — the agent plans its own hunt.
+
+## What the platform protects (OWASP ASVS L2)
+
+| Area | How |
+|---|---|
+| Transport + headers | `helmet` (incl. CSP), HSTS in production, strict CORS (`CORS_ORIGINS` allow-list, credentials only for those origins), `TRUST_PROXY` so rate limits see the real IP |
+| Auth | argon2id password hashing; JWT access tokens (7 d) + rotating refresh tokens with **reuse detection** (a replayed refresh token revokes the whole session family); sessions list + revoke-others; wrong password is 403 `wrong_password`, never 401 |
+| Authorisation | Every query is scoped by `userId` — chats, files, jobs, memories, approvals, vault requests. Tested: no IDOR (Bob cannot read/rename/delete Alice's hunt) |
+| Validation | zod on every request body/query; unknown fields rejected where it matters; 400 carries the field name |
+| Rate limiting | Login + signup, general API, and per-tool limits; Bugcrowd client honours 429 + `Retry-After` |
+| Secrets | Only via env vars or the Secure Vault. Armory credentials and vault secrets are AES-256-GCM encrypted (key versioned, `ENCRYPTION_KEY`); the agent only ever sees a `vault:<id>` reference, never the value; secrets never appear in prompts, logs or API responses |
+| SSRF | `http_fetch` / `browser_open` block private, loopback, link-local and metadata addresses (incl. IPv6 bracket forms), and **re-check the resolved host after every redirect** |
+| Path traversal | The FS store rejects `..` and absolute paths; all per-user paths are built under `data/users/<userId>/` |
+| Sandbox | `run_command` only runs through the Docker driver, disabled unless `SANDBOX_DRIVER=docker`; egress only to in-scope targets; no access to the internal network, metadata service, DB or secrets; CPU/memory/time limits |
+| Uploads | 25 MB max, 10 attachments/message, type-checked, stored per-user, served only via short-lived HMAC-signed URLs |
+| Errors | Safe messages only — no stack traces, no DB internals, no hint whether an email exists (signup/login behave identically for unknown accounts) |
+| Audit | Every tool call is written to the per-user audit log (tool, args, duration, outcome); auth events and approvals are logged too |
+| Dependencies | `npm audit` on every change; lockfile committed |
+
+## What is NOT restricted (by design)
+
+- The agent's recon/detection/verification/reporting capability inside scope.
+- The agent's choice of tools, order of operations, and depth of investigation.
+- Outbound requests to in-scope targets (the SSRF guard only blocks
+  non-public addresses and off-scope hosts).
+
+If you are adding a restriction to the agent, stop and check: is it protecting
+the platform, or is it limiting the hunt? Only the former belongs here.
+
+## Credential handling rules
+
+- **Never** paste a token/key into chat, code, or a ticket. Production secrets
+  arrive via secure links only (Secure Vault capture page).
+- A GitHub PAT, Cloudflare token, MongoDB URI or AI key that was ever pasted
+  in chat is treated as exposed and must be revoked/rotated.
+- `ENCRYPTION_KEY` rotation: several keys may be given as
+  `1:<key>,2:<key>` — the highest version encrypts, all listed versions can
+  decrypt. Rotate by adding the new version, re-encrypting, then removing the
+  old one.
+- `JWT_SECRET` must be ≥ 32 chars in production. `URL_SIGNING_SECRET` signs
+  download URLs — rotate it and old links simply stop working.
+- `ALLOW_PRIVATE_NETWORK_TARGETS` exists **only** for tests/dev against local
+  mocks. It is refused in production (the server will not start with it on).
+
+## Data controls
+
+- `POST /v1/data/export` produces a full export (account + hunts + memory +
+  files manifest) as a signed download; `GET /v1/data/export/:exportId`
+  fetches it.
+- `POST /v1/data/import` restores an export (validated, per-user).
+- `POST /v1/data/reset` wipes the account's hunts, memory, files and activity.
+  It requires the exact confirmation string `"RESET B0SS"` and is
+  irreversible — there is no undo and no soft delete.
+- Deleting an account's data does not delete the audit log's integrity: audit
+  entries are append-only per user.
+
+## Known limits / things to check before go-live
+
+- Theme contrast in the frontend was checked by eye only, not measured
+  against WCAG AA.
+- Payments are a stub until a Razorpay/Stripe gateway is configured; the API
+  honestly returns 503 until then.
+- The FS storage driver needs a persistent volume (see `README.md`).
+- The Docker sandbox image (`b0ss/hunter-tools`) is referenced but not yet
+  built in this repo — `run_command` stays disabled until it exists.
+- `npm audit` is blocked in this sandbox (registry policy denies the audit
+  endpoint) — it must run in CI on every push, or on a dev machine with full
+  registry access.

@@ -1,0 +1,30 @@
+.scroll-bottom {
+  position: absolute;
+  left: 50%;
+  top: calc(-1 * var(--space-7));
+  z-index: var(--z-sticky);
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  color: var(--text-muted);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 8px);
+  transition: opacity var(--duration-base) ease, transform var(--duration-base) var(--ease-out);
+}
+
+.scroll-bottom--visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+
+.scroll-bottom:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}

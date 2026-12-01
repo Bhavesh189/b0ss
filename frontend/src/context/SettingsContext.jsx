@@ -1,0 +1,118 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_SETTINGS, THEME_COLORS } from '../config/app';
+import { api } from '../services';
+import { useToast } from './ToastContext';
+import { useAuth } from './AuthContext';
+import { t } from '../i18n';
+
+const SettingsContext = createContext(null);
+const SAVE_DELAY_MS = 400;
+
+// A small render cache read by the inline script in index.html, so the
+// saved mode and colour theme apply before React loads (no flash).
+const APPEARANCE_CACHE_KEY = 'b0ss.appearance';
+const APPEARANCE_KEYS = ['theme', 'colorTheme', 'fontSize', 'sidebarWidth', 'sidebarCollapsed'];
+
+function readAppearanceCache() {
+  try {
+    return JSON.parse(localStorage.getItem(APPEARANCE_CACHE_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAppearanceCache(settings) {
+  try {
+    const subset = Object.fromEntries(APPEARANCE_KEYS.map((key) => [key, settings[key]]));
+    localStorage.setItem(APPEARANCE_CACHE_KEY, JSON.stringify(subset));
+  } catch {
+    // Storage blocked: the theme still applies, it just isn't cached for the next load
+  }
+}
+
+const prefersLight = () => Boolean(window.matchMedia?.('(prefers-color-scheme: light)').matches);
+
+// 'system' follows the OS and keeps following it while the app is open
+function useResolvedMode(theme) {
+  const [systemMode, setSystemMode] = useState(() => (prefersLight() ? 'light' : 'dark'));
+  useEffect(() => {
+    const query = window.matchMedia?.('(prefers-color-scheme: light)');
+    if (!query?.addEventListener) return undefined;
+    const onChange = () => setSystemMode(query.matches ? 'light' : 'dark');
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+  return theme === 'light' || theme === 'dark' ? theme : systemMode;
+}
+
+/*
+  Settings come from the settings service. Changes apply instantly and are
+  saved in the background (debounced, so dragging the sidebar or typing a
+  name doesn't spam the API).
+*/
+export function SettingsProvider({ children }) {
+  const toast = useToast();
+  const { status: authStatus } = useAuth();
+  const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...readAppearanceCache() }));
+  const [isLoaded, setIsLoaded] = useState(false);
+  const pending = useRef({});
+  const saveTimer = useRef(null);
+  const mode = useResolvedMode(settings.theme);
+
+  // Only fetch server settings once signed in. Before that, /settings would
+  // 401 and Chrome logs every failed fetch as a console error on the login page.
+  useEffect(() => {
+    if (authStatus === 'loading') return;
+    if (authStatus !== 'signed-in') {
+      setIsLoaded(true);
+      return;
+    }
+    api.settings
+      .get()
+      .then((loaded) => setSettings((current) => ({ ...current, ...loaded })))
+      .catch(() => {})
+      .finally(() => setIsLoaded(true));
+  }, [authStatus]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = mode;
+    root.dataset.color = settings.colorTheme || 'default';
+    root.dataset.fontSize = settings.fontSize || 'default';
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_COLORS[mode]);
+  }, [mode, settings.colorTheme, settings.fontSize]);
+
+  useEffect(() => writeAppearanceCache(settings), [settings]);
+
+  const flush = useCallback(() => {
+    const changes = pending.current;
+    pending.current = {};
+    if (Object.keys(changes).length === 0) return;
+    // Nothing to save server-side before sign-in; the change still applies locally
+    if (authStatus !== 'signed-in') return;
+    api.settings.update(changes).catch((error) => {
+      // Before the backend is live, changes still apply on this device; nothing to alarm anyone about
+      if (error?.code !== 'not_live') toast.error(t('settings.saveFailed'));
+    });
+  }, [toast, authStatus]);
+
+  const updateSetting = useCallback(
+    (key, value) => {
+      setSettings((current) => ({ ...current, [key]: value }));
+      pending.current[key] = value;
+      clearTimeout(saveTimer.current);
+      saveTimer.current = setTimeout(flush, SAVE_DELAY_MS);
+    },
+    [flush],
+  );
+
+  const value = useMemo(() => ({ settings, mode, isLoaded, updateSetting }), [settings, mode, isLoaded, updateSetting]);
+
+  return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
+}
+
+export function useSettings() {
+  const context = useContext(SettingsContext);
+  if (!context) throw new Error('useSettings must be used inside <SettingsProvider>');
+  return context;
+}

@@ -1,0 +1,423 @@
+/**
+ * Tool registry — what the agent can do.
+ *
+ * Tools are plain functions with a JSON schema the LLM sees. There is no
+ * predefined playbook: the agent picks tools itself, in whatever order the
+ * leads suggest. Every call is audit-logged (who, what, which target).
+ *
+ * The scope guard lives here: any tool that touches a target first checks
+ * `assertInScope`. Tools that need a secret the agent doesn't have ask for it
+ * through a Secure Vault card instead of ever seeing the value.
+ */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { config } from '../config/env.js';
+import { errors } from '../lib/errors.js';
+import { logger } from '../lib/logger.js';
+import { assertInScope, hostOf, safeFetch } from './scope.js';
+import { searchMessages } from './chats.js';
+import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
+import { listJobs } from './jobs.js';
+import { readFile, writeFile, listDir, deletePath } from '../storage/workspace.js';
+import { shareWorkspaceFile } from './files.js';
+import { addFeedPost } from './content.js';
+import { listPrograms, getProgram } from './armory.js';
+import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore.js';
+import { getStore } from '../storage/userData.js';
+
+const execFileAsync = promisify(execFile);
+
+// ---------------------------------------------------------------------------
+// Activity + audit log (per-user JSONL, one file per month)
+// ---------------------------------------------------------------------------
+
+export async function logActivity(userId, entry) {
+  const now = new Date();
+  const file = getStore().userPath(userId, `activity/${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}.jsonl`);
+  await getStore().appendLine(file, { at: now.toISOString(), ...entry });
+}
+
+export async function logToolCall(userId, { jobId, chatId, tool, args, ok, ms, error }) {
+  // Secrets never reach the log: vault refs are opaque ids, credentials are never args.
+  const safeArgs = JSON.parse(JSON.stringify(args ?? {}, (k, v) => (/token|password|secret|credential/i.test(k) ? '[redacted]' : v)));
+  await logActivity(userId, { kind: 'tool_call', jobId: jobId ? String(jobId) : null, chatId, tool, args: safeArgs, ok, ms, ...(error ? { error: String(error).slice(0, 300) } : {}) });
+}
+
+export async function listActivity(userId, { limit = 50 } = {}) {
+  const now = new Date();
+  const files = [];
+  for (let i = 0; i < 3; i += 1) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    files.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}.jsonl`);
+  }
+  const out = [];
+  for (const f of files) {
+    const lines = await getStore().readLines(getStore().userPath(userId, `activity/${f}`));
+    out.push(...lines);
+  }
+  out.sort((a, b) => (a.at < b.at ? 1 : -1));
+  return out.slice(0, limit);
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions
+// ---------------------------------------------------------------------------
+
+function tool(name, description, parameters, handler, opts = {}) {
+  return { name, description, parameters, handler, ...opts };
+}
+
+const str = (description) => ({ type: 'string', description });
+const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+
+export function buildTools(ctx) {
+  const { userId, chatId, job } = ctx;
+  const scopeTarget = async (target) => assertInScope(userId, target);
+
+  return [
+    tool(
+      'web_search',
+      'Search the public web for information (documentation, CVEs, write-ups, program rules). For live target data use http_fetch on an in-scope asset instead.',
+      obj({ query: str('Search query'), count: { type: 'integer', description: 'Max results (default 5)' } }, ['query']),
+      async ({ query, count = 5 }) => {
+        if (!config.WEB_SEARCH_URL) return { ok: false, note: 'Web search is not configured on this server. Use http_fetch on known in-scope URLs instead.' };
+        const url = new URL(config.WEB_SEARCH_URL);
+        url.searchParams.set('q', query);
+        const headers = {};
+        if (config.WEB_SEARCH_API_KEY) headers.Authorization = `Bearer ${config.WEB_SEARCH_API_KEY}`;
+        const res = await safeFetch(url.toString(), { headers });
+        const data = JSON.parse(res.text());
+        const results = (data.results ?? data.items ?? []).slice(0, count).map((r) => ({ title: r.title, url: r.url, snippet: r.snippet ?? r.content ?? '' }));
+        return { ok: true, results };
+      },
+    ),
+
+    tool(
+      'http_fetch',
+      'Fetch a URL (GET/POST) and read the response. ONLY for in-scope targets — the scope guard rejects anything else. Use for recon: headers, robots.txt, API responses, page content.',
+      obj(
+        {
+          url: str('Full URL to fetch'),
+          method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS'], description: 'Default GET' },
+          headers: { type: 'object', description: 'Extra request headers' },
+          body: str('Request body for POST'),
+          vaultRef: str('Optional "vault:<id>" reference: a secret the user supplied via a Secure Vault card, sent as the Authorization header'),
+        },
+        ['url'],
+      ),
+      async ({ url, method = 'GET', headers = {}, body, vaultRef }) => {
+        await scopeTarget(url);
+        const finalHeaders = { 'User-Agent': 'B0SS-Hunter/1.0 (authorised security research)', ...headers };
+        if (vaultRef) {
+          const secret = await resolveVaultRef(userId, vaultRef, hostOf(url));
+          finalHeaders.Authorization = secret.startsWith('Basic ') || secret.startsWith('Bearer ') || secret.startsWith('Token ') ? secret : `Bearer ${secret}`;
+        }
+        const res = await safeFetch(url, { method, headers: finalHeaders, body });
+        const text = res.text();
+        return { ok: res.status < 400, status: res.status, headers: res.headers, body: text.slice(0, 20000), truncated: text.length > 20000 };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'browser_open',
+      'Open a URL in a headless browser and read the rendered page (for JavaScript-heavy targets). In-scope targets only. Requires the optional Playwright dependency.',
+      obj({ url: str('URL to open'), waitMs: { type: 'integer', description: 'Extra wait after load (default 2000)' } }, ['url']),
+      async ({ url, waitMs = 2000 }) => {
+        await scopeTarget(url);
+        let chromium;
+        try {
+          ({ chromium } = await import('playwright'));
+        } catch {
+          return { ok: false, note: 'The headless browser is not installed on this server. Use http_fetch instead.' };
+        }
+        const browser = await chromium.launch({ args: ['--no-sandbox'] });
+        try {
+          const page = await browser.newPage({ userAgent: 'B0SS-Hunter/1.0 (authorised security research)' });
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          await page.waitForTimeout(Math.min(waitMs, 10000));
+          const text = (await page.evaluate(() => document.body?.innerText ?? '')).slice(0, 20000);
+          return { ok: true, url: page.url(), title: await page.title(), text };
+        } finally {
+          await browser.close();
+        }
+      },
+      { action: true },
+    ),
+
+    tool(
+      'run_command',
+      'Run a recon command inside the sandboxed job container (nmap, subfinder, nuclei, etc.). Disabled unless SANDBOX_DRIVER=docker is configured. Egress only to in-scope targets; no access to our own network, database or secrets.',
+      obj({ command: str('Binary to run, e.g. "subfinder"'), args: { type: 'array', items: { type: 'string' }, description: 'Arguments' } }, ['command']),
+      async ({ command, args = [] }) => {
+        if (config.SANDBOX_DRIVER !== 'docker') return { ok: false, note: 'Sandboxed command execution is not configured on this server.' };
+        const targetArgs = args.filter((a) => a.includes('.'));
+        for (const t of targetArgs) await scopeTarget(t);
+        const dockerArgs = ['run', '--rm', '--network', 'none', '--memory', '512m', '--cpus', '1', '--read-only', '--cap-drop', 'ALL', config.SANDBOX_IMAGE, command, ...args];
+        try {
+          const { stdout, stderr } = await execFileAsync('docker', dockerArgs, { timeout: config.SANDBOX_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 });
+          return { ok: true, stdout: stdout.slice(0, 20000), stderr: stderr.slice(0, 2000) };
+        } catch (err) {
+          return { ok: false, error: String(err.message ?? err).slice(0, 1000) };
+        }
+      },
+      { action: true },
+    ),
+
+    // ---- memory / look-back ----
+    tool(
+      'memory_search',
+      'Search long-term memory for facts about the user, past decisions and project state. Call this before acting when the task touches anything the user may have decided before.',
+      obj({ query: str('What to look up') }, ['query']),
+      async ({ query }) => ({ ok: true, memories: (await searchMemories(userId, query, 8)).map((m) => m.content) }),
+    ),
+
+    tool(
+      'read_past_messages',
+      'Search past hunts for messages matching keywords, optionally within one hunt or a time range.',
+      obj({ query: str('Keywords'), chatId: str('Limit to one hunt (optional)'), since: str('ISO date, optional'), until: str('ISO date, optional') }),
+      async (args) => ({ ok: true, hits: await searchMessages(userId, { ...args, limit: 20 }) }),
+    ),
+
+    tool(
+      'list_past_jobs',
+      'List past and running jobs (hunts, sub-agents, scheduled checks) to see what already ran and what is still going.',
+      obj({ chatId: str('Limit to one hunt (optional)'), status: str('queued|running|done|failed (optional)') }),
+      async (args) => ({ ok: true, jobs: (await listJobs(userId, args)).items }),
+    ),
+
+    tool(
+      'task_list',
+      'List the user\'s tracked tasks (open / in progress / done / blocked) so work is never repeated or contradicted.',
+      obj({ status: str('Filter by status (optional)') }),
+      async (args) => ({ ok: true, tasks: await listTasks(userId, args) }),
+    ),
+
+    tool(
+      'task_update',
+      'Create or update a tracked task.',
+      obj({ title: str('Task title (for creating)'), taskId: str('Existing task id (for updating)'), status: { type: 'string', enum: ['open', 'in_progress', 'done', 'blocked'] } }),
+      async ({ title, taskId, status }) => {
+        if (taskId) return { ok: true, task: await updateTask(userId, taskId, { status, title }) };
+        if (!title) throw errors.validation('title is required to create a task', { field: 'title' });
+        return { ok: true, task: await createTask(userId, { title, chatId }) };
+      },
+    ),
+
+    // ---- workspace / files ----
+    tool(
+      'file_read',
+      'Read a file from the agent workspace (notes, recon output, previous reports).',
+      obj({ path: str('Workspace-relative path, e.g. "notes/scope.md"') }, ['path']),
+      async ({ path: p }) => readFile(userId, p),
+    ),
+
+    tool(
+      'file_write',
+      'Write a file into the agent workspace (recon notes, findings, draft reports).',
+      obj({ path: str('Workspace-relative path'), content: str('File contents') }, ['path', 'content']),
+      async ({ path: p, content }) => writeFile(userId, p, content),
+    ),
+
+    tool(
+      'list_dir',
+      'List the agent workspace directory.',
+      obj({ path: str('Workspace-relative path, default "."') }),
+      async ({ path: p = '.' }) => ({ ok: true, entries: await listDir(userId, p) }),
+    ),
+
+    tool(
+      'share_file',
+      'Share a workspace file with the user: it appears in their Library with a download link.',
+      obj({ path: str('Workspace-relative path'), name: str('Display name (optional)') }, ['path']),
+      async ({ path: p, name }) => ({ ok: true, file: await shareWorkspaceFile(userId, p, { name }) }),
+    ),
+
+    tool(
+      'write_report',
+      'Write a vulnerability report as Markdown into workspace/reports/ and share it to the Library. Reports are drafts until the user approves submitting them.',
+      obj({ title: str('Report title'), markdown: str('Full report in Markdown') }, ['title', 'markdown']),
+      async ({ title, markdown }) => {
+        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'report';
+        const rel = `reports/${slug}.md`;
+        await writeFile(userId, rel, markdown);
+        const pdfRel = `reports/${slug}.pdf`;
+        await writeFile(userId, pdfRel, markdownToPdf(markdown, title));
+        const file = await shareWorkspaceFile(userId, pdfRel, { name: `${title}.pdf`, mimeType: 'application/pdf' });
+        return { ok: true, markdownPath: rel, pdfPath: pdfRel, file };
+      },
+    ),
+
+    // ---- Armory reads ----
+    tool(
+      'list_programs',
+      'List the user\'s linked bug bounty programs (from Armory) with their scope summaries.',
+      obj({ platform: str('hackerone|bugcrowd (optional)') }),
+      async (args) => ({ ok: true, programs: (await listPrograms(userId, args)).items }),
+    ),
+
+    tool(
+      'get_program_scope',
+      'Full scope (in-scope and out-of-scope assets, rules, max severity) for one program. Read this before testing anything.',
+      obj({ programId: str('Program id from list_programs') }, ['programId']),
+      async ({ programId }) => ({ ok: true, program: await getProgram(userId, programId) }),
+    ),
+
+    // ---- ask the user ----
+    tool(
+      'request_approval',
+      'Ask the user to approve or deny a consequential action (e.g. submitting a report). The hunt pauses until they decide; you get the answer as the tool result on resume.',
+      obj({ title: str('Short question, e.g. "Submit the report to HackerOne?"'), description: str('What exactly would happen'), action: str('Machine-readable action name, e.g. "armory.submit_report"') }, ['title', 'description', 'action']),
+      async ({ title, description, action }) => {
+        const approval = await createApproval(userId, { chatId, jobId: job?._id, title, description, action });
+        return { ok: true, waiting: true, approvalId: approval.id, note: 'Paused for the user. The hunt resumes when they approve or deny.' };
+      },
+    ),
+
+    tool(
+      'request_vault_secret',
+      'Ask the user for a login or secret the hunt needs (target account, API key). They enter it in a Secure Vault card; you only ever get a "vault:<id>" reference — never the value. Use the reference with http_fetch.',
+      obj(
+        { label: str('What it is for, e.g. "Login for app.example.com"'), allowedHosts: { type: 'array', items: { type: 'string' }, description: 'Hosts the secret may be used for' }, fields: { type: 'array', items: { type: 'string' }, description: 'Field names, e.g. ["username","password"]' } },
+        ['label'],
+      ),
+      async ({ label, allowedHosts = [], fields = ['username', 'password'] }) => {
+        const req = await createVaultRequest(userId, { chatId, jobId: job?._id, label, allowedHosts, fields });
+        return { ok: true, waiting: true, vaultRef: `vault:${req.id}`, note: 'Paused for the user. The hunt resumes when they fill in the Secure Vault card.' };
+      },
+    ),
+
+    tool(
+      'spawn_subagent',
+      'Delegate a focused piece of work to a sub-agent (recon, analysis, report writing). It works in the background with the same tools and its result comes back into this hunt. You cannot ask it to do anything that needs the user.',
+      obj({ title: str('Short title for the sub-agent job'), brief: str('Full brief: what to do, which target, what to return') }, ['title', 'brief']),
+      async ({ title, brief }) => {
+        const { spawnSubagent } = await import('./agent.js');
+        const sub = await spawnSubagent(userId, { chatId, parentJobId: job?._id, title, brief, depth: (job?.depth ?? 0) + 1 });
+        // Pause this turn until the sub-agent reports back.
+        const { Job } = await import('../db/models/ops.js');
+        if (job?._id) {
+          await Job.updateOne({ _id: job._id }, { $set: { status: 'waiting', waitingFor: { subagents: [sub._id] } } });
+        }
+        return { ok: true, waiting: true, subagentJobId: String(sub._id), note: 'Paused until the sub-agent finishes. Its summary will arrive here.' };
+      },
+    ),
+
+    // ---- publishing / scheduling ----
+    tool(
+      'feed_post',
+      'Publish a short post to the user\'s Feed (a finding worth reading, a digest of finished work).',
+      obj({ tag: str('Tag, e.g. "For your hunts"'), title: str('Title'), body: str('Body text') }, ['title', 'body']),
+      async ({ tag, title, body }) => ({ ok: true, post: await addFeedPost(userId, { tag, title, body }) }),
+    ),
+
+    tool(
+      'create_schedule',
+      'Schedule a recurring hunt (cron expression, e.g. "0 9 * * 1" for Mondays 09:00).',
+      obj({ title: str('Schedule title'), prompt: str('What the scheduled hunt should do'), cron: str('Cron expression, 5 fields'), timezone: str('IANA timezone, default Asia/Kolkata') }, ['title', 'prompt', 'cron']),
+      async ({ title, prompt, cron, timezone = 'Asia/Kolkata' }) => {
+        const { userData: ud } = await import('../storage/userData.js');
+        const schedule = { id: `sch_${Date.now().toString(36)}`, title, prompt, cron, timezone, status: 'active', nextRunAt: null, lastRunAt: null, createdAt: new Date().toISOString() };
+        await ud(userId).schedules.insert(schedule);
+        return { ok: true, schedule };
+      },
+    ),
+
+    tool(
+      'create_goal',
+      'Add a goal for the user (shown on the Goals page).',
+      obj({ title: str('Goal title'), nextStep: str('Next step (optional)') }, ['title']),
+      async ({ title, nextStep }) => {
+        const { createGoal } = await import('./content.js');
+        return { ok: true, goal: await createGoal(userId, { title, nextStep }) };
+      },
+    ),
+  ];
+}
+
+/** OpenAI-style function definitions for the LLM. */
+export function toolSchemas(tools) {
+  return tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
+}
+
+/**
+ * Runs one tool call with audit logging. Returns the result object the LLM sees.
+ * `waiting` results pause the agent loop until the user responds.
+ */
+export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
+  const started = Date.now();
+  const tool = tools.find((t) => t.name === name);
+  if (!tool) return { ok: false, error: `Unknown tool: ${name}` };
+  let args = {};
+  try {
+    args = JSON.parse(rawArgs || '{}');
+  } catch {
+    return { ok: false, error: 'Tool arguments were not valid JSON' };
+  }
+  try {
+    const result = await tool.handler(args, ctx);
+    await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: true, ms: Date.now() - started });
+    return result;
+  } catch (err) {
+    await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: false, ms: Date.now() - started, error: err.message });
+    logger.warn({ tool: name, err: err.message }, 'tool failed');
+    return { ok: false, error: err.message ?? 'Tool failed' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Markdown -> PDF (hand-rolled, no dependency)
+// ---------------------------------------------------------------------------
+
+function pdfEscape(s) {
+  return s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)').replace(/[^\x20-\x7E]/g, '?');
+}
+
+/** Builds a simple one-column PDF from Markdown text (headings + paragraphs). */
+export function markdownToPdf(markdown, title) {
+  const lines = String(markdown).split('\n');
+  const content = [];
+  let y = 770;
+  const push = (text, size, bold) => {
+    if (y < 50) return; // single-page cap for v1; longer reports stay in the .md
+    const font = bold ? 'F2' : 'F1';
+    content.push(`BT /${font} ${size} Tf 40 ${y} Td (${pdfEscape(text.slice(0, 120))}) Tj ET`);
+    y -= size + 6;
+  };
+  push(title || 'Report', 18, true);
+  y -= 8;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) {
+      y -= 8;
+      continue;
+    }
+    if (t.startsWith('### ')) push(t.slice(4), 13, true);
+    else if (t.startsWith('## ')) push(t.slice(3), 15, true);
+    else if (t.startsWith('# ')) push(t.slice(2), 17, true);
+    else if (t.startsWith('- ') || t.startsWith('* ')) push(`• ${t.slice(2)}`, 11, false);
+    else push(t.replace(/[*_`#]/g, ''), 11, false);
+  }
+  const stream = content.join('\n');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>',
+    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((obj, i) => {
+    offsets.push(Buffer.byteLength(pdf));
+    pdf += `${i + 1} 0 obj\n${obj}\nendobj\n`;
+  });
+  const xrefAt = Buffer.byteLength(pdf);
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i += 1) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF`;
+  return Buffer.from(pdf, 'latin1');
+}

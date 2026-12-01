@@ -1,0 +1,283 @@
+/*
+  Colour themes. Each theme sets the accent family (and, for Hacker and
+  Midnight, the surfaces) for both light and dark mode. Mode comes from
+  [data-theme], the theme from [data-color] on <html>. "default" is the
+  B0SS lime defined in variables.css. Accent text colours meet WCAG AA
+  (4.5:1) against the page background in their mode.
+*/
+
+[data-color='blue'][data-theme='light'] {
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-soft: rgba(29, 78, 216, 0.08);
+  --accent-bar: #1d4ed8;
+  --on-accent: #ffffff;
+  --focus: #1d4ed8;
+  --ring: 0 0 0 3px rgba(29, 78, 216, 0.18);
+  --brand: #1d4ed8;
+  --on-brand: #ffffff;
+}
+
+[data-color='blue'][data-theme='dark'] {
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-soft: rgba(96, 165, 250, 0.1);
+  --accent-bar: #60a5fa;
+  --on-accent: #0a0a0b;
+  --focus: #60a5fa;
+  --ring: 0 0 0 3px rgba(96, 165, 250, 0.16);
+  --brand: #60a5fa;
+  --on-brand: #0a0a0b;
+}
+
+[data-color='purple'][data-theme='light'] {
+  --accent: #6d28d9;
+  --accent-hover: #5b21b6;
+  --accent-soft: rgba(109, 40, 217, 0.08);
+  --accent-bar: #6d28d9;
+  --on-accent: #ffffff;
+  --focus: #6d28d9;
+  --ring: 0 0 0 3px rgba(109, 40, 217, 0.18);
+  --brand: #6d28d9;
+  --on-brand: #ffffff;
+}
+
+[data-color='purple'][data-theme='dark'] {
+  --accent: #a78bfa;
+  --accent-hover: #c4b5fd;
+  --accent-soft: rgba(167, 139, 250, 0.1);
+  --accent-bar: #a78bfa;
+  --on-accent: #0a0a0b;
+  --focus: #a78bfa;
+  --ring: 0 0 0 3px rgba(167, 139, 250, 0.16);
+  --brand: #a78bfa;
+  --on-brand: #0a0a0b;
+}
+
+[data-color='green'][data-theme='light'] {
+  --accent: #15803d;
+  --accent-hover: #166534;
+  --accent-soft: rgba(21, 128, 61, 0.08);
+  --accent-bar: #15803d;
+  --on-accent: #ffffff;
+  --focus: #15803d;
+  --ring: 0 0 0 3px rgba(21, 128, 61, 0.18);
+  --brand: #15803d;
+  --on-brand: #ffffff;
+}
+
+[data-color='green'][data-theme='dark'] {
+  --accent: #4ade80;
+  --accent-hover: #86efac;
+  --accent-soft: rgba(74, 222, 128, 0.1);
+  --accent-bar: #4ade80;
+  --on-accent: #0a0a0b;
+  --focus: #4ade80;
+  --ring: 0 0 0 3px rgba(74, 222, 128, 0.16);
+  --brand: #4ade80;
+  --on-brand: #0a0a0b;
+}
+
+[data-color='orange'][data-theme='light'] {
+  --accent: #c2410c;
+  --accent-hover: #9a3412;
+  --accent-soft: rgba(194, 65, 12, 0.08);
+  --accent-bar: #c2410c;
+  --on-accent: #ffffff;
+  --focus: #c2410c;
+  --ring: 0 0 0 3px rgba(194, 65, 12, 0.18);
+  --brand: #c2410c;
+  --on-brand: #ffffff;
+}
+
+[data-color='orange'][data-theme='dark'] {
+  --accent: #fb923c;
+  --accent-hover: #fdba74;
+  --accent-soft: rgba(251, 146, 60, 0.1);
+  --accent-bar: #fb923c;
+  --on-accent: #0a0a0b;
+  --focus: #fb923c;
+  --ring: 0 0 0 3px rgba(251, 146, 60, 0.16);
+  --brand: #fb923c;
+  --on-brand: #0a0a0b;
+}
+
+[data-color='pink'][data-theme='light'] {
+  --accent: #be185d;
+  --accent-hover: #9d174d;
+  --accent-soft: rgba(190, 24, 93, 0.08);
+  --accent-bar: #be185d;
+  --on-accent: #ffffff;
+  --focus: #be185d;
+  --ring: 0 0 0 3px rgba(190, 24, 93, 0.18);
+  --brand: #be185d;
+  --on-brand: #ffffff;
+}
+
+[data-color='pink'][data-theme='dark'] {
+  --accent: #f472b6;
+  --accent-hover: #f9a8d4;
+  --accent-soft: rgba(244, 114, 182, 0.1);
+  --accent-bar: #f472b6;
+  --on-accent: #0a0a0b;
+  --focus: #f472b6;
+  --ring: 0 0 0 3px rgba(244, 114, 182, 0.16);
+  --brand: #f472b6;
+  --on-brand: #0a0a0b;
+}
+
+[data-color='mono'][data-theme='light'] {
+  --accent: #18181b;
+  --accent-hover: #3f3f46;
+  --accent-soft: rgba(24, 24, 27, 0.08);
+  --accent-bar: #18181b;
+  --on-accent: #ffffff;
+  --focus: #18181b;
+  --ring: 0 0 0 3px rgba(24, 24, 27, 0.18);
+  --brand: #18181b;
+  --on-brand: #ffffff;
+}
+
+[data-color='mono'][data-theme='dark'] {
+  --accent: #fafafa;
+  --accent-hover: #ffffff;
+  --accent-soft: rgba(250, 250, 250, 0.1);
+  --accent-bar: #fafafa;
+  --on-accent: #0a0a0b;
+  --focus: #fafafa;
+  --ring: 0 0 0 3px rgba(250, 250, 250, 0.16);
+  --brand: #fafafa;
+  --on-brand: #0a0a0b;
+}
+
+[data-color='hacker'][data-theme='light'] {
+  --accent: #047857;
+  --accent-hover: #065f46;
+  --accent-soft: rgba(4, 120, 87, 0.08);
+  --accent-bar: #047857;
+  --on-accent: #ffffff;
+  --focus: #047857;
+  --ring: 0 0 0 3px rgba(4, 120, 87, 0.18);
+  --brand: #047857;
+  --on-brand: #ffffff;
+}
+
+[data-color='hacker'][data-theme='dark'] {
+  --accent: #39ff6a;
+  --accent-hover: #7dff9c;
+  --accent-soft: rgba(57, 255, 106, 0.1);
+  --accent-bar: #39ff6a;
+  --on-accent: #0a0a0b;
+  --focus: #39ff6a;
+  --ring: 0 0 0 3px rgba(57, 255, 106, 0.16);
+  --brand: #39ff6a;
+  --on-brand: #0a0a0b;
+}
+
+[data-color='midnight'][data-theme='light'] {
+  --accent: #4338ca;
+  --accent-hover: #3730a3;
+  --accent-soft: rgba(67, 56, 202, 0.08);
+  --accent-bar: #4338ca;
+  --on-accent: #ffffff;
+  --focus: #4338ca;
+  --ring: 0 0 0 3px rgba(67, 56, 202, 0.18);
+  --brand: #4338ca;
+  --on-brand: #ffffff;
+}
+
+[data-color='midnight'][data-theme='dark'] {
+  --accent: #818cf8;
+  --accent-hover: #a5b4fc;
+  --accent-soft: rgba(129, 140, 248, 0.1);
+  --accent-bar: #818cf8;
+  --on-accent: #0a0a0b;
+  --focus: #818cf8;
+  --ring: 0 0 0 3px rgba(129, 140, 248, 0.16);
+  --brand: #818cf8;
+  --on-brand: #0a0a0b;
+}
+
+/* Monochrome: primary buttons and accent are the same ink */
+[data-color='mono'][data-theme='light'] {
+  --accent-soft: #f4f4f5;
+}
+
+/* Hacker: terminal green on near-black, mono-forward */
+[data-color='hacker'][data-theme='dark'] {
+  --bg: #030805;
+  --bg-elevated: #050c07;
+  --surface: #07110a;
+  --surface-muted: #0b170f;
+  --surface-hover: #102016;
+  --border: #143019;
+  --border-strong: #1d4226;
+  --text: #d7ffe0;
+  --text-muted: #8fd3a3;
+  --text-faint: #66a87a;
+  --primary: #39ff6a;
+  --primary-hover: #7dff9c;
+  --on-primary: #03140a;
+  --bubble-user: #0b1a10;
+  --bubble-user-text: #d7ffe0;
+  --code-bg: #040a06;
+  --logo-tile: #07110a;
+  --logo-outline: rgba(57, 255, 106, 0.22);
+  --grid-line: rgba(57, 255, 106, 0.05);
+}
+
+[data-color='hacker'][data-theme='light'] {
+  --bg: #f6fbf7;
+  --bg-elevated: #eef7f0;
+  --surface: #ffffff;
+  --surface-muted: #eef7f0;
+  --surface-hover: #e2f0e5;
+  --border: #d5e8da;
+  --border-strong: #b9d6c1;
+  --text: #052e16;
+  --text-muted: #2f5a3e;
+  --text-faint: #4b7158;
+  --primary: #052e16;
+  --primary-hover: #14532d;
+  --code-bg: #f1f8f3;
+}
+
+[data-color='hacker'] {
+  --font-sans: var(--font-mono);
+}
+
+/* Midnight: deep indigo surfaces */
+[data-color='midnight'][data-theme='dark'] {
+  --bg: #070a14;
+  --bg-elevated: #0a0e1b;
+  --surface: #0d1222;
+  --surface-muted: #121830;
+  --surface-hover: #19203b;
+  --border: #1e2640;
+  --border-strong: #2a3354;
+  --text: #e6e9f5;
+  --text-muted: #a3aac4;
+  --text-faint: #7f87a6;
+  --primary: #e6e9f5;
+  --on-primary: #070a14;
+  --bubble-user: #141a31;
+  --bubble-user-text: #e6e9f5;
+  --code-bg: #0a0e1b;
+  --logo-tile: #0d1222;
+  --grid-line: rgba(129, 140, 248, 0.05);
+}
+
+[data-color='midnight'][data-theme='light'] {
+  --bg: #fbfbfe;
+  --bg-elevated: #f5f6fc;
+  --surface: #ffffff;
+  --surface-muted: #f3f4fb;
+  --surface-hover: #e9ebf7;
+  --border: #e3e5f2;
+  --border-strong: #cdd1e6;
+  --text: #0f1229;
+  --text-muted: #4a4f6e;
+  --text-faint: #61667f;
+  --primary: #1e1b4b;
+  --primary-hover: #312e81;
+}

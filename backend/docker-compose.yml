@@ -1,0 +1,69 @@
+# B0SS server — API + separate worker + Kokoro TTS sidecar.
+#
+#   cp .env.example .env   # fill in MONGODB_URI, JWT_SECRET, ENCRYPTION_KEY,
+#                          # URL_SIGNING_SECRET and AI_* before starting
+#   docker compose up --build
+#
+# The `b0ss-data` named volume is the persistent disk for the filesystem
+# storage driver (hunts, messages, memory, files, workspaces). Do NOT use an
+# ephemeral mount here — losing it loses every user's hunt history.
+# The Kokoro sidecar is optional: without it, /v1/voices returns an empty list.
+# Piper can be added the same way (PIPER_URL=http://piper:10200).
+
+services:
+  api:
+    build: .
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8080/v1}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://hackwithai.xyz,http://localhost:5173}
+      MONGODB_URI: ${MONGODB_URI:?set MONGODB_URI in .env}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env}
+      URL_SIGNING_SECRET: ${URL_SIGNING_SECRET:?set URL_SIGNING_SECRET in .env}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_FAST_MODEL: ${AI_FAST_MODEL:-}
+      WORKER_MODE: separate
+      KOKORO_URL: http://kokoro:8880
+      DATA_DIR: /data
+    ports:
+      - "8080:8080"
+    volumes:
+      - b0ss-data:/data
+    depends_on:
+      - worker
+      - kokoro
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["node", "src/worker.js"]
+    environment:
+      NODE_ENV: production
+      MONGODB_URI: ${MONGODB_URI:?set MONGODB_URI in .env}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env}
+      URL_SIGNING_SECRET: ${URL_SIGNING_SECRET:?set URL_SIGNING_SECRET in .env}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_FAST_MODEL: ${AI_FAST_MODEL:-}
+      WORKER_MODE: separate
+      KOKORO_URL: http://kokoro:8880
+      DATA_DIR: /data
+    volumes:
+      - b0ss-data:/data
+    restart: unless-stopped
+
+  # Free local TTS (Kokoro). Serves OpenAI-compatible /v1/audio/speech.
+  kokoro:
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:v0.2.2
+    ports:
+      - "8880:8880"
+    restart: unless-stopped
+
+volumes:
+  b0ss-data:

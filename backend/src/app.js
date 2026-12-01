@@ -1,0 +1,89 @@
+/**
+ * Express application: security middleware, routers and error handling.
+ * Everything is mounted under /v1 (the frontend's VITE_API_BASE_URL ends in /v1).
+ */
+import express from 'express';
+import helmet from 'helmet';
+import cors from 'cors';
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
+import { config } from './config/env.js';
+import { logger } from './lib/logger.js';
+import { requireAuth } from './middleware/auth.js';
+import { limits } from './middleware/rateLimit.js';
+import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
+import { authRoutes } from './routes/auth.js';
+import { accountRoutes } from './routes/account.js';
+import { fileRoutes, signedRoutes } from './routes/files.js';
+import { chatRoutes } from './routes/chats.js';
+import { agentRoutes } from './routes/agent.js';
+import { armoryRoutes } from './routes/armory.js';
+import { integrationRoutes, publicIntegrationRoutes } from './routes/integrations.js';
+import { dataRoutes, exportDownloadRoutes } from './routes/data.js';
+import { voiceRoutes } from './routes/voice.js';
+
+export function createApp() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', config.TRUST_PROXY);
+
+  // A request id ties log lines together and is safe to show users in error reports.
+  app.use((req, res, next) => {
+    req.id = crypto.randomUUID();
+    res.set('X-Request-Id', req.id);
+    next();
+  });
+
+  // This is a JSON API: lock the CSP down completely; nothing here renders HTML.
+  app.use(
+    helmet({
+      contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
+      crossOriginResourcePolicy: { policy: 'cross-origin' }, // signed downloads open from the site's origin
+      hsts: config.isProd ? { maxAge: 63072000, includeSubDomains: true, preload: true } : false,
+    }),
+  );
+
+  const allowed = new Set(config.corsOrigins);
+  app.use(
+    cors({
+      origin: (origin, cb) => cb(null, !origin || allowed.has(origin)),
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+      allowedHeaders: ['Authorization', 'Content-Type', 'Accept', 'Last-Event-ID'],
+      exposedHeaders: ['Retry-After', 'X-Request-Id'],
+      maxAge: 600,
+    }),
+  );
+
+  // Payment webhooks need the raw body for signature checks, so they are mounted before express.json().
+  app.use('/v1', publicIntegrationRoutes());
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use((req, _res, next) => {
+    logger.debug({ reqId: req.id, method: req.method, path: req.path }, 'request');
+    next();
+  });
+
+  app.get('/health', (_req, res) => {
+    res.json({ ok: true, db: mongoose.connection.readyState === 1 ? 'up' : 'down', ai: config.aiConfigured ? 'configured' : 'not_configured' });
+  });
+
+  const v1 = express.Router();
+  v1.use(limits.global());
+  v1.use(signedRoutes()); // signature-checked downloads, no session
+  v1.use(exportDownloadRoutes());
+  v1.use(authRoutes()); // has its own per-route auth
+  v1.use(requireAuth());
+  v1.use(accountRoutes());
+  v1.use(fileRoutes());
+  v1.use(chatRoutes());
+  v1.use(agentRoutes());
+  v1.use(armoryRoutes());
+  v1.use(integrationRoutes());
+  v1.use(dataRoutes());
+  v1.use(voiceRoutes());
+  app.use('/v1', v1);
+
+  app.use(notFoundHandler);
+  app.use(errorHandler);
+  return app;
+}

@@ -1,0 +1,464 @@
+/**
+ * Armory — linked bug bounty platforms (HackerOne, Bugcrowd).
+ *
+ * Credentials are official API tokens only (never platform passwords), verified
+ * against the platform before they are stored, encrypted at rest
+ * (AES-256-GCM) and never returned, logged or put in error messages.
+ * A platform rejecting the token is a 422 `platform_unauthorized` — never a
+ * 401, which would log the user out of B0SS.
+ *
+ * Use is read-only: programs, scope and reports. B0SS never submits or edits
+ * anything on a platform through Armory.
+ */
+import { config } from '../config/env.js';
+import { errors } from '../lib/errors.js';
+import { encryptJson, decryptJson, maskSecret } from '../lib/crypto.js';
+import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { ArmoryCredential, ArmoryProgram, ArmoryReport } from '../db/models/secrets.js';
+import { logger } from '../lib/logger.js';
+
+export const PLATFORMS = [
+  {
+    id: 'hackerone',
+    name: 'HackerOne',
+    description: 'Read your programs, scope and reports.',
+    website: 'https://hackerone.com',
+    availability: 'available',
+    tokenUrl: 'https://hackerone.com/settings/api_token/edit',
+    credentialFields: [
+      { key: 'username', label: 'API token identifier', type: 'text', placeholder: 'your-identifier', hint: 'Create it under Settings → API token' },
+      { key: 'token', label: 'API token', type: 'secret', hint: 'Create it under Settings → API token' },
+    ],
+  },
+  {
+    id: 'bugcrowd',
+    name: 'Bugcrowd',
+    description: 'Read your engagements, scope and submissions.',
+    website: 'https://bugcrowd.com',
+    availability: 'available',
+    tokenUrl: 'https://bugcrowd.com/settings/api_credentials',
+    credentialFields: [{ key: 'token', label: 'API token', type: 'secret', hint: 'In the format username:secret, from Settings → API credentials' }],
+  },
+  {
+    id: 'intigriti',
+    name: 'Intigriti',
+    description: 'Read your programs, scope and reports.',
+    website: 'https://intigriti.com',
+    availability: 'coming_soon',
+    tokenUrl: null,
+    credentialFields: [],
+  },
+  {
+    id: 'yeswehack',
+    name: 'YesWeHack',
+    description: 'Read your programs, scope and reports.',
+    website: 'https://yeswehack.com',
+    availability: 'coming_soon',
+    tokenUrl: null,
+    credentialFields: [],
+  },
+];
+
+export function platformDef(platformId) {
+  const def = PLATFORMS.find((p) => p.id === platformId);
+  if (!def) throw errors.notFound('Platform');
+  return def;
+}
+
+// ---------------------------------------------------------------------------
+// Platform HTTP clients
+// ---------------------------------------------------------------------------
+
+async function platformFetch(base, path, { auth, query = {}, retries = 3 } = {}) {
+  const url = new URL(path, base.endsWith('/') ? base : `${base}/`);
+  for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) url.searchParams.set(k, v);
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    let res;
+    try {
+      res = await fetch(url, { headers: { Accept: 'application/json', ...(auth ?? {}) }, signal: AbortSignal.timeout(20000) });
+    } catch (err) {
+      lastErr = errors.platformUnreachable(url.hostname);
+      break;
+    }
+    if (res.status === 429) {
+      const wait = Number(res.headers.get('retry-after') ?? 5) * 1000;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, Math.min(wait, 30000)));
+        continue;
+      }
+      throw errors.rateLimited(Math.ceil(wait / 1000));
+    }
+    if (res.status === 401 || res.status === 403) throw errors.platformUnauthorized(url.hostname);
+    if (!res.ok) throw errors.platformUnreachable(url.hostname);
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw errors.platformUnreachable(url.hostname);
+    }
+  }
+  throw lastErr ?? errors.platformUnreachable(url.hostname);
+}
+
+const hackerOneAuth = (c) => ({ Authorization: `Basic ${Buffer.from(`${c.username}:${c.token}`).toString('base64')}` });
+const bugcrowdAuth = (c) => ({ Authorization: `Token ${c.token}` });
+
+function authFor(platform, credentials) {
+  return platform === 'hackerone' ? hackerOneAuth(credentials) : bugcrowdAuth(credentials);
+}
+
+/** One verification call: cheap, read-only, proves the token works. */
+async function verifyCredentials(platform, credentials) {
+  if (platform === 'hackerone') {
+    return platformFetch(config.HACKERONE_API_BASE, 'hackers/programs', { auth: hackerOneAuth(credentials), query: { 'page[number]': 1, 'page[size]': 1 } });
+  }
+  if (platform === 'bugcrowd') {
+    return platformFetch(config.BUGCROWD_API_BASE, 'engagements', { auth: bugcrowdAuth(credentials), query: { limit: 1 } });
+  }
+  throw errors.notFound('Platform');
+}
+
+// ---------------------------------------------------------------------------
+// Sync (read-only copies in Mongo so the UI works even if the platform is slow)
+// ---------------------------------------------------------------------------
+
+const SEVERITY = ['none', 'low', 'medium', 'high', 'critical'];
+
+function normSeverity(s) {
+  const v = String(s ?? 'none').toLowerCase();
+  return SEVERITY.includes(v) ? v : 'none';
+}
+
+async function syncHackerOne(userId) {
+  let page = 1;
+  let synced = 0;
+  for (;;) {
+    const data = await platformFetch(config.HACKERONE_API_BASE, 'hackers/programs', {
+      auth: hackerOneAuth(await getCredentials(userId, 'hackerone')),
+      query: { 'page[number]': page, 'page[size]': 100 },
+    });
+    for (const item of data.data ?? []) {
+      const a = item.attributes ?? {};
+      const program = await ArmoryProgram.findOneAndUpdate(
+        { userId, platform: 'hackerone', platformProgramId: String(item.id) },
+        {
+          $set: {
+            handle: a.handle,
+            name: a.name,
+            url: a.url,
+            state: a.state ?? 'public',
+            submissionState: a.submission_state ?? 'open',
+            offersBounties: Boolean(a.offers_bounties),
+            bountyRange: a.bounty_range
+              ? { min: a.bounty_range.minimum_amount ?? null, max: a.bounty_range.maximum_amount ?? null, currency: a.bounty_range.currency ?? 'USD' }
+              : null,
+          },
+        },
+        { upsert: true, new: true },
+      );
+      // Structured scopes, one extra call per program.
+      try {
+        const scopes = await platformFetch(config.HACKERONE_API_BASE, `hackers/programs/${a.handle}/structured_scopes`, {
+          auth: hackerOneAuth(await getCredentials(userId, 'hackerone')),
+          query: { 'page[size]': 100 },
+        });
+        program.scopes = (scopes.data ?? []).map((s) => {
+          const sa = s.attributes ?? {};
+          return {
+            id: String(s.id),
+            assetType: ['url', 'wildcard', 'cidr', 'api', 'android', 'ios', 'source_code', 'hardware'].includes(sa.asset_type) ? sa.asset_type : 'other',
+            identifier: sa.asset_identifier,
+            inScope: sa.in_scope !== false,
+            eligibleForBounty: Boolean(sa.eligible_for_bounty),
+            maxSeverity: normSeverity(sa.max_severity),
+            instruction: sa.instruction ?? '',
+          };
+        });
+        program.scopesSyncedAt = new Date();
+      } catch (err) {
+        logger.debug({ err: err.message }, 'scope sync failed for a program');
+      }
+      await program.save();
+      synced += 1;
+    }
+    if (!data.links?.next || (data.data ?? []).length < 100) break;
+    page += 1;
+    if (page > 20) break; // sanity cap
+  }
+  // Reports.
+  let reportPage = 1;
+  for (;;) {
+    const data = await platformFetch(config.HACKERONE_API_BASE, 'hackers/me/reports', {
+      auth: hackerOneAuth(await getCredentials(userId, 'hackerone')),
+      query: { 'page[number]': reportPage, 'page[size]': 100 },
+    });
+    for (const item of data.data ?? []) {
+      const a = item.attributes ?? {};
+      const program = await ArmoryProgram.findOne({ userId, platform: 'hackerone', handle: a.program?.data?.attributes?.handle }).lean().catch(() => null);
+      await ArmoryReport.findOneAndUpdate(
+        { userId, platform: 'hackerone', platformReportId: String(item.id) },
+        {
+          $set: {
+            programId: program?._id ?? null,
+            programName: a.program?.data?.attributes?.name ?? '',
+            title: a.title ?? '',
+            state: ['new', 'triaged', 'needs-more-info', 'resolved', 'duplicate', 'informative', 'not-applicable', 'spam'].includes(a.state) ? a.state : 'new',
+            severity: normSeverity(a.severity_rating),
+            bounty: a.bounty_amount ? { amount: Math.round(Number(a.bounty_amount) * 100), currency: a.bounty_currency ?? 'USD' } : null,
+            url: a.url ?? null,
+            submittedAt: a.created_at ? new Date(a.created_at) : null,
+          },
+        },
+        { upsert: true },
+      );
+    }
+    if (!data.links?.next || (data.data ?? []).length < 100) break;
+    reportPage += 1;
+    if (reportPage > 20) break;
+  }
+  return synced;
+}
+
+async function syncBugcrowd(userId) {
+  const auth = bugcrowdAuth(await getCredentials(userId, 'bugcrowd'));
+  let offset = 0;
+  let synced = 0;
+  for (;;) {
+    const data = await platformFetch(config.BUGCROWD_API_BASE, 'engagements', { auth, query: { limit: 100, offset } });
+    const items = data.data ?? [];
+    for (const item of items) {
+      const a = item.attributes ?? {};
+      const program = await ArmoryProgram.findOneAndUpdate(
+        { userId, platform: 'bugcrowd', platformProgramId: String(item.id) },
+        {
+          $set: {
+            handle: a.code ?? String(item.id),
+            name: a.name ?? '',
+            url: a.brief_url ?? null,
+            state: 'public',
+            submissionState: a.submission_state ?? 'open',
+            offersBounties: Boolean(a.bounty),
+          },
+        },
+        { upsert: true, new: true },
+      );
+      try {
+        const scope = await platformFetch(config.BUGCROWD_API_BASE, `engagements/${item.id}/scope`, { auth });
+        program.scopes = (scope.data ?? []).map((s) => {
+          const sa = s.attributes ?? {};
+          return {
+            id: String(s.id),
+            assetType: 'other',
+            identifier: sa.target ?? '',
+            inScope: sa.in_scope !== false,
+            eligibleForBounty: Boolean(sa.eligible_for_bounty),
+            maxSeverity: normSeverity(sa.max_severity),
+            instruction: sa.instruction ?? '',
+          };
+        });
+        program.scopesSyncedAt = new Date();
+        await program.save();
+      } catch (err) {
+        logger.debug({ err: err.message }, 'bugcrowd scope sync failed');
+      }
+      synced += 1;
+    }
+    if (!data.pagination?.has_more) break;
+    offset += items.length;
+    if (offset > 2000) break;
+  }
+  // Submissions.
+  let subOffset = 0;
+  for (;;) {
+    const data = await platformFetch(config.BUGCROWD_API_BASE, 'submissions', { auth, query: { limit: 100, offset: subOffset } });
+    const items = data.data ?? [];
+    for (const item of items) {
+      const a = item.attributes ?? {};
+      await ArmoryReport.findOneAndUpdate(
+        { userId, platform: 'bugcrowd', platformReportId: String(item.id) },
+        {
+          $set: {
+            programName: a.engagement_name ?? '',
+            title: a.title ?? '',
+            state: ['new', 'triaged', 'needs-more-info', 'resolved', 'duplicate', 'informative', 'not-applicable', 'spam'].includes(a.state) ? a.state : 'new',
+            severity: normSeverity(a.severity),
+            bounty: a.bounty_amount ? { amount: Math.round(Number(a.bounty_amount) * 100), currency: a.bounty_currency ?? 'USD' } : null,
+            url: a.url ?? null,
+            submittedAt: a.submitted_at ? new Date(a.submitted_at) : null,
+          },
+        },
+        { upsert: true },
+      );
+    }
+    if (!data.pagination?.has_more) break;
+    subOffset += items.length;
+    if (subOffset > 2000) break;
+  }
+  return synced;
+}
+
+export async function syncPlatform(userId, platform) {
+  const count = platform === 'hackerone' ? await syncHackerOne(userId) : await syncBugcrowd(userId);
+  await ArmoryCredential.updateOne({ userId, platform }, { $set: { lastSyncedAt: new Date(), status: 'connected', lastError: null } });
+  return count;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/** Internal only: decrypted credentials. Never call from a route handler directly. */
+export async function getCredentials(userId, platform) {
+  const doc = await ArmoryCredential.findOne({ userId, platform });
+  if (!doc) throw errors.conflict('That platform is not linked', 'not_connected');
+  return decryptJson(doc.toObject());
+}
+
+export function toPlatform(userId, def, cred) {
+  return {
+    id: def.id,
+    name: def.name,
+    description: def.description,
+    website: def.website,
+    availability: def.availability,
+    tokenUrl: def.tokenUrl,
+    credentialFields: def.credentialFields,
+    status: cred ? cred.status : 'disconnected',
+    account: cred?.accountHandle ? { handle: cred.accountHandle } : null,
+    maskedKey: cred?.maskedKey ?? null,
+    connectedAt: cred?.connectedAt?.toISOString() ?? null,
+    lastSyncedAt: cred?.lastSyncedAt?.toISOString() ?? null,
+    lastError: cred?.lastError ?? null,
+    counts: cred ? undefined : null,
+  };
+}
+
+export async function listPlatforms(userId) {
+  const creds = await ArmoryCredential.find({ userId }).lean();
+  const items = [];
+  for (const def of PLATFORMS) {
+    const cred = creds.find((c) => c.platform === def.id);
+    const platform = toPlatform(userId, def, cred);
+    if (cred) {
+      const [programs, reports] = await Promise.all([
+        ArmoryProgram.countDocuments({ userId, platform: def.id }),
+        ArmoryReport.countDocuments({ userId, platform: def.id }),
+      ]);
+      platform.counts = { programs, reports };
+    }
+    items.push(platform);
+  }
+  return { items };
+}
+
+export async function connectPlatform(userId, platform, credentials) {
+  const def = platformDef(platform);
+  if (def.availability === 'coming_soon') throw errors.conflict(`${def.name} is not available yet`, 'not_available');
+  for (const field of def.credentialFields) {
+    if (!credentials?.[field.key] || typeof credentials[field.key] !== 'string') {
+      throw errors.validation(`${field.label} is required`, { field: field.key });
+    }
+  }
+  // Verify against the platform first; store nothing until it accepts the token.
+  await verifyCredentials(platform, credentials);
+  const secretValue = platform === 'hackerone' ? credentials.token : credentials.token;
+  const maskedKey = maskSecret(secretValue);
+  const encrypted = encryptJson(credentials);
+  const doc = await ArmoryCredential.findOneAndUpdate(
+    { userId, platform },
+    { $set: { ...encrypted, maskedKey, accountHandle: credentials.username ?? null, status: 'connected', lastError: null, connectedAt: new Date(), lastSyncedAt: null } },
+    { upsert: true, new: true },
+  );
+  // Best-effort sync; a sync failure must not fail the connect.
+  syncPlatform(userId, platform).catch((err) => logger.warn({ err: err.message }, 'armory sync failed after connect'));
+  return toPlatform(userId, def, doc.toObject());
+}
+
+export async function testPlatform(userId, platform) {
+  const def = platformDef(platform);
+  const creds = await getCredentials(userId, platform).catch(() => null);
+  if (!creds) throw errors.conflict('That platform is not linked', 'not_connected');
+  try {
+    await verifyCredentials(platform, creds);
+    await ArmoryCredential.updateOne({ userId, platform }, { $set: { status: 'connected', lastError: null, lastSyncedAt: new Date() } });
+    syncPlatform(userId, platform).catch(() => {});
+  } catch (err) {
+    await ArmoryCredential.updateOne({ userId, platform }, { $set: { status: 'error', lastError: { code: err.code ?? 'platform_unreachable', message: err.message } } });
+    throw err;
+  }
+  const doc = await ArmoryCredential.findOne({ userId, platform }).lean();
+  return toPlatform(userId, def, doc);
+}
+
+export async function disconnectPlatform(userId, platform) {
+  platformDef(platform);
+  await ArmoryCredential.deleteOne({ userId, platform });
+  await ArmoryProgram.deleteMany({ userId, platform });
+  await ArmoryReport.deleteMany({ userId, platform });
+}
+
+function toProgram(p) {
+  const scopes = p.scopes ?? [];
+  return {
+    id: String(p._id),
+    platform: p.platform,
+    handle: p.handle,
+    name: p.name,
+    url: p.url,
+    state: p.state,
+    submissionState: p.submissionState,
+    offersBounties: p.offersBounties,
+    bountyRange: p.bountyRange ?? null,
+    scopeCounts: { inScope: scopes.filter((s) => s.inScope).length, outOfScope: scopes.filter((s) => !s.inScope).length },
+    updatedAt: p.updatedAt?.toISOString() ?? null,
+  };
+}
+
+export async function listPrograms(userId, { platform, cursor, limit }) {
+  const filter = { userId };
+  if (platform) filter.platform = platform;
+  const items = await ArmoryProgram.find(filter).sort({ updatedAt: -1 }).lean();
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (p) => `${p.updatedAt?.toISOString() ?? ''}|${p._id}`, compare: newestFirst });
+  return { items: page.items.map(toProgram), nextCursor: page.nextCursor };
+}
+
+export async function getProgram(userId, programId) {
+  const p = await ArmoryProgram.findOne({ _id: programId, userId }).lean();
+  if (!p) throw errors.notFound('Program');
+  return {
+    ...toProgram(p),
+    scopes: (p.scopes ?? []).map((s) => ({ id: s.id, assetType: s.assetType, identifier: s.identifier, inScope: s.inScope, eligibleForBounty: s.eligibleForBounty, maxSeverity: s.maxSeverity, instruction: s.instruction ?? '' })),
+    policy: p.policy ?? '',
+  };
+}
+
+function toReport(r) {
+  return {
+    id: String(r._id),
+    platform: r.platform,
+    programId: r.programId ? String(r.programId) : null,
+    programName: r.programName ?? '',
+    title: r.title,
+    state: r.state,
+    severity: r.severity,
+    bounty: r.bounty ?? null,
+    url: r.url ?? null,
+    submittedAt: r.submittedAt?.toISOString() ?? null,
+    updatedAt: r.updatedAt?.toISOString() ?? null,
+  };
+}
+
+export async function listReports(userId, { platform, cursor, limit }) {
+  const filter = { userId };
+  if (platform) filter.platform = platform;
+  const items = await ArmoryReport.find(filter).sort({ updatedAt: -1 }).lean();
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (r) => `${r.updatedAt?.toISOString() ?? ''}|${r._id}`, compare: newestFirst });
+  return { items: page.items.map(toReport), nextCursor: page.nextCursor };
+}
+
+export async function getReport(userId, reportId) {
+  const r = await ArmoryReport.findOne({ _id: reportId, userId }).lean();
+  if (!r) throw errors.notFound('Report');
+  return { ...toReport(r), summary: r.summary ?? null };
+}

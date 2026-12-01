@@ -1,0 +1,29 @@
+import Skeleton from '../../components/Skeleton';
+import { useAsync } from '../../hooks/useAsync';
+import { t } from '../../i18n';
+import { api } from '../../services';
+import { formatBytes } from '../../utils/format';
+import { SettingsGroup, SettingsNote, UsageMeter } from './SettingsBlocks';
+
+// This billing period's usage (GET /me/usage). Null before launch / when signed out.
+export default function UsagePanel() {
+  const usage = useAsync(() => api.auth.getUsage().catch(() => null), []);
+  const data = usage.data;
+
+  return (
+    <SettingsGroup title={t('settings.usage')} description={t('settings.usageHint')}>
+      {usage.isLoading ? (
+        <Skeleton count={2} height={36} />
+      ) : !data ? (
+        <SettingsNote>{t('settings.usageEmpty')}</SettingsNote>
+      ) : (
+        <div className="usage-grid">
+          <UsageMeter label={t('settings.usageHunts')} used={data.hunts.used} limit={data.hunts.limit} />
+          <UsageMeter label={t('settings.usageMessages')} used={data.messages.used} limit={data.messages.limit} />
+          <UsageMeter label={t('settings.usageCredits')} used={data.credits.used} limit={data.credits.used + data.credits.balance || null} />
+          <UsageMeter label={t('settings.usageStorage')} used={data.storage.usedBytes} limit={data.storage.limitBytes} format={formatBytes} />
+        </div>
+      )}
+    </SettingsGroup>
+  );
+}

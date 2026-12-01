@@ -1,0 +1,88 @@
+.chat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  height: 52px;
+  padding: 0 var(--space-4) 0 var(--space-5);
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.chat-header__title {
+  min-width: 0;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.chat-header__call {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  box-shadow: var(--shadow-sm);
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+.chat-header__call:hover {
+  background: var(--surface-muted);
+  border-color: var(--border-strong);
+}
+
+@media (max-width: 760px) {
+  .chat-header {
+    height: 48px;
+    padding: 0 var(--space-2) 0 var(--space-4);
+  }
+
+  /* The mobile top bar already has a call button */
+  .chat-header__call {
+    display: none;
+  }
+}
+
+.chat-header__lead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+/* The dock carries status; the hunt title follows after a hairline */
+.chat-header__dock {
+  flex-shrink: 0;
+  padding-right: var(--space-3);
+  border-right: 1px solid var(--border);
+}
+
+/* Home: no title row, so the header melts into the page */
+.chat-page--home .chat-header {
+  justify-content: flex-end;
+  border-bottom-color: transparent;
+  background: transparent;
+  backdrop-filter: none;
+}
+
+@media (max-width: 560px) {
+  .chat-header__dock .b0ss-avatar-dock__text {
+    display: none;
+  }
+}

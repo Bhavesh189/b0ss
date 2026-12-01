@@ -1,0 +1,156 @@
+/**
+ * Per-user data layer on top of the storage driver.
+ *
+ * Small per-user collections (chats index, goals, spaces, feed, memories, tasks,
+ * schedules, notifications, approvals, file metadata, calls) are stored as one
+ * JSON document each: data/users/<id>/<name>.json  ->  { items: [...] }.
+ * They are read whole (cached by mtime) and rewritten under a lock. That keeps
+ * the code simple and fast for the sizes a single user produces.
+ *
+ * Bigger, append-heavy data gets its own layout:
+ *  - hunts/<chatId>/messages.json   messages of one hunt
+ *  - hunts/<chatId>/events.jsonl    every streamed event with a sequence number
+ *  - activity/<yyyy-mm>.jsonl       activity + audit log
+ *  - workspace/…                    the agent's own files (see workspace.js)
+ */
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { FsStore } from './fsStore.js';
+import { errors } from '../lib/errors.js';
+
+let store = null;
+export function getStore() {
+  if (!store) store = new FsStore();
+  return store;
+}
+/** Tests point the store at a temp directory. */
+export function setStore(next) {
+  store = next;
+  cache.clear();
+}
+
+// mtime-validated cache so repeated reads in one request don't hit the disk.
+const cache = new Map();
+
+async function readCollectionFile(file) {
+  const stat = await fsp.stat(file).catch(() => null);
+  if (!stat) return { items: [] };
+  const hit = cache.get(file);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return structuredClone(hit.value);
+  const value = (await getStore().readJsonFile(file, { items: [] })) ?? { items: [] };
+  cache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+  return structuredClone(value);
+}
+
+/**
+ * A named per-user collection of objects with an `id`.
+ * All mutations go through `update`, which holds the file lock for the whole
+ * read-modify-write so concurrent writers (API + worker) never lose updates.
+ */
+export class Collection {
+  constructor(userId, name) {
+    this.userId = String(userId);
+    this.file = getStore().userPath(this.userId, `${name}.json`);
+  }
+
+  async all() {
+    return (await readCollectionFile(this.file)).items;
+  }
+
+  async get(itemId) {
+    return (await this.all()).find((x) => x.id === itemId) ?? null;
+  }
+
+  async find(predicate) {
+    return (await this.all()).filter(predicate);
+  }
+
+  /** `mutator(items)` may modify the array in place and/or return a value. */
+  async update(mutator) {
+    const s = getStore();
+    return s.withLock(this.file, async () => {
+      const doc = (await s.readJsonFile(this.file, { items: [] })) ?? { items: [] };
+      const result = await mutator(doc.items);
+      await s.writeJsonFile(this.file, doc);
+      cache.delete(this.file);
+      return result;
+    });
+  }
+
+  async insert(item) {
+    await this.update((items) => {
+      items.push(item);
+    });
+    return item;
+  }
+
+  async patch(itemId, changes) {
+    return this.update((items) => {
+      const item = items.find((x) => x.id === itemId);
+      if (!item) return null;
+      Object.assign(item, changes);
+      return structuredClone(item);
+    });
+  }
+
+  async remove(itemId) {
+    return this.update((items) => {
+      const i = items.findIndex((x) => x.id === itemId);
+      if (i === -1) return false;
+      items.splice(i, 1);
+      return true;
+    });
+  }
+
+  async removeWhere(predicate) {
+    return this.update((items) => {
+      const before = items.length;
+      for (let i = items.length - 1; i >= 0; i -= 1) if (predicate(items[i])) items.splice(i, 1);
+      return before - items.length;
+    });
+  }
+
+  async clear() {
+    await getStore().remove(this.file);
+    cache.delete(this.file);
+  }
+}
+
+/** Convenience accessors so services read like `userData(u).goals.all()`. */
+export function userData(userId) {
+  const c = (name) => new Collection(userId, name);
+  return {
+    chats: c('chats'),
+    goals: c('goals'),
+    feed: c('feed'),
+    spaces: c('spaces'),
+    files: c('files'),
+    memories: c('memory/items'),
+    tasks: c('tasks'),
+    schedules: c('schedules'),
+    notifications: c('notifications'),
+    approvals: c('approvals'),
+    calls: c('calls'),
+    exports: c('exports'),
+    ownedAssets: c('owned-assets'),
+    messages: (chatId) => new Collection(userId, `hunts/${safeSegment(chatId)}/messages`),
+  };
+}
+
+/** Ids we generate are URL-safe; refuse anything else before it reaches a path. */
+export function safeSegment(value) {
+  const s = String(value);
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(s)) throw errors.notFound('That item');
+  return s;
+}
+
+export function huntDir(userId, chatId) {
+  return getStore().userPath(userId, path.posix.join('hunts', safeSegment(chatId)));
+}
+
+/** Removes everything a user has in storage (used by Reset B0SS and account deletion). */
+export async function wipeUserStorage(userId) {
+  const root = getStore().userRoot(userId);
+  await getStore().remove(root);
+  for (const key of cache.keys()) if (key.startsWith(root)) cache.delete(key);
+}

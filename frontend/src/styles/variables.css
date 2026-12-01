@@ -1,0 +1,186 @@
+/*
+  Design tokens. Every colour, size and timing in the app comes from here,
+  so a theme is just a different set of values for the same names.
+
+  Palette: quiet zinc neutrals + one signal colour (lime) taken from the logo.
+  Lime is used sparingly: the logo cursor, the send button, focus and progress.
+*/
+
+:root {
+  --font-sans: 'Geist Variable', 'Geist', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+  /* Type scale (px in comments) */
+  --text-2xs: 0.6875rem; /* 11 */
+  --text-xs: 0.75rem; /* 12 */
+  --text-sm: 0.8125rem; /* 13 */
+  --text-md: 0.875rem; /* 14 */
+  --text-base: 0.9375rem; /* 15 */
+  --text-lg: 1.0625rem; /* 17 */
+  --text-xl: 1.25rem; /* 20 */
+  --text-2xl: 1.625rem; /* 26 */
+  --text-3xl: 2.125rem; /* 34 */
+  --text-4xl: 2.75rem; /* 44 */
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 999px;
+
+  /* 4px grid */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --space-8: 64px;
+
+  --sidebar-width: 256px;
+  --content-max: 720px;
+  --page-max: 1080px;
+  --topbar-height: 52px;
+  --bottom-nav-height: 60px;
+  --control-height: 36px;
+  --control-height-sm: 30px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --duration-slow: 320ms;
+
+  --z-sticky: 10;
+  --z-drawer: 30;
+  --z-overlay: 40;
+  --z-modal: 50;
+  --z-toast: 60;
+
+  /* Brand */
+  --brand: #c6ff3d;
+  --on-brand: #0a0a0b;
+  --logo-tile: #0a0a0b;
+  --logo-glyph: #fafafa;
+  --logo-outline: transparent;
+
+  /* File type badges */
+  --file-pdf: #dc2626;
+  --file-doc: #2563eb;
+  --file-sheet: #16a34a;
+  --file-slides: #d97706;
+  --file-video: #7c3aed;
+  --file-image: #db2777;
+  --file-audio: #0891b2;
+  --file-other: #71717a;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --bg-elevated: #fafafa;
+  --surface: #ffffff;
+  --surface-muted: #f4f4f5;
+  --surface-hover: #ededef;
+  --border: #e7e7ea;
+  --border-strong: #d4d4d8;
+  --text: #0a0a0b;
+  --text-muted: #52525b;
+  --text-faint: #6b6b74;
+
+  /* Accent as text/icons (lime is unreadable on white, so a deep olive) */
+  --accent: #4d7c0f;
+  --accent-hover: #3f6212;
+  --accent-soft: #f2fbe3;
+  --accent-bar: #65a30d;
+  --on-accent: #ffffff;
+  --focus: #65a30d;
+
+  /* Primary buttons are ink on paper */
+  --primary: #0a0a0b;
+  --primary-hover: #27272a;
+  --on-primary: #ffffff;
+
+  --bubble-user: #f4f4f5;
+  --bubble-user-text: #0a0a0b;
+  --danger: #dc2626;
+  /* Finding severity (chips, report lists) */
+  --sev-critical: #be123c;
+  --sev-high: #c2410c;
+  --sev-medium: #a16207;
+  --sev-low: #0369a1;
+  --danger-soft: #fef2f2;
+  --success: #15803d;
+  --success-soft: #ecfdf3;
+  --warning: #b45309;
+  --warning-soft: #fffbeb;
+  --shadow-sm: 0 1px 2px rgba(10, 10, 11, 0.05);
+  --shadow: 0 1px 2px rgba(10, 10, 11, 0.04), 0 4px 16px rgba(10, 10, 11, 0.06);
+  --shadow-lg: 0 2px 6px rgba(10, 10, 11, 0.05), 0 20px 48px rgba(10, 10, 11, 0.14);
+  --ring: 0 0 0 3px rgba(101, 163, 13, 0.18);
+  --overlay: rgba(10, 10, 11, 0.32);
+  --code-bg: #fafafa;
+  --grid-line: rgba(10, 10, 11, 0.05);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #09090b;
+  --bg-elevated: #0c0c0e;
+  --surface: #111113;
+  --surface-muted: #17171a;
+  --surface-hover: #1e1e22;
+  --border: #222226;
+  --border-strong: #303036;
+  --text: #ededef;
+  --text-muted: #a1a1aa;
+  --text-faint: #7c7c86;
+
+  --accent: #c6ff3d;
+  --accent-hover: #d6ff73;
+  --accent-soft: rgba(198, 255, 61, 0.09);
+  --accent-bar: #c6ff3d;
+  --on-accent: #0a0a0b;
+  --focus: #c6ff3d;
+
+  --primary: #ededef;
+  --primary-hover: #ffffff;
+  --on-primary: #0a0a0b;
+
+  --logo-tile: #161618;
+  --logo-outline: rgba(255, 255, 255, 0.14);
+
+  --bubble-user: #1a1a1d;
+  --bubble-user-text: #ededef;
+  --danger: #f87171;
+  --sev-critical: #fb7185;
+  --sev-high: #fb923c;
+  --sev-medium: #facc15;
+  --sev-low: #7dd3fc;
+  --danger-soft: rgba(248, 113, 113, 0.1);
+  --success: #4ade80;
+  --success-soft: rgba(74, 222, 128, 0.1);
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.1);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 24px 64px rgba(0, 0, 0, 0.6);
+  --ring: 0 0 0 3px rgba(198, 255, 61, 0.14);
+  --overlay: rgba(0, 0, 0, 0.6);
+  --code-bg: #0c0c0e;
+  --grid-line: rgba(255, 255, 255, 0.04);
+  --file-pdf: #f87171;
+  --file-doc: #60a5fa;
+  --file-sheet: #4ade80;
+  --file-slides: #fbbf24;
+  --file-video: #a78bfa;
+  --file-image: #f472b6;
+  --file-audio: #22d3ee;
+  --file-other: #a1a1aa;
+}

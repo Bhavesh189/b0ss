@@ -1,0 +1,18 @@
+# Dependencies and build output
+node_modules
+dist
+coverage
+
+# Local environment (keep the template)
+.env
+.env.*
+!.env.example
+
+# Logs, OS and editor files
+*.log
+.DS_Store
+.vscode
+.idea
+
+# QA output lives outside the repo
+screenshots

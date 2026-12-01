@@ -1,0 +1,36 @@
+export function createChatsApi(http) {
+  return {
+    list: ({ cursor, limit } = {}) => http.get('/chats', { query: { cursor, limit } }),
+    get: (chatId) => http.get(`/chats/${chatId}`),
+    create: ({ title } = {}) => http.post('/chats', { title }),
+    rename: (chatId, title) => http.patch(`/chats/${chatId}`, { title }),
+    remove: (chatId) => http.delete(`/chats/${chatId}`),
+
+    listMessages: (chatId, { cursor, limit } = {}) =>
+      http.get(`/chats/${chatId}/messages`, { query: { cursor, limit } }),
+
+    // Streams events: user_message, status, tool, approval, delta, done, error (see docs/API_CONTRACT.md).
+    // Hunts run on the server: aborting this stream only detaches; use cancel() to stop the work.
+    sendMessage: (chatId, { content, attachmentIds = [], editOf }, { onEvent, signal }) =>
+      http.stream(`/chats/${chatId}/messages`, {
+        body: { content, attachmentIds, editOf },
+        onEvent,
+        signal,
+      }),
+
+    regenerate: (chatId, messageId, { onEvent, signal }) =>
+      http.stream(`/chats/${chatId}/messages/${messageId}/regenerate`, { body: {}, onEvent, signal }),
+
+    // Re-attach to a hunt: replays events after `after` (a sequence number), then follows live ones
+    events: (chatId, { after = 0 } = {}, { onEvent, signal }) =>
+      http.stream(`/chats/${chatId}/events`, { method: 'GET', query: { after }, onEvent, signal }),
+
+    // Explicit Stop: cancels the server-side job behind the current reply
+    cancel: (chatId) => http.post(`/chats/${chatId}/cancel`, {}),
+
+    setFeedback: (chatId, messageId, value) =>
+      http.put(`/chats/${chatId}/messages/${messageId}/feedback`, { value }),
+
+    getSuggestions: async () => (await http.get('/suggestions')).items,
+  };
+}

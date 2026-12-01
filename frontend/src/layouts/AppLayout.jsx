@@ -1,0 +1,91 @@
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import IconButton from '../components/IconButton';
+import { FEATURES, ROUTES, SHORTCUTS } from '../config/app';
+import { env } from '../config/env';
+import { useSettings } from '../context/SettingsContext';
+import { useHotkeys } from '../hooks/useHotkeys';
+import { useMediaQuery } from '../hooks/useMediaQuery';
+import { t } from '../i18n';
+import BottomNav from './BottomNav';
+import MobileTopBar from './MobileTopBar';
+import ShortcutsDialog from './ShortcutsDialog';
+
+// cmdk is only needed once the palette opens, so it loads on first use
+const CommandPalette = lazy(() => import('./CommandPalette'));
+import Sidebar from './Sidebar';
+import StandbyBanner from './StandbyBanner';
+import './AppLayout.css';
+
+const MOBILE_QUERY = '(max-width: 760px)';
+
+export default function AppLayout() {
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const { settings, updateSetting } = useSettings();
+  const isMobile = useMediaQuery(MOBILE_QUERY);
+  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [isPaletteOpen, setIsPaletteOpen] = useState(false);
+  // Stays true after the first open so the palette keeps its close animation
+  const [hasOpenedPalette, setHasOpenedPalette] = useState(false);
+  if (isPaletteOpen && !hasOpenedPalette) setHasOpenedPalette(true);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const isChatScreen = pathname === ROUTES.home || pathname.startsWith('/chat/');
+  const isSidebarClosed = Boolean(settings.sidebarCollapsed);
+
+  const closeDrawer = useCallback(() => setIsDrawerOpen(false), []);
+  const openPalette = useCallback(() => setIsPaletteOpen(true), []);
+  const openShortcuts = useCallback(() => setIsShortcutsOpen(true), []);
+
+  // One toggle for both layouts: the drawer on phones, the saved column state on desktop
+  const toggleSidebar = useCallback(() => {
+    if (isMobile) setIsDrawerOpen((open) => !open);
+    else updateSetting('sidebarCollapsed', !isSidebarClosed);
+  }, [isMobile, isSidebarClosed, updateSetting]);
+
+  useHotkeys([
+    [SHORTCUTS.commandPalette, () => FEATURES.commandPalette && setIsPaletteOpen((open) => !open)],
+    [SHORTCUTS.newChat, () => navigate(ROUTES.home)],
+    [SHORTCUTS.toggleSidebar, toggleSidebar],
+    [SHORTCUTS.showShortcuts, openShortcuts],
+  ]);
+
+  // Close the drawer after navigating
+  useEffect(() => closeDrawer(), [pathname, closeDrawer]);
+
+  return (
+    <div className="app-layout">
+      <a className="skip-link" href="#main-content">
+        {t('nav.skipToContent')}
+      </a>
+
+      <Sidebar
+        isOpen={isDrawerOpen}
+        onClose={closeDrawer}
+        onOpenPalette={openPalette}
+        onOpenShortcuts={openShortcuts}
+        onToggleDesktop={toggleSidebar}
+      />
+      <div className={`app-layout__backdrop ${isDrawerOpen ? 'app-layout__backdrop--visible' : ''}`} onClick={closeDrawer} aria-hidden="true" />
+
+      <div className="app-layout__main">
+        <MobileTopBar onMenuClick={() => setIsDrawerOpen(true)} onSearchClick={openPalette} />
+        {env.isStandby && <StandbyBanner />}
+        {isSidebarClosed && !isMobile && (
+          <IconButton icon="panelOpen" label={t('nav.openSidebar')} className="app-layout__open-sidebar" size={17} onClick={toggleSidebar} />
+        )}
+        <main id="main-content" className={`app-layout__content ${isChatScreen ? 'app-layout__content--chat' : ''}`}>
+          <Outlet />
+        </main>
+        {!isChatScreen && <BottomNav />}
+      </div>
+
+      {FEATURES.commandPalette && hasOpenedPalette && (
+        <Suspense fallback={null}>
+          <CommandPalette isOpen={isPaletteOpen} onClose={() => setIsPaletteOpen(false)} onOpenShortcuts={openShortcuts} />
+        </Suspense>
+      )}
+      <ShortcutsDialog isOpen={isShortcutsOpen} onClose={() => setIsShortcutsOpen(false)} />
+    </div>
+  );
+}

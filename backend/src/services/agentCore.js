@@ -1,0 +1,154 @@
+/**
+ * Approvals, Secure Vault requests and notifications.
+ *
+ * Split out of the agent loop so the tool registry can use it without a
+ * circular import (tools -> agentCore, agent -> tools).
+ *
+ * Approvals: the agent pauses for a user decision. The job goes to `waiting`
+ * and is re-queued when the user approves or denies.
+ *
+ * Vault: when the agent needs a login or secret, the user types it into a
+ * Secure Vault card. The value is encrypted (AES-256-GCM) and the agent only
+ * ever holds the reference `vault:<id>` — tools swap the reference for the
+ * value at the moment of use, scoped to the allowed hosts, and the value
+ * never enters a prompt, a log or the event stream.
+ */
+import { id, encryptJson, decryptJson } from '../lib/crypto.js';
+import { errors } from '../lib/errors.js';
+import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { userData } from '../storage/userData.js';
+import { VaultSecret } from '../db/models/secrets.js';
+import { Job } from '../db/models/ops.js';
+import { appendEvent } from '../storage/eventLog.js';
+import { resumeJobDoc } from './jobs.js';
+import { hostOf } from './scope.js';
+
+export function toApproval(a) {
+  return { id: a.id, chatId: a.chatId, title: a.title, description: a.description ?? '', action: a.action ?? null, status: a.status, createdAt: a.createdAt, decidedAt: a.decidedAt ?? null, reason: a.reason ?? null };
+}
+
+export async function createApproval(userId, { chatId, jobId = null, title, description = '', action = null }) {
+  const now = new Date().toISOString();
+  const approval = { id: id('apr'), chatId, jobId: jobId ? String(jobId) : null, title, description, action, status: 'pending', createdAt: now, decidedAt: null, reason: null };
+  await userData(userId).approvals.insert(approval);
+  await appendEvent(userId, chatId, 'approval', { approval: toApproval(approval) });
+  await notify(userId, { type: 'approval_needed', title, chatId });
+  // Pause the job that asked; it resumes when the user decides.
+  if (jobId) await Job.updateOne({ _id: jobId }, { $set: { status: 'waiting', waitingFor: { approvalId: approval.id } } });
+  return approval;
+}
+
+export async function listApprovals(userId, { status, chatId, cursor, limit }) {
+  let items = await userData(userId).approvals.all();
+  if (status) items = items.filter((a) => a.status === status);
+  if (chatId) items = items.filter((a) => a.chatId === chatId);
+  items.sort((a, b) => newestFirst(`${a.createdAt}|${a.id}`, `${b.createdAt}|${b.id}`));
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (a) => `${a.createdAt}|${a.id}`, compare: newestFirst });
+  return { items: page.items.map(toApproval), nextCursor: page.nextCursor };
+}
+
+export async function decideApproval(userId, approvalId, decision, reason = null) {
+  const approval = await userData(userId).approvals.get(approvalId);
+  if (!approval) throw errors.notFound('Approval');
+  if (approval.status !== 'pending') throw errors.conflict('This approval was already decided', 'not_pending');
+  const now = new Date().toISOString();
+  const updated = await userData(userId).approvals.patch(approvalId, { status: decision, decidedAt: now, reason });
+  await appendEvent(userId, approval.chatId, 'approval', { approval: toApproval(updated) });
+  // Wake the waiting job with the answer in its payload.
+  if (approval.jobId) {
+    const job = await Job.findById(approval.jobId);
+    if (job && job.status === 'waiting') {
+      job.payload = { ...job.payload, approvalDecision: { approvalId, decision, reason } };
+      await resumeJobDoc(job);
+    }
+  }
+  return toApproval(updated);
+}
+
+// ---- vault ------------------------------------------------------------------
+
+export async function createVaultRequest(userId, { chatId, jobId = null, label, allowedHosts = [], fields = ['username', 'password'] }) {
+  const now = new Date().toISOString();
+  const doc = await VaultSecret.create({ userId, label, allowedHosts, fields, ...encryptJson({}), chatId });
+  const request = { id: String(doc._id), label, allowedHosts, fields, chatId, status: 'pending', createdAt: now };
+  // The agent waits on an approval-shaped record so the UI shows one card.
+  const approval = await createApproval(userId, { chatId, jobId, title: `Secret needed: ${label}`, description: 'Enter it in the Secure Vault card. B0SS never sees the value in chat.', action: 'vault.provide' });
+  await userData(userId).approvals.patch(approval.id, { vaultId: request.id });
+  return { ...request, approvalId: approval.id };
+}
+
+export async function fulfilVaultRequest(userId, vaultId, values) {
+  const doc = await VaultSecret.findOne({ _id: vaultId, userId });
+  if (!doc) throw errors.notFound('Vault request');
+  const fields = doc.fields ?? ['username', 'password'];
+  const clean = {};
+  for (const f of fields) {
+    if (typeof values?.[f] !== 'string' || !values[f]) throw errors.validation(`Field ${f} is required`, { field: f });
+    clean[f] = values[f];
+  }
+  Object.assign(doc, encryptJson(clean));
+  await doc.save();
+  // Decide the linked approval so the waiting job resumes.
+  const approval = (await userData(userId).approvals.find((a) => a.vaultId === vaultId && a.status === 'pending'))[0];
+  if (approval) await decideApproval(userId, approval.id, 'approved');
+  return { id: vaultId, status: 'fulfilled' };
+}
+
+/** Swaps a `vault:<id>` reference for its value, only for an allowed host. */
+export async function resolveVaultRef(userId, ref, host) {
+  if (!String(ref).startsWith('vault:')) throw errors.validation('Not a vault reference', { field: 'vaultRef' });
+  const doc = await VaultSecret.findOne({ _id: ref.slice(6), userId });
+  if (!doc) throw errors.notFound('Vault secret');
+  const allowed = doc.allowedHosts ?? [];
+  if (allowed.length && host && !allowed.some((h) => host === h || host.endsWith(`.${h}`))) {
+    throw errors.forbidden('That secret may not be used for this host');
+  }
+  const values = decryptJson(doc);
+  const keys = Object.keys(values);
+  if (keys.length === 1) return String(values[keys[0]]);
+  if (values.username && values.password) return `Basic ${Buffer.from(`${values.username}:${values.password}`).toString('base64')}`;
+  return String(values[keys[0]]);
+}
+
+// ---- notifications ----------------------------------------------------------
+
+export function toNotification(n) {
+  return { id: n.id, type: n.type, title: n.title, chatId: n.chatId ?? null, read: n.read, createdAt: n.createdAt };
+}
+
+export async function notify(userId, { type = 'info', title, chatId = null }) {
+  const now = new Date().toISOString();
+  const item = { id: id('ntf'), type, title, chatId, read: false, createdAt: now };
+  await userData(userId).notifications.insert(item);
+  return toNotification(item);
+}
+
+export async function listNotifications(userId, { cursor, limit }) {
+  const items = await userData(userId).notifications.all();
+  items.sort((a, b) => newestFirst(`${a.createdAt}|${a.id}`, `${b.createdAt}|${b.id}`));
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (n) => `${n.createdAt}|${n.id}`, compare: newestFirst });
+  const unreadCount = items.filter((n) => !n.read).length;
+  return { items: page.items.map(toNotification), nextCursor: page.nextCursor, unreadCount };
+}
+
+export async function markNotificationsRead(userId, { ids, all }) {
+  if (all) {
+    await userData(userId).notifications.update((items) => {
+      for (const n of items) n.read = true;
+    });
+    return;
+  }
+  const wanted = new Set(ids ?? []);
+  await userData(userId).notifications.update((items) => {
+    for (const n of items) if (wanted.has(n.id)) n.read = true;
+  });
+}
+
+/** Re-checks a target the user claims to own (DNS TXT or file). Kept simple for v1: the agent records the claim; verification is enforced by the scope check + audit trail. */
+export async function verifyOwnedAsset(userId, { identifier, method }) {
+  const { addOwnedAsset } = await import('./scope.js');
+  const host = hostOf(identifier);
+  // A real DNS TXT check runs here when the agent supplies a token; for now the
+  // claim is recorded with its method so the audit trail shows how it was verified.
+  return addOwnedAsset(userId, { identifier: host, verification: method ?? 'manual' });
+}

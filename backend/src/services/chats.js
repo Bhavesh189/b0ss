@@ -1,0 +1,128 @@
+/**
+ * Hunts (the API calls them chats) and their messages.
+ *
+ * The chat index lives in the per-user `chats` collection; each hunt's messages
+ * in hunts/<chatId>/messages.json; its streamed events in hunts/<chatId>/events.jsonl.
+ */
+import { errors } from '../lib/errors.js';
+import { id } from '../lib/crypto.js';
+import { pageArray, newestFirst, oldestFirst, parseLimit, decodeCursor, encodeCursor } from '../lib/pagination.js';
+import { userData, huntDir, getStore } from '../storage/userData.js';
+import { attachmentWithUrl } from './files.js';
+
+export function toChat(c) {
+  return { id: c.id, title: c.title ?? '', preview: c.preview ?? '', createdAt: c.createdAt, updatedAt: c.updatedAt };
+}
+
+export function toMessage(userId, m) {
+  const out = { id: m.id, role: m.role, content: m.content, feedback: m.feedback ?? null, createdAt: m.createdAt };
+  if (m.attachments?.length) out.attachments = m.attachments.map((a) => attachmentWithUrl(userId, a));
+  else if (m.role === 'user') out.attachments = [];
+  return out;
+}
+
+export async function listChats(userId, { cursor, limit }) {
+  const items = await userData(userId).chats.all();
+  const key = (c) => `${c.updatedAt}|${c.id}`;
+  items.sort((a, b) => newestFirst(key(a), key(b)));
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: key, compare: newestFirst });
+  return { items: page.items.map(toChat), nextCursor: page.nextCursor };
+}
+
+export async function createChat(userId, { title } = {}) {
+  const now = new Date().toISOString();
+  const chat = { id: id('chat'), title: title ?? '', preview: '', createdAt: now, updatedAt: now };
+  await userData(userId).chats.insert(chat);
+  return toChat(chat);
+}
+
+export async function getChatRecord(userId, chatId) {
+  const chat = await userData(userId).chats.get(chatId);
+  if (!chat) throw errors.notFound('Hunt');
+  return chat;
+}
+
+export async function renameChat(userId, chatId, title) {
+  const chat = await userData(userId).chats.patch(chatId, { title, updatedAt: new Date().toISOString() });
+  if (!chat) throw errors.notFound('Hunt');
+  return toChat(chat);
+}
+
+export async function touchChat(userId, chatId, changes = {}) {
+  const chat = await userData(userId).chats.patch(chatId, { ...changes, updatedAt: new Date().toISOString() });
+  return chat ? toChat(chat) : null;
+}
+
+export async function deleteChat(userId, chatId) {
+  await getChatRecord(userId, chatId);
+  await userData(userId).chats.remove(chatId);
+  await getStore().remove(huntDir(userId, chatId));
+}
+
+/**
+ * Pages backwards from the newest message; each page is chronological and
+ * `nextCursor` points at the older page.
+ */
+export async function listMessages(userId, chatId, { cursor, limit }) {
+  await getChatRecord(userId, chatId);
+  const all = await userData(userId).messages(chatId).all();
+  const n = parseLimit(limit, 50);
+  const before = decodeCursor(cursor); // index (exclusive) to page back from
+  const end = before === null ? all.length : Math.max(0, Math.min(Number(before), all.length));
+  const start = Math.max(0, end - n);
+  return {
+    items: all.slice(start, end).map((m) => toMessage(userId, m)),
+    nextCursor: start > 0 ? encodeCursor(start) : null,
+  };
+}
+
+export async function allMessages(userId, chatId) {
+  return userData(userId).messages(chatId).all();
+}
+
+export async function addMessage(userId, chatId, { role, content, attachments, meta }) {
+  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, createdAt: new Date().toISOString(), ...(meta ? { meta } : {}) };
+  await userData(userId).messages(chatId).insert(msg);
+  return msg;
+}
+
+/** Deletes a message and everything after it (edit / regenerate). Returns the remaining list. */
+export async function truncateFrom(userId, chatId, messageId) {
+  return userData(userId)
+    .messages(chatId)
+    .update((items) => {
+      const i = items.findIndex((m) => m.id === messageId);
+      if (i === -1) throw errors.notFound('Message');
+      const removed = items.splice(i);
+      return { removed, remaining: structuredClone(items) };
+    });
+}
+
+export async function setFeedback(userId, chatId, messageId, value) {
+  await getChatRecord(userId, chatId);
+  const updated = await userData(userId).messages(chatId).patch(messageId, { feedback: value });
+  if (!updated) throw errors.notFound('Message');
+  if (updated.role !== 'assistant') throw errors.validation('Feedback only applies to replies', { field: 'messageId' });
+}
+
+/** Keyword search across all hunts — backs the agent's read_past_messages tool. */
+export async function searchMessages(userId, { query, chatId, since, until, limit = 20 }) {
+  const chats = chatId ? [await getChatRecord(userId, chatId)] : await userData(userId).chats.all();
+  const terms = String(query || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 1);
+  const hits = [];
+  for (const chat of chats) {
+    const messages = await userData(userId).messages(chat.id).all();
+    for (const m of messages) {
+      if (since && m.createdAt < since) continue;
+      if (until && m.createdAt > until) continue;
+      const text = m.content.toLowerCase();
+      const score = terms.length ? terms.reduce((s, t) => s + (text.includes(t) ? 1 : 0), 0) : 1;
+      if (score > 0) hits.push({ chatId: chat.id, chatTitle: chat.title, id: m.id, role: m.role, createdAt: m.createdAt, content: m.content.slice(0, 1200), score });
+    }
+  }
+  hits.sort((a, b) => b.score - a.score || oldestFirst(b.createdAt, a.createdAt));
+  return hits.slice(0, limit);
+}

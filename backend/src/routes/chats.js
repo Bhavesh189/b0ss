@@ -1,0 +1,107 @@
+/**
+ * /chats — Hunts in the UI, chats in the API — plus messages and the SSE stream.
+ *
+ * Sending a message starts a server-side job and streams its events. Aborting
+ * the stream only detaches; POST /chats/:id/cancel stops the work.
+ */
+import { Router } from 'express';
+import { z } from 'zod';
+import { asyncHandler, errors } from '../lib/errors.js';
+import { LIMITS } from '../config/limits.js';
+import { validate } from '../middleware/validate.js';
+import { limits } from '../middleware/rateLimit.js';
+import * as chats from '../services/chats.js';
+import { startTurn, cancelHunt, streamHuntEvents } from '../services/agent.js';
+import { chatRunning, listJobs } from '../services/jobs.js';
+import { lastSeq } from '../storage/eventLog.js';
+
+const idParam = z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
+const pageQuery = z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() });
+
+async function withStatus(userId, chat) {
+  const [running, seq] = await Promise.all([chatRunning(userId, chat.id), lastSeq(userId, chat.id)]);
+  return { ...chat, status: running ? 'running' : 'idle', running, lastSeq: seq };
+}
+
+export function chatRoutes() {
+  const r = Router();
+
+  r.get('/chats', validate({ query: pageQuery }), asyncHandler(async (req, res) => {
+    const page = await chats.listChats(req.userId, req.query);
+    res.json({ items: await Promise.all(page.items.map((c) => withStatus(req.userId, c))), nextCursor: page.nextCursor });
+  }));
+
+  r.post('/chats', validate({ body: z.object({ title: z.string().trim().max(LIMITS.titleChars).optional() }).strict() }), asyncHandler(async (req, res) => {
+    res.status(201).json(await withStatus(req.userId, await chats.createChat(req.userId, req.body)));
+  }));
+
+  r.get('/chats/:chatId', validate({ params: idParam }), asyncHandler(async (req, res) => {
+    res.json(await withStatus(req.userId, await chats.getChatRecord(req.userId, req.params.chatId).then((c) => chats.toChat(c))));
+  }));
+
+  r.patch('/chats/:chatId', validate({ params: idParam, body: z.object({ title: z.string().trim().min(1).max(LIMITS.titleChars) }).strict() }), asyncHandler(async (req, res) => {
+    res.json(await withStatus(req.userId, await chats.renameChat(req.userId, req.params.chatId, req.body.title)));
+  }));
+
+  r.delete('/chats/:chatId', validate({ params: idParam }), asyncHandler(async (req, res) => {
+    await cancelHunt(req.userId, req.params.chatId).catch(() => {});
+    await chats.deleteChat(req.userId, req.params.chatId);
+    res.status(204).end();
+  }));
+
+  r.get('/chats/:chatId/messages', validate({ params: idParam, query: pageQuery }), asyncHandler(async (req, res) => {
+    res.json(await chats.listMessages(req.userId, req.params.chatId, req.query));
+  }));
+
+  // Send a message: validate first (JSON errors before the stream starts),
+  // then stream the hunt's events live.
+  r.post('/chats/:chatId/messages', limits.messages(), validate({
+    params: idParam,
+    body: z.object({
+      content: z.string().trim().min(1).max(LIMITS.messageChars),
+      attachmentIds: z.array(z.string().regex(/^file_[A-Za-z0-9_-]+$/)).max(LIMITS.attachmentsPerMessage).optional(),
+      editOf: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
+    }).strict(),
+  }), asyncHandler(async (req, res) => {
+    // Stream only this turn's events (replay from just before the new user message).
+    const before = await lastSeq(req.userId, req.params.chatId);
+    await startTurn(req.userId, req.params.chatId, req.body);
+    streamHuntEvents(req.userId, req.params.chatId, before, res);
+  }));
+
+  r.post('/chats/:chatId/messages/:messageId/regenerate', limits.messages(), validate({
+    params: z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/), messageId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/) }),
+    body: z.object({}).strict(),
+  }), asyncHandler(async (req, res) => {
+    const before = await lastSeq(req.userId, req.params.chatId);
+    await startTurn(req.userId, req.params.chatId, { content: '', regenerateOf: req.params.messageId });
+    streamHuntEvents(req.userId, req.params.chatId, before, res);
+  }));
+
+  r.put('/chats/:chatId/messages/:messageId/feedback', validate({
+    params: z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/), messageId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/) }),
+    body: z.object({ value: z.enum(['up', 'down']).nullable() }).strict(),
+  }), asyncHandler(async (req, res) => {
+    await chats.setFeedback(req.userId, req.params.chatId, req.params.messageId, req.body.value);
+    res.json({ ok: true });
+  }));
+
+  // Resume: replay events after `after`, then follow live.
+  r.get('/chats/:chatId/events', validate({ params: idParam, query: z.object({ after: z.string().regex(/^\d+$/).optional() }) }), asyncHandler(async (req, res) => {
+    await chats.getChatRecord(req.userId, req.params.chatId);
+    streamHuntEvents(req.userId, req.params.chatId, Number(req.query.after ?? 0), res);
+  }));
+
+  r.post('/chats/:chatId/cancel', validate({ params: idParam, body: z.object({}).strict() }), asyncHandler(async (req, res) => {
+    await cancelHunt(req.userId, req.params.chatId);
+    res.status(204).end();
+  }));
+
+  // Jobs for one hunt (chips above the composer come from `tool` events; this is the list view).
+  r.get('/chats/:chatId/jobs', validate({ params: idParam }), asyncHandler(async (req, res) => {
+    await chats.getChatRecord(req.userId, req.params.chatId);
+    res.json(await listJobs(req.userId, { chatId: req.params.chatId }));
+  }));
+
+  return r;
+}

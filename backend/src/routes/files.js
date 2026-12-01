@@ -1,0 +1,64 @@
+/**
+ * /files — the Library — plus signed download routes (no bearer header needed).
+ */
+import { Router } from 'express';
+import multer from 'multer';
+import { z } from 'zod';
+import { asyncHandler, errors } from '../lib/errors.js';
+import { LIMITS } from '../config/limits.js';
+import { validate } from '../middleware/validate.js';
+import { limits } from '../middleware/rateLimit.js';
+import * as files from '../services/files.js';
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: LIMITS.fileBytes, files: 1 } });
+
+export function fileRoutes() {
+  const r = Router();
+  r.get('/files', validate({ query: z.object({ q: z.string().max(200).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }) }), asyncHandler(async (req, res) => {
+    res.json(await files.listFiles(req.userId, req.query));
+  }));
+  r.post('/files', limits.uploads(), upload.single('file'), asyncHandler(async (req, res) => {
+    if (!req.file) throw errors.validation('file is required', { field: 'file' });
+    res.status(201).json(await files.saveUpload(req.userId, req.file));
+  }));
+  r.delete('/files/:fileId', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
+    await files.deleteFile(req.userId, req.params.fileId);
+    res.status(204).end();
+  }));
+  // Per-click signed download URL (the frontend fetches this, then opens the URL).
+  r.get('/files/:fileId/download', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
+    res.json(await files.downloadUrl(req.userId, req.params.fileId));
+  }));
+  return r;
+}
+
+/** Public routes guarded by HMAC signatures instead of a session. */
+export function signedRoutes() {
+  const r = Router();
+  const sendSafely = (res, full, meta) => {
+    // Never let the browser render downloaded files inline as HTML (stored XSS on our origin).
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.set('X-Content-Type-Options', 'nosniff');
+    const inline = /^(image\/(png|jpeg|gif|webp)|application\/pdf|text\/plain|audio\/|video\/)/.test(meta.mimeType);
+    res.type(inline ? meta.mimeType : 'application/octet-stream');
+    res.set('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(meta.name)}`);
+    res.sendFile(full, (err) => err && !res.headersSent && res.status(404).end());
+  };
+
+  r.get('/files/:fileId/download/:userId', validate({
+    params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/), userId: z.string().regex(/^[a-f0-9]{24}$/) }),
+    query: z.object({ exp: z.string().max(20), sig: z.string().max(100) }),
+  }), asyncHandler(async (req, res) => {
+    const { full, meta } = await files.openSignedDownload(req.params.fileId, req.params.userId, req.query.exp, req.query.sig);
+    sendSafely(res, full, meta);
+  }));
+
+  r.get('/media/avatars/:userId/:key', validate({
+    params: z.object({ userId: z.string().regex(/^[a-f0-9]{24}$/), key: z.string().max(80) }),
+    query: z.object({ exp: z.string().max(20), sig: z.string().max(100) }),
+  }), asyncHandler(async (req, res) => {
+    const full = files.avatarFile(req.params.userId, req.params.key, req.query.exp, req.query.sig);
+    sendSafely(res, full, { mimeType: `image/${req.params.key.split('.').pop()}`, name: req.params.key });
+  }));
+  return r;
+}

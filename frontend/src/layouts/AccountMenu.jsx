@@ -1,0 +1,92 @@
+import * as Menu from '@radix-ui/react-dropdown-menu';
+import { useNavigate } from 'react-router-dom';
+import Avatar from '../components/Avatar';
+import Icon from '../components/Icon';
+import Kbd from '../components/Kbd';
+import { ROUTES } from '../config/app';
+import { useAuth } from '../context/AuthContext';
+import { env } from '../config/env';
+import { t } from '../i18n';
+import './AccountMenu.css';
+
+/*
+  The profile button at the bottom of the sidebar. Opens a menu with
+  account destinations; Log out sits at the bottom, separated.
+*/
+export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
+  const navigate = useNavigate();
+  const { user, logout, status } = useAuth();
+  const isGuest = env.isStandby || user?.isGuest;
+  const displayName = user?.name || (isGuest ? t('account.guest') : t('account.you'));
+
+  const items = [
+    { icon: 'settings', label: t('nav.settings'), run: () => navigate(ROUTES.settings) },
+    { icon: 'wallet', label: t('settings.sections.wallet'), run: () => navigate(ROUTES.settingsSection('wallet')) },
+    { icon: 'armory', label: t('nav.armory'), run: () => navigate(ROUTES.armory) },
+  ];
+  const helpItems = [
+    { icon: 'keyboard', label: t('account.shortcuts'), run: onOpenShortcuts, hint: '?' },
+    { icon: 'help', label: t('account.help'), run: () => navigate(ROUTES.settingsSection('help')) },
+    { icon: 'issue', label: t('account.reportIssue'), run: () => navigate(`${ROUTES.settingsSection('help')}?form=issue`) },
+    { icon: 'legal', label: t('account.legal'), run: () => navigate(ROUTES.settingsSection('legal')) },
+  ];
+
+  return (
+    <Menu.Root>
+      <Menu.Trigger className={`account-trigger ${collapsed ? 'account-trigger--rail' : ''}`} aria-label={t('account.menu')}>
+        <Avatar name={displayName} src={user?.avatarUrl} size={30} />
+        {!collapsed && (
+          <>
+            <span className="account-trigger__text">
+              <span className="account-trigger__name">{displayName}</span>
+              <span className="account-trigger__meta">{user?.email || (isGuest ? t('account.preLaunch') : t('nav.settings'))}</span>
+            </span>
+            <Icon name="more" size={16} className="account-trigger__more" />
+          </>
+        )}
+      </Menu.Trigger>
+
+      <Menu.Portal>
+        <Menu.Content className="dropdown account-menu" side={collapsed ? 'right' : 'top'} align="start" sideOffset={8} collisionPadding={12}>
+          <div className="account-menu__header">
+            <Avatar name={displayName} src={user?.avatarUrl} size={36} />
+            <span className="account-menu__identity">
+              <span className="account-menu__name">{displayName}</span>
+              <span className="account-menu__email">{user?.email || t('account.preLaunchBody')}</span>
+            </span>
+          </div>
+          <Menu.Separator className="dropdown__separator" />
+          {items.map((item) => (
+            <MenuItem key={item.label} {...item} />
+          ))}
+          <Menu.Separator className="dropdown__separator" />
+          {helpItems.map((item) => (
+            <MenuItem key={item.label} {...item} />
+          ))}
+          {!isGuest && status === 'signed-in' && (
+            <>
+              <Menu.Separator className="dropdown__separator" />
+              <MenuItem icon="logout" label={t('settings.signOut')} run={logout} tone="danger" />
+            </>
+          )}
+          {isGuest && (
+            <>
+              <Menu.Separator className="dropdown__separator" />
+              <MenuItem icon="user" label={t('auth.signIn')} run={() => navigate(ROUTES.login)} />
+            </>
+          )}
+        </Menu.Content>
+      </Menu.Portal>
+    </Menu.Root>
+  );
+}
+
+function MenuItem({ icon, label, run, hint, tone }) {
+  return (
+    <Menu.Item className={`dropdown__item ${tone ? `dropdown__item--${tone}` : ''}`} onSelect={run}>
+      <Icon name={icon} size={16} />
+      <span>{label}</span>
+      {hint && <Kbd>{hint}</Kbd>}
+    </Menu.Item>
+  );
+}

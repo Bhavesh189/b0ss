@@ -1,0 +1,127 @@
+import { useNavigate } from 'react-router-dom';
+import Button from '../../components/Button';
+import Icon from '../../components/Icon';
+import { ROUTES } from '../../config/app';
+import { useSettings } from '../../context/SettingsContext';
+import { useVoices } from '../../hooks/useVoices';
+import { t } from '../../i18n';
+import { formatDuration } from '../../utils/date';
+import Avatar from '../avatar';
+import { useCallSession } from './useCallSession';
+import Waveform from './Waveform';
+import './CallScreen.css';
+
+// Call phases the avatar can show directly; anything else (connecting, ended) is idle
+const AVATAR_STATE = { speaking: 'speaking', listening: 'listening', thinking: 'thinking' };
+
+export default function CallScreen() {
+  const navigate = useNavigate();
+  const { settings, isLoaded } = useSettings();
+
+  // Wait for settings so we connect with the user's chosen voice
+  if (!isLoaded) {
+    return (
+      <div className="call-screen">
+        <div className="call-screen__stage">
+          <Avatar size="lg" state="thinking" label={t('call.connecting')} showStatus={false} />
+          <p className="call-screen__status">{t('call.connecting')}</p>
+        </div>
+      </div>
+    );
+  }
+
+  return <ActiveCall voiceId={settings.voiceId} assistantName={settings.assistantName} navigate={navigate} />;
+}
+
+function ActiveCall({ voiceId, assistantName, navigate }) {
+  const call = useCallSession({ voiceId });
+  const voices = useVoices();
+  const voice = voices.items.find((item) => item.id === voiceId);
+
+  const isListening = call.phase === 'listening' && !call.isMuted;
+  // Before launch there is no voice server; say so calmly instead of "failed"
+  const isNotLive = call.errorCode === 'not_live';
+  const statusText = isNotLive
+    ? t('errors.notLive')
+    : call.isMuted && !['ended', 'failed'].includes(call.phase)
+      ? t('call.muted')
+      : t(`call.${call.phase}`);
+
+  // Go back to wherever the call was opened from, or to the chat if opened directly
+  const leave = () => (window.history.state?.idx > 0 ? navigate(-1) : navigate(ROUTES.home));
+
+  const hangUp = async () => {
+    await call.endCall();
+    leave();
+  };
+
+  return (
+    <div className={`call-screen call-screen--${isNotLive ? 'standby' : call.phase}`}>
+      <header className="call-screen__header">
+        <button className="call-screen__minimize" onClick={leave} aria-label={t('call.back')}>
+          <Icon name="close" />
+        </button>
+        <div className="call-screen__meta">
+          <span className="call-screen__name">{assistantName}</span>
+          <span className="call-screen__timer">{call.phase === 'connecting' ? t('call.connecting') : formatDuration(call.seconds)}</span>
+        </div>
+        <span className="call-screen__voice">{t('call.voice', { voice: voice?.name ?? t('call.defaultVoice') })}</span>
+      </header>
+
+      <div className="call-screen__stage">
+        {/* The one place the avatar is shown large */}
+        <Avatar
+          size="lg"
+          name={assistantName}
+          state={call.activity?.state ?? AVATAR_STATE[call.phase] ?? 'idle'}
+          label={call.activity?.label ?? statusText}
+        />
+        <Waveform isActive={isListening} />
+        <p className="call-screen__caption" aria-live="polite">
+          {call.phase === 'speaking' ? call.caption : '\u00a0'}
+        </p>
+
+        {call.errorCode === 'mic_blocked' && (
+          <div className="call-screen__error" role="alert">
+            <Icon name="alert" size={16} />
+            <span>{t('call.micBlocked')}</span>
+          </div>
+        )}
+        {call.phase === 'failed' && (
+          <Button variant="secondary" onClick={leave}>
+            {t('call.back')}
+          </Button>
+        )}
+      </div>
+
+      <footer className="call-screen__controls">
+        <CallControl
+          icon={call.isMuted ? 'micOff' : 'mic'}
+          label={call.isMuted ? t('call.unmute') : t('call.mute')}
+          isActive={call.isMuted}
+          onClick={call.toggleMute}
+        />
+        <button className="call-screen__end" onClick={hangUp} aria-label={t('call.end')}>
+          <Icon name="phone" size={26} strokeWidth={2} />
+        </button>
+        <CallControl
+          icon="speaker"
+          label={call.isSpeakerOn ? t('call.speakerOn') : t('call.speakerOff')}
+          isActive={!call.isSpeakerOn}
+          onClick={call.toggleSpeaker}
+        />
+      </footer>
+    </div>
+  );
+}
+
+function CallControl({ icon, label, isActive, onClick }) {
+  return (
+    <button className={`call-screen__control ${isActive ? 'call-screen__control--active' : ''}`} onClick={onClick} aria-pressed={isActive}>
+      <span className="call-screen__control-icon">
+        <Icon name={icon} size={22} />
+      </span>
+      <span className="call-screen__control-label">{label}</span>
+    </button>
+  );
+}

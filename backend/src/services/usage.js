@@ -1,0 +1,35 @@
+/**
+ * Usage numbers for Settings → General → Usage.
+ * Counts come from storage and the job table; nothing here is estimated.
+ */
+import { Job } from '../db/models/ops.js';
+import { config } from '../config/env.js';
+import { userData, getStore } from '../storage/userData.js';
+import { WalletTransaction } from '../db/models/ops.js';
+
+export async function getUsage(user) {
+  const userId = String(user._id);
+  const now = new Date();
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
+
+  const chats = await userData(userId).chats.all();
+  const huntsThisMonth = chats.filter((c) => c.createdAt >= start.toISOString()).length;
+
+  // Messages this period are counted from job usage (one per turn) to avoid reading every hunt.
+  const turns = await Job.countDocuments({ userId: user._id, kind: 'turn', createdAt: { $gte: start } });
+
+  const spent = await WalletTransaction.aggregate([
+    { $match: { userId: user._id, type: 'usage', status: 'succeeded', createdAt: { $gte: start } } },
+    { $group: { _id: null, total: { $sum: '$credits' } } },
+  ]);
+
+  const usedBytes = await getStore().sizeOf(getStore().userRoot(userId));
+  return {
+    period: { start: start.toISOString(), end: end.toISOString() },
+    hunts: { used: huntsThisMonth, limit: null },
+    messages: { used: turns, limit: null },
+    credits: { used: Math.abs(spent[0]?.total ?? 0), balance: user.credits ?? 0 },
+    storage: { usedBytes, limitBytes: config.USER_QUOTA_BYTES },
+  };
+}
