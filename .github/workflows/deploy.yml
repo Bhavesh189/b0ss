@@ -27,7 +27,7 @@ jobs:
       - name: Build
         run: npm run build
         env:
-          VITE_BASE: /${{ github.event.repository.name }}/
+          VITE_BASE: /
       # GitHub Pages has no SPA routing, so serve index.html for unknown paths too.
       - run: cp dist/index.html dist/404.html
       - uses: actions/upload-pages-artifact@v3
