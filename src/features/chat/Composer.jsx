@@ -1,64 +1,90 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
+import IconButton from '../../components/IconButton';
+import Kbd from '../../components/Kbd';
+import { FEATURES, LIMITS, ROUTES, SHORTCUTS } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
+import { useHotkeys } from '../../hooks/useHotkeys';
+import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
+import { t } from '../../i18n';
+import { useAttachments } from './useAttachments';
 import './Composer.css';
 
-const MAX_TEXTAREA_HEIGHT = 200;
-
-export default function Composer({ onSend, onStop, isReplying }) {
+export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false }) {
   const { settings } = useSettings();
-  const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState([]);
-  const [isDictating, setIsDictating] = useState(false);
+  const [text, setText] = useState(initialText);
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
+  const attachments = useAttachments();
 
-  const canSend = text.trim().length > 0 && !isReplying;
+  const dictation = useSpeechRecognition({
+    language: settings.replyLanguage,
+    onText: (spoken) => setText((current) => (current ? `${current} ${spoken}` : spoken)),
+  });
 
-  const resizeTextarea = () => {
+  const isTooLong = text.length > LIMITS.messageMaxLength;
+  const canSend = text.trim().length > 0 && !isReplying && !isBusy && !attachments.isUploading && !isTooLong;
+
+  useHotkeys([[SHORTCUTS.focusComposer, () => textareaRef.current?.focus()]]);
+
+  useEffect(() => {
+    if (autoFocus && window.matchMedia('(hover: hover)').matches) textareaRef.current?.focus();
+  }, [autoFocus]);
+
+  // Grow with the content up to a max height, then scroll
+  useEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     textarea.style.height = 'auto';
-    textarea.style.height = `${Math.min(textarea.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
-  };
+    textarea.style.height = `${Math.min(textarea.scrollHeight, LIMITS.composerMaxHeight)}px`;
+  }, [text]);
 
   const submit = () => {
     if (!canSend) return;
-    onSend(text);
+    onSend({ content: text.trim(), attachments: attachments.uploaded });
     setText('');
-    setAttachments([]);
-    requestAnimationFrame(resizeTextarea);
+    attachments.clear();
+    if (dictation.isListening) dictation.stop();
   };
 
   const handleKeyDown = (event) => {
-    // Enter sends, Shift+Enter adds a new line
-    if (event.key === 'Enter' && !event.shiftKey) {
+    // Enter sends, Shift+Enter adds a line. Ignore Enter while an IME is composing.
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       submit();
     }
   };
 
-  const handleFiles = (event) => {
-    const files = Array.from(event.target.files ?? []);
-    setAttachments((current) => [...current, ...files.map((file) => file.name)]);
-    event.target.value = '';
+  const handlePaste = (event) => {
+    if (event.clipboardData.files.length) attachments.add(event.clipboardData.files);
   };
 
-  const removeAttachment = (name) =>
-    setAttachments((current) => current.filter((item) => item !== name));
+  const placeholder = dictation.isListening ? t('chat.listening') : t('chat.placeholder', { name: settings.assistantName });
 
   return (
     <div className="composer">
-      <div className={`composer__box ${isDictating ? 'composer__box--dictating' : ''}`}>
-        {attachments.length > 0 && (
+      <div
+        className={`composer__box ${dictation.isListening ? 'composer__box--dictating' : ''}`}
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => {
+          event.preventDefault();
+          attachments.add(event.dataTransfer.files);
+        }}
+      >
+        {attachments.items.length > 0 && (
           <ul className="composer__attachments">
-            {attachments.map((name) => (
-              <li key={name} className="composer__chip">
-                <Icon name="file" size={14} />
-                <span>{name}</span>
-                <button onClick={() => removeAttachment(name)} aria-label={`Remove ${name}`}>
-                  <Icon name="close" size={13} />
+            {attachments.items.map((item) => (
+              <li key={item.key} className={`composer__chip ${item.error ? 'composer__chip--error' : ''}`}>
+                <Icon name={item.error ? 'alert' : 'file'} size={14} />
+                <span className="composer__chip-name">{item.name}</span>
+                {!item.file && !item.error && (
+                  <span className="composer__chip-progress" aria-label={t('chat.uploading')}>
+                    {Math.round(item.progress * 100)}%
+                  </span>
+                )}
+                <button onClick={() => attachments.remove(item.key)} aria-label={t('chat.removeAttachment', { name: item.name })}>
+                  <Icon name="close" size={12} />
                 </button>
               </li>
             ))}
@@ -66,65 +92,65 @@ export default function Composer({ onSend, onStop, isReplying }) {
         )}
 
         <label htmlFor="composer-input" className="visually-hidden">
-          Message {settings.assistantName}
+          {t('chat.placeholder', { name: settings.assistantName })}
         </label>
         <textarea
           id="composer-input"
           ref={textareaRef}
           className="composer__input"
           rows={1}
-          placeholder={isDictating ? 'Listening…' : `Message ${settings.assistantName}`}
+          placeholder={placeholder}
           value={text}
-          onChange={(event) => {
-            setText(event.target.value);
-            resizeTextarea();
-          }}
+          onChange={(event) => setText(event.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          aria-invalid={isTooLong || undefined}
         />
 
         <div className="composer__toolbar">
           <div className="composer__tools">
-            <button
-              className="composer__icon-button"
-              onClick={() => fileInputRef.current?.click()}
-              aria-label="Attach a file"
-            >
-              <Icon name="paperclip" size={19} />
-            </button>
-            <input ref={fileInputRef} type="file" multiple hidden onChange={handleFiles} />
-
-            <button
-              className={`composer__icon-button ${isDictating ? 'composer__icon-button--active' : ''}`}
-              onClick={() => setIsDictating((value) => !value)}
-              aria-pressed={isDictating}
-              aria-label="Dictate"
-            >
-              <Icon name="mic" size={19} />
-            </button>
-
-            <Link to="/call" className="composer__icon-button" aria-label="Start voice call">
-              <Icon name="phone" size={18} />
-            </Link>
+            <IconButton icon="paperclip" label={t('chat.attach')} onClick={() => fileInputRef.current?.click()} />
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(event) => {
+                attachments.add(event.target.files);
+                event.target.value = '';
+              }}
+            />
+            <IconButton
+              icon="mic"
+              label={dictation.isSupported ? t('chat.dictate') : t('chat.dictationUnsupported')}
+              isActive={dictation.isListening}
+              aria-pressed={dictation.isListening}
+              disabled={!FEATURES.dictation || !dictation.isSupported}
+              onClick={dictation.toggle}
+            />
+            {FEATURES.voiceCall && <IconButton as={Link} to={ROUTES.call} icon="phone" label={t('nav.startCall')} />}
           </div>
 
-          {isReplying ? (
-            <button className="composer__send" onClick={onStop} aria-label="Stop reply">
-              <Icon name="stop" size={16} />
-            </button>
-          ) : (
-            <button
-              className="composer__send"
-              onClick={submit}
-              disabled={!canSend}
-              aria-label="Send message"
-            >
-              <Icon name="send" size={18} strokeWidth={2.2} />
-            </button>
-          )}
+          <div className="composer__send-area">
+            {isTooLong && <span className="composer__counter">{t('chat.tooLong', { max: LIMITS.messageMaxLength })}</span>}
+            {isReplying ? (
+              <button className="composer__send composer__send--stop" onClick={onStop} aria-label={t('chat.stop')} title={t('chat.stop')}>
+                <Icon name="stop" size={14} strokeWidth={2.4} />
+              </button>
+            ) : (
+              <button className="composer__send" onClick={submit} disabled={!canSend} aria-label={t('chat.send')} title={t('chat.send')}>
+                <Icon name="send" size={18} strokeWidth={2.2} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
+
       <p className="composer__hint">
-        {settings.assistantName} can make mistakes. Check important info.
+        {t('chat.disclaimer', { name: settings.assistantName })}
+        <span className="composer__shortcut">
+          <Kbd>Enter</Kbd> {t('chat.hintSend')} · <Kbd>Shift+Enter</Kbd> {t('chat.hintNewLine')}
+        </span>
       </p>
     </div>
   );

@@ -1,14 +1,18 @@
 import { Link } from 'react-router-dom';
 import BossOrb from '../components/BossOrb';
+import { ROUTES } from '../config/app';
+import { t } from '../i18n';
+import './NotFoundPage.css';
 
 export default function NotFoundPage() {
   return (
-    <div className="page" style={{ textAlign: 'center', paddingTop: 96 }}>
-      <BossOrb size={64} />
-      <h1 style={{ marginTop: 24 }}>Page not found</h1>
-      <p className="muted" style={{ marginTop: 8 }}>
-        This page doesn't exist. <Link to="/" style={{ color: 'var(--accent)' }}>Back to chat</Link>
-      </p>
+    <div className="page not-found">
+      <BossOrb size={72} />
+      <h1>{t('notFound.title')}</h1>
+      <p>{t('notFound.body')}</p>
+      <Link to={ROUTES.home} className="not-found__link">
+        {t('notFound.back')}
+      </Link>
     </div>
   );
 }

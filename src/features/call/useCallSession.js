@@ -1,68 +1,88 @@
-import { useEffect, useRef, useState } from 'react';
-import { endVoiceCall, startVoiceCall } from '../../services/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api } from '../../services';
 
 /*
-  Call state for the voice screen. In demo mode it fakes the
-  "assistant speaking / user speaking" turns with a timer.
-  Once a real voice API is connected, drive `phase` from its events instead.
+  State for the voice screen, driven by events from api.call.connect():
+    { type: 'state', state: 'connecting' | 'listening' | 'thinking' | 'speaking' }
+    { type: 'caption', role, text, final }
+    { type: 'error', error: { code } }
+    { type: 'ended' }
+  phase: connecting | listening | thinking | speaking | ended | failed
 */
-
-const demoCaptions = [
-  'Hi Bhavesh! Bolo, kya help chahiye?',
-  'Theek hai, main sun raha hoon…',
-  'Samajh gaya. Main abhi ye kar deta hoon.',
-];
-
-export function useCallSession() {
-  const [phase, setPhase] = useState('connecting'); // connecting | listening | speaking | ended
+export function useCallSession({ voiceId }) {
+  const [phase, setPhase] = useState('connecting');
+  const [caption, setCaption] = useState('');
+  const [errorCode, setErrorCode] = useState(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [seconds, setSeconds] = useState(0);
-  const [caption, setCaption] = useState('');
-  const turnRef = useRef(0);
+  const sessionRef = useRef(null);
 
   useEffect(() => {
     let isActive = true;
-    startVoiceCall().then(() => isActive && setPhase('speaking'));
+    let session = null;
+
+    const onEvent = (event) => {
+      if (!isActive) return;
+      if (event.type === 'state') setPhase(event.state);
+      else if (event.type === 'caption' && event.role === 'assistant') setCaption(event.text);
+      else if (event.type === 'ended') setPhase((current) => (current === 'failed' ? current : 'ended'));
+      else if (event.type === 'error') {
+        const code = event.error?.code ?? 'unknown';
+        setErrorCode(code);
+        // A blocked mic still lets you hear the assistant; anything else ends the call
+        if (code !== 'mic_blocked') setPhase('failed');
+      }
+    };
+
+    api.call
+      .connect({ voiceId, onEvent })
+      .then((connected) => {
+        session = connected;
+        if (isActive) sessionRef.current = connected;
+        else connected.end();
+      })
+      .catch((error) => {
+        if (!isActive) return;
+        setErrorCode(error.code ?? 'unknown');
+        setPhase('failed');
+      });
+
     return () => {
       isActive = false;
+      session?.end();
+      sessionRef.current = null;
     };
-  }, []);
+  }, [voiceId]);
 
-  // Call timer
+  // Call timer, running only while connected
+  const isLive = !['connecting', 'ended', 'failed'].includes(phase);
   useEffect(() => {
-    if (phase === 'connecting' || phase === 'ended') return;
+    if (!isLive) return undefined;
     const timer = setInterval(() => setSeconds((value) => value + 1), 1000);
     return () => clearInterval(timer);
-  }, [phase]);
+  }, [isLive]);
 
-  // Demo turn-taking between assistant and user
-  useEffect(() => {
-    if (phase === 'speaking') {
-      setCaption(demoCaptions[turnRef.current % demoCaptions.length]);
-      turnRef.current += 1;
-      const timer = setTimeout(() => setPhase('listening'), 3200);
-      return () => clearTimeout(timer);
-    }
-    if (phase === 'listening') {
-      const timer = setTimeout(() => setPhase('speaking'), 4000);
-      return () => clearTimeout(timer);
-    }
-  }, [phase]);
+  const toggleMute = useCallback(() => {
+    setIsMuted((muted) => {
+      sessionRef.current?.setMuted(!muted);
+      return !muted;
+    });
+  }, []);
 
-  const endCall = async () => {
+  const toggleSpeaker = useCallback(() => {
+    setIsSpeakerOn((on) => {
+      sessionRef.current?.setSpeaker(!on);
+      return !on;
+    });
+  }, []);
+
+  const endCall = useCallback(async () => {
     setPhase('ended');
-    await endVoiceCall();
-  };
+    const session = sessionRef.current;
+    sessionRef.current = null;
+    await session?.end();
+  }, []);
 
-  return {
-    phase,
-    caption,
-    seconds,
-    isMuted,
-    isSpeakerOn,
-    toggleMute: () => setIsMuted((value) => !value),
-    toggleSpeaker: () => setIsSpeakerOn((value) => !value),
-    endCall,
-  };
+  return { phase, caption, errorCode, seconds, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall };
 }

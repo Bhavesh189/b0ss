@@ -1,7 +1,7 @@
 .call-screen {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: var(--z-modal);
   display: flex;
   flex-direction: column;
   background:
@@ -39,7 +39,7 @@
 }
 
 .call-screen__timer {
-  font-size: 0.85rem;
+  font-size: var(--text-sm);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -49,7 +49,7 @@
   padding: 4px 12px;
   border-radius: var(--radius-pill);
   background: var(--surface-muted);
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
   color: var(--text-muted);
 }
 
@@ -66,7 +66,7 @@
 
 .call-screen__status {
   margin-top: var(--space-5);
-  font-size: 1.1rem;
+  font-size: var(--text-lg);
   font-weight: 600;
 }
 
@@ -74,7 +74,7 @@
   max-width: 420px;
   min-height: 3em;
   color: var(--text-muted);
-  font-size: 1.05rem;
+  font-size: var(--text-md);
 }
 
 .call-screen__controls {
@@ -114,7 +114,7 @@
 }
 
 .call-screen__control-label {
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
   color: var(--text-muted);
 }
 
@@ -157,4 +157,22 @@
   .call-screen .boss-orb {
     --orb-size: 170px !important;
   }
+}
+
+.call-screen__error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 420px;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+.call-screen--failed .call-screen__control,
+.call-screen--ended .call-screen__control {
+  opacity: 0.4;
+  pointer-events: none;
 }

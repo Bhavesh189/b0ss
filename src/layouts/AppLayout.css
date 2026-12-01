@@ -15,6 +15,10 @@
   overflow-y: auto;
 }
 
+.app-layout__content:focus {
+  outline: none;
+}
+
 /* The chat screen manages its own scrolling so the composer stays pinned */
 .app-layout__content--chat {
   overflow: hidden;
@@ -26,19 +30,37 @@
   display: none;
 }
 
+.skip-link {
+  position: fixed;
+  top: var(--space-2);
+  left: var(--space-2);
+  z-index: var(--z-toast);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  transform: translateY(-200%);
+}
+
+.skip-link:focus {
+  transform: none;
+}
+
 @media (max-width: 760px) {
   .app-layout__backdrop {
     display: block;
     position: fixed;
     inset: 0;
-    z-index: 20;
+    z-index: calc(var(--z-drawer) - 1);
     background: var(--overlay);
-    animation: fade-in 0.2s ease;
-  }
-}
-
-@keyframes fade-in {
-  from {
     opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--duration-base) ease;
+  }
+
+  .app-layout__backdrop--visible {
+    opacity: 1;
+    pointer-events: auto;
   }
 }

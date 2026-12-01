@@ -1,31 +1,62 @@
-import { useEffect, useRef } from 'react';
+import { useMemo, useState } from 'react';
+import Button from '../../components/Button';
+import { useSettings } from '../../context/SettingsContext';
+import { useSpeechSynthesis } from '../../hooks/useSpeechSynthesis';
+import { t } from '../../i18n';
+import { formatRelativeDate } from '../../utils/date';
+import { groupMessages } from './groupMessages';
 import MessageBubble from './MessageBubble';
-import Skeleton from '../../components/Skeleton';
 import './MessageList.css';
 
-export default function MessageList({ messages, isLoading }) {
-  const endRef = useRef(null);
-  const lastMessage = messages[messages.length - 1];
+export default function MessageList({ messages, isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback }) {
+  const { settings } = useSettings();
+  const speech = useSpeechSynthesis();
+  const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
+  const rows = useMemo(() => groupMessages(messages), [messages]);
 
-  // Keep the newest message in view, including while it streams in
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ block: 'end' });
-  }, [messages.length, lastMessage?.content]);
+  const lastAssistantId = [...messages].reverse().find((message) => message.role === 'assistant')?.id;
+  const lastUserId = [...messages].reverse().find((message) => message.role === 'user')?.id;
 
-  if (isLoading) {
-    return (
-      <div className="message-list">
-        <Skeleton count={3} height={56} />
-      </div>
-    );
-  }
+  const loadEarlier = async () => {
+    setIsLoadingEarlier(true);
+    try {
+      await onLoadEarlier();
+    } finally {
+      setIsLoadingEarlier(false);
+    }
+  };
 
   return (
-    <div className="message-list" role="log" aria-live="polite">
-      {messages.map((message) => (
-        <MessageBubble key={message.id} message={message} />
-      ))}
-      <div ref={endRef} />
+    <div className="message-list" role="log" aria-live="polite" aria-relevant="additions" aria-label={settings.assistantName}>
+      {hasEarlier && (
+        <div className="message-list__earlier">
+          <Button size="sm" variant="ghost" onClick={loadEarlier} isLoading={isLoadingEarlier}>
+            {t('common.loadMore')}
+          </Button>
+        </div>
+      )}
+
+      {rows.map((row) =>
+        row.type === 'day' ? (
+          <div key={row.key} className="message-list__day" role="separator">
+            <span>{formatRelativeDate(row.date)}</span>
+          </div>
+        ) : (
+          <MessageBubble
+            key={row.key}
+            message={row.message}
+            assistantName={settings.assistantName}
+            isFirstInGroup={row.isFirstInGroup}
+            isLastInGroup={row.isLastInGroup}
+            canEdit={!isReplying && row.message.id === lastUserId}
+            canRegenerate={!isReplying && row.message.id === lastAssistantId}
+            onEdit={onEdit}
+            onRegenerate={onRegenerate}
+            onFeedback={onFeedback}
+            speech={speech}
+          />
+        ),
+      )}
     </div>
   );
 }

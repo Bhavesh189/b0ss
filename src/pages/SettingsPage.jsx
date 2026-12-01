@@ -1,80 +1,55 @@
-import PageHeader from '../components/PageHeader';
-import Toggle from '../components/Toggle';
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import Avatar from '../components/Avatar';
+import Button from '../components/Button';
+import { SelectField, TextField } from '../components/Field';
 import Icon from '../components/Icon';
+import PageHeader from '../components/PageHeader';
+import Skeleton from '../components/Skeleton';
+import { ErrorState } from '../components/StateMessage';
+import Toggle from '../components/Toggle';
+import { REPLY_LANGUAGES, ROUTES, THEMES } from '../config/app';
+import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
-import { getVoices } from '../services/api';
+import { useToast } from '../context/ToastContext';
+import { useAsync } from '../hooks/useAsync';
+import { t } from '../i18n';
+import { api } from '../services';
+import { errorMessage } from '../utils/errors';
 import './SettingsPage.css';
+
+const PROFILE_SAVE_DELAY_MS = 600;
 
 export default function SettingsPage() {
   const { settings, updateSetting } = useSettings();
-  const voices = getVoices();
 
   return (
     <div className="page page--narrow">
-      <PageHeader title="Settings" subtitle="Make the assistant feel like yours." />
+      <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
 
-      <SettingsSection title="Profile">
-        <div className="settings-profile">
-          <span className="settings-profile__avatar">{settings.userName.charAt(0)}</span>
-          <TextField
-            label="Your name"
-            value={settings.userName}
-            onChange={(value) => updateSetting('userName', value)}
-          />
-        </div>
+      <SettingsSection title={t('settings.profile')}>
+        <ProfileFields />
       </SettingsSection>
 
-      <SettingsSection title="Assistant">
+      <SettingsSection title={t('settings.assistant')}>
         <TextField
-          label="Assistant name"
+          label={t('settings.assistantName')}
           value={settings.assistantName}
+          maxLength={40}
           onChange={(value) => updateSetting('assistantName', value)}
         />
-
-        <div className="settings-field">
-          <span className="settings-field__label">Voice</span>
-          <div className="voice-picker" role="radiogroup" aria-label="Voice">
-            {voices.map((voice) => {
-              const isSelected = settings.voiceId === voice.id;
-              return (
-                <button
-                  key={voice.id}
-                  role="radio"
-                  aria-checked={isSelected}
-                  className={`voice-option ${isSelected ? 'voice-option--selected' : ''}`}
-                  onClick={() => updateSetting('voiceId', voice.id)}
-                >
-                  <span className="voice-option__label">
-                    {voice.label}
-                    {isSelected && <Icon name="check" size={16} />}
-                  </span>
-                  <span className="voice-option__description">{voice.description}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="settings-field">
-          <label className="settings-field__label" htmlFor="language">
-            Reply language
-          </label>
-          <select
-            id="language"
-            className="settings-input"
-            value={settings.language}
-            onChange={(event) => updateSetting('language', event.target.value)}
-          >
-            <option>English</option>
-            <option>Hindi</option>
-            <option>Hinglish</option>
-          </select>
-        </div>
+        <VoicePicker value={settings.voiceId} onChange={(voiceId) => updateSetting('voiceId', voiceId)} />
+        <SelectField
+          label={t('settings.replyLanguage')}
+          value={settings.replyLanguage}
+          options={REPLY_LANGUAGES.map((language) => ({ value: language.id, label: t(language.labelKey) }))}
+          onChange={(value) => updateSetting('replyLanguage', value)}
+        />
       </SettingsSection>
 
-      <SettingsSection title="Appearance">
-        <div className="theme-switch" role="radiogroup" aria-label="Theme">
-          {['light', 'dark'].map((theme) => (
+      <SettingsSection title={t('settings.appearance')}>
+        <div className="theme-switch" role="radiogroup" aria-label={t('settings.appearance')}>
+          {THEMES.map((theme) => (
             <button
               key={theme}
               role="radio"
@@ -83,27 +58,118 @@ export default function SettingsPage() {
               onClick={() => updateSetting('theme', theme)}
             >
               <Icon name={theme === 'light' ? 'sun' : 'moon'} size={18} />
-              {theme === 'light' ? 'Light' : 'Dark'}
+              {t(`settings.${theme}`)}
             </button>
           ))}
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Notifications">
+      <SettingsSection title={t('settings.notifications')}>
         <SwitchRow
-          label="Push notifications"
-          description="Reminders and replies when you're away."
+          label={t('settings.push')}
+          description={t('settings.pushHint')}
           checked={settings.notifications}
           onChange={(value) => updateSetting('notifications', value)}
         />
         <SwitchRow
-          label="Proactive tips"
-          description="Let the assistant suggest things before you ask."
+          label={t('settings.tips')}
+          description={t('settings.tipsHint')}
           checked={settings.proactiveTips}
           onChange={(value) => updateSetting('proactiveTips', value)}
         />
       </SettingsSection>
+
+      <AccountSection />
     </div>
+  );
+}
+
+// Name is saved to the user profile (not settings), a moment after typing stops
+function ProfileFields() {
+  const { user, updateProfile } = useAuth();
+  const toast = useToast();
+  const [name, setName] = useState(user?.name ?? '');
+
+  useEffect(() => setName(user?.name ?? ''), [user?.name]);
+
+  useEffect(() => {
+    const trimmed = name.trim();
+    if (!user || !trimmed || trimmed === user.name) return undefined;
+    const timer = setTimeout(() => updateProfile({ name: trimmed }).catch((error) => toast.error(errorMessage(error))), PROFILE_SAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [name, user, updateProfile, toast]);
+
+  if (!user) return <Skeleton count={1} height={56} />;
+
+  return (
+    <div className="settings-profile">
+      <Avatar name={name || user.name} src={user.avatarUrl} size={56} />
+      <div className="settings-profile__fields">
+        <TextField label={t('settings.yourName')} value={name} maxLength={60} onChange={setName} autoComplete="name" />
+        {user.email && <p className="settings-profile__email">{user.email}</p>}
+      </div>
+    </div>
+  );
+}
+
+function VoicePicker({ value, onChange }) {
+  const voices = useAsync(() => api.call.getVoices(), []);
+
+  return (
+    <div className="settings-field">
+      <span className="settings-field__label" id="voice-label">
+        {t('settings.voice')}
+      </span>
+      {voices.isLoading && <Skeleton count={2} height={64} layout="grid" minWidth={200} />}
+      {voices.error && <ErrorState error={voices.error} onRetry={voices.reload} />}
+      {voices.data && (
+        <div className="voice-picker" role="radiogroup" aria-labelledby="voice-label">
+          {voices.data.map((voice, index) => {
+            // With no saved choice, the first voice is the default
+            const isSelected = value ? value === voice.id : index === 0;
+            return (
+              <button
+                key={voice.id}
+                role="radio"
+                aria-checked={isSelected}
+                className={`voice-option ${isSelected ? 'voice-option--selected' : ''}`}
+                onClick={() => onChange(voice.id)}
+              >
+                <span className="voice-option__label">
+                  {voice.label}
+                  {isSelected && <Icon name="check" size={16} />}
+                </span>
+                <span className="voice-option__description">{voice.description}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AccountSection() {
+  const { isAuthRequired, logout } = useAuth();
+  const navigate = useNavigate();
+  const [isSigningOut, setIsSigningOut] = useState(false);
+
+  if (!isAuthRequired) return null;
+
+  const signOut = async () => {
+    setIsSigningOut(true);
+    await logout().catch(() => {});
+    navigate(ROUTES.login, { replace: true });
+  };
+
+  return (
+    <SettingsSection title={t('settings.account')}>
+      <div>
+        <Button variant="danger" icon={<Icon name="logout" size={17} />} onClick={signOut} isLoading={isSigningOut}>
+          {t('settings.signOut')}
+        </Button>
+      </div>
+    </SettingsSection>
   );
 }
 
@@ -113,23 +179,6 @@ function SettingsSection({ title, children }) {
       <h2 className="settings-section__title">{title}</h2>
       <div className="card settings-section__body">{children}</div>
     </section>
-  );
-}
-
-function TextField({ label, value, onChange }) {
-  const id = label.toLowerCase().replace(/\s+/g, '-');
-  return (
-    <div className="settings-field">
-      <label className="settings-field__label" htmlFor={id}>
-        {label}
-      </label>
-      <input
-        id={id}
-        className="settings-input"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </div>
   );
 }
 

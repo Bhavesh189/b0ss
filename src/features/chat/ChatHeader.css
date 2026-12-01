@@ -2,37 +2,58 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-4);
   height: 60px;
-  padding: 0 var(--space-5);
-  border-bottom: 1px solid var(--border);
+  padding: 0 var(--space-4) 0 var(--space-5);
   flex-shrink: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  backdrop-filter: blur(10px);
 }
 
 .chat-header__title {
-  font-size: 1rem;
+  min-width: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .chat-header__call {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  height: 36px;
+  height: 34px;
   padding: 0 var(--space-4);
   border-radius: var(--radius-pill);
   background: var(--surface);
   border: 1px solid var(--border);
-  font-size: 0.9rem;
-  font-weight: 550;
-  transition: background-color 0.15s ease;
+  font-size: var(--text-sm);
+  font-weight: 560;
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease;
 }
 
 .chat-header__call:hover {
   background: var(--surface-hover);
+  border-color: var(--border-strong);
 }
 
-/* On mobile the top bar already has a call button */
 @media (max-width: 760px) {
   .chat-header {
+    height: 48px;
+    padding: 0 var(--space-2) 0 var(--space-4);
+  }
+
+  /* The mobile top bar already has a call button */
+  .chat-header__call {
     display: none;
   }
 }

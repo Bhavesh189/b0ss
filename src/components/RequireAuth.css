@@ -1,0 +1,5 @@
+.auth-splash {
+  display: grid;
+  place-items: center;
+  height: 100%;
+}

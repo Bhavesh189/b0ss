@@ -1,0 +1,31 @@
+.icon-button {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    transform var(--duration-fast) ease;
+}
+
+.icon-button:not(:disabled):hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.icon-button:not(:disabled):active {
+  transform: scale(0.92);
+}
+
+.icon-button:disabled {
+  opacity: 0.4;
+}
+
+.icon-button--active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}

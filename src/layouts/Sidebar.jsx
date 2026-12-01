@@ -1,95 +1,138 @@
-import { useEffect } from 'react';
-import { NavLink, useNavigate } from 'react-router-dom';
-import Icon from '../components/Icon';
+import { useEffect, useRef } from 'react';
+import { Link, NavLink } from 'react-router-dom';
+import Avatar from '../components/Avatar';
 import BossOrb from '../components/BossOrb';
+import Icon from '../components/Icon';
+import IconButton from '../components/IconButton';
+import Kbd from '../components/Kbd';
+import { FEATURES, NAV_ITEMS, ROUTES, SHORTCUTS } from '../config/app';
+import { useAuth } from '../context/AuthContext';
+import { useChats } from '../context/ChatsContext';
 import { useSettings } from '../context/SettingsContext';
-import { useAsync } from '../hooks/useAsync';
-import { getChats } from '../services/api';
+import { shortcutLabel } from '../hooks/useHotkeys';
+import { t } from '../i18n';
+import { isMockMode } from '../services';
 import { formatRelativeDate } from '../utils/date';
 import './Sidebar.css';
 
-const navItems = [
-  { to: '/', label: 'Chat', icon: 'chat', end: true },
-  { to: '/goals', label: 'Goals', icon: 'goal' },
-  { to: '/feed', label: 'Feed', icon: 'feed' },
-  { to: '/ideas', label: 'Ideas', icon: 'idea' },
-  { to: '/library', label: 'Library', icon: 'library' },
-  { to: '/spaces', label: 'Spaces', icon: 'spaces' },
-];
-
-export default function Sidebar({ isOpen, onClose }) {
-  const navigate = useNavigate();
+export default function Sidebar({ isOpen, onClose, onOpenPalette }) {
   const { settings, toggleTheme } = useSettings();
-  const { data: chats } = useAsync(getChats);
+  const { user } = useAuth();
+  const chats = useChats();
+  const asideRef = useRef(null);
 
-  // Close the mobile drawer with Escape
+  // Mobile drawer: Escape closes it and focus moves inside while it's open
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) return undefined;
+    asideRef.current?.querySelector('a, button')?.focus();
     const handleKey = (event) => event.key === 'Escape' && onClose();
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [isOpen, onClose]);
 
-  const sideChats = chats?.filter((chat) => chat.id !== 'main') ?? [];
+  const nextTheme = settings.theme === 'dark' ? 'light' : 'dark';
 
   return (
-    <aside className={`sidebar ${isOpen ? 'sidebar--open' : ''}`}>
+    <aside ref={asideRef} className={`sidebar ${isOpen ? 'sidebar--open' : ''}`} aria-label={t('nav.main')}>
       <div className="sidebar__brand">
         <BossOrb size={28} />
         <span className="sidebar__brand-name">{settings.assistantName}</span>
-        <button className="sidebar__close" onClick={onClose} aria-label="Close menu">
-          <Icon name="close" />
-        </button>
+        {isMockMode && (
+          <span className="sidebar__demo" title={t('demo.hint')}>
+            {t('demo.badge')}
+          </span>
+        )}
+        <IconButton icon="close" label={t('nav.closeMenu')} className="sidebar__close" onClick={onClose} />
       </div>
 
-      <button
-        className="sidebar__new-chat"
-        onClick={() => {
-          navigate('/chat/new');
-          onClose();
-        }}
-      >
-        <Icon name="plus" size={18} />
-        New chat
-      </button>
+      <div className="sidebar__actions">
+        <Link to={ROUTES.home} className="sidebar__new-chat" onClick={onClose}>
+          <Icon name="plus" size={18} />
+          <span>{t('nav.newChat')}</span>
+          <Kbd>{shortcutLabel(SHORTCUTS.newChat)}</Kbd>
+        </Link>
+        {FEATURES.commandPalette && (
+          <button className="sidebar__search" onClick={onOpenPalette}>
+            <Icon name="search" size={17} />
+            <span>{t('nav.search')}</span>
+            <Kbd>{shortcutLabel(SHORTCUTS.commandPalette)}</Kbd>
+          </button>
+        )}
+      </div>
 
-      <nav className="sidebar__nav" aria-label="Main">
-        {navItems.map((item) => (
-          <NavLink key={item.to} to={item.to} end={item.end} className="sidebar__link" onClick={onClose}>
+      <nav className="sidebar__nav" aria-label={t('nav.main')}>
+        {NAV_ITEMS.map((item) => (
+          <NavLink key={item.to} to={item.to} end={item.end} className="sidebar__link">
             <Icon name={item.icon} size={19} />
-            {item.label}
+            {t(item.labelKey)}
           </NavLink>
         ))}
       </nav>
 
-      <div className="sidebar__section">
-        <p className="sidebar__section-title">Side chats</p>
-        <ul className="sidebar__chats">
-          {sideChats.map((chat) => (
-            <li key={chat.id}>
-              <NavLink to={`/chat/${chat.id}`} className="sidebar__chat" onClick={onClose}>
-                <span className="sidebar__chat-title">{chat.title}</span>
-                <span className="sidebar__chat-meta">{formatRelativeDate(chat.updatedAt)}</span>
-              </NavLink>
-            </li>
-          ))}
-        </ul>
-      </div>
+      <section className="sidebar__section" aria-labelledby="sidebar-chats-title">
+        <h2 id="sidebar-chats-title" className="sidebar__section-title">
+          {t('nav.recentChats')}
+        </h2>
+        <RecentChats chats={chats} />
+      </section>
 
       <div className="sidebar__footer">
-        <NavLink to="/settings" className="sidebar__profile" onClick={onClose}>
-          <span className="sidebar__avatar">{settings.userName.charAt(0)}</span>
-          <span className="sidebar__profile-name">{settings.userName}</span>
-          <Icon name="settings" size={18} />
+        <NavLink to={ROUTES.settings} className="sidebar__profile">
+          <Avatar name={user?.name} src={user?.avatarUrl} size={32} />
+          <span className="sidebar__profile-text">
+            <span className="sidebar__profile-name">{user?.name ?? '\u00a0'}</span>
+            <span className="sidebar__profile-meta">{t('nav.settings')}</span>
+          </span>
         </NavLink>
-        <button
-          className="sidebar__icon-button"
+        <IconButton
+          icon={settings.theme === 'dark' ? 'sun' : 'moon'}
+          label={t('nav.switchTheme', { theme: t(`settings.${nextTheme}`).toLowerCase() })}
           onClick={toggleTheme}
-          aria-label={`Switch to ${settings.theme === 'dark' ? 'light' : 'dark'} mode`}
-        >
-          <Icon name={settings.theme === 'dark' ? 'sun' : 'moon'} size={18} />
-        </button>
+        />
       </div>
     </aside>
+  );
+}
+
+function RecentChats({ chats }) {
+  if (chats.isLoading && chats.items.length === 0) {
+    return (
+      <div className="sidebar__chats-loading" role="status" aria-label={t('common.loading')}>
+        {Array.from({ length: 4 }, (_, index) => (
+          <span key={index} />
+        ))}
+      </div>
+    );
+  }
+
+  if (chats.error && chats.items.length === 0) {
+    return (
+      <button className="sidebar__chats-retry" onClick={chats.reload}>
+        <Icon name="refresh" size={14} />
+        {t('common.retry')}
+      </button>
+    );
+  }
+
+  if (chats.items.length === 0) return <p className="sidebar__empty">{t('nav.noChats')}</p>;
+
+  return (
+    <ul className="sidebar__chats">
+      {chats.items.map((chat) => (
+        <li key={chat.id}>
+          <NavLink to={ROUTES.chat(chat.id)} className="sidebar__chat">
+            <span className="sidebar__chat-title">{chat.title || t('chat.untitled')}</span>
+            <span className="sidebar__chat-meta">{formatRelativeDate(chat.updatedAt)}</span>
+          </NavLink>
+        </li>
+      ))}
+      {chats.hasMore && (
+        <li>
+          <button className="sidebar__chats-more" onClick={chats.loadMore}>
+            {t('common.loadMore')}
+          </button>
+        </li>
+      )}
+    </ul>
   );
 }

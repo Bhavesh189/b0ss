@@ -1,38 +1,9 @@
 import { useParams } from 'react-router-dom';
-import { useChat } from '../../hooks/useChat';
-import ChatHeader from './ChatHeader';
-import MessageList from './MessageList';
-import Composer from './Composer';
-import WelcomeScreen from './WelcomeScreen';
-import './ChatPage.css';
+import ExistingChat from './ExistingChat';
+import NewChat from './NewChat';
 
-const chatTitles = {
-  main: 'Main chat',
-  new: 'New chat',
-  portfolio: 'Portfolio redesign',
-  'trip-goa': 'Goa trip',
-  gym: 'Workout plan',
-};
-
+// "/" is a fresh chat; "/chat/:chatId" is a saved one
 export default function ChatPage() {
-  const { chatId = 'main' } = useParams();
-  const { messages, isLoading, isReplying, send, stop } = useChat(chatId);
-
-  const showWelcome = !isLoading && messages.length === 0;
-
-  return (
-    <section className="chat-page">
-      <ChatHeader title={chatTitles[chatId] ?? 'Chat'} />
-
-      <div className="chat-page__body">
-        {showWelcome ? (
-          <WelcomeScreen onPick={send} />
-        ) : (
-          <MessageList messages={messages} isLoading={isLoading} />
-        )}
-      </div>
-
-      <Composer onSend={send} onStop={stop} isReplying={isReplying} />
-    </section>
-  );
+  const { chatId } = useParams();
+  return chatId ? <ExistingChat key={chatId} chatId={chatId} /> : <NewChat />;
 }

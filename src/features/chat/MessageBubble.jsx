@@ -1,59 +1,193 @@
 import { useState } from 'react';
-import Icon from '../../components/Icon';
 import BossOrb from '../../components/BossOrb';
-import TypingIndicator from './TypingIndicator';
-import { renderMarkdown } from '../../utils/markdown';
+import Button from '../../components/Button';
+import Icon from '../../components/Icon';
+import IconButton from '../../components/IconButton';
+import Markdown from '../../components/markdown/Markdown';
+import { FEATURES } from '../../config/app';
+import { t } from '../../i18n';
 import { formatTime } from '../../utils/date';
+import { errorMessage } from '../../utils/errors';
+import { formatBytes } from '../../utils/format';
+import TypingIndicator from './TypingIndicator';
 import './MessageBubble.css';
 
-export default function MessageBubble({ message }) {
-  const isUser = message.role === 'user';
-  const isWaiting = message.isStreaming && !message.content;
+const COPIED_RESET_MS = 1500;
 
-  if (isUser) {
+export default function MessageBubble({ message, isFirstInGroup, isLastInGroup, ...props }) {
+  const groupClass = `${isFirstInGroup ? 'message--first' : ''} ${isLastInGroup ? 'message--last' : ''}`;
+  return message.role === 'user' ? (
+    <UserMessage message={message} groupClass={groupClass} {...props} />
+  ) : (
+    <AssistantMessage message={message} groupClass={groupClass} showOrb={isFirstInGroup} {...props} />
+  );
+}
+
+function UserMessage({ message, groupClass, canEdit, onEdit }) {
+  const [isEditing, setIsEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+
+  const save = () => {
+    const content = draft.trim();
+    if (!content) return;
+    setIsEditing(false);
+    if (content !== message.content) onEdit(message.id, content);
+  };
+
+  if (isEditing) {
     return (
-      <div className="message message--user">
-        <div className="message__bubble">{message.content}</div>
+      <div className={`message message--user ${groupClass}`}>
+        <div className="message__editor">
+          <label className="visually-hidden" htmlFor={`edit-${message.id}`}>
+            {t('chat.edit')}
+          </label>
+          <textarea
+            id={`edit-${message.id}`}
+            className="message__editor-input"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault();
+                save();
+              }
+              if (event.key === 'Escape') setIsEditing(false);
+            }}
+            rows={3}
+            autoFocus
+          />
+          <div className="message__editor-actions">
+            <Button size="sm" variant="ghost" onClick={() => setIsEditing(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button size="sm" variant="primary" onClick={save}>
+              {t('chat.editSave')}
+            </Button>
+          </div>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="message message--assistant">
-      <BossOrb size={26} state={message.isStreaming ? 'speaking' : 'idle'} />
-      <div className="message__body">
-        {isWaiting ? (
-          <TypingIndicator />
-        ) : (
-          <div className="message__content">{renderMarkdown(message.content)}</div>
-        )}
-        {!message.isStreaming && <MessageActions message={message} />}
+    <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''}`}>
+      <div className="message__stack">
+        {message.attachments?.length > 0 && <Attachments files={message.attachments} />}
+        <div className="message__bubble">{message.content}</div>
+        <div className="message__actions message__actions--end">
+          <span className="message__time">{formatTime(message.createdAt)}</span>
+          <CopyButton text={message.content} />
+          {canEdit && (
+            <IconButton
+              icon="edit"
+              size={15}
+              label={t('chat.edit')}
+              onClick={() => {
+                setDraft(message.content);
+                setIsEditing(true);
+              }}
+            />
+          )}
+        </div>
       </div>
     </div>
   );
 }
 
-function MessageActions({ message }) {
-  const [copied, setCopied] = useState(false);
-
-  const copyToClipboard = async () => {
-    await navigator.clipboard?.writeText(message.content);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
+function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, speech }) {
+  const isWaiting = message.isStreaming && !message.content;
+  const isSpeaking = speech.speakingId === message.id;
 
   return (
-    <div className="message__actions">
-      <button onClick={copyToClipboard} aria-label="Copy message">
-        <Icon name={copied ? 'check' : 'copy'} size={15} />
-      </button>
-      <button aria-label="Read aloud">
-        <Icon name="speaker" size={15} />
-      </button>
-      <button aria-label="Good reply">
-        <Icon name="thumbsUp" size={15} />
-      </button>
-      <span className="message__time">{formatTime(message.createdAt)}</span>
+    <div className={`message message--assistant ${groupClass}`}>
+      <div className="message__avatar">{showOrb && <BossOrb size={28} state={message.isStreaming ? 'speaking' : 'idle'} />}</div>
+
+      <div className="message__body">
+        {showOrb && <span className="message__author">{assistantName}</span>}
+
+        {isWaiting ? (
+          <TypingIndicator label={t('chat.typing', { name: assistantName })} />
+        ) : (
+          <div className={message.isStreaming ? 'message__content message__content--streaming' : 'message__content'}>
+            <Markdown text={message.content} />
+          </div>
+        )}
+
+        {message.error && (
+          <div className="message__error" role="alert">
+            <Icon name="alert" size={16} />
+            <span>
+              {t('chat.replyFailed')} {errorMessage(message.error)}
+            </span>
+            <Button size="sm" variant="secondary" icon={<Icon name="refresh" size={14} />} onClick={() => onRegenerate(message.id)}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
+
+        {!message.isStreaming && !message.error && (
+          <div className="message__actions">
+            <CopyButton text={message.content} />
+            {FEATURES.readAloud && speech.isSupported && (
+              <IconButton
+                icon={isSpeaking ? 'stop' : 'speaker'}
+                size={15}
+                label={isSpeaking ? t('chat.stopReading') : t('chat.readAloud')}
+                isActive={isSpeaking}
+                onClick={() => (isSpeaking ? speech.stop() : speech.speak(message.id, message.content))}
+              />
+            )}
+            <IconButton
+              icon="thumbsUp"
+              size={15}
+              label={t('chat.goodReply')}
+              isActive={message.feedback === 'up'}
+              aria-pressed={message.feedback === 'up'}
+              onClick={() => onFeedback(message.id, message.feedback === 'up' ? null : 'up')}
+            />
+            <IconButton
+              icon="thumbsDown"
+              size={15}
+              label={t('chat.badReply')}
+              isActive={message.feedback === 'down'}
+              aria-pressed={message.feedback === 'down'}
+              onClick={() => onFeedback(message.id, message.feedback === 'down' ? null : 'down')}
+            />
+            {canRegenerate && <IconButton icon="refresh" size={15} label={t('chat.regenerate')} onClick={() => onRegenerate(message.id)} />}
+            <span className="message__time">{formatTime(message.createdAt)}</span>
+          </div>
+        )}
+      </div>
     </div>
+  );
+}
+
+function CopyButton({ text }) {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), COPIED_RESET_MS);
+    } catch {
+      // Clipboard blocked; nothing to do
+    }
+  };
+
+  return <IconButton icon={copied ? 'check' : 'copy'} size={15} label={copied ? t('common.copied') : t('chat.copyMessage')} onClick={copy} />;
+}
+
+function Attachments({ files }) {
+  return (
+    <ul className="message__attachments">
+      {files.map((file) => (
+        <li key={file.id} className="message__attachment">
+          <Icon name="file" size={15} />
+          <span className="message__attachment-name">{file.name}</span>
+          {Number.isFinite(file.size) && <span className="message__attachment-size">{formatBytes(file.size)}</span>}
+        </li>
+      ))}
+    </ul>
   );
 }

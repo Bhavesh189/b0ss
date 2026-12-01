@@ -1,8 +1,3 @@
-.feed-list {
-  display: grid;
-  gap: var(--space-4);
-}
-
 .feed-post {
   display: grid;
   gap: var(--space-3);
@@ -10,26 +5,30 @@
 
 .feed-post__meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
-  font-size: 0.8rem;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
 }
 
-.feed-post__more {
-  justify-self: start;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.feed-post__meta .tag {
+  margin-right: var(--space-1);
+}
+
+.feed-post__title {
+  font-size: var(--text-xl);
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+
+.feed-post__body {
+  color: var(--text-muted);
+  line-height: 1.65;
+}
+
+.feed-post__actions {
+  display: flex;
+  gap: var(--space-2);
   margin-top: var(--space-1);
-  color: var(--accent);
-  font-weight: 550;
-  font-size: 0.9rem;
-}
-
-.feed-post__more:hover svg {
-  transform: translateX(3px);
-}
-
-.feed-post__more svg {
-  transition: transform 0.15s ease;
 }

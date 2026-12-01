@@ -14,36 +14,73 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-2) var(--space-2) 0;
+  padding: var(--space-1) var(--space-2) 0;
 }
 
 .sidebar__brand-name {
-  font-size: 1.15rem;
-  font-weight: 650;
+  font-size: var(--text-lg);
+  font-weight: 700;
   letter-spacing: -0.02em;
+}
+
+.sidebar__demo {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 0.68rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  cursor: help;
 }
 
 .sidebar__close {
   display: none;
   margin-left: auto;
-  color: var(--text-muted);
 }
 
-.sidebar__new-chat {
+.sidebar__actions {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.sidebar__new-chat,
+.sidebar__search {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  height: 42px;
-  padding: 0 var(--space-4);
+  height: 40px;
+  padding: 0 var(--space-2) 0 var(--space-3);
   border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: 560;
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+.sidebar__new-chat span,
+.sidebar__search span {
+  flex: 1;
+  text-align: left;
+}
+
+.sidebar__new-chat {
   border: 1px solid var(--border);
   background: var(--surface);
-  font-weight: 550;
-  transition: background-color 0.15s ease;
+  box-shadow: var(--shadow-sm);
 }
 
 .sidebar__new-chat:hover {
+  border-color: var(--border-strong);
   background: var(--surface-hover);
+}
+
+.sidebar__search {
+  color: var(--text-muted);
+}
+
+.sidebar__search:hover {
+  background: var(--surface-muted);
+  color: var(--text);
 }
 
 .sidebar__nav {
@@ -52,15 +89,17 @@
 }
 
 .sidebar__link {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  height: 40px;
+  height: 38px;
   padding: 0 var(--space-3);
   border-radius: var(--radius-sm);
   color: var(--text-muted);
-  font-weight: 500;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  font-size: var(--text-sm);
+  font-weight: 540;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 
 .sidebar__link:hover {
@@ -73,15 +112,27 @@
   color: var(--accent);
 }
 
+.sidebar__link.active::before {
+  content: '';
+  position: absolute;
+  left: -12px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--boss-gradient);
+}
+
 .sidebar__section {
   flex: 1;
+  min-height: 0;
 }
 
 .sidebar__section-title {
   padding: 0 var(--space-3);
   margin-bottom: var(--space-2);
-  font-size: 0.75rem;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: 650;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-faint);
@@ -92,7 +143,7 @@
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 2px;
+  gap: 1px;
 }
 
 .sidebar__chat {
@@ -100,17 +151,22 @@
   justify-content: space-between;
   align-items: baseline;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  padding: 7px var(--space-3);
   border-radius: var(--radius-sm);
-  font-size: 0.92rem;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 
 .sidebar__chat:hover {
   background: var(--surface-muted);
+  color: var(--text);
 }
 
 .sidebar__chat.active {
   background: var(--surface-hover);
+  color: var(--text);
+  font-weight: 560;
 }
 
 .sidebar__chat-title {
@@ -121,8 +177,41 @@
 
 .sidebar__chat-meta {
   flex-shrink: 0;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
   color: var(--text-faint);
+}
+
+.sidebar__chats-loading {
+  display: grid;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+}
+
+.sidebar__chats-loading span {
+  height: 14px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-muted);
+  animation: shimmer 1.4s linear infinite;
+}
+
+.sidebar__chats-loading span:nth-child(even) {
+  width: 70%;
+}
+
+.sidebar__empty {
+  padding: 0 var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text-faint);
+}
+
+.sidebar__chats-retry,
+.sidebar__chats-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--accent);
 }
 
 .sidebar__footer {
@@ -141,7 +230,6 @@
   gap: var(--space-3);
   padding: var(--space-2);
   border-radius: var(--radius-sm);
-  color: var(--text-muted);
 }
 
 .sidebar__profile:hover,
@@ -149,35 +237,22 @@
   background: var(--surface-muted);
 }
 
+.sidebar__profile-text {
+  display: grid;
+  min-width: 0;
+}
+
 .sidebar__profile-name {
-  flex: 1;
-  color: var(--text);
-  font-weight: 550;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.sidebar__avatar {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  background: var(--boss-gradient);
-  color: #fff;
-  font-weight: 650;
-}
-
-.sidebar__icon-button {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-}
-
-.sidebar__icon-button:hover {
-  background: var(--surface-muted);
-  color: var(--text);
+.sidebar__profile-meta {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
 }
 
 /* On small screens the sidebar becomes a slide-in drawer */
@@ -185,18 +260,27 @@
   .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
-    z-index: 30;
+    z-index: var(--z-drawer);
     width: min(86vw, 300px);
+    padding-top: calc(var(--space-4) + env(safe-area-inset-top));
     transform: translateX(-100%);
-    transition: transform 0.28s var(--ease-out);
-    box-shadow: var(--shadow);
+    visibility: hidden;
+    transition: transform var(--duration-slow) var(--ease-out), visibility 0s linear var(--duration-slow);
+    box-shadow: var(--shadow-lg);
   }
 
   .sidebar--open {
     transform: translateX(0);
+    visibility: visible;
+    transition: transform var(--duration-slow) var(--ease-out);
   }
 
   .sidebar__close {
     display: grid;
+  }
+
+  .sidebar__new-chat .kbd,
+  .sidebar__search {
+    display: none;
   }
 }
