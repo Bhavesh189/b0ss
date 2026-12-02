@@ -1,40 +1,34 @@
-.mobile-top-bar {
+.mobile-menu-fab {
   display: none;
 }
 
 @media (max-width: 760px) {
-  .mobile-top-bar {
-    position: relative;
+  .mobile-menu-fab {
+    position: absolute;
+    top: calc(env(safe-area-inset-top) + 8px);
+    left: calc(env(safe-area-inset-left) + 8px);
     z-index: var(--z-sticky);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    height: calc(var(--topbar-height) + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) var(--space-1) 0;
-    border-bottom: 1px solid var(--border);
-    background: color-mix(in srgb, var(--bg) 85%, transparent);
-    backdrop-filter: saturate(1.4) blur(14px);
-    flex-shrink: 0;
+    display: block;
   }
 
-  .mobile-top-bar .icon-button {
+  .mobile-menu-fab .icon-button {
     width: 44px;
     height: 44px;
-  }
-
-  .mobile-top-bar__brand {
-    position: absolute;
-    left: 50%;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+    background: color-mix(in srgb, var(--surface) 78%, transparent);
+    backdrop-filter: saturate(1.4) blur(12px);
+    -webkit-backdrop-filter: saturate(1.4) blur(12px);
+    box-shadow: var(--shadow-sm);
     color: var(--text);
-    font-weight: var(--weight-semibold);
-    letter-spacing: -0.02em;
   }
 
-  .mobile-top-bar__actions {
-    display: flex;
+  .mobile-menu-fab .icon-button:active {
+    transform: scale(0.94);
+  }
+
+  /* Pages without a chat header leave room for the floating button */
+  .app-layout__content:not(.app-layout__content--chat) {
+    padding-top: calc(env(safe-area-inset-top) + 56px);
   }
 }

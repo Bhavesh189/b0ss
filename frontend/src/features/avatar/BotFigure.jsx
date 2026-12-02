@@ -61,6 +61,17 @@ const SCREEN_MATRIX = [
 /** Where the hands rest on the keyboard deck (in front of the screen). */
 const KEYS = { l: [146, 214], r: [184, 206] };
 
+/* Gloved hand: palm + four capsule fingers + thumb, drawn pointing down
+   (+y) from the wrist and rotated to follow the forearm each frame.
+   [x, length, base angle] per finger, index -> little finger. */
+const FINGERS = [
+  [-4.9, 8.4, 6],
+  [-1.6, 9.6, 2],
+  [1.7, 9.1, -2],
+  [4.8, 7.4, -7],
+];
+const FINGER_PHASE = [0, 1.7, 3.1, 4.6];
+
 /* --- small helpers ------------------------------------------------------- */
 
 /** Ease `cur` toward `target`, frame-rate independent. */
@@ -88,6 +99,13 @@ function handTargets(pose, p) {
       return { l: restL, r: [180 + Math.sin(p.t * 1.7) * 5 + p.voice * 6, 214 - p.voice * 18 + Math.sin(p.t * 2.6) * 3] };
     case 'type':
       return { l: keysL, r: keysR };
+    /* small idle gestures, so he never just stands there */
+    case 'tug': // fiddles with a hoodie string
+      return { l: restL, r: [136 + Math.sin(p.t * 3.1) * 1.5, 196 + Math.sin(p.t * 4.3) * 2] };
+    case 'wave': // a little hello near the shoulder
+      return { l: restL, r: [200 + Math.sin(p.t * 7) * 4, 150 + Math.sin(p.t * 3.5) * 2] };
+    case 'shrug':
+      return { l: [48, 222 + p.breath], r: [192, 222 + p.breath] };
     default:
       return { l: restL, r: restR };
   }
@@ -100,20 +118,35 @@ function sleevePath([sx, sy], [hx, hy], side) {
   return `M${f1(sx)} ${f1(sy)}Q${f1(mx)} ${f1(my)} ${f1(hx)} ${f1(hy)}`;
 }
 
-/** The voice line: a soft wave whose height follows the voice bands. */
-function voicePath(v, t) {
+/**
+ * The mouth: a soft closed-mouth smile under the eyes (no teeth, no grin).
+ * `smile` 0 = straight line, 1 = his normal gentle smile. While he speaks
+ * the same line ripples with the voice bands, so it doubles as the voice line.
+ */
+function smilePath(v, t, smile) {
   const n = 14;
-  const x0 = 100;
-  const w = 40;
+  const w = 26 + smile * 2;
+  const x0 = 120 - w / 2;
   let d = '';
   for (let i = 0; i <= n; i += 1) {
     const k = i / n;
-    const env = Math.sin(k * Math.PI); // 0 at the ends, 1 in the middle
-    const amp = (v.low * 3.2 + v.mid * 2.4 + v.high * 1.6) * env;
-    const y = 116 + Math.sin(k * 9 + t * 14) * amp + Math.sin(k * 17 - t * 9) * amp * 0.35;
+    const env = Math.sin(k * Math.PI); // 0 at the corners, 1 in the middle
+    const curve = smile * 3.6 * env ** 1.4; // the middle sits lower = an upward smile
+    const amp = (v.low * 2.6 + v.mid * 2 + v.high * 1.3) * env;
+    const y = 112 + curve + Math.sin(k * 9 + t * 14) * amp + Math.sin(k * 17 - t * 9) * amp * 0.35;
     d += `${i ? 'L' : 'M'}${f1(x0 + k * w)} ${f1(y)}`;
   }
   return d;
+}
+
+/** Smile depth per scene (eased in the loop, so changes feel natural). */
+function smileFor(scene, outro) {
+  if (outro === 'error') return 0.12;
+  if (outro === 'done') return 1.25;
+  if (scene === 'speaking') return 0.8;
+  if (scene === 'think' || scene === 'memory' || scene === 'approval' || scene === 'vault') return 0.55;
+  if (scene === 'idle' || scene === 'listening') return 1;
+  return 0.7; // focused while working
 }
 
 /* --- component ----------------------------------------------------------- */
@@ -167,6 +200,11 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
   const ref = (name) => (el) => {
     parts.current[name] = el;
   };
+  const fingerRefs = (side) => (index) => (el) => {
+    const key = `fingers${side}`;
+    if (!parts.current[key]) parts.current[key] = [];
+    parts.current[key][index] = el;
+  };
 
   useEffect(() => {
     const root = rootRef.current;
@@ -176,7 +214,14 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
     let last = performance.now();
     const start = last;
 
-    const rig = { yaw: 0, pitch: 0, tilt: 0, desk: 0, key: 0, hands: { l: null, r: null } };
+    const rig = { yaw: 0, pitch: 0, tilt: 0, desk: 0, key: 0, hands: { l: null, r: null }, smile: 1, hoodLag: 0, gaze: [0, 0], shrug: 0 };
+    // Hoodie strings: a damped spring driven by head and body motion
+    const strings = { x: 0, vx: 0, prevYaw: 0 };
+    let gazeGoal = [0, 0];
+    let nextGaze = 0.8;
+    let gesture = null;
+    let gestureUntil = 0;
+    let nextGesture = 7 + Math.random() * 5;
     let look = { yaw: 0, pitch: 0, tilt: 0 };
     let nextLook = 0;
     let burstUntil = 0;
@@ -255,24 +300,80 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
       const typeR = [Math.sin(t * 1.9 + 1) * 4 * typing, -pr * 4];
 
       // Hands: ease toward the pose targets.
-      const pose = isWorking || (o && outroT < 0.8) ? info.pose : info.computer ? 'stand' : info.pose;
+      // Idle gestures every so often: fiddle with a string, a small wave, a shrug
+      const calm = !still && !isWorking && !o && sc === 'idle';
+      if (calm && t >= nextGesture) {
+        gesture = ['tug', 'wave', 'shrug', 'tug'][Math.floor(Math.random() * 4)];
+        gestureUntil = t + (gesture === 'shrug' ? 1.1 : 2 + Math.random() * 1.2);
+        nextGesture = gestureUntil + 8 + Math.random() * 9;
+      }
+      if (!calm || t >= gestureUntil) gesture = null;
+      rig.shrug = still ? 0 : follow(rig.shrug, gesture === 'shrug' ? 1 : 0, 6, dt);
+      let pose = isWorking || (o && outroT < 0.8) ? info.pose : info.computer ? 'stand' : info.pose;
+      if (gesture) pose = gesture;
       const targets = handTargets(pose, { t, breath: breath * 1.2, swing, yaw: rig.yaw, voice: v.level, typeL, typeR });
       for (const side of ['l', 'r']) {
         const goal = targets[side];
         const cur = rig.hands[side] ?? goal;
-        const k = still ? 1 : 1 - Math.exp(-(typing ? 24 : 6) * dt);
+        const k = still ? 1 : 1 - Math.exp(-(typing ? 24 : 5) * dt);
         rig.hands[side] = [cur[0] + (goal[0] - cur[0]) * k, cur[1] + (goal[1] - cur[1]) * k];
       }
 
       // Write the frame.
-      const sy = -breath * 1.4;
+      const sy = -breath * 1.4 - rig.shrug * 5;
       const sL = [SHOULDER.l[0], SHOULDER.l[1] + sy];
       const sR = [SHOULDER.r[0], SHOULDER.r[1] + sy];
-      if (P.armL) P.armL.setAttribute('d', sleevePath(sL, rig.hands.l, 'l'));
-      if (P.armR) P.armR.setAttribute('d', sleevePath(sR, rig.hands.r, 'r'));
-      if (P.handL) P.handL.setAttribute('transform', `translate(${f1(rig.hands.l[0])} ${f1(rig.hands.l[1])})`);
-      if (P.handR) P.handR.setAttribute('transform', `translate(${f1(rig.hands.r[0])} ${f1(rig.hands.r[1])})`);
-      if (P.torso) P.torso.setAttribute('transform', `translate(0 ${f1(sy * 0.6)})`);
+      for (const [side, shoulder] of [['l', sL], ['r', sR]]) {
+        const hand = rig.hands[side];
+        const d = sleevePath(shoulder, hand, side);
+        const S = side === 'l' ? 'L' : 'R';
+        P[`arm${S}`]?.setAttribute('d', d);
+        P[`armHi${S}`]?.setAttribute('d', d);
+        // The hand continues the forearm (elbow control point -> wrist)
+        const ex = (shoulder[0] + hand[0]) / 2 + (side === 'l' ? -10 : 10);
+        const ey = (shoulder[1] + hand[1]) / 2 + 6;
+        const angle = (Math.atan2(hand[1] - ey, hand[0] - ex) * 180) / Math.PI - 90;
+        P[`hand${S}`]?.setAttribute('transform', `translate(${f1(hand[0])} ${f1(hand[1])}) rotate(${f1(angle)})`);
+      }
+      // Fingers: relaxed curl at rest, quick natural presses while typing
+      for (const [side, phaseShift] of [['l', 0], ['r', 2.4]]) {
+        const fingers = P[`fingers${side === 'l' ? 'L' : 'R'}`];
+        if (!fingers) continue;
+        for (let i = 0; i < fingers.length; i += 1) {
+          const el = fingers[i];
+          if (!el) continue;
+          const press = typing ? typing * Math.max(0, Math.sin(t * tr * 1.15 + FINGER_PHASE[i] + phaseShift)) ** 4 : 0;
+          const relax = still ? 0.15 : 0.15 + wobble(t + i * 0.7, 0.6, 1.1, 1.7) * 0.08;
+          const curl = Math.min(1, relax + press * 0.85);
+          el.setAttribute('transform', `translate(0 ${f1(press * 1.2)}) scale(1 ${(1 - curl * 0.28).toFixed(3)})`);
+        }
+      }
+      // Body sways a touch with the breath and the head (weight shift)
+      const sway = still ? 0 : wobble(t, 0.33, 0.61, 1.07) * 0.7 + rig.yaw * 0.6;
+      if (P.torso) P.torso.setAttribute('transform', `translate(0 ${f1(sy * 0.6)}) rotate(${sway.toFixed(2)} 120 252)`);
+
+      // Hood follows the head a beat late (cloth weight)
+      rig.hoodLag = still ? rig.yaw : follow(rig.hoodLag, rig.yaw, 2.6, dt);
+      if (P.hoodShell) P.hoodShell.setAttribute('transform', `rotate(${((rig.yaw - rig.hoodLag) * -3.5).toFixed(2)} 120 150)`);
+
+      // Hoodie strings swing like cloth
+      if (!still) {
+        const drive = (rig.yaw - strings.prevYaw) / Math.max(dt, 0.001) * -0.9 + sway * 0.6;
+        strings.prevYaw = rig.yaw;
+        strings.vx += (-34 * strings.x - 4.2 * strings.vx + drive * 6) * dt;
+        strings.x += strings.vx * dt;
+        strings.x = Math.max(-6, Math.min(6, strings.x));
+      }
+      if (P.strings) {
+        const tug = gesture === 'tug' ? rig.hands.r : null;
+        const xL = 109 + strings.x;
+        const xR = 131 + strings.x * 1.1 + (tug ? (tug[0] - 131) * 0.6 : 0);
+        const yR = tug ? Math.min(200, tug[1] - 2) : 190;
+        P.strings.setAttribute(
+          'd',
+          `M109 156 Q${f1(108 + strings.x * 0.4)} 174 ${f1(xL)} 190 M131 156 Q${f1(132 + strings.x * 0.5)} 174 ${f1(xR)} ${f1(yR)}`,
+        );
+      }
       if (P.head) {
         P.head.setAttribute(
           'transform',
@@ -281,6 +382,14 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
       }
       // The face (eyes + voice line) slides inside the hood: reads as a turn.
       if (P.face) P.face.setAttribute('transform', `translate(${f1(rig.yaw * 11)} ${f1(rig.pitch * 5)})`);
+      // Eye glances: quick little saccades inside the face, then a rest
+      if (!still && t >= nextGaze) {
+        const r = () => Math.random() * 2 - 1;
+        gazeGoal = isWorking ? [1.6 + r() * 0.8, 1 + r() * 0.5] : Math.random() < 0.35 ? [0, 0] : [r() * 2.6, r() * 1.2];
+        nextGaze = t + 0.6 + Math.random() * (isWorking ? 1.2 : 2.6);
+      }
+      rig.gaze = still ? [0, 0] : [follow(rig.gaze[0], gazeGoal[0], 20, dt), follow(rig.gaze[1], gazeGoal[1], 20, dt)];
+      if (P.eyes) P.eyes.setAttribute('transform', `translate(${f1(rig.gaze[0])} ${f1(rig.gaze[1])})`);
 
       // Blink (sometimes a double blink).
       if (!still && t >= blinkAt) {
@@ -296,7 +405,10 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
       css('--voice', v.level.toFixed(3));
       css('--screen-light', (0.35 + rig.key * 0.45).toFixed(3));
       css('--flicker', (0.9 + 0.1 * Math.sin(t * 7.3) * Math.sin(t * 2.1)).toFixed(3));
-      if (P.voice) P.voice.setAttribute('d', voicePath(v, t));
+      rig.smile = still ? smileFor(sc, o) : follow(rig.smile, smileFor(sc, o), 3, dt);
+      // A smile lifts the lower lids a little (happy eyes), never closes them
+      css('--eye-smile', (Math.max(0, rig.smile - 0.6) * 0.12).toFixed(3));
+      if (P.voice) P.voice.setAttribute('d', smilePath(v, t, rig.smile));
 
       frame = requestAnimationFrame(tick);
     }
@@ -415,11 +527,18 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
           <path
             className="bb-body"
             fill={`url(#${id('body')})`}
-            d="M120 138 C78 138 46 152 36 188 L30 238 Q30 252 44 252 L196 252 Q210 252 210 238 L204 188 C194 152 162 138 120 138 Z"
+            d="M120 138 C82 138 50 150 40 182 C33 203 35 224 39 240 C41 250 51 254 66 253 Q120 258 174 253 C189 254 199 250 201 240 C205 224 207 203 200 182 C190 150 158 138 120 138 Z"
           />
           {/* Kangaroo pocket + hem */}
-          <path className="bb-pocket" d="M84 212 Q120 206 156 212 L162 246 L78 246 Z" />
-          <path className="bb-fold" d="M66 170 Q72 200 70 236 M174 170 Q168 200 170 236" />
+          <path className="bb-pocket" d="M86 212 Q120 205 154 212 Q160 230 161 246 Q120 249 79 246 Q80 230 86 212 Z" />
+          {/* Ribbed hem */}
+          <path className="bb-hem" d="M42 242 Q120 252 198 242" />
+          {/* Cel shading: shadow side + soft rim light, and cloth folds */}
+          <path className="bb-cel-shadow" d="M168 148 C186 157 195 170 199 184 C205 205 203 225 199 240 C197 249 189 253 177 253 C186 218 184 178 168 148 Z" />
+          <path className="bb-cel-hi" d="M66 160 C52 172 44 192 40 218" />
+          <path className="bb-fold" d="M66 170 Q74 200 70 236 M174 170 Q166 200 170 236 M96 200 Q104 205 100 212 M146 198 Q138 204 142 211" />
+          {/* Hoodie strings (secondary motion) */}
+          <path ref={ref('strings')} className="bb-strings" d="M109 156 Q108 174 109 190 M131 156 Q132 174 131 190" />
 
           {/* Gold chain (finding) */}
           <g className="bb-chain">
@@ -442,11 +561,16 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
 
         {/* Head: hood, face screen, eyes, voice line, cap */}
         <g ref={ref('head')} className="bb-head">
+          <g ref={ref('hoodShell')} className="bb-hood-shell">
           <path
             className="bb-hood"
             fill={`url(#${id('hood')})`}
             d="M120 16 C68 16 50 58 50 102 C50 132 62 150 80 160 Q120 176 160 160 C178 150 190 132 190 102 C190 58 172 16 120 16 Z"
           />
+          {/* Cel shading on the hood: shadow side, rim light, a soft crease */}
+          <path className="bb-cel-shadow" d="M156 26 C178 44 190 74 190 102 C190 132 178 150 160 160 C174 138 178 118 176 98 C174 68 168 44 156 26 Z" />
+          <path className="bb-cel-hi" d="M88 26 C70 38 58 62 56 92" />
+          <path className="bb-fold" d="M120 18 Q116 30 118 44" />
           {/* Circuit lines on the hood */}
           <g className="bb-circuit">
             <path d="M92 26 L92 40 L80 52 L80 70 M100 22 L100 36 L88 48 L88 60 M140 22 L140 36 L152 48 L152 60 M148 26 L148 40 L160 52 L160 70" />
@@ -454,6 +578,7 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
             <circle cx="88" cy="60" r="2" />
             <circle cx="152" cy="60" r="2" />
             <circle cx="160" cy="70" r="2" />
+          </g>
           </g>
           {/* Opening of the hood: dark inside + thick rolled rim */}
           <path className="bb-hood-inside" d="M120 44 C86 44 72 66 72 96 C72 124 92 140 120 140 C148 140 168 124 168 96 C168 66 154 44 120 44 Z" />
@@ -467,12 +592,12 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
             <g ref={ref('face')} className="bb-face">
               <circle className="bb-halo" cx="104" cy="90" r="18" fill={`url(#${id('halo')})`} />
               <circle className="bb-halo" cx="136" cy="90" r="18" fill={`url(#${id('halo')})`} />
-              <g className="bb-eyes">
+              <g ref={ref('eyes')} className="bb-eyes">
                 <ellipse className="bb-eye" cx="104" cy="90" rx="9.5" ry="9.5" fill={`url(#${id('eye')})`} />
                 <ellipse className="bb-eye" cx="136" cy="90" rx="9.5" ry="9.5" fill={`url(#${id('eye')})`} />
               </g>
-              {/* No mouth: a thin voice line that moves with speech */}
-              <path ref={ref('voice')} className="bb-voice" d="M100 116 L140 116" />
+              {/* A soft closed-mouth smile; it ripples with his voice when he speaks */}
+              <path ref={ref('voice')} className="bb-voice" d="M107 112 Q120 118 133 112" />
             </g>
           </g>
           <path className="bb-screen-gloss" d="M92 70 Q104 60 124 60" />
@@ -499,11 +624,13 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
         <g className="bb-arms">
           <path ref={ref('armL')} className="bb-arm" d="M62 172 Q48 206 54 234" />
           <path ref={ref('armR')} className="bb-arm" d="M178 172 Q192 206 186 234" />
+          <path ref={ref('armHiL')} className="bb-arm-hi" d="M62 172 Q48 206 54 234" />
+          <path ref={ref('armHiR')} className="bb-arm-hi" d="M178 172 Q192 206 186 234" />
           <g ref={ref('handL')} className="bb-hand" transform="translate(54 234)">
-            <ellipse rx="9" ry="8" />
+            <Hand side="l" fingerRefs={fingerRefs('L')} />
           </g>
           <g ref={ref('handR')} className="bb-hand" transform="translate(186 234)">
-            <ellipse rx="9" ry="8" />
+            <Hand side="r" fingerRefs={fingerRefs('R')} />
             {/* Key card for the Secure Vault / connect pose */}
             <g className="bb-keycard">
               <rect x="-10" y="-28" width="20" height="14" rx="2.5" />
@@ -528,5 +655,30 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
         </g>
       </svg>
     </div>
+  );
+}
+
+/**
+ * A gloved anime hand, wrist at the origin, fingers pointing down (+y).
+ * Each finger's inner rect is animated (curl / press) by the loop.
+ */
+function Hand({ side, fingerRefs }) {
+  const mirror = side === 'l' ? -1 : 1;
+  return (
+    <g className="bb-hand-shape">
+      {/* cuff of the sleeve */}
+      <ellipse className="bb-cuff" cx="0" cy="-5" rx="9.5" ry="4.2" />
+      {FINGERS.map(([x, len, angle], i) => (
+        <g key={i} transform={`translate(${x * mirror} 3) rotate(${angle * mirror})`}>
+          <rect ref={fingerRefs(i)} className="bb-finger" x="-1.75" y="0" width="3.5" height={len} rx="1.75" />
+        </g>
+      ))}
+      {/* palm with the knuckle line */}
+      <path className="bb-palm" d="M-7.6 -3.5 C-8.4 2 -7.2 6 -4.6 6.6 L4.6 6.6 C7.2 6 8.4 2 7.6 -3.5 C5 -6 -5 -6 -7.6 -3.5 Z" />
+      <path className="bb-knuckles" d="M-5.8 4.2 Q-4.9 5.6 -3.2 4.4 Q-1.6 5.9 0 4.6 Q1.6 5.9 3.2 4.5 Q4.8 5.5 5.8 4.2" />
+      <path className="bb-palm-hi" d="M-5.4 -2.8 Q-3 -4.6 1 -4.4" />
+      {/* thumb, on the inner side */}
+      <path className="bb-thumb" transform={`scale(${-mirror} 1)`} d="M6.6 -1.8 C10.6 -0.4 11.6 4 9.6 6.4 C8.6 7.4 7.2 6.8 7.4 5.4 C7.8 3.2 6.8 1.6 5.2 0.8 Z" />
+    </g>
   );
 }

@@ -11,6 +11,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
+import { useMediaQuery } from '../../hooks/useMediaQuery';
 import { AvatarDock } from '../avatar';
 import { setAvatarPanelOpen, setAvatarSheetOpen } from '../avatarPanel/avatarPanelStore';
 import './ChatHeader.css';
@@ -27,6 +28,7 @@ const openAvatar = () => {
 // While the desktop side panel is open it shows the avatar, so the DP hides.
 export default function ChatHeader({ chatId, title, canManage = false }) {
   const { settings } = useSettings();
+  const isPhone = useMediaQuery('(max-width: 760px)');
   const navigate = useNavigate();
   const chats = useChats();
   const toast = useToast();
@@ -80,7 +82,7 @@ export default function ChatHeader({ chatId, title, canManage = false }) {
             ]}
           />
         )}
-        <AvatarDock name={settings.assistantName} className="chat-header__dock" onClick={openAvatar} />
+        <AvatarDock name={settings.assistantName} className="chat-header__dock" onClick={openAvatar} size={isPhone ? 54 : 40} />
       </div>
 
       <Modal

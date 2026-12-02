@@ -32,7 +32,7 @@ export const WORKING_STATES = ['thinking', 'searching', 'scanning', 'recon', 'wr
 
 /** Default status text for each state. */
 export const DEFAULT_LABELS = {
-  idle: 'Online',
+  idle: 'Ready',
   listening: 'Listening…',
   thinking: 'Thinking…',
   searching: 'Working…',
@@ -81,6 +81,74 @@ export function setAvatarActivity({ state = 'idle', label, streaming = false, ac
   }
   activity = { state: safeState, label: nextLabel, streaming: Boolean(streaming), action: nextAction };
   activityListeners.forEach((listener) => listener());
+  recordStep(safeState, text, nextAction);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Step log: what B0SS has done in the current hunt (newest first)          */
+/* ------------------------------------------------------------------------ */
+
+const MAX_STEPS = 5;
+let steps = [];
+let stepsChat = null; // which hunt the log belongs to // [{ id, text, status: 'active' | 'done' | 'error' }]
+let stepSeq = 0;
+const stepListeners = new Set();
+
+function emitSteps() {
+  stepListeners.forEach((listener) => listener());
+}
+
+function pushStep(text, status = 'active') {
+  // Only the newest step is "active"; earlier ones are finished
+  const settled = steps.map((step) => (step.status === 'active' ? { ...step, status: 'done' } : step));
+  steps = [{ id: ++stepSeq, text, status }, ...settled].slice(0, MAX_STEPS);
+  emitSteps();
+}
+
+// Real, server-sent step titles become log lines. Generic fallbacks
+// ("Working…") and reply streaming are not steps.
+function recordStep(state, text, action) {
+  if (!text || !WORKING_STATES.includes(state) || action === 'reply') return;
+  if (steps[0]?.text === text) return;
+  if (steps.length === 0) return; // no run started (e.g. replaying a voice state)
+  pushStep(text);
+}
+
+/** A new message was sent: start a fresh log for this run. */
+export function startAvatarRun(firstStep = 'Started hunt', chatId = null) {
+  stepsChat = chatId;
+  steps = [];
+  pushStep(firstStep);
+}
+
+/** The run ended: settle the newest step as done or failed. */
+export function finishAvatarRun(failed = false) {
+  if (steps.length === 0) return;
+  steps = steps.map((step, index) => (index === 0 ? { ...step, status: failed ? 'error' : 'done' } : step));
+  if (failed) pushStep('Stopped with an error', 'error');
+  else emitSteps();
+}
+
+/** Leaving the hunt (new hunt / other chat): clear the log. */
+export function resetAvatarSteps(keepForChatId) {
+  // Opening the same hunt again (or a re-mount) keeps its log
+  if (keepForChatId && keepForChatId === stepsChat) return;
+  stepsChat = keepForChatId ?? null;
+  if (steps.length === 0) return;
+  steps = [];
+  emitSteps();
+}
+
+function subscribeSteps(listener) {
+  stepListeners.add(listener);
+  return () => stepListeners.delete(listener);
+}
+
+const getSteps = () => steps;
+
+/** Read the step log (newest first, at most five). */
+export function useAvatarSteps() {
+  return useSyncExternalStore(subscribeSteps, getSteps, getSteps);
 }
 
 function subscribeActivity(listener) {

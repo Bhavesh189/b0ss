@@ -149,7 +149,7 @@ export default function Avatar({
  * ("Scanning ports on api.example.com"); a new title crossfades in over the
  * old one, long ones end in an ellipsis (full text in the tooltip).
  */
-function StatusLabel({ state, label }) {
+export function StatusLabel({ state, label }) {
   const text = label || DEFAULT_LABELS[state] || 'Working…';
   const [shown, setShown] = useState({ current: text, previous: null, key: 0 });
   const timer = useRef(0);
@@ -181,7 +181,7 @@ function StatusLabel({ state, label }) {
  * Compact persistent dock: the status text and a small round DP of his head,
  * like an assistant's profile picture. Sits on the right of the header.
  */
-export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', className = '', onClick }) {
+export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', className = '', onClick, size = 40 }) {
   const { state, label, streaming, action } = useResolvedActivity(stateProp, labelProp);
   const Tag = onClick ? 'button' : 'div';
 
@@ -196,8 +196,8 @@ export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', 
         <span className="b0ss-avatar__name">{name}</span>
         <StatusLabel state={state} label={label} />
       </span>
-      <span className="b0ss-avatar-dock__dp">
-        <AvatarVisual px={40} state={state} streaming={streaming} action={action} />
+      <span className="b0ss-avatar-dock__dp" style={{ width: size, height: size }}>
+        <AvatarVisual px={size} state={state} streaming={streaming} action={action} />
       </span>
     </Tag>
   );

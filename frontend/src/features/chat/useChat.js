@@ -4,7 +4,7 @@ import { useChats } from '../../context/ChatsContext';
 import { api, ApiError } from '../../services';
 import { clientId } from '../../utils/format';
 import { isAbortError } from '../../utils/errors';
-import { setAvatarActivity } from '../avatar';
+import { finishAvatarRun, resetAvatarSteps, setAvatarActivity, startAvatarRun } from '../avatar';
 import { takeFirstMessage } from './outbox';
 import { onLiveEvent } from '../../services/liveSync';
 import { announceUsageChanged } from '../usage/useTokenUsage';
@@ -49,6 +49,12 @@ export function useChat(chatId) {
   const isMounted = useRef(false);
   activeChatId.current = chatId;
 
+  // Leaving this hunt (other chat, New Hunt) clears the side panel's step log
+  // A different hunt opened: its log starts empty (same hunt keeps it)
+  useEffect(() => {
+    resetAvatarSteps(chatId);
+  }, [chatId]);
+
   const patchMessage = useCallback(
     (id, update) => setMessages((current) => current.map((message) => (message.id === id ? { ...message, ...update(message) } : message))),
     [],
@@ -60,6 +66,8 @@ export function useChat(chatId) {
       const controller = new AbortController();
       streamRef.current = { chatId, controller };
       setIsReplying(true);
+      // Side panel step log: "Started hunt", then each real step from the server
+      startAvatarRun(messagesRef.current.some((message) => message.role === 'assistant' && message.content) ? 'Picked up your message' : 'Started hunt', chatId);
 
       const onEvent = (event) => {
         // Every server event may carry a sequence number; remember it for resume
@@ -139,6 +147,7 @@ export function useChat(chatId) {
         setIsReplying(false);
         // Back to idle; the avatar plays a short nod (done) or head shake (error) first.
         setAvatarActivity({ state: 'idle', action: failed ? 'error' : 'done' });
+        finishAvatarRun(failed);
       }
     },
     [chatId, patchMessage, upsert, isGated, refreshUser, markNeedsGoogle],

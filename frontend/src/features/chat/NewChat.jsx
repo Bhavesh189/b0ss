@@ -37,17 +37,19 @@ export default function NewChat() {
     <section className="chat-page chat-page--home">
       <ChatHeader title={t('chat.untitled')} />
       <div className="chat-page__body">
-        <HomeScreen onStarter={(text) => setDraft({ text })}>
-          <Composer
-            onSend={start}
-            isBusy={isCreating}
-            initialText={location.state?.draft ?? ''}
-            draft={draft}
-            placeholder={t('home.placeholder')}
-            showHint={false}
-            autoFocus
-          />
-        </HomeScreen>
+        <HomeScreen onStarter={(text) => setDraft({ text })} />
+      </div>
+      {/* Input pinned to the bottom, like the hunt view (and every chat app) */}
+      <div className="chat-page__footer chat-page__footer--home">
+        <Composer
+          onSend={start}
+          isBusy={isCreating}
+          initialText={location.state?.draft ?? ''}
+          draft={draft}
+          placeholder={t('home.placeholder')}
+          showHint={false}
+          autoFocus
+        />
       </div>
     </section>
   );

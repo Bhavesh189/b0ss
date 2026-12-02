@@ -2,7 +2,6 @@ import { Suspense, useCallback, useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { FEATURES, ROUTES, SHORTCUTS } from '../config/app';
 import { env } from '../config/env';
-import { useSettings } from '../context/SettingsContext';
 import { useHotkeys } from '../hooks/useHotkeys';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { t } from '../i18n';
@@ -28,30 +27,32 @@ const PANEL_QUERY = '(min-width: 1100px)';
 export default function AppLayout() {
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const { settings, updateSetting } = useSettings();
   const isMobile = useMediaQuery(MOBILE_QUERY);
   const isWide = useMediaQuery(PANEL_QUERY);
   const { panelOpen } = useAvatarPanel();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [isFlyoutOpen, setIsFlyoutOpen] = useState(false); // desktop Recent Hunts flyout
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   // Stays true after the first open so the palette keeps its close animation
   const [hasOpenedPalette, setHasOpenedPalette] = useState(false);
   if (isPaletteOpen && !hasOpenedPalette) setHasOpenedPalette(true);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const isChatScreen = pathname === ROUTES.home || pathname.startsWith('/chat/');
-  const isSidebarClosed = Boolean(settings.sidebarCollapsed);
   const showPanel = isWide && isChatScreen;
   const panelVisible = showPanel && panelOpen;
 
   const closeDrawer = useCallback(() => setIsDrawerOpen(false), []);
+  const closeFlyout = useCallback(() => setIsFlyoutOpen(false), []);
+  const toggleFlyout = useCallback(() => setIsFlyoutOpen((open) => !open), []);
   const openPalette = useCallback(() => setIsPaletteOpen(true), []);
   const openShortcuts = useCallback(() => setIsShortcutsOpen(true), []);
 
-  // One toggle for both layouts: the drawer on phones, column <-> icon rail on desktop
+  // One shortcut for both layouts: the drawer on phones, the Recent Hunts
+  // flyout beside the permanent icon rail on desktop
   const toggleSidebar = useCallback(() => {
     if (isMobile) setIsDrawerOpen((open) => !open);
-    else updateSetting('sidebarCollapsed', !isSidebarClosed);
-  }, [isMobile, isSidebarClosed, updateSetting]);
+    else toggleFlyout();
+  }, [isMobile, toggleFlyout]);
 
   useHotkeys([
     [SHORTCUTS.commandPalette, () => FEATURES.commandPalette && setIsPaletteOpen((open) => !open)],
@@ -61,7 +62,16 @@ export default function AppLayout() {
   ]);
 
   // Close the drawer after navigating
-  useEffect(() => closeDrawer(), [pathname, closeDrawer]);
+  useEffect(() => {
+    closeDrawer();
+    closeFlyout();
+  }, [pathname, closeDrawer, closeFlyout]);
+
+  // Growing past the phone breakpoint closes the drawer; shrinking closes the flyout
+  useEffect(() => {
+    if (isMobile) closeFlyout();
+    else closeDrawer();
+  }, [isMobile, closeDrawer, closeFlyout]);
 
   return (
     <div className={`app-layout ${panelVisible ? 'app-layout--avatar-panel' : ''} ${isWide ? 'app-layout--wide' : ''}`}>
@@ -74,12 +84,14 @@ export default function AppLayout() {
         onClose={closeDrawer}
         onOpenPalette={openPalette}
         onOpenShortcuts={openShortcuts}
-        onToggleDesktop={toggleSidebar}
+        isFlyoutOpen={isFlyoutOpen && !isMobile}
+        onToggleFlyout={toggleFlyout}
+        onCloseFlyout={closeFlyout}
       />
       <div className={`app-layout__backdrop ${isDrawerOpen ? 'app-layout__backdrop--visible' : ''}`} onClick={closeDrawer} aria-hidden="true" />
 
       <div className="app-layout__main">
-        <MobileTopBar onMenuClick={() => setIsDrawerOpen(true)} onSearchClick={openPalette} />
+        <MobileTopBar onMenuClick={() => setIsDrawerOpen(true)} />
         {env.isStandby && <StandbyBanner />}
         <main id="main-content" className={`app-layout__content ${isChatScreen ? 'app-layout__content--chat' : ''}`}>
           <Outlet />

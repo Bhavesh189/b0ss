@@ -53,7 +53,12 @@
     padding: 0 var(--space-2) 0 var(--space-4);
   }
 
-  /* The mobile top bar already has a call button */
+  /* Phones: no bar, just the floating menu button (left) and the DP (right).
+     The call button lives in the avatar sheet. */
+  .chat-header {
+    height: calc(env(safe-area-inset-top) + 68px);
+    padding: env(safe-area-inset-top) calc(env(safe-area-inset-right) + 6px) 0 calc(env(safe-area-inset-left) + 64px);
+  }
   .chat-header__call {
     display: none;
   }
@@ -89,5 +94,18 @@
   }
   .chat-header__dock .b0ss-avatar-dock__text {
     display: none;
+  }
+}
+
+/* Phones: the hunt header is not a bar, it fades into the page */
+@media (max-width: 760px) {
+  .chat-header {
+    border-bottom-color: transparent;
+    background: linear-gradient(to bottom, var(--bg) 55%, color-mix(in srgb, var(--bg) 0%, transparent));
+    backdrop-filter: none;
+  }
+  .chat-header__title {
+    font-size: var(--text-sm);
+    color: var(--text-muted);
   }
 }

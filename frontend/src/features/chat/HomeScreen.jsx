@@ -11,12 +11,12 @@ import './HomeScreen.css';
 const RECENT_COUNT = 3;
 
 /*
-  The calm start screen: greeting, the composer (passed in as children so
-  NewChat owns sending), six starters and the last few hunts. The avatar is
+  The calm start screen: greeting, six starters and the last few hunts.
+  The composer is pinned to the bottom by NewChat (like the hunt view). The avatar is
   never in the middle or over the input: it lives on the right, as the side
   panel on wide screens or the small DP in the header elsewhere.
 */
-export default function HomeScreen({ children, onStarter }) {
+export default function HomeScreen({ onStarter }) {
   const { user } = useAuth();
   const chats = useChats();
   // Only a real signed-in user gets a name; guests and pre-launch visitors get the greeting alone
@@ -27,13 +27,14 @@ export default function HomeScreen({ children, onStarter }) {
     <div className="home">
       <div className="home__hero">
         <h1 className="home__title">
-          {getGreeting()}
-          {firstName && <span className="home__name">, {firstName}</span>}
+          <span className="home__greet">
+            {getGreeting()}
+            {firstName && ','}
+          </span>
+          {firstName && <span className="home__name">{firstName}</span>}
         </h1>
         <p className="home__subtitle">{t('home.subtitle')}</p>
       </div>
-
-      {children}
 
       <section className="home__section home__section--starters" aria-labelledby="home-starters">
         <h2 id="home-starters" className="home__label">

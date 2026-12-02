@@ -2,7 +2,7 @@
   Barrel for the avatar feature, so callers can write:
     import Avatar, { AvatarDock, setAvatarActivity } from './features/avatar';
 */
-export { default, AvatarDock, hasWebGL } from './Avatar';
+export { default, AvatarDock, StatusLabel, hasWebGL } from './Avatar';
 export {
   AVATAR_STATES,
   DEFAULT_LABELS,
@@ -11,7 +11,11 @@ export {
   getAvatarActivity,
   pulseSpeech,
   setAudioSource,
+  finishAvatarRun,
+  resetAvatarSteps,
   setAvatarActivity,
+  startAvatarRun,
   useAvatarActivity,
+  useAvatarSteps,
 } from './avatarStore';
 export { default as useAudioLevel } from './useAudioLevel';

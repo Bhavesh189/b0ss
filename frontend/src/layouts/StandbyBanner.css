@@ -16,3 +16,13 @@
   color: var(--text);
   font-weight: var(--weight-semibold);
 }
+
+/* Phones: leave room for the floating menu button */
+@media (max-width: 760px) {
+  .standby-banner {
+    min-height: 60px;
+    padding: calc(env(safe-area-inset-top) + 6px) var(--space-3) 6px 64px;
+    text-align: left;
+    justify-content: flex-start;
+  }
+}

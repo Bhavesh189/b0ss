@@ -6,8 +6,12 @@
   Escape to close. Desktop uses <AvatarPanel> instead.
 */
 import { useEffect, useRef } from 'react';
+import { Link } from 'react-router-dom';
+import Icon from '../../components/Icon';
+import { FEATURES, ROUTES } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
+import { AgentTitle, StepLog } from './AvatarPanel';
 import AvatarStage from './AvatarStage';
 import { setAvatarSheetOpen, useAvatarPanel } from './avatarPanelStore';
 import './AvatarSheet.css';
@@ -63,10 +67,28 @@ export default function AvatarSheet() {
       >
         <span className="avatar-sheet__grabber" aria-hidden="true" />
         {/* Only mounted while open, so the animation doesn't run off-screen */}
-        {sheetOpen && <AvatarStage size={210} name={settings.assistantName} followWork />}
-        <button type="button" className="avatar-sheet__done" onClick={() => setAvatarSheetOpen(false)}>
-          {t('common.close')}
-        </button>
+        {sheetOpen && (
+          <>
+            <AgentTitle name={settings.assistantName} />
+            <AvatarStage size={210} name={settings.assistantName} showStatus={false} followWork />
+            <StepLog onStart={() => setAvatarSheetOpen(false)} />
+          </>
+        )}
+        <div className="avatar-sheet__actions">
+          {FEATURES.voiceCall && (
+            <Link to={ROUTES.call} className="avatar-sheet__btn avatar-sheet__btn--primary" onClick={() => setAvatarSheetOpen(false)}>
+              <Icon name="phone" size={16} />
+              {t('chat.call')}
+            </Link>
+          )}
+          <Link to={ROUTES.home} className="avatar-sheet__btn" onClick={() => setAvatarSheetOpen(false)}>
+            <Icon name="plus" size={16} />
+            {t('nav.newChat')}
+          </Link>
+          <button type="button" className="avatar-sheet__btn" onClick={() => setAvatarSheetOpen(false)}>
+            {t('common.close')}
+          </button>
+        </div>
       </div>
     </div>
   );

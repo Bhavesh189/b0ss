@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import BrandMark from '../components/brand/BrandMark';
 import Wordmark from '../components/brand/Wordmark';
 import Icon from '../components/Icon';
 import IconButton from '../components/IconButton';
 import Kbd from '../components/Kbd';
-import { APP, FEATURES, NAV_ITEMS, ROUTES, SHORTCUTS, SIDEBAR } from '../config/app';
+import { APP, FEATURES, NAV_ITEMS, ROUTES, SHORTCUTS } from '../config/app';
 import { useChats } from '../context/ChatsContext';
 import { useSettings } from '../context/SettingsContext';
 import { shortcutLabel } from '../hooks/useHotkeys';
@@ -15,27 +15,27 @@ import AccountMenu from './AccountMenu';
 import NotificationsBell from './NotificationsBell';
 import './Sidebar.css';
 
-const clampWidth = (width) => Math.min(SIDEBAR.maxWidth, Math.max(SIDEBAR.minWidth, Math.round(width)));
-
 /*
   The app sidebar.
 
-  Desktop (> 760px) has two modes, saved in settings:
-    expanded  a resizable column (drag the edge, arrow keys on the handle,
-              double-click to reset) - `sidebarWidth`
-    rail      a slim icon column with tooltips - `sidebarCollapsed`
-  The header button and Ctrl/Cmd+B switch between them.
+  Desktop (> 760px): a permanent icon rail, like Muse. It never expands into
+  a full column. The "Recent Hunts" button at the top of the rail (and the
+  small tab on its edge, and Ctrl/Cmd+B) opens a flyout panel beside the
+  rail with the previous hunts. The flyout closes on an outside click,
+  Escape, or picking a hunt.
 
-  Mobile (<= 760px): an off-canvas drawer over a dimmed backdrop. It follows
-  the finger while you swipe left and closes past a threshold.
+  Mobile (<= 760px): an off-canvas drawer over a dimmed backdrop with full
+  labels and the hunt list. It follows the finger while you swipe left and
+  closes past a threshold.
 */
-export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcuts, onToggleDesktop }) {
-  const { settings, updateSetting } = useSettings();
+export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcuts, isFlyoutOpen, onToggleFlyout, onCloseFlyout }) {
+  const { settings } = useSettings();
   const chats = useChats();
   const asideRef = useRef(null);
-  // The rail only exists on desktop; the mobile drawer always shows labels.
-  const isRail = Boolean(settings.sidebarCollapsed) && !isOpen;
-  const width = clampWidth(settings.sidebarWidth || SIDEBAR.defaultWidth);
+  const flyoutRef = useRef(null);
+  const toggleRef = useRef(null);
+  // Desktop is always the rail; the mobile drawer (isOpen) always shows labels.
+  const isRail = !isOpen;
 
   // Mobile drawer: Escape closes it and focus moves inside while it's open
   useEffect(() => {
@@ -46,45 +46,34 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
     return () => window.removeEventListener('keydown', handleKey);
   }, [isOpen, onClose]);
 
-  const startResize = useCallback(
-    (event) => {
-      event.preventDefault();
-      const startX = event.clientX;
-      const startWidth = width;
-      const aside = asideRef.current;
-      aside?.classList.add('sidebar--resizing');
-
-      const onMove = (moveEvent) => {
-        // Live preview through a CSS variable; saved once on release
-        aside?.style.setProperty('--sidebar-live-width', `${clampWidth(startWidth + moveEvent.clientX - startX)}px`);
-      };
-      const onUp = (upEvent) => {
-        aside?.classList.remove('sidebar--resizing');
-        aside?.style.removeProperty('--sidebar-live-width');
-        updateSetting('sidebarWidth', clampWidth(startWidth + upEvent.clientX - startX));
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-    },
-    [width, updateSetting],
-  );
-
-  const resizeWithKeys = (event) => {
-    const step = event.shiftKey ? 32 : 8;
-    if (event.key === 'ArrowLeft') updateSetting('sidebarWidth', clampWidth(width - step));
-    if (event.key === 'ArrowRight') updateSetting('sidebarWidth', clampWidth(width + step));
-  };
+  // Desktop flyout: focus the first hunt, close on Escape / outside click
+  useEffect(() => {
+    if (!isFlyoutOpen) return undefined;
+    const panel = flyoutRef.current;
+    (panel?.querySelector('.sidebar__hunt.active') || panel?.querySelector('.sidebar__hunt, a, button'))?.focus();
+    const handleKey = (event) => {
+      if (event.key !== 'Escape') return;
+      onCloseFlyout();
+      toggleRef.current?.focus();
+    };
+    const handlePointer = (event) => {
+      if (!asideRef.current?.contains(event.target)) onCloseFlyout();
+    };
+    window.addEventListener('keydown', handleKey);
+    document.addEventListener('pointerdown', handlePointer);
+    return () => {
+      window.removeEventListener('keydown', handleKey);
+      document.removeEventListener('pointerdown', handlePointer);
+    };
+  }, [isFlyoutOpen, onCloseFlyout]);
 
   const swipe = useSwipeToClose(asideRef, onClose);
-  const toggleLabel = isRail ? t('nav.openSidebar') : t('nav.closeSidebar');
+  const flyoutLabel = isFlyoutOpen ? t('nav.hideHunts') : t('nav.showHunts');
 
   return (
     <aside
       ref={asideRef}
-      className={`sidebar ${isOpen ? 'sidebar--open' : ''} ${isRail ? 'sidebar--rail' : ''}`}
-      style={{ '--sidebar-saved-width': `${width}px` }}
+      className={`sidebar ${isOpen ? 'sidebar--open' : ''} ${isRail ? 'sidebar--rail' : ''} ${isFlyoutOpen ? 'sidebar--flyout' : ''}`}
       aria-label={t('nav.main')}
       {...swipe}
     >
@@ -100,13 +89,21 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         </Link>
         <div className="sidebar__brand-actions">
           <NotificationsBell className="sidebar__bell" />
-          <IconButton icon="panelClose" label={toggleLabel} className="sidebar__toggle" size={17} onClick={onToggleDesktop} />
           <IconButton icon="close" label={t('nav.closeMenu')} className="sidebar__close" onClick={onClose} />
         </div>
       </div>
 
-      {/* In the rail the logo makes way for an expand button at the same spot */}
-      <button type="button" className="sidebar__expand" onClick={onToggleDesktop} aria-label={toggleLabel} data-tip={toggleLabel}>
+      {/* Rail only: opens the Recent Hunts flyout beside the rail */}
+      <button
+        ref={toggleRef}
+        type="button"
+        className={`sidebar__expand ${isFlyoutOpen ? 'sidebar__expand--active' : ''}`}
+        onClick={onToggleFlyout}
+        aria-label={flyoutLabel}
+        aria-expanded={isFlyoutOpen}
+        aria-controls="sidebar-hunts-flyout"
+        data-tip={isFlyoutOpen ? undefined : t('nav.showHunts')}
+      >
         <Icon name="panelOpen" size={17} />
       </button>
 
@@ -134,6 +131,7 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         ))}
       </nav>
 
+      {/* Mobile drawer: the hunt list lives inside the drawer */}
       <section className="sidebar__section" aria-labelledby="sidebar-hunts-title">
         <div className="sidebar__section-head">
           <h2 id="sidebar-hunts-title" className="sidebar__section-title">
@@ -148,27 +146,23 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         <AccountMenu collapsed={isRail} onOpenShortcuts={onOpenShortcuts} />
       </div>
 
-      {/* Edge tab: always visible on the closed rail so the sidebar can be reopened;
-          on the open column it appears when hovering the edge. */}
-      <button type="button" className="sidebar__edge-tab" onClick={onToggleDesktop} aria-label={toggleLabel} title={toggleLabel}>
-        <Icon name={isRail ? 'chevronRight' : 'chevronLeft'} size={15} strokeWidth={2.2} />
+      {/* Edge tab on the rail: the same Recent Hunts toggle, easy to find */}
+      <button type="button" className="sidebar__edge-tab" onClick={onToggleFlyout} aria-label={flyoutLabel} title={flyoutLabel} tabIndex={-1}>
+        <Icon name={isFlyoutOpen ? 'chevronLeft' : 'chevronRight'} size={15} strokeWidth={2.2} />
       </button>
 
-      {!isRail && (
-        <div
-          className="sidebar__resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={t('nav.resize')}
-          aria-valuemin={SIDEBAR.minWidth}
-          aria-valuemax={SIDEBAR.maxWidth}
-          aria-valuenow={width}
-          tabIndex={0}
-          onPointerDown={startResize}
-          onDoubleClick={() => updateSetting('sidebarWidth', SIDEBAR.defaultWidth)}
-          onKeyDown={resizeWithKeys}
-          title={t('nav.resizeHint')}
-        />
+      {/* Desktop flyout: previous hunts beside the rail */}
+      {isFlyoutOpen && (
+        <div ref={flyoutRef} id="sidebar-hunts-flyout" className="sidebar__flyout" role="dialog" aria-labelledby="sidebar-flyout-title">
+          <div className="sidebar__flyout-head">
+            <h2 id="sidebar-flyout-title" className="sidebar__flyout-title">
+              {t('nav.recentChats')}
+            </h2>
+            {chats.items.length > 0 && <span className="sidebar__count">{chats.items.length}</span>}
+            <IconButton icon="close" label={t('common.close')} className="sidebar__flyout-close" size={16} onClick={onCloseFlyout} />
+          </div>
+          <RecentHunts chats={chats} onClose={onCloseFlyout} />
+        </div>
       )}
     </aside>
   );

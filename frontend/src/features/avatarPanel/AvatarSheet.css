@@ -59,15 +59,49 @@
   max-width: min(240px, 60vw, 42dvh);
 }
 
-.avatar-sheet__done {
-  justify-self: center;
+.avatar-sheet__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.avatar-sheet__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   min-height: 44px;
   padding: 0 var(--space-5);
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
+  font-size: var(--text-sm);
   font-weight: var(--weight-medium);
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease, transform var(--duration-fast) ease;
+}
+
+.avatar-sheet__btn:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.avatar-sheet__btn:active {
+  transform: scale(0.97);
+}
+
+.avatar-sheet__btn--primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.avatar-sheet__btn--primary:hover {
+  border-color: transparent;
+  background: var(--accent);
+  filter: brightness(1.06);
 }
 
 @media (min-width: 600px) {

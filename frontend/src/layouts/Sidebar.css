@@ -410,47 +410,9 @@
   border-top: 1px solid var(--border);
 }
 
-/* ---------- Resize handle ---------- */
-
-.sidebar--resizing {
-  transition: none;
-  user-select: none;
-}
-
-.sidebar__resizer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
-  z-index: 2;
-}
-
-.sidebar__resizer::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  right: 0;
-  width: 2px;
-  background: transparent;
-  transition: background-color var(--duration-fast) ease;
-}
-
-.sidebar__resizer:hover::after,
-.sidebar__resizer:focus-visible::after,
-.sidebar--resizing .sidebar__resizer::after {
-  background: var(--accent-bar);
-}
-
-.sidebar__resizer:focus-visible {
-  outline: none;
-}
-
-/* ---------- Edge tab (open / close) ----------
-   A small box sitting just inside the sidebar's right edge. On the closed
-   rail it is always visible, so there is always an obvious way back. */
+/* ---------- Edge tab (Recent Hunts) ----------
+   A small box just inside the rail's right edge; it opens the same Recent
+   Hunts flyout as the button at the top of the rail. */
 
 .sidebar__edge-tab {
   display: none;
@@ -520,7 +482,8 @@
     transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
   }
 
-  .sidebar--rail .sidebar__expand:hover {
+  .sidebar--rail .sidebar__expand:hover,
+  .sidebar--rail .sidebar__expand--active {
     background: var(--surface-hover);
     color: var(--text);
   }
@@ -603,6 +566,82 @@
   }
 }
 
+
+/* ---------- Desktop Recent Hunts flyout ----------
+   Opens beside the permanent rail, over the page, like Muse's history panel. */
+
+.sidebar__flyout {
+  display: none;
+}
+
+@media (min-width: 761px) {
+  .sidebar__flyout {
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    left: calc(100% + 6px);
+    z-index: var(--z-drawer, 40);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    width: 292px;
+    max-width: calc(100vw - var(--rail-width) - 24px);
+    padding: var(--space-3) 8px var(--space-2);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-lg);
+    box-sizing: border-box;
+    animation: flyout-in var(--duration-base, 200ms) var(--ease-out, ease-out);
+  }
+
+  .sidebar__flyout-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: 0 4px 0 10px;
+    min-height: 32px;
+  }
+
+  .sidebar__flyout-title {
+    margin: 0;
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    color: var(--text);
+  }
+
+  .sidebar__flyout-close {
+    margin-left: auto;
+    color: var(--text-faint);
+  }
+
+  .sidebar__flyout .sidebar__hunts {
+    flex: 1;
+    min-height: 0;
+    align-content: start;
+  }
+
+  .sidebar__flyout .sidebar__hunt {
+    height: 36px;
+  }
+
+  .sidebar__flyout .sidebar__empty {
+    padding: var(--space-2) 10px;
+  }
+
+  /* Rail tooltips would sit under the flyout; hide them while it is open */
+  .sidebar--flyout [data-tip]::after {
+    display: none;
+  }
+}
+
+@keyframes flyout-in {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+}
+
 /* ---------- Mobile drawer ---------- */
 
 @media (max-width: 760px) {
@@ -634,8 +673,8 @@
 
   /* The mobile top bar has its own bell; there is no rail on phones */
   .sidebar__bell,
-  .sidebar__toggle,
-  .sidebar__resizer {
+  .sidebar__expand,
+  .sidebar__edge-tab {
     display: none;
   }
 
@@ -662,6 +701,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .sidebar,
+  .sidebar__flyout,
   .sidebar__new-hunt svg,
   .sidebar__hunt-live::after {
     transition: none;

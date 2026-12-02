@@ -5,7 +5,7 @@
   width: 100%;
   max-width: 720px;
   margin: 0 auto;
-  padding: clamp(var(--space-6), 12vh, 120px) var(--space-5) var(--space-8);
+  padding: clamp(var(--space-6), 10vh, 104px) var(--space-5) var(--space-6);
 }
 
 .home__hero {
@@ -16,26 +16,61 @@
 }
 
 .home__title {
-  font-size: clamp(1.75rem, 4vw, 2.25rem);
-  font-weight: var(--weight-semibold);
-  letter-spacing: -0.03em;
-  line-height: 1.15;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 0.32em;
+  font-size: clamp(1.9rem, 4.4vw, 2.6rem);
+  font-weight: 600;
+  font-variation-settings: 'wght' 600;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
 }
 
+.home__greet,
 .home__name {
-  color: var(--text-muted);
+  display: inline-block;
+  animation: greet-in 700ms var(--ease-out) both;
+}
+
+/* The name picks up the theme accent, softly, like light on metal */
+.home__name {
+  animation-delay: 120ms;
+  background: linear-gradient(100deg, var(--text) 0%, color-mix(in srgb, var(--accent) 70%, var(--text)) 55%, var(--text) 100%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: greet-in 700ms 120ms var(--ease-out) both, name-sheen 6s 900ms ease-in-out infinite;
+}
+
+@keyframes greet-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+    filter: blur(6px);
+  }
+}
+
+@keyframes name-sheen {
+  0%,
+  100% {
+    background-position: 100% 0;
+  }
+  50% {
+    background-position: 0 0;
+  }
 }
 
 .home__subtitle {
   font-size: var(--text-lg);
   color: var(--text-muted);
+  letter-spacing: -0.01em;
 }
 
-/* The composer sits inline here instead of pinned to the bottom */
-.home .composer {
-  max-width: none;
-  padding: 0;
-  margin-top: calc(-1 * var(--space-3));
+/* Home composer: pinned at the bottom like the hunt view */
+.chat-page__footer--home {
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
 .home__section {
@@ -219,15 +254,25 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .home > * {
+  .home > *,
+  .home__greet,
+  .home__name {
     animation: none;
   }
 }
 
-/* Phones: the home screen is just the greeting and the input (the avatar is the DP in the header).
-   The starter cards and their note stay on tablets and laptops. */
+/* Phones: the home screen is just the greeting up top and the input at the
+   bottom (the avatar is the floating DP). Starters stay on tablets and laptops. */
 @media (max-width: 760px) {
   .home__section--starters {
     display: none;
+  }
+  .home {
+    padding-top: clamp(var(--space-4), 9vh, 88px);
+  }
+  .home__title {
+    flex-direction: column;
+    align-items: center;
+    font-size: clamp(1.9rem, 8.5vw, 2.4rem);
   }
 }
