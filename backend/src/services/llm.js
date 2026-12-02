@@ -165,6 +165,8 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
           if (tc.id) slot.id = tc.id;
           if (tc.function?.name) slot.name = tc.function.name;
           if (tc.function?.arguments) slot.arguments += tc.function.arguments;
+          // Gemini 3+ attaches a thought signature that must be sent back unchanged
+          if (tc.extra_content) slot.extra_content = tc.extra_content;
           toolFragments.set(tc.index, slot);
         }
         if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -172,14 +174,14 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     }
     toolCalls = [...toolFragments.values()]
       .filter((t) => t.name)
-      .map((t) => ({ id: t.id || `call_${crypto.randomBytes(8).toString('hex')}`, name: t.name, arguments: t.arguments || '{}' }));
+      .map((t) => ({ id: t.id || `call_${crypto.randomBytes(8).toString('hex')}`, name: t.name, arguments: t.arguments || '{}', ...(t.extra_content && { extra_content: t.extra_content }) }));
   } else {
     const data = await res.json();
     const choice = data.choices?.[0];
     content = choice?.message?.content ?? '';
     finishReason = choice?.finish_reason ?? null;
     usage = data.usage ?? null;
-    toolCalls = (choice?.message?.tool_calls ?? []).map((tc) => ({ id: tc.id, name: tc.function?.name, arguments: tc.function?.arguments ?? '{}' }));
+    toolCalls = (choice?.message?.tool_calls ?? []).map((tc) => ({ id: tc.id, name: tc.function?.name, arguments: tc.function?.arguments ?? '{}', ...(tc.extra_content && { extra_content: tc.extra_content }) }));
   }
 
   const result = {
@@ -206,4 +208,12 @@ export async function embedTexts(texts) {
   if (!res?.ok) return null;
   const data = await res.json().catch(() => null);
   return data?.data?.map((d) => d.embedding) ?? null;
+}
+
+/**
+ * Turns a parsed tool call back into the OpenAI wire shape for the next request.
+ * Keeps provider extras (Gemini thought signatures) so multi-step tool use works.
+ */
+export function toWireToolCall(tc) {
+  return { id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments }, ...(tc.extra_content && { extra_content: tc.extra_content }) };
 }

@@ -16,7 +16,7 @@ import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { getSettings, getProfile, getToggles } from './settings.js';
-import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm } from './llm.js';
+import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm, toWireToolCall } from './llm.js';
 import { buildTools, toolSchemas, runTool, logActivity } from './tools.js';
 import { memoryContextBlock, extractMemories } from './memory.js';
 import { resolveScope } from './scope.js';
@@ -258,7 +258,7 @@ export async function runTurn(job) {
       transcript.push({
         role: 'assistant',
         content: res.content || '',
-        tool_calls: res.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } })),
+        tool_calls: res.toolCalls.map(toWireToolCall),
       });
       for (const { tc, result } of settled) {
         results.push({ tc, result });
@@ -354,7 +354,7 @@ export async function runSubagent(job) {
     }
     for (const tc of res.toolCalls) {
       const result = await runTool({ userId, chatId, job }, tools, tc);
-      messages.push({ role: 'assistant', content: '', tool_calls: [{ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } }] });
+      messages.push({ role: 'assistant', content: '', tool_calls: [toWireToolCall(tc)] });
       messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 8000) });
     }
     summary = 'Completed tool work; see the hunt log for details.';
