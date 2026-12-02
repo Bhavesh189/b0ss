@@ -13,6 +13,10 @@
   width: min(100% - 32px, 400px);
 }
 
+.modal--lg {
+  width: min(100% - 24px, 860px);
+}
+
 .modal::backdrop {
   background: var(--overlay);
   backdrop-filter: blur(2px);

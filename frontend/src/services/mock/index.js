@@ -5,7 +5,7 @@ import { mockAuthApi } from './auth';
 import { mockArmoryApi } from './armory';
 import { mockCallApi } from './call';
 import { mockChatsApi } from './chats';
-import { mockFeedApi, mockGoalsApi, mockSpacesApi } from './content';
+import { mockFeedApi, mockGoalsApi, mockWarRoomApi } from './content';
 import { mockLibraryApi } from './library';
 import { mockSettingsApi } from './settings';
 
@@ -23,7 +23,7 @@ export function createMockApi() {
     feed: mockFeedApi,
     armory: mockArmoryApi,
     library: mockLibraryApi,
-    spaces: mockSpacesApi,
+    warroom: mockWarRoomApi,
     settings: mockSettingsApi,
     connectors: mockConnectorsApi,
     wallet: mockWalletApi,

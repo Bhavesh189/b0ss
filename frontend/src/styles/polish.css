@@ -223,14 +223,18 @@
   background: var(--surface-muted);
 }
 
-/* --- cards: settings, connectors, Armory, goals, spaces, feed, admin ------- */
+/* --- cards: settings, connectors, Armory, goals, War Room, feed, admin ------- */
 
 :root .settings-group,
 :root .connector-card,
 :root .platform-card,
 :root .goal-card,
-:root .space-card,
-:root .feed-post,
+:root .feed-bug,
+:root .warroom-chain,
+:root .warroom-graph,
+:root .warroom-detail,
+:root .warroom-recon,
+:root .admin-feed,
 :root .aa-stat,
 :root .admin-usage__kpi,
 :root .usage-view__summary,
@@ -243,7 +247,8 @@
 :root .connector-card,
 :root .platform-card,
 :root .goal-card,
-:root .space-card,
+:root .feed-bug,
+:root .warroom-chain,
 :root .topup__pack,
 :root .mode-card,
 :root .theme-swatch {
@@ -257,7 +262,7 @@
   :root .connector-card:hover,
   :root .platform-card:hover,
   :root .goal-card:hover,
-  :root .space-card:hover,
+  :root .feed-bug:hover,
   :root .topup__pack:hover {
     transform: translateY(-2px);
     box-shadow: var(--lift), var(--edge-hi);
@@ -293,6 +298,80 @@
 :root .data-table__num {
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
+}
+
+/* --- Library, Feed, War Room (round 6) ------------------------------------ */
+
+/* Small custom controls get the same ring as buttons */
+:root .library-chip:focus-visible,
+:root .warroom-target:focus-visible,
+:root .warroom-recon__node:focus-visible,
+:root .warroom-chain__step:focus-visible,
+:root .feed-bug__toggle:focus-visible,
+:root .library-item__name--button:focus-visible,
+:root .goal-card__link:focus-visible,
+:root .library-group__link:focus-visible,
+:root .warroom-detail__link:focus-visible,
+:root .feed-bug__link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+:root .library-chip,
+:root .warroom-target,
+:root .warroom-chain__step {
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease,
+    transform 160ms var(--ease-spring);
+}
+
+:root .library-chip:active,
+:root .warroom-target:active,
+:root .warroom-chain__step:active:not(:disabled) {
+  transform: scale(var(--press-scale));
+}
+
+:root .library-chip[aria-selected='true'],
+:root .warroom-target[aria-selected='true'] {
+  box-shadow: var(--shadow-sm), var(--edge-hi);
+}
+
+:root .feed-mine__row,
+:root .library-item {
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+:root .warroom-detail {
+  border-radius: 16px;
+  box-shadow: var(--lift), var(--edge-hi);
+}
+
+@media (min-width: 1100px) {
+  :root .warroom-detail {
+    position: sticky;
+    top: var(--space-5);
+  }
+}
+
+/* Page tabs scroll sideways on narrow screens instead of wrapping to 2 rows */
+@media (max-width: 560px) {
+  :root .warroom-tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  :root .warroom-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  :root .warroom-tabs .segmented__item {
+    flex-shrink: 0;
+  }
 }
 
 /* --- avatar panel + sheet ------------------------------------------------- */
@@ -369,7 +448,11 @@
   :root .connector-card,
   :root .platform-card,
   :root .goal-card,
-  :root .space-card,
+  :root .feed-bug,
+  :root .warroom-chain,
+  :root .library-chip,
+  :root .warroom-target,
+  :root .warroom-chain__step,
   :root .topup__pack {
     transition: none;
     transform: none !important;

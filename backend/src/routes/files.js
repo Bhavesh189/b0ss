@@ -14,7 +14,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: LIM
 
 export function fileRoutes() {
   const r = Router();
-  r.get('/files', validate({ query: z.object({ q: z.string().max(200).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }) }), asyncHandler(async (req, res) => {
+  r.get('/files', validate({ query: z.object({ q: z.string().max(200).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional(), chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).optional(), category: z.string().max(20).optional() }) }), asyncHandler(async (req, res) => {
     res.json(await files.listFiles(req.userId, req.query));
   }));
   r.post('/files', limits.uploads(), upload.single('file'), asyncHandler(async (req, res) => {
@@ -24,6 +24,9 @@ export function fileRoutes() {
   r.delete('/files/:fileId', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
     await files.deleteFile(req.userId, req.params.fileId);
     res.status(204).end();
+  }));
+  r.get('/files/:fileId/preview', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
+    res.json(await files.previewText(req.userId, req.params.fileId));
   }));
   // Per-click signed download URL (the frontend fetches this, then opens the URL).
   r.get('/files/:fileId/download', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {

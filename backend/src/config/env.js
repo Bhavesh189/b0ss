@@ -130,6 +130,10 @@ const schema = z.object({
   // --- Platform autopilot ---
   // How often submitted reports are checked for new triage activity (minutes). 0 = off.
   PLATFORM_POLL_MINUTES: int(15),
+  // Feed: how often resolved HackerOne reports are re-checked for public disclosure.
+  DISCLOSURE_POLL_HOURS: int(12),
+  // Where Bugcrowd public disclosure pages live (overridden in tests only).
+  BUGCROWD_PUBLIC_ORIGIN: str('https://bugcrowd.com'),
 
   // --- Optional email (triage-reply alerts) via Resend ---
   RESEND_API_KEY: str(''),

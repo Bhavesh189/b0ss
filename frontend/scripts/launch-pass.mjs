@@ -48,7 +48,7 @@ async function newPage({ w = 1440, h = 900, theme = 'dark', token } = {}) {
     const url = r.url();
     // An empty 204 (e.g. POST /cancel) is reported as ERR_ABORTED after its response arrived.
     if (r.failure()?.errorText === 'net::ERR_ABORTED' && (await r.response().catch(() => null))) return;
-    if (IGNORE.some((re) => re.test(url)) || url.includes('/events')) return;
+    if (IGNORE.some((re) => re.test(url) || re.test(r.failure()?.errorText ?? '')) || url.includes('/events')) return;
     if (r.failure()?.errorText === 'net::ERR_ABORTED' && /\/messages$/.test(url)) return;
     page.errors.push('requestfailed: ' + url + ' ' + r.failure()?.errorText);
   });
@@ -90,7 +90,7 @@ try {
   const gotReply = await page.evaluate(() => document.body.innerText.length);
   await send(page, 'second message').catch(() => {});
   await page.waitForTimeout(2500);
-  const gate = (await page.getByText(/Sign in with Google to keep chatting|Continue with Google/).count()) > 0;
+  const gate = (await page.getByText(/Sign in with Google to keep chatting|Continue with Google|Sign in with Google first/).count()) > 0;
   record('guest: 1 message then Google gate', gate && !(await crashed(page)) && !page.errors.length, `gate=${gate} errors=${page.errors.slice(0, 2).join(' | ')}`);
   await page.screenshot({ path: `${OUT}/flow-guest.png` });
   await page.context().close();
@@ -201,8 +201,8 @@ try {
   await page.goto(WEB + '/admin');
   await page.waitForTimeout(3000);
   const tabs = [];
-  for (const name of ['Overview', 'Users', 'Activity', 'Inbox', 'Server']) {
-    const tab = page.getByRole('tab', { name });
+  for (const name of ['Overview', 'Users', 'Activity', 'Inbox', 'Feed', 'Server']) {
+    const tab = page.locator('[role="tab"][id^="admin-tab-"]', { hasText: new RegExp(`^${name}$`) });
     if (await tab.count()) {
       await tab.click();
       await page.waitForTimeout(1200);
@@ -213,7 +213,7 @@ try {
   await p2.goto(WEB + '/admin');
   await p2.waitForTimeout(2500);
   const hidden = (await p2.getByText('Page not found').count()) > 0 && (await p2.getByRole('tab').count()) === 0;
-  record('admin: tabs for admin, hidden for others', tabs.length === 5 && hidden && !page.errors.length && !(await crashed(page)), `tabs=${tabs.join(',')} nonAdminHidden=${hidden} errors=${page.errors.slice(0, 2).join(' | ')}`);
+  record('admin: tabs for admin, hidden for others', tabs.length === 6 && hidden && !page.errors.length && !(await crashed(page)), `tabs=${tabs.join(',')} nonAdminHidden=${hidden} errors=${page.errors.slice(0, 2).join(' | ')}`);
   await page.context().close();
   await p2.context().close();
 } catch (e) {
@@ -239,7 +239,7 @@ const SIZES = [
   [1440, 900],
   [844, 390],
 ];
-const ROUTES = ['/', '/armory', '/library', '/goals', '/feed', '/spaces', '/usage', '/settings/general', '/settings/connectors', '/settings/wallet', '/settings/armory', '/settings/permissions', '/settings/data', '/settings/voice', '/settings/help', '/settings/legal', '/legal/privacy', '/call'];
+const ROUTES = ['/', '/armory', '/library', '/goals', '/feed', '/war-room', '/usage', '/settings/general', '/settings/connectors', '/settings/wallet', '/settings/armory', '/settings/permissions', '/settings/data', '/settings/voice', '/settings/help', '/settings/legal', '/legal/privacy', '/call'];
 let sweepFail = 0;
 const sweepNotes = [];
 for (const [w, h] of SIZES) {

@@ -127,7 +127,7 @@ export const mockDataApi = {
   async reset(confirmation) {
     await delay(500);
     if (confirmation !== 'RESET B0SS') throw new ApiError({ code: 'validation', status: 400, message: 'Type RESET B0SS to confirm' });
-    Object.assign(db, { chats: [], messages: {}, goals: [], feed: [], files: [], spaces: [] });
+    Object.assign(db, { chats: [], messages: {}, goals: [], feed: [], files: [], warroom: { nodes: [], edges: [], chains: [] } });
     db.armory.connections = {};
     db.armory.programs = [];
     db.armory.reports = [];

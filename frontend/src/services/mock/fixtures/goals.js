@@ -1,10 +1,10 @@
-// Sample goals, only loaded when VITE_MOCK_SEED=true
+// Sample goals, only loaded when VITE_MOCK_SEED=true (dev only)
 import { daysAgo, daysFromNow } from '../utils';
 
 export function createGoals() {
   return [
-    { id: 'goal_1', title: 'Land 5 valid reports this month', status: 'on-track', progress: 60, nextStep: 'Retest the IDOR fix on staging', dueDate: daysFromNow(14), createdAt: daysAgo(16) },
-    { id: 'goal_2', title: 'Reach 1,000 HackerOne reputation', status: 'needs-attention', progress: 35, nextStep: 'Pick two new public programs', dueDate: daysFromNow(60), createdAt: daysAgo(20) },
-    { id: 'goal_3', title: 'Automate subdomain monitoring', status: 'on-track', progress: 80, nextStep: 'Add Slack alerts for new hosts', dueDate: daysFromNow(7), createdAt: daysAgo(30) },
+    { id: 'goal_1', title: 'Test the auth flow on staging', target: 'staging.example.com', reason: 'Login responses carry a debug header', status: 'open', progress: 0, nextStep: 'Replay login with the debug header', runAt: daysFromNow(1), createdBy: { kind: 'agent', label: 'B0SS' }, createdAt: daysAgo(1), updatedAt: daysAgo(1) },
+    { id: 'goal_2', title: 'Check the old v1 API for IDOR', target: 'api.example.com', status: 'in_progress', progress: 40, nextStep: 'Compare v1 and v2 invoice endpoints', createdBy: { kind: 'subagent', label: 'Subdomain sweep' }, chatId: null, createdAt: daysAgo(2), updatedAt: daysAgo(1) },
+    { id: 'goal_3', title: 'Land 5 valid reports this month', status: 'paused', progress: 60, nextStep: '', createdBy: { kind: 'user', label: 'You' }, createdAt: daysAgo(10), updatedAt: daysAgo(3) },
   ];
 }

@@ -1,6 +1,8 @@
 export function createLibraryApi(http) {
   return {
-    list: ({ query, cursor, limit } = {}) => http.get('/files', { query: { q: query, cursor, limit } }),
+    list: ({ query, cursor, limit, chatId, category } = {}) => http.get('/files', { query: { q: query, cursor, limit, chatId, category } }),
+    // Text preview (.md/.txt/.log/.json/.csv) -> { text, truncated }
+    preview: (fileId) => http.get(`/files/${fileId}/preview`),
     upload(file, { onProgress, signal } = {}) {
       const form = new FormData();
       form.append('file', file);

@@ -29,7 +29,7 @@ import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, search
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
-import { consumeMessage, assertCanReply, rememberLanguage } from './messageGate.js';
+import { consumeMessage, assertCanReply, rememberLanguage, refundFreeMessage } from './messageGate.js';
 import { detectUserLanguage } from './rechargeText.js';
 import { redactSecrets } from '../lib/redact.js';
 import { isAdminUser } from '../lib/controlToken.js';
@@ -70,6 +70,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     toggles.activeScanning ? `Active scanning is enabled for in-scope assets.` : `Active scanning is off: prefer passive recon (headers, DNS, public data) unless the user asks for more.`,
     ``,
     `TOOLS: use them. Prefer facts over guesses: search memory and past hunts before acting (memory_search, read_past_messages), keep notes in the workspace (file_write), and write findings as a report (write_report) when you have something solid. When you are done, reply with a clear summary.`,
+    `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
     ``,
     `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
     `- Logins/keys for a target or any other service ("where do I put my API key?", "give me the secure vault"): call request_vault_secret. A Secure Vault card appears in the chat; you only get a vault:<id> reference.`,
@@ -249,7 +250,7 @@ export function kickInlineWorker() {
 // The loop
 // ---------------------------------------------------------------------------
 
-const ACTION_TOOLS = new Set(['http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'feed_post', 'create_schedule', 'submit_platform_report']);
+const ACTION_TOOLS = new Set(['http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'create_schedule', 'create_goal', 'submit_platform_report']);
 
 /** "Look back before acting": what memory/activity says about this target/task. */
 async function checkBeforeAct(userId, chatId, toolName, args) {
@@ -292,6 +293,12 @@ async function compactHistory(messages) {
   } catch {
     return keepTail; // summarisation failed: just drop the oldest turns
   }
+}
+
+/** Errors that are our side's fault (AI provider/config), not the user's. */
+function isProviderSideFailure(err) {
+  if (err?.provider) return true;
+  return ['server', 'ai_not_configured', 'rate_limited'].includes(err?.code);
 }
 
 export async function runTurn(job) {
@@ -472,12 +479,20 @@ export async function runTurn(job) {
   } catch (err) {
     if (err.waiting) throw err; // re-thrown so the worker leaves the job `waiting`
     const code = err.code === 'cancelled' ? 'cancelled' : err.code ?? 'server';
+    // The one free message failed before any reply reached the user (AI
+    // provider error, AI not configured, rate limit): give it back, and don't
+    // retry this job (a retry would run on a message that is no longer spent).
+    let refunded = false;
+    if (job.payload?.freeTurn && code !== 'cancelled' && !replyText && isProviderSideFailure(err)) {
+      refunded = await refundFreeMessage(userId).catch(() => false);
+      err.noRetry = true;
+    }
     // Save whatever was produced so far, then tell the client.
     if (replyText) {
       await addMessage(userId, chatId, { role: 'assistant', content: replyText, meta: { partial: true } }).catch(() => {});
     }
     await emitStatus(userId, chatId, 'idle');
-    await emit(userId, chatId, 'error', { error: { code, message: err instanceof AppError ? redactSecrets(err.message) : 'Something went wrong on our side. Please try again.', ...(err.details && { details: err.details }) } });
+    await emit(userId, chatId, 'error', { error: { code, message: err instanceof AppError ? redactSecrets(err.message) : 'Something went wrong on our side. Please try again.', ...(err.details && { details: err.details }), ...(refunded && { freeMessageRefunded: true }) } });
     await publishUserEvent(userId, 'chat_status', { chatId, running: false });
     await notify(userId, { type: 'hunt_failed', title: `Hunt failed: ${chat.title || 'Untitled hunt'}`, chatId });
     await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: code === 'cancelled' ? 'cancelled' : 'failed' } });

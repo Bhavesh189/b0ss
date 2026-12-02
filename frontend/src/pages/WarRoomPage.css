@@ -1,0 +1,544 @@
+.warroom__start {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+/* Target (recon map) picker: one quiet row of pills that scrolls on phones */
+.warroom-targets {
+  display: flex;
+  gap: var(--space-2);
+  overflow-x: auto;
+  padding: 2px 2px var(--space-2);
+  margin-bottom: var(--space-3);
+  scrollbar-width: none;
+}
+
+.warroom-targets::-webkit-scrollbar {
+  display: none;
+}
+
+.warroom-target {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  max-width: 260px;
+  height: 34px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  transition: background var(--duration-fast) ease, color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+.warroom-target:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.warroom-target[aria-selected='true'] {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.warroom-target__name {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.warroom-target__count {
+  font-size: var(--text-2xs);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.warroom-tabs {
+  max-width: 100%;
+}
+
+/* ---------- Attack graph ---------- */
+
+.warroom-graph-wrap {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+@media (min-width: 1100px) {
+  .warroom-graph-wrap.has-detail {
+    grid-template-columns: minmax(0, 1fr) 320px;
+    align-items: start;
+  }
+}
+
+.warroom-graph {
+  margin: 0;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(circle at 1px 1px, var(--grid-line) 1px, transparent 0) 0 0 / 22px 22px,
+    var(--surface);
+  overflow: hidden;
+}
+
+.warroom-graph__scroll {
+  overflow: auto;
+  max-height: min(70vh, 640px);
+  overscroll-behavior: contain;
+}
+
+.warroom-graph__svg {
+  display: block;
+  min-width: 100%;
+}
+
+.warroom-edge {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.4;
+  transition: opacity var(--duration-base) ease;
+}
+
+.warroom-edge--chains_with {
+  stroke: var(--sev-critical);
+  stroke-width: 1.8;
+  stroke-dasharray: 5 4;
+}
+
+.warroom-edge--leads_to {
+  stroke-dasharray: 2 4;
+}
+
+.warroom-edge__head {
+  fill: var(--sev-critical);
+}
+
+.warroom-edge.is-dim,
+.warroom-node.is-dim {
+  opacity: 0.22;
+}
+
+.warroom-node {
+  --sev: var(--text-faint);
+  cursor: pointer;
+  outline: none;
+  transition: opacity var(--duration-base) ease;
+}
+
+.warroom-node .warroom-node__hit {
+  fill: transparent;
+  stroke: none;
+}
+
+.warroom-node:focus-visible .warroom-node__hit {
+  fill: var(--accent-soft);
+}
+
+.warroom-node circle,
+.warroom-node rect:not(.warroom-node__hit) {
+  fill: var(--surface);
+  stroke: var(--text-muted);
+  stroke-width: 1.6;
+  transition: transform var(--duration-fast) var(--ease-out), stroke-width var(--duration-fast) ease;
+}
+
+.warroom-node--asset circle {
+  fill: var(--text);
+  stroke: var(--text);
+}
+
+.warroom-node--tech rect {
+  stroke-dasharray: 3 2;
+}
+
+.warroom-node--finding circle {
+  fill: color-mix(in srgb, var(--sev) 22%, var(--surface));
+  stroke: var(--sev);
+  stroke-width: 2;
+}
+
+.warroom-node--critical { --sev: var(--sev-critical); }
+.warroom-node--high { --sev: var(--sev-high); }
+.warroom-node--medium { --sev: var(--sev-medium); }
+.warroom-node--low { --sev: var(--sev-low); }
+
+.warroom-node text {
+  fill: var(--text);
+  font-size: 12.5px;
+  font-family: var(--font-sans);
+  pointer-events: none;
+}
+
+.warroom-node--endpoint text,
+.warroom-node--asset text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.warroom-node:hover circle,
+.warroom-node:hover rect:not(.warroom-node__hit) {
+  stroke-width: 2.6;
+}
+
+.warroom-node:focus-visible circle,
+.warroom-node:focus-visible rect:not(.warroom-node__hit),
+.warroom-node.is-selected circle,
+.warroom-node.is-selected rect:not(.warroom-node__hit) {
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+
+.warroom-node--finding.is-selected circle {
+  stroke: var(--sev);
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--sev) 60%, transparent));
+}
+
+.warroom-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.warroom-legend__title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.warroom-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---------- Evidence panel ---------- */
+
+.warroom-detail {
+  display: grid;
+  gap: var(--space-3);
+  align-content: start;
+  padding: var(--space-4) var(--space-5) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  min-width: 0;
+  animation: fade-in var(--duration-base) var(--ease-out);
+}
+
+.warroom-detail__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-right: calc(var(--space-2) * -1);
+}
+
+.warroom-detail__type {
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.warroom-detail__title {
+  font-size: var(--text-lg);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.warroom-detail__badges {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.warroom-detail__status {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.warroom-detail__label {
+  font-size: var(--text-sm);
+  margin-top: var(--space-1);
+}
+
+.warroom-detail__evidence {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.warroom-detail__muted,
+.warroom-muted {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.warroom-detail__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.warroom-detail__link {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+/* ---------- Chains ---------- */
+
+.warroom-chain {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.warroom-chain--rejected {
+  opacity: 0.6;
+}
+
+.warroom-chain__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.warroom-chain__status {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.warroom-chain__title {
+  font-size: var(--text-lg);
+  line-height: 1.35;
+}
+
+.warroom-chain__steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  counter-reset: step;
+}
+
+.warroom-chain__steps li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.warroom-chain__steps li + li::before {
+  content: '';
+  width: 14px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+.warroom-chain__step {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  font-size: var(--text-sm);
+  color: var(--text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.warroom-chain__step:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.warroom-chain__impact {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+.warroom-chain__impact strong {
+  color: var(--text);
+}
+
+.warroom-chain__actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+/* ---------- Recon map ---------- */
+
+.warroom-recon,
+.warroom-recon ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.warroom-recon {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.warroom-recon ul {
+  margin-left: 14px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+
+.warroom-recon__node {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 36px;
+  padding: 4px var(--space-2);
+  border-radius: var(--radius-sm);
+  text-align: left;
+  color: var(--text);
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.warroom-recon__node:hover {
+  background: var(--surface-hover);
+}
+
+.warroom-recon__node--asset .warroom-recon__label,
+.warroom-recon__node--endpoint .warroom-recon__label {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.warroom-recon__node--asset .warroom-recon__label {
+  font-weight: 600;
+}
+
+.warroom-recon__label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.warroom-recon__kind {
+  flex-shrink: 0;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  min-width: 64px;
+}
+
+/* ---------- Timeline ---------- */
+
+.warroom-timeline {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.warroom-timeline__pick {
+  display: grid;
+  gap: var(--space-1);
+  max-width: 420px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.warroom-timeline__pick select {
+  height: var(--control-height);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.warroom-timeline__list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 18px;
+  border-left: 1px solid var(--border-strong);
+  display: grid;
+  gap: var(--space-3);
+}
+
+.warroom-timeline__step {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.warroom-timeline__step::before {
+  content: '';
+  position: absolute;
+  left: -23px;
+  top: 6px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bg);
+  border: 2px solid var(--text-faint);
+}
+
+.warroom-timeline__step--start::before,
+.warroom-timeline__step--done::before {
+  border-color: var(--success);
+  background: var(--success);
+}
+
+.warroom-timeline__step--error::before {
+  border-color: var(--danger);
+}
+
+.warroom-timeline__step--gap {
+  color: var(--text-faint);
+  font-style: italic;
+}
+
+.warroom-timeline__label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.warroom-timeline__step time {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}

@@ -43,16 +43,39 @@ export function toFile(userId, meta) {
     mimeType: meta.mimeType,
     size: meta.size,
     url: signedUrl(`/files/${meta.id}/download/${userId}`, DOWNLOAD_TTL_SECONDS),
+    source: meta.source ?? 'upload',
+    category: meta.category ?? categoryOf(meta.workspacePath ?? '', meta.name, meta.kind),
+    chatId: meta.chatId ?? null,
+    previewable: isPreviewable(meta),
+    createdAt: meta.createdAt ?? meta.updatedAt,
     updatedAt: meta.updatedAt,
   };
 }
 
-export async function listFiles(userId, { q, cursor, limit }) {
+/** Library sections: what kind of thing the agent produced. */
+export function categoryOf(relPath = '', name = '', kind = '') {
+  const top = String(relPath).split('/')[0];
+  const map = { reports: 'report', logs: 'log', screenshots: 'screenshot', exports: 'export', evidence: 'evidence', notes: 'note' };
+  if (map[top]) return map[top];
+  if (kind === 'image') return 'image';
+  if (/\.log$/i.test(name)) return 'log';
+  if (kind === 'pdf' || /\.md$/i.test(name)) return 'report';
+  return 'file';
+}
+
+const TEXT_PREVIEW = /^(text\/|application\/json)/;
+export function isPreviewable(meta) {
+  return meta.kind === 'image' || meta.kind === 'pdf' || TEXT_PREVIEW.test(meta.mimeType ?? '') || /\.(md|txt|log|json|csv)$/i.test(meta.name ?? '');
+}
+
+export async function listFiles(userId, { q, cursor, limit, chatId, category }) {
   let items = await userData(userId).files.all();
   if (q) {
     const needle = String(q).toLowerCase();
-    items = items.filter((f) => f.name.toLowerCase().includes(needle));
+    items = items.filter((f) => f.name.toLowerCase().includes(needle) || (f.category ?? '').includes(needle));
   }
+  if (chatId) items = items.filter((f) => f.chatId === chatId);
+  if (category) items = items.filter((f) => (f.category ?? categoryOf(f.workspacePath, f.name, f.kind)) === category);
   items.sort((a, b) => newestFirst(`${a.updatedAt}|${a.id}`, `${b.updatedAt}|${b.id}`));
   const page = pageArray(items, {
     cursor,
@@ -87,7 +110,7 @@ export async function saveUpload(userId, { originalname, mimetype, buffer }) {
 }
 
 /** Puts a file the agent wrote into the user's Library (no copy: it points at the workspace path). */
-export async function shareWorkspaceFile(userId, relPath, { name, mimeType } = {}) {
+export async function shareWorkspaceFile(userId, relPath, { name, mimeType, chatId = null } = {}) {
   const full = await resolveWorkspacePath(userId, relPath);
   const stat = await fsp.stat(full).catch(() => null);
   if (!stat?.isFile()) throw errors.notFound('File');
@@ -97,7 +120,7 @@ export async function shareWorkspaceFile(userId, relPath, { name, mimeType } = {
   const displayName = cleanFileName(name || path.basename(relPath));
   const mime = mimeType || guessMime(displayName);
   if (existing) {
-    const updated = await files.patch(existing.id, { size: stat.size, updatedAt: now, name: displayName, mimeType: mime });
+    const updated = await files.patch(existing.id, { size: stat.size, updatedAt: now, name: displayName, mimeType: mime, ...(chatId && !existing.chatId && { chatId }) });
     return toFile(userId, updated);
   }
   const meta = {
@@ -108,6 +131,8 @@ export async function shareWorkspaceFile(userId, relPath, { name, mimeType } = {
     size: stat.size,
     workspacePath: relPath,
     source: 'agent',
+    category: categoryOf(relPath, displayName, kindFromMime(mime, displayName)),
+    chatId,
     createdAt: now,
     updatedAt: now,
   };
@@ -128,8 +153,40 @@ export function guessMime(name) {
       '.png': 'image/png',
       '.jpg': 'image/jpeg',
       '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.log': 'text/plain',
+      '.xml': 'text/plain',
+      '.har': 'application/json',
     }[ext] || 'application/octet-stream'
   );
+}
+
+/** Text preview of a Library file (first 200 KB), for .md/.txt/.log/.json/.csv. */
+export async function previewText(userId, fileId, { maxBytes = 200_000 } = {}) {
+  const meta = await userData(userId).files.get(fileId);
+  if (!meta) throw errors.notFound('File');
+  if (meta.kind === 'image' || meta.kind === 'pdf' || !isPreviewable(meta)) throw errors.validation('This file has no text preview', { field: 'fileId' });
+  const full = await resolveWorkspacePath(userId, meta.workspacePath);
+  const fh = await fsp.open(full, 'r').catch(() => null);
+  if (!fh) throw errors.notFound('File');
+  try {
+    const buf = Buffer.alloc(Math.min(maxBytes, meta.size || maxBytes));
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    return { id: meta.id, name: meta.name, mimeType: meta.mimeType, text: buf.subarray(0, bytesRead).toString('utf8'), truncated: (meta.size ?? 0) > bytesRead };
+  } finally {
+    await fh.close();
+  }
+}
+
+// Agent output folders that go to the Library by themselves.
+export const AUTO_SAVE_DIRS = ['reports', 'logs', 'screenshots', 'exports', 'evidence', 'notes'];
+const SKIP_AUTO = /(^|\/)(\.|tmp\/|scratch\/|node_modules\/)/;
+
+/** Should a file the agent wrote be auto-saved to the Library? Everything except scratch. */
+export function shouldAutoSave(relPath) {
+  const p = String(relPath).replace(/^\.\//, '');
+  return Boolean(p) && !SKIP_AUTO.test(p) && !p.startsWith('/');
 }
 
 export async function deleteFile(userId, fileId) {

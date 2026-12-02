@@ -13,7 +13,7 @@ import { createGoalsApi } from './goals';
 import { createLibraryApi } from './library';
 import { createPermissionsApi } from './permissions';
 import { createSettingsApi } from './settings';
-import { createSpacesApi } from './spaces';
+import { createWarRoomApi } from './warroom';
 import { createSupportApi } from './support';
 import { createVoicesApi } from './voices';
 import { createWalletApi } from './wallet';
@@ -43,7 +43,7 @@ export function createRestApi({ onUnauthorized } = {}) {
     feed: createFeedApi(http),
     armory: createArmoryApi(http),
     library: createLibraryApi(http),
-    spaces: createSpacesApi(http),
+    warroom: createWarRoomApi(http),
     settings: createSettingsApi(http),
     connectors: createConnectorsApi(http),
     wallet: createWalletApi(http),

@@ -3,13 +3,16 @@ import AsyncContent from '../components/AsyncContent';
 import Button from '../components/Button';
 import { TextField } from '../components/Field';
 import Icon from '../components/Icon';
+import IconButton from '../components/IconButton';
+import { Link } from 'react-router-dom';
+import { ROUTES } from '../config/app';
 import Modal from '../components/Modal';
 import PageHeader from '../components/PageHeader';
 import { useToast } from '../context/ToastContext';
 import { useAsync } from '../hooks/useAsync';
 import { t } from '../i18n';
 import { api } from '../services';
-import { formatShortDate } from '../utils/date';
+import { formatShortDate, formatTime } from '../utils/date';
 import { errorMessage } from '../utils/errors';
 import ScheduledHunts from '../features/goals/ScheduledHunts';
 import './GoalsPage.css';
@@ -50,7 +53,12 @@ export default function GoalsPage() {
       >
         <div className="grid stagger" style={{ '--grid-min': '300px' }}>
           {goals.data?.map((goal) => (
-            <GoalCard key={goal.id} goal={goal} />
+            <GoalCard
+              key={goal.id}
+              goal={goal}
+              onChange={(next) => goals.setData((current) => current.map((g) => (g.id === next.id ? next : g)))}
+              onRemove={(goalId) => goals.setData((current) => current.filter((g) => g.id !== goalId))}
+            />
           ))}
         </div>
       </AsyncContent>
@@ -65,27 +73,48 @@ export default function GoalsPage() {
   );
 }
 
-function GoalCard({ goal }) {
+function GoalCard({ goal, onChange, onRemove }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(null);
   const progressLabel = t('goals.complete', { percent: goal.progress });
+  const creator = goal.createdBy ?? { kind: 'user', label: 'You' };
+  const creatorText = creator.kind === 'user' ? t('goals.byYou') : creator.kind === 'subagent' ? t('goals.bySubagent', { name: creator.label }) : t('goals.byAgent');
+
+  const run = async (kind, action) => {
+    setBusy(kind);
+    try {
+      await action();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const togglePause = () =>
+    run('pause', async () => onChange(goal.status === 'paused' ? await api.goals.resume(goal.id) : await api.goals.pause(goal.id)));
+  const remove = () => run('remove', async () => {
+    await api.goals.remove(goal.id);
+    onRemove(goal.id);
+    toast.success(t('goals.deleted'));
+  });
 
   return (
-    <article className="card card--interactive goal-card">
+    <article className={`card goal-card goal-card--${goal.status}`}>
       <div className="goal-card__top">
         <span className={`goal-card__status goal-card__status--${goal.status}`}>{t(`goals.status.${goal.status}`)}</span>
-        {goal.dueDate && <span className="goal-card__due">{t('goals.due', { date: formatShortDate(goal.dueDate) })}</span>}
+        <span className="goal-card__by">{creatorText}</span>
       </div>
 
       <h2 className="goal-card__title">{goal.title}</h2>
+      {(goal.target || goal.reason) && (
+        <p className="goal-card__why">
+          {goal.target && <span className="goal-card__target">{goal.target}</span>}
+          {goal.reason && <span>{goal.reason}</span>}
+        </p>
+      )}
 
       <div className="goal-card__progress">
-        <div
-          className="goal-card__bar"
-          role="progressbar"
-          aria-valuenow={goal.progress}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label={progressLabel}
-        >
+        <div className="goal-card__bar" role="progressbar" aria-valuenow={goal.progress} aria-valuemin={0} aria-valuemax={100} aria-label={progressLabel}>
           <span style={{ width: `${goal.progress}%` }} />
         </div>
         <span className="goal-card__percent">{goal.progress}%</span>
@@ -93,12 +122,36 @@ function GoalCard({ goal }) {
 
       {goal.nextStep && (
         <p className="goal-card__next">
-          <Icon name="arrowRight" size={15} />
-          <span>
-            <strong>{t('goals.next')}</strong> {goal.nextStep}
-          </span>
+          <strong>{t('goals.next')}</strong> {goal.nextStep}
         </p>
       )}
+
+      <div className="goal-card__footer">
+        <span className="goal-card__when">
+          {goal.status === 'done' && goal.outcome
+            ? goal.outcome
+            : goal.runAt
+              ? t('goals.runsAt', { date: formatShortDate(goal.runAt), time: formatTime(goal.runAt) })
+              : goal.dueDate
+                ? t('goals.due', { date: formatShortDate(goal.dueDate) })
+                : goal.lastRunAt
+                  ? t('goals.lastRun', { date: formatShortDate(goal.lastRunAt) })
+                  : ''}
+        </span>
+        <span className="goal-card__actions">
+          {goal.chatId && (
+            <Link className="goal-card__link" to={ROUTES.chat(goal.chatId)}>
+              {t('goals.openHunt')}
+            </Link>
+          )}
+          {goal.status !== 'done' && (
+            <Button size="sm" variant="ghost" onClick={togglePause} isLoading={busy === 'pause'}>
+              {goal.status === 'paused' ? t('goals.resume') : t('goals.pause')}
+            </Button>
+          )}
+          <IconButton icon="trash" size={15} label={t('goals.delete', { title: goal.title })} onClick={remove} disabled={busy === 'remove'} />
+        </span>
+      </div>
     </article>
   );
 }

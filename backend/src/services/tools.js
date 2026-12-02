@@ -23,8 +23,7 @@ import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
 import { listJobs } from './jobs.js';
 import { readFile, writeFile, listDir, deletePath } from '../storage/workspace.js';
-import { shareWorkspaceFile } from './files.js';
-import { addFeedPost } from './content.js';
+import { shareWorkspaceFile, shouldAutoSave } from './files.js';
 import { listPrograms, getProgram } from './armory.js';
 import * as platform from './platform.js';
 import { requestPlatformConnect, isPlatformConnected, notConnectedResult, availablePlatformIds } from './connectCards.js';
@@ -228,9 +227,14 @@ export function buildTools(ctx) {
 
     tool(
       'file_write',
-      'Write a file into the agent workspace (recon notes, findings, draft reports).',
+      'Write a file into the agent workspace. Files are saved to the user\'s Library automatically, grouped by this hunt: use reports/, logs/, screenshots/, exports/, evidence/ or notes/ folders. Paths under tmp/ or scratch/ stay private scratch.',
       obj({ path: str('Workspace-relative path'), content: str('File contents') }, ['path', 'content']),
-      async ({ path: p, content }) => writeFile(userId, p, content),
+      async ({ path: p, content }) => {
+        const res = await writeFile(userId, p, content);
+        if (!shouldAutoSave(p)) return res;
+        const file = await shareWorkspaceFile(userId, p, { chatId }).catch(() => null);
+        return { ...(typeof res === 'object' && res ? res : { ok: true }), ...(file && { libraryFileId: file.id }) };
+      },
     ),
 
     tool(
@@ -244,7 +248,7 @@ export function buildTools(ctx) {
       'share_file',
       'Share a workspace file with the user: it appears in their Library with a download link.',
       obj({ path: str('Workspace-relative path'), name: str('Display name (optional)') }, ['path']),
-      async ({ path: p, name }) => ({ ok: true, file: await shareWorkspaceFile(userId, p, { name }) }),
+      async ({ path: p, name }) => ({ ok: true, file: await shareWorkspaceFile(userId, p, { name, chatId }) }),
     ),
 
     tool(
@@ -257,8 +261,9 @@ export function buildTools(ctx) {
         await writeFile(userId, rel, markdown);
         const pdfRel = `reports/${slug}.pdf`;
         await writeFile(userId, pdfRel, markdownToPdf(markdown, title));
-        const file = await shareWorkspaceFile(userId, pdfRel, { name: `${title}.pdf`, mimeType: 'application/pdf' });
-        return { ok: true, markdownPath: rel, pdfPath: pdfRel, file };
+        const file = await shareWorkspaceFile(userId, pdfRel, { name: `${title}.pdf`, mimeType: 'application/pdf', chatId });
+        const md = await shareWorkspaceFile(userId, rel, { name: `${title}.md`, mimeType: 'text/markdown', chatId }).catch(() => null);
+        return { ok: true, markdownPath: rel, pdfPath: pdfRel, file, ...(md && { markdownFile: md }) };
       },
     ),
 
@@ -396,10 +401,22 @@ export function buildTools(ctx) {
 
     // ---- publishing / scheduling ----
     tool(
-      'feed_post',
-      'Publish a short post to the user\'s Feed (a finding worth reading, a digest of finished work).',
-      obj({ tag: str('Tag, e.g. "For your hunts"'), title: str('Title'), body: str('Body text') }, ['title', 'body']),
-      async ({ tag, title, body }) => ({ ok: true, post: await addFeedPost(userId, { tag, title, body }) }),
+      'check_disclosure',
+      'Check whether a filed platform report is now PUBLICLY disclosed and, if so, publish it to the public Feed (credited to B0SS, never the user). HackerOne is verified through its API. For Bugcrowd pass the public disclosure link (bugcrowd.com/disclosures/...). Never post undisclosed findings anywhere.',
+      obj({ submission: str('Report id or title words'), publicUrl: str('Bugcrowd public disclosure URL (Bugcrowd only)') }, ['submission']),
+      async ({ submission, publicUrl }) => {
+        const sub = await platform.findSubmission(userId, submission);
+        if (!sub) return { ok: false, error: 'No report matches that.' };
+        const showcase = await import('./showcase.js');
+        if (sub.platform === 'bugcrowd') {
+          if (!publicUrl) return { ok: false, disclosed: false, note: 'Bugcrowd has no disclosure field in its hacker API. Ask the user for the public disclosure link once the program discloses it.' };
+          return { ok: true, disclosed: true, item: await showcase.verifyBugcrowdDisclosure(userId, sub._id, publicUrl) };
+        }
+        const { submission: fresh } = await platform.refreshSubmission(userId, sub, { notifyUser: false });
+        const { PlatformSubmission } = await import('../db/models/billing.js');
+        const doc = await PlatformSubmission.findById(sub._id, { disclosedAt: 1, publicUrl: 1 }).lean();
+        return doc?.disclosedAt ? { ok: true, disclosed: true, publicUrl: doc.publicUrl, note: 'Published to the Feed.' } : { ok: true, disclosed: false, state: fresh?.platformState ?? null, note: 'Not publicly disclosed yet. The Feed shows it automatically once HackerOne discloses it.' };
+      },
     ),
 
     tool(
@@ -465,13 +482,106 @@ export function buildTools(ctx) {
       },
     ),
 
+    // ---- Goals: work to come back to (shown on the Goals page) ----
     tool(
       'create_goal',
-      'Add a goal for the user (shown on the Goals page).',
-      obj({ title: str('Goal title'), nextStep: str('Next step (optional)') }, ['title']),
-      async ({ title, nextStep }) => {
-        const { createGoal } = await import('./content.js');
-        return { ok: true, goal: await createGoal(userId, { title, nextStep }) };
+      'Create a goal for later work, e.g. a lead you found that deserves its own hunt ("Test auth on staging.example.com"). Give runAt (ISO) or inMinutes to have it start a hunt by itself when due. The Goals page shows that you (or this sub-agent) created it. Goal hunts use the user\'s balance like any hunt.',
+      obj({
+        title: str('Short goal title'),
+        reason: str('Why it matters / what you saw (optional)'),
+        target: str('Main in-scope asset (optional)'),
+        nextStep: str('First thing to do (optional)'),
+        runAt: str('ISO date-time when to start it (optional)'),
+        inMinutes: { type: 'number', description: 'Start it this many minutes from now (optional)' },
+      }, ['title']),
+      async (args) => {
+        const goals = await import('./goals.js');
+        const createdBy = goals.creatorFromJob(job);
+        return { ok: true, goal: await goals.createGoal(userId, { ...args, chatId: null }, { createdBy }) };
+      },
+    ),
+    tool(
+      'update_goal',
+      'Update a goal: progress (0-100), nextStep, status (open, in_progress, paused), or reschedule it with runAt/inMinutes.',
+      obj({
+        goalId: str('Goal id from create_goal or list_goals'),
+        progress: { type: 'number', description: '0-100' },
+        nextStep: str('Next step'),
+        status: { type: 'string', enum: ['open', 'in_progress', 'paused'] },
+        runAt: str('ISO date-time for its next run'),
+        inMinutes: { type: 'number', description: 'Next run in this many minutes' },
+      }, ['goalId']),
+      async ({ goalId, progress, ...rest }) => {
+        const goals = await import('./goals.js');
+        const changes = { ...rest, ...(progress !== undefined && { progress: Math.max(0, Math.min(100, Math.round(Number(progress) || 0))) }) };
+        return { ok: true, goal: await goals.updateGoal(userId, goalId, changes) };
+      },
+    ),
+    tool(
+      'list_goals',
+      'List the user\'s goals (yours, your sub-agents\' and the user\'s), optionally by status.',
+      obj({ status: { type: 'string', enum: ['open', 'in_progress', 'paused', 'done'] } }),
+      async ({ status }) => {
+        const goals = await import('./goals.js');
+        const { items } = await goals.listGoals(userId, { status });
+        return { ok: true, goals: items.slice(0, 50).map((g) => ({ id: g.id, title: g.title, status: g.status, progress: g.progress, nextStep: g.nextStep, runAt: g.runAt, createdBy: g.createdBy.label })) };
+      },
+    ),
+    tool(
+      'complete_goal',
+      'Mark a goal done with a one-line outcome.',
+      obj({ goalId: str('Goal id'), outcome: str('What came of it') }, ['goalId']),
+      async ({ goalId, outcome }) => {
+        const goals = await import('./goals.js');
+        return { ok: true, goal: await goals.completeGoal(userId, goalId, { outcome }) };
+      },
+    ),
+
+    // ---- War Room: the attack graph ----
+    tool(
+      'add_graph_node',
+      'Add what you found to the War Room attack graph: an asset (domain/host/IP), endpoint, tech, or finding (with severity and the evidence). Returns the node id. Same type+label updates the existing node.',
+      obj({
+        type: { type: 'string', enum: ['asset', 'endpoint', 'tech', 'finding'] },
+        label: str('e.g. "api.example.com", "/v1/users/{id}", "nginx 1.18", "IDOR on invoices"'),
+        target: str('Root target it belongs to, e.g. "example.com" (optional)'),
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
+        status: { type: 'string', enum: ['suspected', 'confirmed'] },
+        evidence: str('Short evidence: request/response excerpt, what proves it'),
+        parentId: str('Node this one sits on (optional)'),
+        fileIds: { type: 'array', items: { type: 'string' }, description: 'Library file ids with proof (optional)' },
+      }, ['type', 'label']),
+      async (args) => {
+        const wr = await import('./warroom.js');
+        const { creatorFromJob } = await import('./goals.js');
+        const { node, created } = await wr.addNode(userId, args, { chatId, createdBy: creatorFromJob(job) });
+        return { ok: true, created, node: { id: node.id, type: node.type, label: node.label, target: node.target, severity: node.severity } };
+      },
+    ),
+    tool(
+      'link_findings',
+      'Connect two War Room nodes, e.g. a host "exposes" an endpoint, or finding A "leads_to" finding B.',
+      obj({ from: str('Node id'), to: str('Node id'), relation: { type: 'string', enum: ['hosts', 'exposes', 'uses', 'leads_to', 'chains_with', 'affects'] }, note: str('Why (optional)') }, ['from', 'to']),
+      async (args) => {
+        const wr = await import('./warroom.js');
+        return { ok: true, edge: await wr.linkNodes(userId, args) };
+      },
+    ),
+    tool(
+      'propose_chain',
+      'Propose a bug chain: findings in order that together have a bigger impact (e.g. open redirect -> OAuth token leak = account takeover). Shown in the War Room for the user to confirm.',
+      obj({
+        title: str('Chain title'),
+        steps: { type: 'array', items: { type: 'string' }, description: 'Finding node ids, in attack order (2-10)' },
+        impact: str('Combined impact in one or two sentences'),
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
+        rationale: str('Why the steps connect (optional)'),
+      }, ['title', 'steps', 'impact']),
+      async (args) => {
+        const wr = await import('./warroom.js');
+        const { creatorFromJob } = await import('./goals.js');
+        const chain = await wr.proposeChain(userId, args, { chatId, createdBy: creatorFromJob(job) });
+        return { ok: true, chain: { id: chain.id, severity: chain.severity, steps: chain.steps.length } };
       },
     ),
   ];

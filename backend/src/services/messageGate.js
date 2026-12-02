@@ -113,6 +113,12 @@ export async function consumeMessage(userId, { language = null, deviceHash = nul
 
   // Same device or network already had its free message on another account?
   for (const key of claimKeys(user, { deviceHash })) {
+    // Check first (works even before the unique index exists), then claim.
+    const prior = await FreeMessageClaim.findOne({ key }, { userId: 1 }).lean();
+    if (prior && String(prior.userId) !== String(userId)) {
+      throw rechargeRequiredError({ ...user, freeMessagesUsed: limit() }, { language });
+    }
+    if (prior) continue;
     try {
       await FreeMessageClaim.create({ key, userId });
     } catch (err) {
@@ -137,6 +143,19 @@ export async function assertCanReply(userId, { language = null } = {}) {
   if (mode === 'admin' || mode === 'paid') return { mode };
   if (user && (await hasMonthlyAllowance(userId))) return { mode: 'allowance' };
   throw rechargeRequiredError(user, { language });
+}
+
+/**
+ * Gives the one free message back. Used when the free turn failed before any
+ * reply reached the user (AI provider error, AI not configured): a failure on
+ * our side must never eat the only free message. Removes this account's
+ * device/network claims too, so the retry is not blocked by its own claim.
+ * Returns true when something was refunded.
+ */
+export async function refundFreeMessage(userId) {
+  const res = await User.updateOne({ _id: userId, freeMessagesUsed: { $gt: 0 } }, { $inc: { freeMessagesUsed: -1 } });
+  await FreeMessageClaim.deleteMany({ userId });
+  return res.modifiedCount > 0;
 }
 
 /** Remembers the language of the user's latest message (local detection, no AI). */

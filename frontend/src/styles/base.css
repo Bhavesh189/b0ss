@@ -438,3 +438,39 @@ ol[class] {
   padding: 0;
   list-style: none;
 }
+
+/* ===================== Severity marks ===================== */
+/* Shared by the War Room, Feed and reports: a dot or a soft pill. */
+
+.sev-dot {
+  --sev: var(--text-faint);
+  display: inline-block;
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sev);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sev) 16%, transparent);
+}
+
+.sev-badge {
+  --sev: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--sev);
+  background: color-mix(in srgb, var(--sev) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sev) 30%, transparent);
+}
+
+.sev-dot--critical, .sev-badge--critical { --sev: var(--sev-critical); }
+.sev-dot--high, .sev-badge--high { --sev: var(--sev-high); }
+.sev-dot--medium, .sev-badge--medium { --sev: var(--sev-medium); }
+.sev-dot--low, .sev-badge--low { --sev: var(--sev-low); }
+.sev-dot--info, .sev-badge--info { --sev: var(--text-faint); }

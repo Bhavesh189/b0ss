@@ -77,7 +77,7 @@ ${sectionsHtml(sections)}
 // reload answers 200 instead of 404 (a 404 document also shows up as a console
 // error). Only routes with an id in them (/chat/:id) still fall back to 404.html.
 const APP_ROUTES = [
-  'login', 'signup', 'call', 'goals', 'feed', 'armory', 'library', 'spaces', 'usage', 'admin', 'settings',
+  'login', 'signup', 'call', 'goals', 'feed', 'armory', 'library', 'war-room', 'usage', 'admin', 'settings',
   ...['general', 'connectors', 'wallet', 'armory', 'permissions', 'data', 'voice', 'help', 'legal'].map((s) => `settings/${s}`),
 ];
 for (const route of APP_ROUTES) {

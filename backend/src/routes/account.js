@@ -57,18 +57,23 @@ export function accountRoutes() {
   r.get('/suggestions', (_req, res) => res.json({ items: SUGGESTIONS }));
 
   // ---- goals ----
+  // The user can add, edit, pause/resume (status) and delete goals. The agent
+  // creates its own through tools; `createdBy` is never taken from the body.
   const goalBody = z.object({
     title: z.string().trim().min(1).max(LIMITS.titleChars),
     nextStep: z.string().max(500).optional(),
+    reason: z.string().max(1000).optional(),
+    target: z.string().max(300).optional(),
     dueDate: z.string().datetime({ offset: true }).nullable().optional(),
+    runAt: z.string().datetime({ offset: true }).nullable().optional(),
   });
-  r.get('/goals', asyncHandler(async (req, res) => res.json(await content.listGoals(req.userId))));
+  r.get('/goals', validate({ query: z.object({ status: z.enum(['open', 'in_progress', 'paused', 'done']).optional() }) }), asyncHandler(async (req, res) => res.json(await content.listGoals(req.userId, req.query))));
   r.post('/goals', validate({ body: goalBody.strict() }), asyncHandler(async (req, res) => {
-    res.status(201).json(await content.createGoal(req.userId, req.body));
+    res.status(201).json(await content.createGoal(req.userId, req.body, { createdBy: { kind: 'user', label: 'You' } }));
   }));
   r.patch('/goals/:goalId', validate({
     params: idParam('goalId'),
-    body: goalBody.extend({ status: z.enum(['on-track', 'needs-attention', 'done']), progress: z.number().int().min(0).max(100) }).partial().strict(),
+    body: goalBody.extend({ status: z.enum(['open', 'in_progress', 'paused', 'done', 'on-track', 'needs-attention']), progress: z.number().int().min(0).max(100) }).partial().strict(),
   }), asyncHandler(async (req, res) => res.json(await content.updateGoal(req.userId, req.params.goalId, req.body))));
   r.delete('/goals/:goalId', validate({ params: idParam('goalId') }), asyncHandler(async (req, res) => {
     await content.deleteGoal(req.userId, req.params.goalId);
@@ -76,7 +81,6 @@ export function accountRoutes() {
   }));
 
   // ---- feed & spaces ----
-  r.get('/feed', validate({ query: pageQuery }), asyncHandler(async (req, res) => res.json(await content.listFeed(req.userId, req.query))));
   r.get('/spaces', asyncHandler(async (req, res) => res.json(await content.listSpaces(req.userId))));
   r.post('/spaces', validate({ body: z.object({ name: z.string().trim().min(1).max(80), description: z.string().max(500).optional() }).strict() }), asyncHandler(async (req, res) => {
     res.status(201).json(await content.createSpace(req.userId, req.body));

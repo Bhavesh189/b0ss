@@ -9,6 +9,7 @@ import { useAuth } from '../../context/AuthContext';
 import { controlApi, ensureControlToken } from './controlApi';
 import { ActivityTab, OverviewTab, UsersTab } from './AdminAnalytics';
 import { InboxTab } from './AdminInbox';
+import { FeedTab } from './AdminFeed';
 import './AdminPage.css';
 
 /*
@@ -79,6 +80,7 @@ const TABS = [
   { id: 'users', label: 'Users' },
   { id: 'activity', label: 'Activity' },
   { id: 'inbox', label: 'Inbox' },
+  { id: 'feed', label: 'Feed' },
   { id: 'server', label: 'Server' },
 ];
 
@@ -132,6 +134,7 @@ function AdminShell({ isAdmin, token, onLostAccess, onBack }) {
           {tab === 'users' && <UsersTab />}
           {tab === 'activity' && <ActivityTab />}
           {tab === 'inbox' && <InboxTab />}
+          {tab === 'feed' && <FeedTab />}
           {tab === 'server' &&
             (token ? (
               <AdminConsole token={token} onLostAccess={onLostAccess} />

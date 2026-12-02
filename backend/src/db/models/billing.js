@@ -95,6 +95,11 @@ const submissionSchema = new Schema(
     error: { type: String, default: null },
     activities: { type: [activitySchema], default: [] },
     lastCheckedAt: { type: Date, default: null },
+    // Public disclosure (Feed): set only after the platform confirms it.
+    disclosedAt: { type: Date, default: null },
+    publicUrl: { type: String, default: null },
+    disclosureCheckedAt: { type: Date, default: null },
+    feedOptOut: { type: Boolean, default: false },
     // Replies B0SS drafted for triage messages. Neither platform's hacker API can post comments,
     // so the user sends them on the platform (B0SS copies the text and opens the report).
     replyDrafts: {

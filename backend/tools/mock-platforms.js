@@ -57,6 +57,16 @@ function h1Auth(req) {
   return token === 'valid-token';
 }
 
+/** Test helper: the program publicly discloses a filed report. */
+export function discloseMockReport(id, at = new Date().toISOString()) {
+  const r = FILED_H1.get(String(id));
+  if (r) Object.assign(r.attributes, { disclosed_at: at, state: 'resolved' });
+  return Boolean(r);
+}
+
+/** Public Bugcrowd disclosure pages served by the Bugcrowd mock (uuid -> report title). */
+export const BC_DISCLOSURES = new Map();
+
 export function createHackerOneMock() {
   return http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -105,7 +115,8 @@ export function createHackerOneMock() {
       const activities = r.reads > 1
         ? [{ id: `a${r.id}`, type: 'activity-comment', attributes: { message: 'Thanks! Can you share the exact request you used?', internal: false, created_at: new Date().toISOString() }, relationships: { actor: { data: { type: 'user', attributes: { username: 'triager-jane' } } } } }]
         : [];
-      return json(res, 200, { data: { id: r.id, type: 'report', attributes: { ...r.attributes, state: r.reads > 1 ? 'needs-more-info' : 'new' }, relationships: { activities: { data: activities } } } });
+      const state = r.attributes.disclosed_at ? 'resolved' : r.reads > 1 ? 'needs-more-info' : 'new';
+      return json(res, 200, { data: { id: r.id, type: 'report', attributes: { ...r.attributes, state }, relationships: { activities: { data: activities } } } });
     }
     if (url.pathname === '/v1/hackers/me/reports') {
       return json(res, 200, { data: REPORTS.map((r) => ({ id: r.id, type: 'report', attributes: r })), links: { next: null } });
@@ -128,6 +139,13 @@ function bcAuth(req) {
 export function createBugcrowdMock() {
   return http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
+    const pub = url.pathname.match(/^\/disclosures\/([0-9a-f-]{36})(\/|$)/);
+    if (pub) {
+      if (!BC_DISCLOSURES.has(pub[1])) return json(res, 404, { error: 'not found' });
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body><h1>${BC_DISCLOSURES.get(pub[1])}</h1><p>Disclosed</p></body></html>`);
+      return;
+    }
     if (!bcAuth(req)) return json(res, 401, { errors: [{ status: '401', code: 'unauthorized', detail: 'bad token' }] });
     if (url.pathname === '/v1/engagements') {
       const limit = Number(url.searchParams.get('limit') ?? 25);

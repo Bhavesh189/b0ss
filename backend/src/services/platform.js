@@ -344,6 +344,9 @@ export async function refreshSubmission(userId, sub, { notifyUser = true } = {})
     const r = await platformFetch(config.HACKERONE_API_BASE, `hackers/reports/${encodeURIComponent(sub.platformReportId)}`, { auth, retries: 1 });
     state = r?.data?.attributes?.state ?? state;
     fresh = parseHackerOneActivities(r, cred.accountHandle ?? creds.username);
+    // Public disclosure -> Feed (verified by the API itself).
+    const { noteHackerOneDisclosure } = await import('./showcase.js');
+    await noteHackerOneDisclosure(sub, r).catch((err) => logger.warn({ err: err.message }, 'disclosure publish failed'));
   } else {
     const r = await platformFetch(config.BUGCROWD_API_BASE, `submissions/${encodeURIComponent(sub.platformReportId)}`, { auth, query: { include: 'activities' }, retries: 1 });
     state = r?.data?.attributes?.state ?? state;
@@ -422,7 +425,11 @@ let timer = null;
 export function startPlatformPoller() {
   if (timer || !config.PLATFORM_POLL_MINUTES) return;
   const every = Math.max(60_000, Math.min(config.PLATFORM_POLL_MINUTES * 60_000, 15 * 60_000) / 3);
-  timer = setInterval(() => pollSubmissions().catch((err) => logger.warn({ err: err.message }, 'report poller failed')), every);
+  timer = setInterval(async () => {
+    await pollSubmissions().catch((err) => logger.warn({ err: err.message }, 'report poller failed'));
+    const { pollDisclosures } = await import('./showcase.js');
+    await pollDisclosures().catch((err) => logger.warn({ err: err.message }, 'disclosure poller failed'));
+  }, every);
   timer.unref?.();
 }
 export function stopPlatformPoller() {

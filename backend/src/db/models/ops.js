@@ -131,7 +131,8 @@ const scheduleSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, required: true },
     sid: { type: String, required: true, unique: true }, // public id, e.g. sch_… / rem_…
-    kind: { type: String, enum: ['cron', 'reminder'], required: true },
+    kind: { type: String, enum: ['cron', 'reminder', 'goal'], required: true },
+    goalId: { type: String, default: null }, // kind 'goal': the goal this run belongs to
     title: { type: String, default: '', maxlength: 200 },
     prompt: { type: String, default: '', maxlength: 4000 }, // cron: what to do; reminder: the note
     cron: { type: String, default: null },
@@ -151,3 +152,30 @@ const scheduleSchema = new Schema(
 scheduleSchema.index({ status: 1, nextRunAt: 1 });
 scheduleSchema.index({ userId: 1, kind: 1, status: 1 });
 export const Schedule = mongoose.models.Schedule || mongoose.model('Schedule', scheduleSchema);
+
+/**
+ * Feed showcase: a bug B0SS found whose platform report is PUBLICLY
+ * disclosed (verified with the platform). Public fields only; the owning
+ * account is kept for opt-out and is never shown. One row per submission.
+ */
+const disclosedSchema = new Schema(
+  {
+    submissionId: { type: Schema.Types.ObjectId, required: true, unique: true },
+    userId: { type: Schema.Types.ObjectId, required: true, index: true }, // private: never returned publicly
+    platform: { type: String, enum: ['hackerone', 'bugcrowd'], required: true },
+    programName: { type: String, default: '' },
+    title: { type: String, required: true, maxlength: 250 },
+    severity: { type: String, default: 'none' },
+    priority: { type: String, default: 'P5' }, // P1 (critical) … P4 (low), P5 informational
+    timeline: { type: [new Schema({ at: Date, label: String }, { _id: false })], default: [] },
+    disclosedAt: { type: Date, required: true },
+    publicUrl: { type: String, required: true },
+    verifiedVia: { type: String, enum: ['hackerone_api', 'bugcrowd_public_page'], required: true },
+    verifiedAt: { type: Date, default: Date.now },
+    optedOut: { type: Boolean, default: false },
+    hiddenByAdmin: { type: Boolean, default: false },
+  },
+  { timestamps: true },
+);
+disclosedSchema.index({ optedOut: 1, hiddenByAdmin: 1, disclosedAt: -1 });
+export const DisclosedFinding = mongoose.models.DisclosedFinding || mongoose.model('DisclosedFinding', disclosedSchema);

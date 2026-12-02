@@ -2,6 +2,7 @@
  * Express application: security middleware, routers and error handling.
  * Everything is mounted under /v1 (the frontend's VITE_API_BASE_URL ends in /v1).
  */
+import { publicFeedRoutes, showcaseRoutes } from './routes/showcase.js';
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
@@ -77,7 +78,9 @@ export function createApp() {
   v1.use(signedRoutes()); // signature-checked downloads, no session
   v1.use(exportDownloadRoutes());
   v1.use(authRoutes()); // has its own per-route auth
+  v1.use(publicFeedRoutes()); // the public Feed showcase, no session
   v1.use(requireAuth());
+  v1.use(showcaseRoutes()); // before accountRoutes: owns GET /feed now
   v1.use(accountRoutes());
   v1.use(fileRoutes());
   v1.use(chatRoutes());

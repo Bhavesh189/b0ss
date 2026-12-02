@@ -1,25 +1,30 @@
-// Goals, feed and spaces for the dev mock API
-import { clone, delay, mockId, paginate } from './utils';
+// Goals, Feed and War Room for the dev mock API
+import { clone, delay, mockId } from './utils';
 import { db, sortByNewest } from './db';
 
-const SPACE_ACCENTS = ['#ff7a59', '#7b5cff', '#2f9e6a', '#3b82f6', '#f59e0b'];
-
 export const mockGoalsApi = {
-  async list() {
+  async list({ status } = {}) {
     await delay();
-    return clone(db.goals);
+    return clone(db.goals.filter((g) => !status || g.status === status));
   },
-  async create({ title, nextStep = '', dueDate = null }) {
+  async create({ title, nextStep = '', dueDate = null, target = '', reason = '' }) {
     await delay();
-    const goal = { id: mockId('goal'), title, nextStep, dueDate, status: 'on-track', progress: 0, createdAt: new Date().toISOString() };
+    const now = new Date().toISOString();
+    const goal = { id: mockId('goal'), title, nextStep, target, reason, dueDate, status: 'open', progress: 0, createdBy: { kind: 'user', label: 'You' }, createdAt: now, updatedAt: now };
     db.goals.unshift(goal);
     return clone(goal);
   },
   async update(goalId, changes) {
     await delay(150);
     const goal = db.goals.find((item) => item.id === goalId);
-    Object.assign(goal, changes);
+    Object.assign(goal, changes, { updatedAt: new Date().toISOString() });
     return clone(goal);
+  },
+  pause(goalId) {
+    return this.update(goalId, { status: 'paused' });
+  },
+  resume(goalId) {
+    return this.update(goalId, { status: 'open' });
   },
   async remove(goalId) {
     await delay(150);
@@ -28,28 +33,61 @@ export const mockGoalsApi = {
 };
 
 export const mockFeedApi = {
-  async list(options) {
+  async list() {
     await delay();
-    return clone(paginate(sortByNewest(db.feed, 'publishedAt'), options));
+    const visible = sortByNewest(db.feed.filter((i) => !i.optedOut && !i.hiddenByAdmin), 'disclosedAt');
+    return clone({ items: visible, nextCursor: null, mine: db.feed.filter((i) => i.mine), awaitingDisclosure: 0 });
+  },
+  async setOptOut(itemId, optedOut) {
+    await delay(150);
+    const item = db.feed.find((i) => i.id === itemId);
+    item.optedOut = optedOut;
+    return clone(item);
+  },
+  async verifyBugcrowd() {
+    await delay();
+    throw new Error('Not available in local preview');
+  },
+  async adminList() {
+    return clone({ items: db.feed });
+  },
+  async adminSetHidden(itemId, hidden) {
+    const item = db.feed.find((i) => i.id === itemId);
+    item.hiddenByAdmin = hidden;
+    return clone(item);
   },
 };
 
-export const mockSpacesApi = {
-  async list() {
+const SEV = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+
+export const mockWarRoomApi = {
+  async graph({ target } = {}) {
     await delay();
-    return clone(db.spaces);
+    const { nodes, edges, chains } = db.warroom;
+    const targets = {};
+    for (const n of nodes) {
+      const t = (targets[n.target] ??= { target: n.target, assets: 0, findings: 0, worst: null, updatedAt: n.updatedAt });
+      if (n.type === 'finding') {
+        t.findings += 1;
+        if (!t.worst || SEV[n.severity] > SEV[t.worst]) t.worst = n.severity;
+      } else t.assets += 1;
+    }
+    const picked = target ? nodes.filter((n) => n.target === target) : nodes;
+    const ids = new Set(picked.map((n) => n.id));
+    return clone({ targets: Object.values(targets), nodes: picked, edges: edges.filter((e) => ids.has(e.from) && ids.has(e.to)), chains: chains.filter((c) => c.steps.some((s) => ids.has(s))) });
   },
-  async create({ name, description }) {
+  async timeline() {
     await delay();
-    const space = {
-      id: mockId('space'),
-      name,
-      description,
-      accent: SPACE_ACCENTS[db.spaces.length % SPACE_ACCENTS.length],
-      url: null,
-      createdAt: new Date().toISOString(),
-    };
-    db.spaces.unshift(space);
-    return clone(space);
+    return [];
+  },
+  async setChainStatus(chainId, status) {
+    const c = db.warroom.chains.find((x) => x.id === chainId);
+    c.status = status;
+    return clone(c);
+  },
+  async removeNode(nodeId) {
+    db.warroom.nodes = db.warroom.nodes.filter((n) => n.id !== nodeId);
+    db.warroom.edges = db.warroom.edges.filter((e) => e.from !== nodeId && e.to !== nodeId);
+    db.warroom.chains = db.warroom.chains.filter((c) => !c.steps.includes(nodeId));
   },
 };

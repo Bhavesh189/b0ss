@@ -282,6 +282,39 @@ test('link/google: rejects bad tokens, unverified email and guests', async () =>
   assert.equal((await request.post('/v1/auth/link/google').send({ credential: googleToken().credential })).status, 401);
 });
 
+test('gate: a provider error (e.g. 404) does NOT use up the free message; a success does', async () => {
+  await freshNetwork();
+  const { config } = await import('../src/config/env.js');
+  const g = await request.post('/v1/auth/guest').send({ deviceId: newDevice() });
+  const token = g.body.token;
+  const chatId = await newChat(token);
+  const realBase = config.AI_BASE_URL;
+  config.AI_BASE_URL = realBase.replace(/\/v1$/, '/missing'); // mock answers 404 here, like a wrong base URL
+  let events;
+  try {
+    events = await readStream(`/v1/chats/${chatId}/messages`, token, { body: { content: 'check example.com please' } });
+  } finally {
+    config.AI_BASE_URL = realBase;
+  }
+  const err = events.find((e) => e.type === 'error');
+  assert.ok(err, 'the failed turn reports an error');
+  assert.match(err.data?.error?.message ?? err.error?.message ?? JSON.stringify(err), /status 404/);
+  assert.match(JSON.stringify(err), /freeMessageRefunded/);
+  await waitIdle(token, chatId);
+  let me = await request.get('/v1/me').set(auth(token));
+  assert.equal(me.body.freeMessagesLeft, 1, 'free message refunded after the provider error');
+
+  // Now the provider works: the retry gets its reply and only then uses the free message.
+  const ok = await readStream(`/v1/chats/${chatId}/messages`, token, { body: { content: 'check example.com please' } });
+  assert.ok(ok.some((e) => e.type === 'done'));
+  await waitIdle(token, chatId);
+  me = await request.get('/v1/me').set(auth(token));
+  assert.equal(me.body.freeMessagesLeft, 0);
+  const again = await sendRaw(token, chatId, 'one more');
+  assert.equal(again.status, 402);
+});
+
+
 test('teardown', async () => {
   await new Promise((r) => jwks.close(r));
   await t.teardown();

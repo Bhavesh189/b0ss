@@ -24,7 +24,7 @@ export const ROUTES = Object.freeze({
   feed: '/feed',
   armory: '/armory',
   library: '/library',
-  spaces: '/spaces',
+  warRoom: '/war-room',
   settings: '/settings',
   settingsSection: (section) => `/settings/${section}`,
   signup: '/signup',
@@ -41,7 +41,7 @@ export const NAV_ITEMS = Object.freeze([
   { to: ROUTES.feed, labelKey: 'nav.feed', icon: 'feed' },
   { to: ROUTES.armory, labelKey: 'nav.armory', icon: 'armory' },
   { to: ROUTES.library, labelKey: 'nav.library', icon: 'library' },
-  { to: ROUTES.spaces, labelKey: 'nav.spaces', icon: 'spaces' },
+  { to: ROUTES.warRoom, labelKey: 'nav.warRoom', icon: 'warRoom' },
 ]);
 
 // The mobile tab bar only has room for five

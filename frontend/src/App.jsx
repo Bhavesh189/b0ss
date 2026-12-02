@@ -1,5 +1,5 @@
 import { Suspense } from 'react';
-import { Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes } from 'react-router-dom';
 import RequireAuth from './components/RequireAuth';
 import ChatPage from './features/chat/ChatPage';
 import AppLayout from './layouts/AppLayout';
@@ -23,7 +23,7 @@ const LibraryPage = lazy(() => import('./pages/LibraryPage'));
 const LoginPage = lazy(() => import('./pages/LoginPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const SignupPage = lazy(() => import('./pages/SignupPage'));
-const SpacesPage = lazy(() => import('./pages/SpacesPage'));
+const WarRoomPage = lazy(() => import('./pages/WarRoomPage'));
 const UsagePage = lazy(() => import('./pages/UsagePage'));
 
 // A blank frame while a chunk loads: chunks are small, so a spinner would only flash
@@ -47,7 +47,9 @@ export default function App() {
           <Route path="feed" element={page(<FeedPage />)} />
           <Route path="armory" element={page(<ArmoryPage />)} />
           <Route path="library" element={page(<LibraryPage />)} />
-          <Route path="spaces" element={page(<SpacesPage />)} />
+          <Route path="war-room" element={page(<WarRoomPage />)} />
+          {/* Old name of the War Room */}
+          <Route path="spaces" element={<Navigate to="/war-room" replace />} />
           <Route path="usage" element={page(<UsagePage />)} />
           <Route path="settings" element={page(<SettingsPage />)} />
           <Route path="settings/:section" element={page(<SettingsPage />)} />

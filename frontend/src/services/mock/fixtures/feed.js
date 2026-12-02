@@ -1,10 +1,15 @@
-// Sample feed, only loaded when VITE_MOCK_SEED=true
-import { daysAgo, minutesAgo } from '../utils';
+// Sample disclosed findings, only loaded when VITE_MOCK_SEED=true (dev only)
+import { daysAgo } from '../utils';
 
 export function createFeed() {
   return [
-    { id: 'post_1', tag: 'For your hunts', title: 'GraphQL introspection is still the easiest win', body: 'How to map a schema quickly and which queries tend to leak data.', readMinutes: 4, publishedAt: minutesAgo(90) },
-    { id: 'post_2', tag: 'Programs', title: 'Two programs you follow widened their scope', body: 'New wildcard assets were added this week. Check them before everyone else does.', readMinutes: 1, publishedAt: minutesAgo(300) },
-    { id: 'post_3', tag: 'Reporting', title: 'Write impact first, steps second', body: 'Triage teams read the first paragraph. Make it count.', readMinutes: 3, publishedAt: daysAgo(1) },
+    {
+      id: 'dsc_1', credit: 'B0SS', platform: 'hackerone', platformName: 'HackerOne', program: 'Example Inc.', title: 'SSRF in the image proxy', severity: 'critical', priority: 'P1',
+      timeline: [
+        { at: daysAgo(40), label: 'Hunt started' }, { at: daysAgo(40), label: 'Mapped the attack surface' }, { at: daysAgo(39), label: 'Wrote up the finding' },
+        { at: daysAgo(39), label: 'Submitted to HackerOne' }, { at: daysAgo(37), label: 'Triaged by the program' }, { at: daysAgo(20), label: 'Fixed by the program' }, { at: daysAgo(3), label: 'Publicly disclosed' },
+      ],
+      disclosedAt: daysAgo(3), publicUrl: 'https://hackerone.com/reports/0', mine: true,
+    },
   ];
 }

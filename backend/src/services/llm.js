@@ -222,7 +222,13 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     if (TRANSIENT.has(res.status)) throw errors.server('The AI model is busy right now. Please try again in a minute.');
     // The provider's own error text goes to the log only (redacted); the user gets a clean message.
     if (detail) logger.warn({ status: res.status, detail: redactSecrets(detail.slice(0, 300)) }, 'AI provider error body');
-    throw errors.server(`The AI provider could not answer this request (status ${res.status}). Please try again.`);
+    // 404 almost always means a wrong AI_MODEL id or an AI_BASE_URL without
+    // its version path (e.g. https://api.meta.ai instead of https://api.meta.ai/v1).
+    if (res.status === 404) logger.error({ model: body.model, baseUrlHasVersion: /\/v\d/.test(config.AI_BASE_URL ?? '') }, 'AI provider 404: check AI_MODEL and AI_BASE_URL (it must end with the API version, e.g. /v1)');
+    const e = errors.server(`The AI provider could not answer this request (status ${res.status}). Please try again.`);
+    e.provider = true;
+    e.providerStatus = res.status;
+    throw e;
   }
 
   let content = '';

@@ -195,7 +195,7 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       }
       const attempts = (fresh?.attempts ?? 1) + 1;
       // Out of tokens / over budget: retrying would only fail again.
-      if (attempts >= 3 || err?.code === 'budget_exceeded') {
+      if (attempts >= 3 || err?.code === 'budget_exceeded' || err?.noRetry) {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'failed', error: { message: String(err.message ?? err).slice(0, 500) }, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } });
       } else {
         // Transient failure: re-queue with backoff so a restart resumes from the checkpoint.

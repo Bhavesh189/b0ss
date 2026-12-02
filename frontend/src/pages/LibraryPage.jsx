@@ -1,22 +1,27 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import Markdown from '../components/markdown/Markdown';
+import Spinner from '../components/Spinner';
+import { useChats } from '../context/ChatsContext';
 import AsyncContent from '../components/AsyncContent';
 import Button from '../components/Button';
 import Icon from '../components/Icon';
 import IconButton from '../components/IconButton';
 import Modal from '../components/Modal';
 import PageHeader from '../components/PageHeader';
-import { LIMITS } from '../config/app';
+import { LIMITS, ROUTES } from '../config/app';
 import { useToast } from '../context/ToastContext';
 import { usePagedList } from '../hooks/usePagedList';
 import { t } from '../i18n';
 import { api } from '../services';
 import { formatRelativeDate } from '../utils/date';
 import { errorMessage } from '../utils/errors';
-import { goToSafeUrl } from '../utils/url';
+import { goToSafeUrl, safeUrl } from '../utils/url';
 import { formatBytes } from '../utils/format';
 import './LibraryPage.css';
 
 const SEARCH_DELAY_MS = 300;
+const CATEGORIES = ['all', 'report', 'log', 'screenshot', 'image', 'export', 'evidence', 'note'];
 
 // Short badge text per file kind; the colour comes from --file-<kind> in CSS
 const KIND_BADGES = { pdf: 'PDF', doc: 'DOC', sheet: 'XLS', slides: 'PPT', video: 'VID', image: 'IMG', audio: 'AUD', other: 'FILE' };
@@ -47,9 +52,32 @@ export default function LibraryPage() {
   const [uploads, setUploads] = useState([]); // { key, name, progress }
   const [fileToDelete, setFileToDelete] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [category, setCategory] = useState('all');
+  const [grouped, setGrouped] = useState(true);
+  const [previewFile, setPreviewFile] = useState(null);
   const searchQuery = useDebouncedValue(query.trim(), SEARCH_DELAY_MS);
+  const chats = useChats();
 
-  const files = usePagedList((page) => api.library.list({ ...page, query: searchQuery, limit: LIMITS.pageSize }), [searchQuery]);
+  const files = usePagedList(
+    (page) => api.library.list({ ...page, query: searchQuery, category: category === 'all' ? undefined : category, limit: LIMITS.pageSize }),
+    [searchQuery, category],
+  );
+
+  // Files grouped by the hunt that made them (newest group first); uploads last.
+  const groups = useMemo(() => {
+    const titles = new Map((chats.items ?? []).map((c) => [c.id, c.title]));
+    const byKey = new Map();
+    for (const file of files.items) {
+      const key = file.chatId ? `hunt:${file.chatId}` : file.source === 'agent' ? 'other' : 'uploads';
+      if (!byKey.has(key)) {
+        const title = file.chatId ? titles.get(file.chatId) || t('library.unknownHunt') : key === 'uploads' ? t('library.uploads') : t('library.otherFiles');
+        byKey.set(key, { key, chatId: file.chatId ?? null, title, files: [] });
+      }
+      byKey.get(key).files.push(file);
+    }
+    const list = [...byKey.values()];
+    return [...list.filter((g) => g.chatId), ...list.filter((g) => !g.chatId)];
+  }, [files.items, chats.items]);
 
   const upload = (fileList) => {
     Array.from(fileList ?? []).forEach((file) => {
@@ -109,11 +137,29 @@ export default function LibraryPage() {
         }}
       />
 
-      <label className="library-search">
-        <Icon name="search" size={18} />
-        <span className="visually-hidden">{t('library.search')}</span>
-        <input type="search" placeholder={t('library.search')} value={query} onChange={(event) => setQuery(event.target.value)} />
-      </label>
+      <div className="library-toolbar">
+        <label className="library-search">
+          <Icon name="search" size={18} />
+          <span className="visually-hidden">{t('library.search')}</span>
+          <input type="search" placeholder={t('library.search')} value={query} onChange={(event) => setQuery(event.target.value)} />
+        </label>
+        <div className="segmented library-group-toggle" role="group" aria-label={t('library.group.hunt')}>
+          <button type="button" className="segmented__item" aria-pressed={grouped} onClick={() => setGrouped(true)}>
+            {t('library.group.hunt')}
+          </button>
+          <button type="button" className="segmented__item" aria-pressed={!grouped} onClick={() => setGrouped(false)}>
+            {t('library.group.all')}
+          </button>
+        </div>
+      </div>
+
+      <div className="library-chips" role="tablist" aria-label={t('library.search')}>
+        {CATEGORIES.map((c) => (
+          <button key={c} type="button" role="tab" aria-selected={category === c} className="library-chip" onClick={() => setCategory(c)}>
+            {t(`library.categories.${c}`)}
+          </button>
+        ))}
+      </div>
 
       {uploads.length > 0 && (
         <ul className="library-uploads" aria-live="polite">
@@ -140,24 +186,26 @@ export default function LibraryPage() {
             : { icon: 'library', title: t('library.emptyTitle'), description: t('library.emptyBody'), action: uploadButton }
         }
       >
-        <ul className="library-list">
-          {files.items.map((file) => (
-            <li key={file.id} className="library-item">
-              <span className="library-item__badge" style={{ '--badge-color': `var(--file-${KIND_BADGES[file.kind] ? file.kind : 'other'})` }} aria-hidden="true">
-                {KIND_BADGES[file.kind] ?? KIND_BADGES.other}
-              </span>
-              <span className="library-item__main">
-                <span className="library-item__name">{file.name}</span>
-                <span className="library-item__meta">
-                  {file.source === 'agent' && <span className="tag">{t('library.fromAgent')}</span>}
-                  {formatBytes(file.size)} · {formatRelativeDate(file.updatedAt)}
-                </span>
-              </span>
-              <IconButton icon="download" size={16} label={t('library.download', { name: file.name })} onClick={() => download(file)} />
-              <IconButton icon="trash" size={16} label={t('library.deleteFile', { name: file.name })} onClick={() => setFileToDelete(file)} />
-            </li>
-          ))}
-        </ul>
+        {(grouped ? groups : [{ key: 'all', title: null, files: files.items }]).map((group) => (
+          <section key={group.key} className="library-group" aria-label={group.title ?? t('library.group.all')}>
+            {group.title && (
+              <header className="library-group__head">
+                <h2 className="library-group__title">{group.title}</h2>
+                <span className="library-group__count">{t('library.files', { count: group.files.length })}</span>
+                {group.chatId && (
+                  <Link className="library-group__link" to={ROUTES.chat(group.chatId)}>
+                    {t('library.openHunt')}
+                  </Link>
+                )}
+              </header>
+            )}
+            <ul className="library-list">
+              {group.files.map((file) => (
+                <FileRow key={file.id} file={file} onPreview={setPreviewFile} onDownload={download} onDelete={setFileToDelete} />
+              ))}
+            </ul>
+          </section>
+        ))}
 
         {files.hasMore && (
           <div className="load-more">
@@ -167,6 +215,8 @@ export default function LibraryPage() {
           </div>
         )}
       </AsyncContent>
+
+      <PreviewModal file={previewFile} onClose={() => setPreviewFile(null)} onDownload={download} />
 
       <Modal
         isOpen={Boolean(fileToDelete)}
@@ -185,5 +235,78 @@ export default function LibraryPage() {
         }
       />
     </div>
+  );
+}
+
+function FileRow({ file, onPreview, onDownload, onDelete }) {
+  return (
+    <li className="library-item">
+      <span className="library-item__badge" style={{ '--badge-color': `var(--file-${KIND_BADGES[file.kind] ? file.kind : 'other'})` }} aria-hidden="true">
+        {KIND_BADGES[file.kind] ?? KIND_BADGES.other}
+      </span>
+      <span className="library-item__main">
+        {file.previewable ? (
+          <button type="button" className="library-item__name library-item__name--button" onClick={() => onPreview(file)}>
+            {file.name}
+          </button>
+        ) : (
+          <span className="library-item__name">{file.name}</span>
+        )}
+        <span className="library-item__meta">
+          {file.source === 'agent' && <span className="tag">{t('library.fromAgent')}</span>}
+          {file.category && file.category !== 'file' && <span className="library-item__cat">{t(`library.categories.${file.category}`)}</span>}
+          {formatBytes(file.size)} · {formatRelativeDate(file.updatedAt)}
+        </span>
+      </span>
+      {file.previewable && <IconButton className="library-item__preview" icon="file" size={16} label={t('library.preview', { name: file.name })} onClick={() => onPreview(file)} />}
+      <IconButton icon="download" size={16} label={t('library.download', { name: file.name })} onClick={() => onDownload(file)} />
+      <IconButton icon="trash" size={16} label={t('library.deleteFile', { name: file.name })} onClick={() => onDelete(file)} />
+    </li>
+  );
+}
+
+/* Inline preview: images through their signed URL, text/markdown fetched as text. */
+function PreviewModal({ file, onClose, onDownload }) {
+  const [state, setState] = useState({ loading: false, text: null, url: null, truncated: false, error: null });
+  useEffect(() => {
+    if (!file) return undefined;
+    let active = true;
+    setState({ loading: true, text: null, url: null, truncated: false, error: null });
+    const load = file.kind === 'image' ? api.library.getDownloadUrl(file.id).then(({ url }) => ({ url })) : file.kind === 'pdf' ? Promise.resolve({}) : api.library.preview(file.id).then(({ text, truncated }) => ({ text, truncated }));
+    load
+      .then((res) => active && setState({ loading: false, text: res.text ?? null, url: res.url ?? null, truncated: Boolean(res.truncated), error: null }))
+      .catch((error) => active && setState({ loading: false, text: null, url: null, truncated: false, error }));
+    return () => {
+      active = false;
+    };
+  }, [file]);
+
+  const isMarkdown = /\.md$/i.test(file?.name ?? '');
+  return (
+    <Modal
+      isOpen={Boolean(file)}
+      onClose={onClose}
+      title={file?.name ?? ''}
+      size="lg"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            {t('common.close')}
+          </Button>
+          <Button variant="primary" icon={<Icon name="download" size={16} />} onClick={() => onDownload(file)}>
+            {t('library.download', { name: '' }).trim()}
+          </Button>
+        </>
+      }
+    >
+      <div className="library-preview">
+        {state.loading && <Spinner />}
+        {state.error && <p className="library-preview__note">{errorMessage(state.error)}</p>}
+        {!state.loading && !state.error && file?.kind === 'pdf' && <p className="library-preview__note">{t('library.noPreview')}</p>}
+        {state.url && safeUrl(state.url) && <img className="library-preview__img" src={safeUrl(state.url)} alt={file?.name ?? ''} />}
+        {state.text !== null && (isMarkdown ? <div className="library-preview__md"><Markdown text={state.text} /></div> : <pre className="library-preview__pre">{state.text}</pre>)}
+        {state.truncated && <p className="library-preview__note">{t('library.truncated')}</p>}
+      </div>
+    </Modal>
   );
 }

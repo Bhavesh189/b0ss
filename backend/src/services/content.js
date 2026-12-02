@@ -7,41 +7,8 @@ import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 
 // ---- goals ---------------------------------------------------------------
-
-function toGoal(g) {
-  return {
-    id: g.id,
-    title: g.title,
-    status: g.status,
-    progress: g.progress,
-    nextStep: g.nextStep ?? '',
-    dueDate: g.dueDate ?? null,
-    createdAt: g.createdAt,
-  };
-}
-
-export async function listGoals(userId) {
-  const items = await userData(userId).goals.all();
-  items.sort((a, b) => newestFirst(a.createdAt, b.createdAt));
-  return { items: items.map(toGoal) };
-}
-
-export async function createGoal(userId, { title, nextStep, dueDate }) {
-  const now = new Date().toISOString();
-  const goal = { id: id('goal'), title, nextStep: nextStep ?? '', dueDate: dueDate ?? null, status: 'on-track', progress: 0, createdAt: now, updatedAt: now };
-  await userData(userId).goals.insert(goal);
-  return toGoal(goal);
-}
-
-export async function updateGoal(userId, goalId, changes) {
-  const goal = await userData(userId).goals.patch(goalId, { ...changes, updatedAt: new Date().toISOString() });
-  if (!goal) throw errors.notFound('Goal');
-  return toGoal(goal);
-}
-
-export async function deleteGoal(userId, goalId) {
-  if (!(await userData(userId).goals.remove(goalId))) throw errors.notFound('Goal');
-}
+// Goals moved to services/goals.js (agent-created goals with their own runs).
+export { listGoals, createGoal, updateGoal, deleteGoal, completeGoal } from './goals.js';
 
 // ---- feed ----------------------------------------------------------------
 

@@ -13,7 +13,7 @@ import { createChats, createMessages } from './fixtures/chats';
 import { createFeed } from './fixtures/feed';
 import { createGoals } from './fixtures/goals';
 import { createFiles } from './fixtures/library';
-import { createSpaces } from './fixtures/spaces';
+import { createWarRoom } from './fixtures/warroom';
 import { seededUser, user } from './fixtures/user';
 
 const SETTINGS_KEY = 'b0ss.dev.settings';
@@ -45,7 +45,7 @@ export const db = {
   goals: seed ? createGoals() : [],
   feed: seed ? createFeed() : [],
   files: seed ? createFiles() : [],
-  spaces: seed ? createSpaces() : [],
+  warroom: seed ? createWarRoom() : { nodes: [], edges: [], chains: [] },
   armory: createArmoryState({ seed }),
   account: createAccountState({ seed }),
 };

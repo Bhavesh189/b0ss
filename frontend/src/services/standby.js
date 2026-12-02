@@ -65,10 +65,10 @@ export function createStandbyApi() {
       // No server here: nothing to sync. Stays open until aborted.
       stream: (_, { signal } = {}) => new Promise((resolve) => signal?.addEventListener('abort', resolve)),
     },
-    goals: { list: emptyList, create: notLive, update: notLive, remove: notLive },
-    feed: { list: emptyPage },
-    library: { list: emptyPage, upload: notLive, remove: notLive, getDownloadUrl: notLive },
-    spaces: { list: emptyList, create: notLive },
+    goals: { list: emptyList, create: notLive, update: notLive, pause: notLive, resume: notLive, remove: notLive },
+    feed: { list: async () => ({ items: [], nextCursor: null, mine: [], awaitingDisclosure: 0 }), setOptOut: notLive, verifyBugcrowd: notLive, adminList: async () => ({ items: [] }), adminSetHidden: notLive },
+    library: { list: emptyPage, upload: notLive, remove: notLive, getDownloadUrl: notLive, preview: notLive },
+    warroom: { graph: async () => ({ targets: [], nodes: [], edges: [], chains: [] }), timeline: emptyList, setChainStatus: notLive, removeNode: notLive },
     settings: {
       get: async () => ({ ...DEFAULT_SETTINGS, ...readLocalSettings() }),
       async update(changes) {

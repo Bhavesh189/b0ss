@@ -86,6 +86,7 @@ export function toSchedule(s) {
     status: s.status,
     nextRunAt: s.nextRunAt ? new Date(s.nextRunAt).toISOString() : null,
     lastRunAt: s.lastRunAt ? new Date(s.lastRunAt).toISOString() : null,
+    ...(s.goalId && { goalId: s.goalId }),
   };
 }
 
@@ -95,7 +96,8 @@ export function toSchedule(s) {
 
 export async function listSchedules(userId, { kind, includeFinished = false } = {}) {
   const filter = { userId };
-  if (kind) filter.kind = kind;
+  // Goal runs are shown on their goal, not in the schedules list.
+  filter.kind = kind || { $ne: 'goal' };
   if (!includeFinished) filter.status = { $in: ['active', 'paused'] };
   const rows = await Schedule.find(filter).sort({ createdAt: -1 }).limit(200).lean();
   return rows.map(toSchedule);
@@ -156,6 +158,25 @@ export async function createReminder(userId, { at, inMinutes, note, chatId, crea
     status: 'active',
     nextRunAt: when,
     createdByJobId,
+  });
+  return toSchedule(row);
+}
+
+/** One-time run for a goal (goals.js owns the goal; this row only fires it). */
+export async function createGoalRun(userId, { goalId, title, at, chatId = null }, now = new Date()) {
+  const when = new Date(at);
+  if (Number.isNaN(when.getTime()) || when.getTime() < now.getTime()) throw errors.validation('runAt must be in the future', { field: 'runAt' });
+  if (when.getTime() - now.getTime() > MAX_REMINDER_AHEAD_MS) throw errors.validation('Goals can be scheduled at most a year ahead', { field: 'runAt' });
+  const row = await Schedule.create({
+    userId,
+    sid: id('gol'),
+    kind: 'goal',
+    goalId,
+    title: String(title).slice(0, 200),
+    prompt: '',
+    chatId,
+    status: 'active',
+    nextRunAt: when,
   });
   return toSchedule(row);
 }
@@ -227,6 +248,10 @@ async function fire(row, ownerId, now) {
     await assertCanReply(userId);
   } catch {
     await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'paused', lastError: 'recharge_required', ...release } });
+    if (row.kind === 'goal' && row.goalId) {
+      const { userData } = await import('../storage/userData.js');
+      await userData(userId).goals.patch(row.goalId, { status: 'paused', pausedReason: 'recharge_required', updatedAt: new Date().toISOString() }).catch(() => null);
+    }
     await notify(userId, { type: 'schedule_paused', title: `Paused "${row.title || 'schedule'}": recharge your wallet to keep it running`, chatId: row.chatId });
     return { fired: false, skipped: 'recharge_required' };
   }
@@ -240,25 +265,39 @@ async function fire(row, ownerId, now) {
       chatId = null; // the hunt was deleted
     }
   }
+  // A goal run: the goal may have been deleted or finished meanwhile.
+  let goal = null;
+  if (row.kind === 'goal') {
+    const { userData } = await import('../storage/userData.js');
+    goal = row.goalId ? await userData(userId).goals.get(row.goalId) : null;
+    if (!goal || goal.status === 'done') {
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'cancelled', lastError: 'goal_gone', nextRunAt: null, ...release } });
+      return { fired: false, skipped: 'goal_gone' };
+    }
+  }
   if (!chatId) {
     if (row.kind === 'reminder') {
       await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'cancelled', lastError: 'hunt_deleted', nextRunAt: null, ...release } });
       return { fired: false, skipped: 'hunt_deleted' };
     }
-    const chat = await createChat(userId, { title: row.title || 'Scheduled hunt' });
+    const chat = await createChat(userId, { title: row.kind === 'goal' ? `Goal: ${row.title}`.slice(0, 120) : row.title || 'Scheduled hunt' });
     chatId = chat.id;
   }
 
+  const { goalPrompt } = await import('./goals.js');
   const content = row.kind === 'reminder'
     ? `Reminder you set: ${row.prompt}\n\n(This is your own one-time reminder firing. Check task_list and list_past_jobs for where things stand, including any sub-agent results, then continue the work.)`
-    : `Scheduled run of "${row.title}": ${row.prompt}`;
+    : row.kind === 'goal'
+      ? goalPrompt(goal)
+      : `Scheduled run of "${row.title}": ${row.prompt}`;
+  const runTitle = { reminder: 'Reminder', goal: 'Goal', cron: 'Scheduled' }[row.kind];
 
   let job = null;
   try {
     ({ job } = await startSystemTurn(userId, chatId, {
       content,
-      title: row.kind === 'reminder' ? `Reminder: ${row.title}` : `Scheduled: ${row.title}`,
-      source: row.kind === 'reminder' ? 'reminder' : 'schedule',
+      title: `${runTitle}: ${row.title}`,
+      source: { reminder: 'reminder', goal: 'goal', cron: 'schedule' }[row.kind],
       dedupeKey,
     }));
   } catch (err) {
@@ -279,9 +318,13 @@ async function fire(row, ownerId, now) {
     { _id: row._id, leaseOwner: ownerId },
     { $set: { ...advance, lastRunAt: now, lastError: null, chatId, ...release }, $inc: { runCount: 1 } },
   );
+  if (row.kind === 'goal') {
+    const { markGoalRunning } = await import('./goals.js');
+    await markGoalRunning(userId, row.goalId, { chatId }).catch(() => null);
+  }
   await notify(userId, {
-    type: row.kind === 'reminder' ? 'reminder_fired' : 'schedule_ran',
-    title: row.kind === 'reminder' ? `Reminder: ${row.title}` : `Scheduled hunt started: ${row.title}`,
+    type: { reminder: 'reminder_fired', goal: 'goal_started', cron: 'schedule_ran' }[row.kind],
+    title: { reminder: `Reminder: ${row.title}`, goal: `Goal started: ${row.title}`, cron: `Scheduled hunt started: ${row.title}` }[row.kind],
     chatId,
   });
   return { fired: true, jobId: String(job._id), chatId };

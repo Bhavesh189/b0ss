@@ -37,7 +37,6 @@ import {
   Inbox,
   KeyRound,
   Keyboard,
-  LayoutGrid,
   Link2,
   Lock,
   LogOut,
@@ -80,6 +79,8 @@ import {
   Wallet,
   WifiOff,
   X,
+  Waypoints,
+  Pause,
 } from 'lucide-react';
 
 const ICONS = {
@@ -145,7 +146,8 @@ const ICONS = {
   settings: Settings,
   sparkle: Sparkles,
   smile: SmilePlus,
-  spaces: LayoutGrid,
+  warRoom: Waypoints,
+  pause: Pause,
   speaker: Volume2,
   star: Star,
   stop: Square,

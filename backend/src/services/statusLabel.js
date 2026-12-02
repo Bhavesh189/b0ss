@@ -122,7 +122,7 @@ const TOOLS = {
   list_dir: ['writing', (a) => (a.path ? `Looking in ${fileOf(a.path) || 'workspace'}` : 'Looking at files')],
   share_file: ['writing', (a) => `Sharing ${a.name ? redact(a.name) : fileOf(a.path)}`],
   write_report: ['writing', (a) => (a.title ? `Writing report: ${redact(a.title)}` : 'Writing report')],
-  feed_post: ['writing', (a) => (a.title ? `Posting: ${redact(a.title)}` : 'Posting an update')],
+  check_disclosure: ['thinking', () => 'Checking public disclosure'],
   list_programs: ['recon', (a) => `Finding ${platformName(a.platform) || 'bug bounty'} programs`],
   find_programs: ['recon', (a) => `Finding ${platformName(a.platform) || 'bug bounty'} programs${a.query && a.query !== 'any' ? ` for ${redact(a.query)}` : ''}`],
   get_program_scope: ['recon', (a) => `Reading ${platformName(a.platform) || ''} scope${a.handle || a.program ? ` for ${redact(a.handle ?? a.program)}` : ''}`.replace('  ', ' ')],
@@ -136,6 +136,12 @@ const TOOLS = {
   cancel_schedule: ['thinking', () => 'Cancelling a schedule'],
   react_to_message: ['thinking', () => 'Reacting'],
   create_goal: ['thinking', (a) => (a.title ? `New goal: ${redact(a.title)}` : 'Setting a goal')],
+  update_goal: ['thinking', () => 'Updating a goal'],
+  list_goals: ['thinking', () => 'Checking goals'],
+  complete_goal: ['thinking', () => 'Goal done'],
+  add_graph_node: ['recon', (a) => (a.type === 'finding' ? `Logging finding: ${redact(a.label)}` : `Mapping ${redact(a.label)}`)],
+  link_findings: ['thinking', () => 'Linking findings'],
+  propose_chain: ['writing', (a) => (a.title ? `Chaining: ${redact(a.title)}` : 'Proposing a bug chain')],
 };
 
 /**
