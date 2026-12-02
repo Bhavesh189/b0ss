@@ -794,7 +794,7 @@
 }
 
 .avatar-preview .b0ss-avatar__visual {
-  max-width: min(220px, 70vw);
+  max-width: min(180px, 60vw);
 }
 
 .voice-picker {

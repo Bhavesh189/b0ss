@@ -1,0 +1,215 @@
+/* ScreenScene.css — per-action scenes on the avatar's laptop screen (100 x 80 box). Colours: currentColor = theme glow, --op-dim = muted line. */
+.scr-dim {
+  fill: var(--op-dim);
+}
+.scr-dim-stroke {
+  stroke: var(--op-dim);
+  fill: none;
+  stroke-linecap: round;
+}
+.scr-hot {
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 0;
+}
+path.scr-hot.scr-hand {
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+.scr-hot-fill {
+  fill: currentColor;
+  opacity: 0.25;
+}
+.scr-panel {
+  fill: #0f141a;
+}
+.scr-frame {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  opacity: 0.75;
+}
+.scr-panel.scr-frame {
+  fill: #0f141a;
+}
+.scr-block {
+  fill: rgba(210, 222, 235, 0.12);
+}
+.scr-page {
+  fill: rgba(235, 240, 245, 0.92);
+}
+.scr-ink {
+  fill: #1c2430;
+}
+.scr-check,
+.scr-x {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.scr-err {
+  fill: var(--op-err);
+  opacity: 0.25;
+}
+.scr-x {
+  stroke: var(--op-err);
+}
+.scr-err-dim {
+  fill: rgba(248, 113, 113, 0.35);
+}
+
+.scr-scroll {
+  animation: scr-scroll 6s linear infinite;
+}
+.scr-scroll--fast {
+  animation-duration: 2.6s;
+}
+.scr-scroll--slow {
+  animation-duration: 11s;
+}
+@keyframes scr-scroll {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(calc(var(--step, 60px) * -1));
+  }
+}
+
+.scr-blink {
+  animation: scr-blink 1s steps(1) infinite;
+}
+@keyframes scr-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.scr-type {
+  transform-box: fill-box;
+  transform-origin: 0 50%;
+  animation: scr-type 3.2s steps(14) infinite;
+}
+@keyframes scr-type {
+  from {
+    transform: scaleX(0.05);
+  }
+  70%,
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.scr-sweep {
+  transform-box: fill-box;
+  transform-origin: 0% 100%;
+  animation: scr-spin 2.4s linear infinite;
+}
+.scr-hand {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: scr-spin 4s linear infinite;
+}
+@keyframes scr-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.scr-ping {
+  animation: scr-ping 2.1s ease-out infinite;
+}
+@keyframes scr-ping {
+  0%,
+  100% {
+    opacity: 0.15;
+  }
+  20% {
+    opacity: 1;
+  }
+}
+
+.scr-file {
+  animation: scr-file 1.8s ease-in-out infinite;
+  opacity: 0.45;
+}
+@keyframes scr-file {
+  30% {
+    opacity: 1;
+  }
+}
+
+.scr-fill {
+  transform-box: fill-box;
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+  animation: scr-fill 4.6s ease-out infinite;
+}
+@keyframes scr-fill {
+  0% {
+    transform: scaleX(0);
+  }
+  12%,
+  88% {
+    transform: scaleX(1);
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 0;
+  }
+}
+
+.scr-card {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: scr-card 2.7s ease-in-out infinite;
+  opacity: 0;
+}
+@keyframes scr-card {
+  0% {
+    opacity: 0;
+    transform: translateX(24px) scaleX(0.6);
+  }
+  15%,
+  30% {
+    opacity: 1;
+    transform: none;
+  }
+  45%,
+  100% {
+    opacity: 0;
+    transform: translateX(-24px) scaleX(0.6);
+  }
+}
+
+.scr-popup {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: scr-pop 3s ease-out infinite;
+}
+@keyframes scr-pop {
+  0% {
+    transform: scale(0.2);
+    opacity: 0;
+  }
+  15%,
+  85% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.scr-pulse {
+  animation: scr-pulse 1.6s ease-in-out infinite;
+}
+@keyframes scr-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+

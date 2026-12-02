@@ -56,6 +56,10 @@ const TOOL_SCENES = {
   reply: 'write',
   list_programs: 'recon',
   get_program_scope: 'recon',
+  find_programs: 'recon',
+  draft_platform_report: 'write',
+  submit_platform_report: 'write',
+  request_platform_connect: 'vault',
   request_approval: 'approval',
   request_vault_secret: 'vault',
   spawn_subagent: 'spawn',
@@ -95,3 +99,15 @@ export function outroFor(action) {
 }
 
 export const OUTRO_MS = { done: 1300, error: 1700 };
+
+/**
+ * Tool steps that mean "a bug was found": the agent only writes a report or
+ * a platform draft once it has a real finding. These trigger the avatar's
+ * celebration (cap, gold chain, star-burst). `finding` is accepted too, so
+ * the backend can send an explicit event later without a frontend change.
+ */
+const FINDING_ACTIONS = new Set(['finding', 'write_report', 'draft_platform_report', 'submit_platform_report']);
+
+export function isFindingAction(action) {
+  return Boolean(action) && FINDING_ACTIONS.has(action);
+}

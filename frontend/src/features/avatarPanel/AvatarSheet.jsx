@@ -63,7 +63,7 @@ export default function AvatarSheet() {
       >
         <span className="avatar-sheet__grabber" aria-hidden="true" />
         {/* Only mounted while open, so the animation doesn't run off-screen */}
-        {sheetOpen && <AvatarStage size={240} name={settings.assistantName} followWork />}
+        {sheetOpen && <AvatarStage size={210} name={settings.assistantName} followWork />}
         <button type="button" className="avatar-sheet__done" onClick={() => setAvatarSheetOpen(false)}>
           {t('common.close')}
         </button>

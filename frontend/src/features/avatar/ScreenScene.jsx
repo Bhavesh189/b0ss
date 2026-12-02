@@ -2,12 +2,14 @@
   ScreenScene.jsx
   ---------------------------------------------------------------------------
   What plays on the operator's computer screen, one small SVG scene per
-  action. Drawn in a 100 × 80 box; OperatorFigure maps that box onto the
-  tilted (3/4) screen. Motion is plain CSS keyframes (see OperatorFigure.css),
+  action. Drawn in a 100 × 80 box; BotFigure maps that box onto the
+  tilted (3/4) laptop screen. Motion is plain CSS keyframes (ScreenScene.css),
   so scenes cost nothing in JS and freeze under reduced motion.
 
   Colours: `currentColor` is the theme glow; `.scr-dim` is a muted line.
 */
+
+import './ScreenScene.css';
 
 const rows = (count, fn) => Array.from({ length: count }, (_, index) => fn(index));
 

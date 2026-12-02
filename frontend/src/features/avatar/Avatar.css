@@ -27,7 +27,7 @@
   aspect-ratio: 1;
 }
 
-.b0ss-avatar__visual > .b0ss-op {
+.b0ss-avatar__visual > .b0ss-bot {
   position: absolute;
   inset: 0;
 }
@@ -163,7 +163,7 @@
   align-items: center;
   gap: var(--space-2);
   max-width: 100%;
-  padding: 3px var(--space-3) 3px 3px;
+  padding: 3px 3px 3px var(--space-3);
   box-sizing: border-box;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
@@ -191,11 +191,32 @@ button.b0ss-avatar-dock:focus-visible {
   border-radius: var(--radius-pill);
 }
 
+/* Round DP of his head, on the right like an assistant's profile picture */
+.b0ss-avatar-dock__dp {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(80% 80% at 50% 20%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 70%),
+    var(--surface-muted, var(--surface));
+}
+
+/* The DP gently pulses its ring while he is working */
+.b0ss-avatar-dock:not([data-state='idle']):not([data-state='listening']) .b0ss-avatar-dock__dp {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
 .b0ss-avatar-dock__text {
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   min-width: 0;
   line-height: 1.2;
+  text-align: right;
 }
 
 .b0ss-avatar-dock .b0ss-avatar__name {

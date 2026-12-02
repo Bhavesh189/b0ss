@@ -9,21 +9,24 @@
     <Avatar size={220} state="recon" />  // props override the store
     <AvatarDock />                       // compact pill for headers / composer
 
-  The avatar is a full-body hooded operator rigged in SVG (see
-  OperatorFigure): idle he stands, arms down; given work, a laptop slides in
-  and he types, with a scene per action on its screen. The status line is the
-  live title of the current step, sent by the server.
-  Reduced motion keeps a still pose per state; the voice-lit grille still reacts.
+  The avatar is Bhavesh's hooded bot drawn in SVG (see BotFigure): small it
+  shows head to belly with hands (`variant="bust"`, the default); the call
+  screen passes `variant="full"` for the whole body. Idle he looks left and
+  right and blinks; given work, a laptop slides in, headphones appear and he
+  types, with a scene per action on its screen; a finding earns a cap, a gold
+  chain and a star-burst. The status line is the live title of the current
+  step, sent by the server. Reduced motion keeps a still pose per state; the
+  voice line on his face still reacts.
 */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import OperatorFigure from './OperatorFigure';
+import BotFigure from './BotFigure';
 import { DEFAULT_LABELS, WORKING_STATES, normalizeState, useAvatarActivity } from './avatarStore';
 import useThemeColors from './useThemeColors';
 import './Avatar.css';
 
 /** Named sizes in px. */
-const SIZES = { sm: 96, md: 200, lg: 440 };
+const SIZES = { sm: 96, md: 160, lg: 420 };
 
 /* --- capability checks (run once per page) ------------------------------ */
 
@@ -83,7 +86,7 @@ function useResolvedActivity(stateProp, labelProp, followWork = false) {
 /* Visual only (no status line)                                             */
 /* ------------------------------------------------------------------------ */
 
-function AvatarVisual({ px, state, streaming, action }) {
+function AvatarVisual({ px, state, streaming, action, variant }) {
   const reducedMotion = useReducedMotion();
   const colors = useThemeColors();
   // Width is fixed in px; CSS may cap it (max-width) and the square follows.
@@ -91,7 +94,7 @@ function AvatarVisual({ px, state, streaming, action }) {
 
   return (
     <div className="b0ss-avatar__visual" style={style} data-state={state}>
-      <OperatorFigure px={px} state={state} action={action} streaming={streaming} colors={colors} reducedMotion={reducedMotion} />
+      <BotFigure px={px} state={state} action={action} streaming={streaming} colors={colors} reducedMotion={reducedMotion} variant={variant} />
     </div>
   );
 }
@@ -111,6 +114,7 @@ function AvatarVisual({ px, state, streaming, action }) {
  * @param {boolean} [props.showStatus=true]
  * @param {boolean} [props.showName=true]  hide the name when a heading already says it
  * @param {boolean} [props.followWork=false] show live hunt work over a calm prop state
+ * @param {'bust'|'full'} [props.variant='bust'] head-to-belly, or the whole body (call screen)
  * @param {string} [props.className]
  */
 export default function Avatar({
@@ -121,6 +125,7 @@ export default function Avatar({
   showStatus = true,
   showName = true,
   followWork = false,
+  variant = 'bust',
   className = '',
 }) {
   const { state, label, streaming, action } = useResolvedActivity(stateProp, labelProp, followWork);
@@ -128,7 +133,7 @@ export default function Avatar({
 
   return (
     <figure className={`b0ss-avatar ${className}`.trim()} data-state={state}>
-      <AvatarVisual px={px} state={state} streaming={streaming} action={action} />
+      <AvatarVisual px={px} state={state} streaming={streaming} action={action} variant={variant} />
       {showStatus && (
         <figcaption className="b0ss-avatar__status">
           {showName && <span className="b0ss-avatar__name">{name}</span>}
@@ -173,8 +178,8 @@ function StatusLabel({ state, label }) {
 }
 
 /**
- * Compact persistent dock: a 36px face, the name and the status.
- * Sits in a header or above the composer.
+ * Compact persistent dock: the status text and a small round DP of his head,
+ * like an assistant's profile picture. Sits on the right of the header.
  */
 export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', className = '', onClick }) {
   const { state, label, streaming, action } = useResolvedActivity(stateProp, labelProp);
@@ -187,10 +192,12 @@ export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', 
       onClick={onClick}
       {...(onClick ? { type: 'button' } : {})}
     >
-      <AvatarVisual px={36} state={state} streaming={streaming} action={action} />
       <span className="b0ss-avatar-dock__text">
         <span className="b0ss-avatar__name">{name}</span>
         <StatusLabel state={state} label={label} />
+      </span>
+      <span className="b0ss-avatar-dock__dp">
+        <AvatarVisual px={40} state={state} streaming={streaming} action={action} />
       </span>
     </Tag>
   );

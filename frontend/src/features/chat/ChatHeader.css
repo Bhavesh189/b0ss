@@ -59,18 +59,17 @@
   }
 }
 
-.chat-header__lead {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
+/* The avatar DP sits at the far right of the header (status text + round DP) */
+.chat-header__dock {
+  flex-shrink: 1;
   min-width: 0;
+  max-width: min(260px, 46vw);
+  margin-left: var(--space-1);
 }
 
-/* The dock carries status; the hunt title follows after a hairline */
-.chat-header__dock {
-  flex-shrink: 0;
-  padding-right: var(--space-3);
-  border-right: 1px solid var(--border);
+/* While the desktop side panel is open it already shows the avatar */
+.app-layout--avatar-panel .chat-header__dock {
+  display: none;
 }
 
 /* Home: no title row, so the header melts into the page */
@@ -81,7 +80,13 @@
   backdrop-filter: none;
 }
 
+/* Small screens: just the round DP, no status text */
 @media (max-width: 560px) {
+  .chat-header__dock {
+    padding: 2px;
+    border-color: transparent;
+    background: transparent;
+  }
   .chat-header__dock .b0ss-avatar-dock__text {
     display: none;
   }

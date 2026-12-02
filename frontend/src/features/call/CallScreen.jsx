@@ -29,7 +29,7 @@ export default function CallScreen() {
     return (
       <div className="call-screen">
         <div className="call-screen__stage">
-          <Avatar size="lg" state="thinking" label={t('call.connecting')} showStatus={false} />
+          <Avatar size="lg" variant="full" state="thinking" label={t('call.connecting')} showStatus={false} />
           <p className="call-screen__status">{t('call.connecting')}</p>
         </div>
       </div>
@@ -59,7 +59,7 @@ function GoogleGateCall({ assistantName, navigate }) {
         <span />
       </header>
       <div className="call-screen__stage">
-        <Avatar size="lg" name={assistantName} state="idle" label={t('gate.title')} />
+        <Avatar size="lg" variant="full" name={assistantName} state="idle" label={t('gate.title')} />
         <GoogleGateCard className="call-screen__gate" body={t('gate.callBody')} />
       </div>
       <footer className="call-screen__controls">
@@ -125,6 +125,7 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
         {/* The one place the avatar is shown large */}
         <Avatar
           size="lg"
+          variant="full"
           name={assistantName}
           state={call.activity?.state ?? AVATAR_STATE[call.phase] ?? 'idle'}
           label={call.activity?.label ?? statusText}

@@ -34,7 +34,7 @@ export default function AvatarPanel() {
           <Icon name="chevronRight" size={16} strokeWidth={2.2} />
         </button>
       </header>
-      <AvatarStage size={250} name={settings.assistantName} showName={false} className="avatar-panel__stage" followWork />
+      <AvatarStage size={190} name={settings.assistantName} showName={false} className="avatar-panel__stage" followWork />
       <p className="avatar-panel__hint">{t('avatarPanel.hint')}</p>
     </aside>
   );

@@ -15,7 +15,7 @@ export default function VoiceSection() {
 
       <SettingsGroup title={t('voice.avatar')} description={t('voice.avatarHint')}>
         {/* Same theme-matched stage as the side panel; it shrinks to fit any width */}
-        <AvatarStage size={220} name={settings.assistantName} className="avatar-preview" />
+        <AvatarStage size={180} name={settings.assistantName} className="avatar-preview" />
       </SettingsGroup>
 
       <SettingsGroup title={t('voice.speakingStyle')} description={t('voice.speakingStyleHint')}>

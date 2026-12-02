@@ -2,7 +2,7 @@
 
 .avatar-panel {
   flex: none;
-  width: clamp(280px, 24vw, 340px);
+  width: clamp(232px, 19vw, 272px);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);

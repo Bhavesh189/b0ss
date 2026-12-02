@@ -1,0 +1,434 @@
+/*
+  BotFigure.css
+  ---------------------------------------------------------------------------
+  Look of the hooded bot. Live values written by BotFigure each frame:
+    --eye-open        1 = open, ~0.1 = mid-blink (eye scaleY)
+    --desk            0 -> 1 laptop + headphones in
+    --key             keyboard press amount
+    --voice           voice level 0..1 (voice line glow)
+    --screen-light    screen light on him
+    --flicker         slight screen flicker
+  The bot keeps its grey hoodie in every theme; only the glow (eyes, voice
+  line, circuit dots, laptop scene) follows the theme via --avatar-glow.
+  Light themes get a slightly crisper outline so the grey reads on white.
+*/
+
+.b0ss-bot {
+  --bb-hood: #5b5f66;
+  --bb-hood-hi: #7a7e86;
+  --bb-body: #50545b;
+  --bb-body-hi: #6a6e75;
+  --bb-inside: #1c1e22;
+  --bb-rim: #73777e;
+  --bb-screen: #1a1c20;
+  --bb-screen-hi: #2c2f35;
+  --bb-line: rgba(0, 0, 0, 0.22);
+  --bb-outline: rgba(0, 0, 0, 0.28);
+  --bb-hand: #3d4046;
+  --bb-legs: #2f3237;
+  --bb-boots: #1c1e22;
+  --op-display: #0a0e13;
+  --op-dim: rgba(210, 222, 235, 0.32);
+  --op-err: #f87171;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  color: var(--avatar-glow);
+  contain: layout paint;
+}
+
+.b0ss-bot[data-dark] {
+  --bb-outline: rgba(0, 0, 0, 0.5);
+}
+
+.b0ss-bot svg {
+  display: block;
+  overflow: visible;
+}
+
+/* gradient stops */
+.bb-c-hood-hi { stop-color: var(--bb-hood-hi); }
+.bb-c-hood { stop-color: var(--bb-hood); }
+.bb-c-body-hi { stop-color: var(--bb-body-hi); }
+.bb-c-body { stop-color: var(--bb-body); }
+.bb-c-screen-hi { stop-color: var(--bb-screen-hi); }
+.bb-c-screen { stop-color: var(--bb-screen); }
+
+/* --- body ---------------------------------------------------------------- */
+
+.bb-body {
+  stroke: var(--bb-outline);
+  stroke-width: 1.2;
+}
+.bb-pocket {
+  fill: rgba(0, 0, 0, 0.08);
+  stroke: var(--bb-line);
+  stroke-width: 1.2;
+}
+.bb-fold {
+  fill: none;
+  stroke: rgba(0, 0, 0, 0.12);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.bb-legs path:first-child {
+  fill: var(--bb-legs);
+}
+.bb-boots {
+  fill: var(--bb-boots);
+}
+.bb-shadow {
+  fill: color-mix(in srgb, var(--text, #000) 14%, transparent);
+}
+.bb-desk-top {
+  fill: #3a3e45;
+  stroke: rgba(255, 255, 255, 0.08);
+}
+.bb-desk-leg {
+  stroke: #33373d;
+  stroke-width: 5;
+  stroke-linecap: round;
+}
+.bb-desk {
+  opacity: var(--desk, 0);
+  transform: translateX(calc((1 - var(--desk, 0)) * 40px));
+}
+
+/* --- head ---------------------------------------------------------------- */
+
+.bb-hood {
+  stroke: var(--bb-outline);
+  stroke-width: 1.2;
+}
+.bb-hood-inside {
+  fill: var(--bb-inside);
+}
+.bb-hood-rim {
+  fill: none;
+  stroke: var(--bb-rim);
+  stroke-width: 9;
+}
+.bb-hood-v {
+  fill: none;
+  stroke: var(--bb-rim);
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.bb-circuit path {
+  fill: none;
+  stroke: rgba(0, 0, 0, 0.32);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+.bb-circuit circle {
+  fill: var(--avatar-glow);
+  opacity: 0.75;
+  animation: bb-dot 3.2s ease-in-out infinite;
+}
+.bb-circuit circle:nth-of-type(2n) {
+  animation-delay: 1.1s;
+}
+@keyframes bb-dot {
+  50% {
+    opacity: 0.25;
+  }
+}
+.b0ss-bot[data-working] .bb-circuit circle {
+  animation-duration: 0.9s;
+}
+
+.bb-screen {
+  stroke: rgba(255, 255, 255, 0.06);
+  stroke-width: 1;
+}
+.bb-screen-gloss {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.14);
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+
+.bb-eye {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scaleY(var(--eye-open, 1));
+}
+.bb-eyes {
+  filter: drop-shadow(0 0 3px var(--avatar-glow));
+}
+.bb-halo {
+  opacity: 0.75;
+}
+.b0ss-bot[data-working] .bb-halo {
+  opacity: calc(0.6 + var(--key, 0) * 0.4);
+}
+.b0ss-bot[data-outro='error'] {
+  --avatar-glow: #f87171 !important;
+}
+
+/* The voice line replaces a mouth: dim at rest, bright while speaking */
+.bb-voice {
+  fill: none;
+  stroke: var(--avatar-glow);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: calc(0.28 + var(--voice, 0) * 0.9);
+  filter: drop-shadow(0 0 2px var(--avatar-glow));
+}
+
+/* --- headphones (working) ----------------------------------------------- */
+
+.bb-phones {
+  opacity: var(--desk, 0);
+  transform: translateY(calc((1 - var(--desk, 0)) * -10px));
+}
+.bb-phones-band {
+  fill: none;
+  stroke: #24272c;
+  stroke-width: 4.5;
+  stroke-linecap: round;
+}
+.bb-phones-cup {
+  fill: #2a2d33;
+  stroke: rgba(255, 255, 255, 0.12);
+}
+.bb-phones-led {
+  fill: var(--avatar-glow);
+}
+
+/* --- laptop (working) ----------------------------------------------------- */
+
+.bb-laptop {
+  opacity: var(--desk, 0);
+  transform: translate(calc((1 - var(--desk, 0)) * 46px), calc((1 - var(--desk, 0)) * 18px));
+}
+.bb-deck {
+  fill: #2f3339;
+  stroke: rgba(255, 255, 255, 0.12);
+}
+.bb-keys {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.16);
+  stroke-width: 1.3;
+  stroke-dasharray: 3 2.2;
+}
+.bb-bezel {
+  fill: #14171c;
+  stroke: rgba(255, 255, 255, 0.16);
+}
+.bb-display {
+  fill: var(--op-display);
+}
+.bb-display-sheen {
+  fill: #fff;
+  opacity: calc(0.025 + var(--key, 0) * 0.02);
+  pointer-events: none;
+}
+
+/* --- arms --------------------------------------------------------------- */
+
+.bb-arm {
+  fill: none;
+  stroke: var(--bb-body);
+  stroke-width: 20;
+  stroke-linecap: round;
+}
+.bb-hand ellipse {
+  fill: var(--bb-hand);
+  stroke: var(--bb-outline);
+  stroke-width: 1;
+}
+.bb-keycard {
+  opacity: 0;
+  transform: scale(0.6);
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  transition: opacity 220ms ease, transform 260ms cubic-bezier(0.3, 1.4, 0.5, 1);
+}
+.bb-keycard rect {
+  fill: var(--avatar-glow);
+}
+.bb-keycard circle,
+.bb-keycard path {
+  fill: none;
+  stroke: #0b0d10;
+  stroke-width: 1.4;
+}
+.b0ss-bot[data-scene='vault'] .bb-keycard {
+  opacity: 1;
+  transform: none;
+}
+
+/* --- finding: cap, gold chain, star-burst ------------------------------- */
+
+.bb-cap {
+  opacity: 0;
+  transform: translateY(-70px) rotate(-14deg);
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  pointer-events: none;
+}
+.b0ss-bot[data-swag] .bb-cap {
+  opacity: 1;
+  transform: none;
+  animation: bb-cap-drop 900ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+@keyframes bb-cap-drop {
+  0% {
+    opacity: 0;
+    transform: translateY(-80px) rotate(-18deg);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(4px) rotate(3deg);
+  }
+  75% {
+    transform: translateY(-5px) rotate(-2deg);
+  }
+  100% {
+    transform: none;
+  }
+}
+.bb-cap-crown {
+  fill: #15171b;
+  stroke: rgba(255, 255, 255, 0.1);
+}
+.bb-cap-brim {
+  fill: #0e1013;
+}
+.bb-cap-seam {
+  stroke: rgba(255, 255, 255, 0.12);
+  stroke-width: 1;
+}
+.bb-cap-logo {
+  font: 700 16px/1 var(--font-mono, ui-monospace, monospace);
+  fill: var(--avatar-glow);
+}
+
+.bb-chain {
+  opacity: 0;
+  transform: translateY(-14px) scale(0.92);
+  transform-box: fill-box;
+  transform-origin: center top;
+}
+.b0ss-bot[data-swag] .bb-chain {
+  opacity: 1;
+  transform: none;
+  animation: bb-chain-in 800ms 250ms cubic-bezier(0.3, 1.5, 0.5, 1) both;
+}
+@keyframes bb-chain-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-18px) scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+.bb-chain-links {
+  fill: none;
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  stroke-dasharray: 0.1 6;
+}
+.bb-pendant-zero {
+  fill: none;
+  stroke: #8a6508;
+  stroke-width: 1.8;
+}
+.bb-pendant {
+  filter: drop-shadow(0 0 3px rgba(245, 197, 66, 0.7));
+}
+.b0ss-bot[data-swag] .bb-pendant circle {
+  animation: bb-shine 2.4s ease-in-out infinite;
+}
+@keyframes bb-shine {
+  50% {
+    filter: brightness(1.35);
+  }
+}
+
+.bb-burst {
+  opacity: 0;
+  pointer-events: none;
+}
+.bb-burst--go {
+  transform-box: view-box;
+  transform-origin: 120px 92px;
+  animation: bb-burst 1600ms cubic-bezier(0.15, 0.8, 0.3, 1) both;
+}
+.bb-ray {
+  fill: var(--avatar-glow);
+  opacity: 0.55;
+}
+.bb-ray--gold {
+  fill: #f5c542;
+  opacity: 0.7;
+}
+@keyframes bb-burst {
+  0% {
+    opacity: 0;
+    transform: scale(0.3) rotate(0deg);
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.35) rotate(40deg);
+  }
+}
+.bb-spark {
+  fill: #f5c542;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.bb-burst--go .bb-spark {
+  animation: bb-spark 1100ms var(--d, 0ms) ease-out both;
+}
+@keyframes bb-spark {
+  0% {
+    opacity: 0;
+    scale: 0.2;
+  }
+  40% {
+    opacity: 1;
+    scale: 1.3;
+  }
+  100% {
+    opacity: 0;
+    scale: 0.8;
+  }
+}
+
+/* Head-only DP: no laptop / desk / arms (the face shows the work state) */
+.b0ss-bot--head .bb-laptop,
+.b0ss-bot--head .bb-arms,
+.b0ss-bot--head .bb-burst {
+  display: none;
+}
+
+/* --- reduced motion: still pose -------------------------------------------- */
+
+.b0ss-bot[data-reduced] *,
+.b0ss-bot[data-reduced] *::before {
+  animation: none !important;
+  transition: none !important;
+}
+.b0ss-bot[data-reduced] .bb-burst {
+  display: none;
+}
+.b0ss-bot[data-reduced] .scr-fill,
+.b0ss-bot[data-reduced] .scr-card:first-child,
+.b0ss-bot[data-reduced] .scr-popup {
+  transform: none;
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .b0ss-bot * {
+    animation: none !important;
+  }
+}

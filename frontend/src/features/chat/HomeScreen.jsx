@@ -6,14 +6,15 @@ import { useAuth } from '../../context/AuthContext';
 import { useChats } from '../../context/ChatsContext';
 import { t } from '../../i18n';
 import { formatRelativeDate, getGreeting } from '../../utils/date';
-import Avatar from '../avatar';
 import './HomeScreen.css';
 
 const RECENT_COUNT = 3;
 
 /*
-  The calm start screen: avatar, greeting, the composer (passed in as
-  children so NewChat owns sending), six starters and the last few hunts.
+  The calm start screen: greeting, the composer (passed in as children so
+  NewChat owns sending), six starters and the last few hunts. The avatar is
+  never in the middle or over the input: it lives on the right, as the side
+  panel on wide screens or the small DP in the header elsewhere.
 */
 export default function HomeScreen({ children, onStarter }) {
   const { user } = useAuth();
@@ -25,9 +26,6 @@ export default function HomeScreen({ children, onStarter }) {
   return (
     <div className="home">
       <div className="home__hero">
-        <div className="home__avatar-wrap">
-          <Avatar size={232} showName={false} className="home__avatar" />
-        </div>
         <h1 className="home__title">
           {getGreeting()}
           {firstName && <span className="home__name">, {firstName}</span>}

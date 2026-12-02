@@ -12,16 +12,19 @@ import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
 import { AvatarDock } from '../avatar';
-import { setAvatarSheetOpen } from '../avatarPanel/avatarPanelStore';
-
-const openAvatarSheet = () => {
-  // Desktop shows the avatar in the side panel; the dock only opens the sheet on smaller screens
-  if (!window.matchMedia?.('(min-width: 1100px)').matches) setAvatarSheetOpen(true);
-};
+import { setAvatarPanelOpen, setAvatarSheetOpen } from '../avatarPanel/avatarPanelStore';
 import './ChatHeader.css';
 
-// Top of a hunt: the live avatar dock, the hunt title and its actions.
-// On the home screen (no chatId) only the actions show; the hero carries the avatar.
+// Wide screens: the DP reopens the side panel; smaller screens: the bottom sheet.
+const openAvatar = () => {
+  if (window.matchMedia?.('(min-width: 1100px)').matches) setAvatarPanelOpen(true);
+  else setAvatarSheetOpen(true);
+};
+
+// Top of a hunt: the hunt title on the left; on the right its actions and
+// the avatar as a small DP (with the live step title), like an assistant's
+// profile picture. On the home screen (no chatId) there is no title row.
+// While the desktop side panel is open it shows the avatar, so the DP hides.
 export default function ChatHeader({ chatId, title, canManage = false }) {
   const { settings } = useSettings();
   const navigate = useNavigate();
@@ -59,14 +62,7 @@ export default function ChatHeader({ chatId, title, canManage = false }) {
 
   return (
     <header className="chat-header">
-      {chatId ? (
-        <div className="chat-header__lead">
-          <AvatarDock name={settings.assistantName} className="chat-header__dock" onClick={openAvatarSheet} />
-          <h1 className="chat-header__title">{title}</h1>
-        </div>
-      ) : (
-        <h1 className="visually-hidden">{title}</h1>
-      )}
+      {chatId ? <h1 className="chat-header__title">{title}</h1> : <h1 className="visually-hidden">{title}</h1>}
 
       <div className="chat-header__actions">
         {FEATURES.voiceCall && (
@@ -84,6 +80,7 @@ export default function ChatHeader({ chatId, title, canManage = false }) {
             ]}
           />
         )}
+        <AvatarDock name={settings.assistantName} className="chat-header__dock" onClick={openAvatar} />
       </div>
 
       <Modal

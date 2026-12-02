@@ -15,26 +15,6 @@
   text-align: center;
 }
 
-.home__avatar-wrap {
-  position: relative;
-  margin-bottom: var(--space-2);
-}
-
-/* A faint pool of the theme colour behind the avatar */
-.home__avatar-wrap .b0ss-avatar__visual {
-  max-width: min(232px, 62vw, 30vh);
-  min-width: 160px;
-}
-
-.home__avatar-wrap::before {
-  content: '';
-  position: absolute;
-  inset: -22%;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, var(--accent-soft), transparent);
-  pointer-events: none;
-}
-
 .home__title {
   font-size: clamp(1.75rem, 4vw, 2.25rem);
   font-weight: var(--weight-semibold);
@@ -244,7 +224,7 @@
   }
 }
 
-/* Phones: the home screen is just the avatar, the greeting and the input.
+/* Phones: the home screen is just the greeting and the input (the avatar is the DP in the header).
    The starter cards and their note stay on tablets and laptops. */
 @media (max-width: 760px) {
   .home__section--starters {
