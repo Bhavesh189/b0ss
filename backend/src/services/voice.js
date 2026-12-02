@@ -403,6 +403,7 @@ export function attachVoiceServer(httpServer) {
     let chatId = null; // the hunt this call belongs to (optional)
     let chatContext = []; // that hunt's recent messages, for the model only
     let playbackAcks = false; // client reports when speech finished
+    let eotCap = false; // client sends {type:'eot'} when the user finished a turn (server STT)
     let speaking = null; // { done: () => void } while B0SS is talking
     let turnSeq = 0; // newest user turn; older in-flight replies are dropped
     const spokenLines = []; // recent B0SS lines, for echo detection
@@ -417,9 +418,18 @@ export function attachVoiceServer(httpServer) {
 
     /** Saves one spoken turn into the hunt the call was opened from. */
     async function saveToChat(role, content) {
-      if (!chatId || !content) return;
+      if (!content || !authed) return;
       try {
-        const { addMessage, touchChat } = await import('./chats.js');
+        const { addMessage, touchChat, createChat } = await import('./chats.js');
+        if (!chatId) {
+          // Call started from the home screen: the hunt is created on the first
+          // spoken turn, exactly like typing the first message. Never a second one.
+          if (role !== 'user') return;
+          const chat = await createChat(authed.userId, { title: content.replace(/\s+/g, ' ').trim().slice(0, 60) || 'Voice call' });
+          chatId = chat.id;
+          await userData(authed.userId).calls.patch(callId, { chatId }).catch(() => {});
+          send({ type: 'chat', chatId });
+        }
         await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId } });
         if (role === 'assistant') await touchChat(authed.userId, chatId, { preview: content.replace(/\s+/g, ' ').trim().slice(0, 120) });
       } catch (err) {
@@ -446,9 +456,15 @@ export function attachVoiceServer(httpServer) {
         if (!authed || muted) return;
         // B0SS's own voice would come back through the mic: drop audio while it talks
         if (speaking) return;
+        if (audioBytes > 4_000_000) {
+          audioBuf = []; // runaway stream: drop it rather than hold it in memory
+          audioBytes = 0;
+        }
         audioBuf.push(raw);
         audioBytes += raw.length;
-        // Transcribe roughly every 3 s of audio when STT is configured.
+        // Clients that send {type:'eot'} get the whole turn transcribed at once.
+        if (eotCap) return;
+        // Older clients: transcribe roughly every 3 s of audio when STT is configured.
         if (config.STT_URL && audioBytes > 48000 && Date.now() - lastTranscriptAt > 2500) {
           lastTranscriptAt = Date.now();
           const chunk = Buffer.concat(audioBuf);
@@ -473,6 +489,7 @@ export function attachVoiceServer(httpServer) {
           authed = { userId: String(user._id), callId };
           clearTimeout(authTimer);
           playbackAcks = Array.isArray(msg.caps) && msg.caps.includes('playback');
+          eotCap = Array.isArray(msg.caps) && msg.caps.includes('eot');
           chatId = call.chatId ?? null;
           if (chatId) chatContext = await recentChatContext(authed.userId, chatId);
           const { getSettings } = await import('./settings.js');
@@ -508,6 +525,16 @@ export function attachVoiceServer(httpServer) {
       if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
         // Typed (or on-device recognised) speech: same path as transcribed audio.
         await onUserText(msg.text);
+        return;
+      }
+      if (msg.type === 'eot') {
+        // The user finished speaking: transcribe the whole utterance, then answer.
+        if (muted || !config.STT_URL || !audioBuf.length) return;
+        const chunk = Buffer.concat(audioBuf);
+        audioBuf = [];
+        audioBytes = 0;
+        const text = await transcribe(chunk).catch(() => null);
+        if (text) await onUserText(text);
         return;
       }
       if (msg.type === 'barge_in') {

@@ -74,3 +74,18 @@ test('device voice: chosen voice wins; Hindi replies get a Hindi voice; quality 
   assert.equal(pickDeviceVoice(voices, 'en').voiceURI, 'g-en');
   assert.equal(pickDeviceVoice([], 'en'), null);
 });
+
+test('createEndOfTurnDetector: fires once after speech then silence, never mid-sentence', async () => {
+  const { createEndOfTurnDetector } = await import('../src/features/call/turnTaking.js');
+  const d = createEndOfTurnDetector({ minLevel: 0.03, silenceMs: 900, minSpeechMs: 250 });
+  let now = 0;
+  const feed = (level, ms) => { let fired = 0; for (let t = 0; t < ms; t += 50) { now += 50; if (d.update(level, now)) fired += 1; } return fired; };
+  assert.equal(feed(0.001, 2000), 0, 'silence alone is not a turn');
+  assert.equal(feed(0.2, 600), 0, 'still talking');
+  assert.equal(feed(0.001, 500), 0, 'a short pause mid-sentence is not the end');
+  assert.equal(feed(0.2, 400), 0);
+  assert.equal(feed(0.001, 1200), 1, 'end of turn after a real pause, exactly once');
+  assert.equal(feed(0.001, 2000), 0);
+  assert.equal(feed(0.2, 100), 0, 'a tiny blip...');
+  assert.equal(feed(0.001, 1200), 0, '...is not a turn');
+});

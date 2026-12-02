@@ -190,3 +190,35 @@ export function pickDeviceVoice(voices, language, preferredUri = null) {
   return voices.find((v) => v.default) ?? voices[0];
 }
 
+
+/**
+ * End of the user's turn from the mic level (server-STT calls). Feed it the
+ * mic RMS every ~50 ms; it returns true once when the user spoke for at least
+ * `minSpeechMs` and then stayed quiet for `silenceMs`. The client then sends
+ * {type:'eot'} and the server transcribes the whole utterance at once, so
+ * B0SS never answers half a sentence.
+ */
+export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = 900, minSpeechMs = 250 } = {}) {
+  let speechStart = null;
+  let lastLoud = null;
+  return {
+    update(level, now) {
+      const loud = (Number(level) || 0) > minLevel;
+      if (loud) {
+        if (speechStart === null) speechStart = now;
+        lastLoud = now;
+        return false;
+      }
+      if (speechStart === null) return false;
+      if (now - lastLoud < silenceMs) return false;
+      const spokeLongEnough = lastLoud - speechStart >= minSpeechMs;
+      speechStart = null;
+      lastLoud = null;
+      return spokeLongEnough;
+    },
+    reset() {
+      speechStart = null;
+      lastLoud = null;
+    },
+  };
+}

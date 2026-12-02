@@ -30,6 +30,8 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
   const [endedByAgent, setEndedByAgent] = useState(false);
   // B0SS's line being spoken now, for the typewriter: { text, startedAt, durationMs, charIndex, done }
   const [speech, setSpeech] = useState(null);
+  // A call started from home: the hunt the server created on the first spoken turn
+  const [createdChatId, setCreatedChatId] = useState(null);
   const sessionRef = useRef(null);
 
   useEffect(() => {
@@ -54,7 +56,8 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
         if (event.state === 'start') setSpeech({ text: event.text, startedAt: performance.now(), durationMs: event.durationMs, charIndex: null, done: false });
         else if (event.state === 'progress') setSpeech((s) => (s && s.text === event.text ? { ...s, charIndex: event.charIndex } : s));
         else if (event.state === 'end') setSpeech((s) => (s && s.text === event.text ? { ...s, done: true, interrupted: Boolean(event.interrupted) } : s));
-      } else if (event.type === 'barge_in') setPhase('listening'); // the user talked over B0SS: it stops and listens
+      } else if (event.type === 'chat' && event.chatId) setCreatedChatId(event.chatId);
+      else if (event.type === 'barge_in') setPhase('listening'); // the user talked over B0SS: it stops and listens
       else if (event.type === 'card' && event.card) setCards((current) => [...current.filter((c) => c.approvalId !== event.card.approvalId), event.card]);
       else if (event.type === 'ended') setPhase((current) => (current === 'failed' ? current : 'ended'));
       else if (event.type === 'end_call') {
@@ -127,5 +130,5 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
+  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId };
 }

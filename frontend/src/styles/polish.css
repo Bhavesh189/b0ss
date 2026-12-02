@@ -356,21 +356,12 @@
   }
 }
 
-/* Page tabs scroll sideways on narrow screens instead of wrapping to 2 rows */
+/* War Room tabs: a tidy 2 x 2 grid on narrow phones, so every tab stays visible */
 @media (max-width: 560px) {
   :root .warroom-tabs {
-    display: flex;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  :root .warroom-tabs::-webkit-scrollbar {
-    display: none;
-  }
-
-  :root .warroom-tabs .segmented__item {
-    flex-shrink: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
   }
 }
 

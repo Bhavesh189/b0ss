@@ -306,3 +306,9 @@ a.library-item__name:hover {
     display: none;
   }
 }
+
+@media (max-width: 560px) {
+  .library-search {
+    flex-basis: 100%;
+  }
+}

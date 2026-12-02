@@ -1,7 +1,7 @@
 import { openSocket } from '../http/socket';
 import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
-import { createBargeInDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho, pickDeviceVoice } from '../../features/call/turnTaking';
+import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho, pickDeviceVoice } from '../../features/call/turnTaking';
 
 const AUDIO_CHUNK_MS = 250;
 const LEVEL_MS = 50;
@@ -61,6 +61,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let awaitingAudio = null; // caption that a server audio frame will voice
       const spoken = []; // recent B0SS lines (echo check)
       const detector = createBargeInDetector();
+      const endOfTurn = createEndOfTurnDetector();
 
       // The user's finished turn (sentences joined until a short pause)
       const turns = createTurnBuffer({
@@ -107,7 +108,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         },
         onError: () => onEvent({ type: 'error', error: { code: 'network' } }),
       });
-      socket.send({ type: 'auth', token: tokenStore.get(), caps: ['playback'] });
+      socket.send({ type: 'auth', token: tokenStore.get(), caps: ['playback', 'eot'] });
 
       function startSpeaking(text, kind) {
         const now = Date.now();
@@ -160,7 +161,20 @@ export function createCallApi(http, { voiceSocketUrl }) {
         }
       }
 
+      // Server STT: close this utterance as one complete recording (with its own
+      // header), tell the server the turn ended, then start recording the next one.
+      function endServerTurn() {
+        if (!recorder || recorder.state !== 'recording') return;
+        recorder.onstop = () => {
+          recorder.onstop = null;
+          socket.send({ type: 'eot' });
+          if (!ended) recorder.start(AUDIO_CHUNK_MS);
+        };
+        recorder.stop();
+      }
+
       function stopListening() {
+        if (recorder) recorder.onstop = null;
         if (recorder && recorder.state !== 'inactive') recorder.stop();
         micStream?.getTracks().forEach((track) => track.stop());
         recognizer?.stop();
@@ -174,6 +188,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
         });
         levelMeter = createLevelMeter(micStream, (level) => {
           if (!muted && detector.update(level, Date.now(), { assistantSpeaking: Boolean(speaking) })) bargeIn();
+          // Server STT: tell the server the user finished, so it transcribes the whole turn
+          if (serverStt && !muted && !speaking && endOfTurn.update(level, Date.now())) endServerTurn();
         });
         if (serverStt) {
           recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });

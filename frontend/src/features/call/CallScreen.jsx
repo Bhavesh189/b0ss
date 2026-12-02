@@ -180,8 +180,9 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
   const leave = useCallback(() => {
     if (leavingRef.current) return;
     leavingRef.current = true;
-    flyBack(() => leaveCall(navigate, chatId));
-  }, [flyBack, navigate, chatId]);
+    // Started from home: return to the hunt the call created (if anyone spoke)
+    flyBack(() => leaveCall(navigate, chatId || call.createdChatId));
+  }, [flyBack, navigate, chatId, call.createdChatId]);
 
   // B0SS ended the call because you asked it to ("call kaat de"): leave like the End button
   useEffect(() => {
