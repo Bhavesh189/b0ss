@@ -76,6 +76,28 @@ export function AuthProvider({ children }) {
     return saved;
   }, []);
 
+  // Google message gate: guests upgrade, email/password accounts link. Same account either way.
+  const continueWithGoogle = useCallback(async (credential, { isGuest }) => {
+    const saved = isGuest ? await api.auth.saveGuestWithGoogle(credential) : await api.auth.linkGoogle(credential);
+    setUser(saved);
+    return saved;
+  }, []);
+
+  // Re-read the account (e.g. after a reply, to learn how many free messages are left)
+  const refreshUser = useCallback(async () => {
+    try {
+      const current = await api.auth.getCurrentUser();
+      if (current) setUser(current);
+    } catch {
+      /* keep what we have */
+    }
+  }, []);
+
+  // The server said Google is needed: show the card right away
+  const markNeedsGoogle = useCallback(() => {
+    setUser((current) => (current ? { ...current, needsGoogle: true, freeMessagesLeft: 0 } : current));
+  }, []);
+
   const logout = useCallback(async () => {
     await api.auth.logout();
     setUser(null);
@@ -102,10 +124,15 @@ export function AuthProvider({ children }) {
       signInWithGoogle,
       saveGuest,
       saveGuestWithGoogle,
+      continueWithGoogle,
+      refreshUser,
+      markNeedsGoogle,
+      // True once a non-Google account used its free message(s)
+      needsGoogle: !env.isStandby && Boolean(user?.needsGoogle),
       logout,
       updateProfile,
     }),
-    [user, status, signup, login, continueAsGuest, signInWithGoogle, saveGuest, saveGuestWithGoogle, logout, updateProfile],
+    [user, status, signup, login, continueAsGuest, signInWithGoogle, saveGuest, saveGuestWithGoogle, continueWithGoogle, refreshUser, markNeedsGoogle, logout, updateProfile],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

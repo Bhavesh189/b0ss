@@ -33,6 +33,8 @@ export function createAuthApi(http) {
     // Guest -> full account. Same user id, so hunts and memory stay.
     saveGuest: async ({ name, email, password }) => (await http.post('/auth/guest/upgrade', { name, email, password })).user,
     saveGuestWithGoogle: async (credential) => (await http.post('/auth/guest/upgrade/google', { credential })).user,
+    // Email/password account -> link Google (same account, lifts the message gate)
+    linkGoogle: async (credential) => (await http.post('/auth/link/google', { credential })).user,
     async logout() {
       try {
         await http.post('/auth/logout');

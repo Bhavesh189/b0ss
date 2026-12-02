@@ -21,6 +21,7 @@ import { armoryRoutes } from './routes/armory.js';
 import { integrationRoutes, publicIntegrationRoutes } from './routes/integrations.js';
 import { dataRoutes, exportDownloadRoutes } from './routes/data.js';
 import { voiceRoutes } from './routes/voice.js';
+import { adminRoutes } from './routes/admin.js';
 
 export function createApp() {
   const app = express();
@@ -81,6 +82,7 @@ export function createApp() {
   v1.use(integrationRoutes());
   v1.use(dataRoutes());
   v1.use(voiceRoutes());
+  v1.use(adminRoutes());
   app.use('/v1', v1);
 
   app.use(notFoundHandler);

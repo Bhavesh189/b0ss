@@ -84,7 +84,10 @@ Non-paged lists use the same `{ "items": [...] }` wrapper without `nextCursor`.
 | 409 | `conflict` | Duplicate or state clash |
 | 409 | `email_taken` | `POST /auth/signup` / `PATCH /me`: the email is already registered |
 | 409 | `not_a_guest` | `POST /auth/guest/upgrade*`: the account is already saved |
-| 409 | `google_taken` | `POST /auth/guest/upgrade/google`: that Google account already has a B0SS account |
+| 409 | `google_taken` | `POST /auth/guest/upgrade/google` / `POST /auth/link/google`: that Google account already has a B0SS account |
+| 403 | `google_login_required` | Message gate: an account without Google linked (guest **or** email/password) used its free message(s) (`GUEST_MESSAGE_LIMIT`, default 1). Sent by `POST /chats/:id/messages`, `…/regenerate`, `POST /calls` and as a voice-socket `{type:"error"}` frame. Message: "Sign in with Google to keep chatting." The client shows the Continue-with-Google card and does **not** log out |
+| 409 | `google_already_linked` | `POST /auth/link/google`: a different Google account is already linked |
+| 400 | `use_guest_upgrade` | `POST /auth/link/google` called by a guest (guests use `/auth/guest/upgrade/google`) |
 | 403 | `guest_restricted` | Guest accounts can't link Armory platforms, connect connectors or top up the wallet |
 | 422 | `google_token_invalid` | Google ID token failed verification (signature, `aud`, `iss`, expiry). Not 401: the client must not log out |
 | 422 | `google_email_unverified` | Google says the email isn't verified, so no account is created or linked |
@@ -176,6 +179,25 @@ ID token). Returns `{ "user" }` — the **same** user id, so every hunt, file an
 The device is unlinked afterwards (continuing as guest there makes a fresh guest).
 Errors: `409 not_a_guest`, `409 email_taken`, `409 google_taken`, `422 google_*`.
 
+### `POST /auth/link/google`
+
+Signed in with email/password (not a guest). Body `{ "credential": "<Google ID token>" }`, verified
+exactly like `/auth/google`. Links that Google account to the **current** account (keeps its own
+email and password; Google's email is stored alongside). Returns `{ "user" }`. Afterwards Sign in
+with Google opens this same account. Errors: `409 google_taken` (linked to another user),
+`409 google_already_linked` (a different Google account is already linked), `400 use_guest_upgrade`,
+`422 google_*`, `503 google_not_configured`.
+
+### Google message gate
+
+Every account **without** Google linked — guests and email/password accounts alike — may send
+`GUEST_MESSAGE_LIMIT` messages in its lifetime (default **1**: one message, one reply), counted on
+the account itself (survives new chats and data wipes). The next send, regenerate, call start or
+spoken call turn gets `403 google_login_required`. Linking Google (`/auth/guest/upgrade/google` for
+guests, `/auth/link/google` for everyone else) lifts the limit for good. `user` objects carry
+`freeMessagesLeft` (number, or `null` = unlimited) and `needsGoogle` (boolean) so the composer can
+show the card before the user types.
+
 ### `POST /auth/google`
 
 Sign in with Google (Google Identity Services, ID-token flow). Body `{ "credential": "<ID token>" }`.
@@ -221,6 +243,12 @@ Invalidates the current session server side. `204`. The frontend clears its toke
 ### `GET /me`
 
 Returns the signed-in **User**.
+
+### `POST /admin/control-token`
+Admins only (account email listed in the server's `ADMIN_EMAILS`; empty = no admins). `GET /me`
+carries `isAdmin: boolean`. Returns `{ token, expiresAt }`: a control token for the laptop
+controller (`VITE_CONTROL_URL`), not usable against this API. Non-admins and guests get 403.
+See `controller/README.md`.
 
 ### `PATCH /me`
 
@@ -1310,7 +1338,8 @@ Every user-owned collection has a `userId` and every query filters on it.
 | POST | `/auth/guest` | Login/Sign up → Continue as guest |
 | POST | `/auth/google` | Login/Sign up → Google button |
 | POST | `/auth/guest/upgrade` | Settings → General (save guest account) |
-| POST | `/auth/guest/upgrade/google` | Settings → General (save with Google) |
+| POST | `/auth/guest/upgrade/google` | Settings → General (save with Google), Google gate card (guests) |
+| POST | `/auth/link/google` | Google gate card (email/password accounts) |
 | POST | `/auth/logout` | Account menu → Log out |
 | GET | `/me` | App start, sidebar, greeting |
 | PATCH | `/me` | Settings → General (account) |

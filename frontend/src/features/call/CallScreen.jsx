@@ -1,8 +1,11 @@
+import { useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
 import { ROUTES } from '../../config/app';
+import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
+import GoogleGateCard from '../googleGate/GoogleGateCard';
 import { useVoices } from '../../hooks/useVoices';
 import { t } from '../../i18n';
 import { formatDuration } from '../../utils/date';
@@ -17,6 +20,7 @@ const AVATAR_STATE = { speaking: 'speaking', listening: 'listening', thinking: '
 export default function CallScreen() {
   const navigate = useNavigate();
   const { settings, isLoaded } = useSettings();
+  const { needsGoogle } = useAuth();
 
   // Wait for settings so we connect with the user's chosen voice
   if (!isLoaded) {
@@ -30,13 +34,51 @@ export default function CallScreen() {
     );
   }
 
+  // Google message gate: no free messages left, so no call until Google is linked.
+  // Once linked, the gate flips and ActiveCall mounts (and connects) fresh.
+  if (needsGoogle) return <GoogleGateCall assistantName={settings.assistantName} navigate={navigate} />;
+
   return <ActiveCall voiceId={settings.voiceId} assistantName={settings.assistantName} navigate={navigate} />;
+}
+
+const leaveCall = (navigate) => (window.history.state?.idx > 0 ? navigate(-1) : navigate(ROUTES.home));
+
+function GoogleGateCall({ assistantName, navigate }) {
+  const leave = () => leaveCall(navigate);
+  return (
+    <div className="call-screen call-screen--gate">
+      <header className="call-screen__header">
+        <button className="call-screen__minimize" onClick={leave} aria-label={t('call.back')}>
+          <Icon name="close" />
+        </button>
+        <div className="call-screen__meta">
+          <span className="call-screen__name">{assistantName}</span>
+        </div>
+        <span />
+      </header>
+      <div className="call-screen__stage">
+        <Avatar size="lg" name={assistantName} state="idle" label={t('gate.title')} />
+        <GoogleGateCard className="call-screen__gate" body={t('gate.callBody')} />
+      </div>
+      <footer className="call-screen__controls">
+        <button className="call-screen__end" onClick={leave} aria-label={t('call.end')}>
+          <Icon name="phone" size={26} strokeWidth={2} />
+        </button>
+      </footer>
+    </div>
+  );
 }
 
 function ActiveCall({ voiceId, assistantName, navigate }) {
   const call = useCallSession({ voiceId });
   const voices = useVoices();
   const voice = voices.items.find((item) => item.id === voiceId);
+  const { markNeedsGoogle } = useAuth();
+
+  // The server ran out of free messages for this account: switch to the Google card
+  useEffect(() => {
+    if (call.errorCode === 'google_login_required') markNeedsGoogle();
+  }, [call.errorCode, markNeedsGoogle]);
 
   const isListening = call.phase === 'listening' && !call.isMuted;
   // Before launch there is no voice server; say so calmly instead of "failed"
@@ -48,7 +90,7 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
       : t(`call.${call.phase}`);
 
   // Go back to wherever the call was opened from, or to the chat if opened directly
-  const leave = () => (window.history.state?.idx > 0 ? navigate(-1) : navigate(ROUTES.home));
+  const leave = () => leaveCall(navigate);
 
   const hangUp = async () => {
     await call.endCall();

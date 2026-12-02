@@ -4,7 +4,9 @@ import Icon from '../../components/Icon';
 import IconButton from '../../components/IconButton';
 import Kbd from '../../components/Kbd';
 import { FEATURES, LIMITS, ROUTES, SHORTCUTS } from '../../config/app';
+import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
+import GoogleGateCard from '../googleGate/GoogleGateCard';
 import { useHotkeys } from '../../hooks/useHotkeys';
 import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
 import { t } from '../../i18n';
@@ -17,6 +19,7 @@ import './Composer.css';
 */
 export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, placeholder: customPlaceholder, showHint = true, className = '' }) {
   const { settings } = useSettings();
+  const { needsGoogle } = useAuth();
   const [text, setText] = useState(initialText);
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -74,6 +77,9 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
   };
 
   const placeholder = dictation.isListening ? t('chat.listening') : customPlaceholder ?? t('chat.placeholder', { name: settings.assistantName });
+
+  // Google message gate: the free message is used, so Google is the only way on
+  if (needsGoogle) return <GoogleGateCard className={className} />;
 
   return (
     <div className={`composer ${className}`}>

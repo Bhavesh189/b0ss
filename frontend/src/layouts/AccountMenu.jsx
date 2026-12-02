@@ -7,6 +7,7 @@ import { ROUTES } from '../config/app';
 import { useAuth } from '../context/AuthContext';
 import { env } from '../config/env';
 import { t } from '../i18n';
+import { clearControlToken } from '../features/admin/controlApi';
 import './AccountMenu.css';
 
 /*
@@ -25,6 +26,8 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
     { icon: 'settings', label: t('nav.settings'), run: () => navigate(ROUTES.settings) },
     { icon: 'wallet', label: t('settings.sections.wallet'), run: () => navigate(ROUTES.settingsSection('wallet')) },
     { icon: 'armory', label: t('nav.armory'), run: () => navigate(ROUTES.armory) },
+    // Only accounts listed in the server's ADMIN_EMAILS get isAdmin
+    ...(user?.isAdmin ? [{ icon: 'monitor', label: 'Admin', run: () => navigate(ROUTES.admin) }] : []),
   ];
   const helpItems = [
     { icon: 'keyboard', label: t('account.shortcuts'), run: onOpenShortcuts, hint: '?' },
@@ -78,7 +81,7 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
           {!isPreview && status === 'signed-in' && (
             <>
               <Menu.Separator className="dropdown__separator" />
-              <MenuItem icon="logout" label={t('settings.signOut')} run={logout} tone="danger" />
+              <MenuItem icon="logout" label={t('settings.signOut')} run={() => { clearControlToken(); logout(); }} tone="danger" />
             </>
           )}
           {isPreview && (

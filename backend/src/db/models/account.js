@@ -20,12 +20,17 @@ const userSchema = new Schema(
     guestIpHash: { type: String, default: undefined },
     // Google account id (`sub` claim) once linked through Sign in with Google.
     googleSub: { type: String, default: undefined },
+    // Google email captured when Google is linked to an email/password account.
+    googleEmail: { type: String, default: undefined, lowercase: true, trim: true },
+    // Messages sent while no Google account was linked (see services/messageGate.js).
+    // Lives on the account, not in per-user storage, so it survives data wipes and new chats.
+    freeMessagesUsed: { type: Number, default: 0, min: 0 },
     avatarKey: { type: String, default: null }, // storage path of the uploaded avatar
     // Wallet, cached here and only changed by verified payment webhooks and metered usage.
     credits: { type: Number, default: 0 },
     balanceMinor: { type: Number, default: 0 },
   },
-  { timestamps: true, toJSON: publicJson(['passwordHash', 'guestDeviceHash', 'guestIpHash', 'googleSub']) },
+  { timestamps: true, toJSON: publicJson(['passwordHash', 'guestDeviceHash', 'guestIpHash', 'googleSub', 'googleEmail', 'freeMessagesUsed']) },
 );
 // Sparse: only documents that have the field take part, so many users can lack it.
 userSchema.index({ guestDeviceHash: 1 }, { unique: true, sparse: true });

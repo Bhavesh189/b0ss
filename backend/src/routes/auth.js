@@ -47,6 +47,11 @@ export function authRoutes() {
     res.json(await accounts.upgradeGuestWithGoogle(req.user, req.body));
   }));
 
+  // Email/password accounts link Google here to pass the Google message gate.
+  r.post('/auth/link/google', requireAuth(), limits.sensitive(), validate({ body: z.object({ credential }).strict() }), asyncHandler(async (req, res) => {
+    res.json(await accounts.linkGoogle(req.user, req.body));
+  }));
+
   r.post('/auth/google', limits.auth(), validate({ body: z.object({ credential }).strict() }), asyncHandler(async (req, res) => {
     res.json(await accounts.signInWithGoogle(req.body, req));
   }));

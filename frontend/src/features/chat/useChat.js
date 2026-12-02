@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useAuth } from '../../context/AuthContext';
 import { useChats } from '../../context/ChatsContext';
 import { api, ApiError } from '../../services';
 import { clientId } from '../../utils/format';
@@ -19,6 +20,9 @@ const HISTORY_PAGE_SIZE = 50;
 export function useChat(chatId) {
   const chats = useChats();
   const { upsert } = chats;
+  const { user, refreshUser, markNeedsGoogle } = useAuth();
+  // Accounts without Google have a message gate; re-read it after each reply
+  const isGated = Boolean(user && !user.googleLinked);
 
   const [chat, setChat] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -99,16 +103,21 @@ export function useChat(chatId) {
               .filter((message) => !(message.id === replyId && !message.content))
               .map((message) => (message.id === replyId ? { ...message, isStreaming: false } : message)),
           );
+        } else if (error?.code === 'google_login_required') {
+          // Not an error to show in the thread: drop the unsent turn and show the Google card
+          setMessages((current) => current.filter((message) => message.id !== replyId && message.id !== userTempId));
+          markNeedsGoogle();
         } else {
           patchMessage(replyId, () => ({ isStreaming: false, error }));
         }
       } finally {
+        if (isGated) refreshUser();
         if (streamRef.current?.controller === controller) streamRef.current = null;
         setIsReplying(false);
         setAvatarActivity({ state: 'idle' });
       }
     },
-    [chatId, patchMessage, upsert],
+    [chatId, patchMessage, upsert, isGated, refreshUser, markNeedsGoogle],
   );
 
   const placeholderReply = () => ({

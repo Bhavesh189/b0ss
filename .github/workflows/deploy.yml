@@ -40,6 +40,7 @@ jobs:
           VITE_VOICE_WS_URL: ${{ vars.VITE_VOICE_WS_URL }}
           # Public Google OAuth client id; unset = no Google button
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_CONTROL_URL: ${{ vars.VITE_CONTROL_URL }}
       # GitHub Pages has no SPA routing, so serve index.html for unknown paths too.
       - run: cp dist/index.html dist/404.html
       - uses: actions/upload-pages-artifact@v3

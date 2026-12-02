@@ -85,10 +85,18 @@ instead.
 The frontend is deployed separately (GitHub Pages, `hackwithai.xyz`); point
 its `VITE_API_BASE_URL` at this API's public URL + `/v1`.
 
+## Google message gate
+
+Accounts without a linked Google login (guests **and** email/password accounts) get
+`GUEST_MESSAGE_LIMIT` messages (default 1: one message, one reply). After that every send,
+regenerate and voice call returns `403 google_login_required` until Google is linked
+(`/auth/guest/upgrade/google` for guests, `/auth/link/google` for others). The count lives on the
+Mongo account document (`freeMessagesUsed`). See `src/services/messageGate.js`.
+
 ## Endpoint list (relative to `/v1`)
 
 Auth: `POST /auth/signup|login|logout|refresh` · `POST /auth/guest` ·
-`POST /auth/guest/upgrade` · `POST /auth/guest/upgrade/google` · `POST /auth/google` · `GET /me` · `PATCH /me` ·
+`POST /auth/guest/upgrade` · `POST /auth/guest/upgrade/google` · `POST /auth/link/google` · `POST /auth/google` · `GET /me` · `PATCH /me` ·
 `POST /me/avatar|password` · `GET /me/sessions` · `DELETE /me/sessions/:id` ·
 `POST /me/sessions/revoke-others` · `GET /me/usage` · `GET|PATCH /settings`
 

@@ -49,6 +49,13 @@ const schema = z.object({
   SESSION_TTL_DAYS: int(30),
   AUTH_ENABLED: bool(true),
 
+  // --- Admin (server control panel) ---
+  // Comma-separated emails allowed to use /admin and the laptop controller.
+  // Empty = nobody is an admin (the Admin page stays hidden, the controller denies all).
+  ADMIN_EMAILS: str(''),
+  // Lifetime of the separate token the Admin page uses to talk to the laptop controller.
+  CONTROL_TOKEN_TTL_SECONDS: int(60 * 60 * 24 * 14),
+
   // --- Encryption for Armory credentials, vault secrets and connector tokens ---
   // 32 bytes as base64 or hex. Several keys can be given as "1:<key>,2:<key>"; the
   // highest version encrypts, every listed version can still decrypt (rotation).
@@ -123,6 +130,9 @@ const schema = z.object({
   // --- Guest accounts ---
   // New guest accounts one IP address may create per 24h (returning devices don't count).
   GUEST_MAX_NEW_PER_IP_PER_DAY: int(10),
+  // Messages an account may send before it must link Google (guests AND
+  // email/password accounts). Accounts with Google linked are unlimited.
+  GUEST_MESSAGE_LIMIT: int(1),
   SLACK_CLIENT_ID: str(''),
   SLACK_CLIENT_SECRET: str(''),
   NOTION_CLIENT_ID: str(''),
@@ -150,6 +160,7 @@ function load() {
     ...env,
     isProd: env.NODE_ENV === 'production',
     isTest: env.NODE_ENV === 'test',
+    adminEmails: env.ADMIN_EMAILS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
     corsOrigins: env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean),
     aiConfigured: Boolean(env.AI_BASE_URL && env.AI_MODEL),
     googleSignInConfigured: Boolean(env.GOOGLE_CLIENT_ID),

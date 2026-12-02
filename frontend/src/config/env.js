@@ -38,6 +38,9 @@ export const env = Object.freeze({
   helpCenterUrl: raw.VITE_HELP_CENTER_URL || '',
   // Public OAuth client id for "Sign in with Google". Unset = the Google button is hidden.
   googleClientId: raw.VITE_GOOGLE_CLIENT_ID || '',
+  // Laptop server controller used by the Admin page (start/stop/logs). Separate from the API
+  // because it must answer while the API is stopped.
+  controlUrl: (raw.VITE_CONTROL_URL || 'https://control.hackwithai.xyz').replace(/\/+$/, ''),
   requestTimeoutMs: Number(raw.VITE_REQUEST_TIMEOUT_MS) || 20_000,
   isDev,
 });

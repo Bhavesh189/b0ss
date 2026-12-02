@@ -19,6 +19,7 @@ import { userData } from '../storage/userData.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { chatCompletions, pickModel } from './llm.js';
 import { logger } from '../lib/logger.js';
+import { consumeMessage, assertCanReply, GOOGLE_REQUIRED_CODE } from './messageGate.js';
 
 // Kokoro's published voice ids (kokoro-v1). Names/genders follow the project docs.
 const KOKORO_VOICES = [
@@ -139,6 +140,8 @@ export function voiceSocketUrl() {
 }
 
 export async function createCall(userId, { voiceId = null } = {}) {
+  // A call is a conversation: no free messages left and no Google means no call.
+  await assertCanReply(userId);
   const callId = id('call');
   const now = new Date().toISOString();
   await userData(userId).calls.insert({ id: callId, voiceId, status: 'active', startedAt: now, endedAt: null, transcript: [] });
@@ -234,6 +237,14 @@ export function attachVoiceServer(httpServer) {
     }
 
     async function respond(text) {
+      // Every spoken turn counts as a message for the Google gate.
+      try {
+        await consumeMessage(authed.userId);
+      } catch (err) {
+        send({ type: 'error', error: { code: err.code || GOOGLE_REQUIRED_CODE, message: err.message } });
+        send({ type: 'state', state: 'listening' });
+        return;
+      }
       send({ type: 'state', state: 'thinking' });
       let reply = 'Voice replies need an AI provider configured on the server.';
       try {

@@ -128,6 +128,12 @@ const en = {
     today: 'Today',
     yesterday: 'Yesterday',
   },
+  gate: {
+    title: 'Continue with Google',
+    body: 'Sign in with Google to keep chatting. Your hunts and this chat stay right here.',
+    callBody: 'Sign in with Google to keep talking to B0SS.',
+    loadFailed: 'Google sign-in could not load. Check your connection and reload the page.',
+  },
   call: {
     connecting: 'Connecting…',
     listening: 'Listening',
@@ -603,6 +609,7 @@ const en = {
     guestRestricted: 'Save your account to use this. Guest accounts can hunt, but not link platforms or pay.',
     googleNotConfigured: 'Google sign-in is not available yet.',
     googleFailed: 'Google sign-in did not go through. Please try again.',
+    googleRequired: 'Sign in with Google to keep chatting.',
     title: 'Something went wrong',
   },
   legal: {

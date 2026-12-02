@@ -12,6 +12,7 @@ const keyByCode = {
   guest_restricted: 'errors.guestRestricted',
   google_not_configured: 'errors.googleNotConfigured',
   google_token_invalid: 'errors.googleFailed',
+  google_login_required: 'errors.googleRequired',
 };
 
 // Human message for any error the service layer throws

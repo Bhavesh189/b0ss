@@ -9,6 +9,8 @@ import { User, Session, Settings, Permission, GUEST_EMAIL_DOMAIN } from '../db/m
 import { verifyGoogleIdToken } from '../lib/googleIdToken.js';
 import { signAccessToken } from '../middleware/auth.js';
 import { publicAvatarUrl } from './files.js';
+import { freeMessagesLeft } from './messageGate.js';
+import { isAdminUser } from '../lib/controlToken.js';
 
 // OWASP-recommended argon2id parameters (19 MiB, 2 passes).
 const ARGON = { memoryCost: 19456, timeCost: 2, parallelism: 1 };
@@ -28,6 +30,11 @@ export function toUser(user) {
     // Lets Settings decide whether "Change password" means change or set.
     hasPassword: Boolean(user.passwordHash),
     googleLinked: Boolean(user.googleSub),
+    // Google gate: messages left before Google must be linked (null = unlimited).
+    freeMessagesLeft: freeMessagesLeft(user),
+    needsGoogle: freeMessagesLeft(user) === 0,
+    // Only true for emails listed in ADMIN_EMAILS; shows the Admin page.
+    isAdmin: isAdminUser(user),
   };
 }
 
@@ -213,6 +220,38 @@ export async function upgradeGuestWithGoogle(user, { credential }) {
     guestIpHash: undefined,
   });
   await user.save();
+  return { user: toUser(user) };
+}
+
+/**
+ * Links a Google account to the signed-in email/password account (the Google
+ * message gate's way forward). Same token checks as Sign in with Google. The
+ * account keeps its own email and password; Google's email is stored alongside.
+ */
+export async function linkGoogle(user, { credential }) {
+  requireGoogle();
+  if (user.isGuest) {
+    throw new AppError(400, 'use_guest_upgrade', 'Guests link Google through /auth/guest/upgrade/google');
+  }
+  const claims = await verifyGoogleIdToken(credential);
+  if (!claims.email || !claims.email_verified) {
+    throw new AppError(422, 'google_email_unverified', 'Your Google account email is not verified');
+  }
+  if (user.googleSub && user.googleSub !== claims.sub) {
+    throw errors.conflict('A different Google account is already linked to this account.', 'google_already_linked');
+  }
+  const owner = await User.findOne({ googleSub: claims.sub }, { _id: 1 }).lean();
+  if (owner && String(owner._id) !== String(user._id)) {
+    throw errors.conflict('That Google account is already linked to another B0SS account.', 'google_taken');
+  }
+  user.set({ googleSub: claims.sub, googleEmail: claims.email });
+  try {
+    await user.save();
+  } catch (err) {
+    // Unique index race: someone linked the same Google account a moment ago.
+    if (err?.code === 11000) throw errors.conflict('That Google account is already linked to another B0SS account.', 'google_taken');
+    throw err;
+  }
   return { user: toUser(user) };
 }
 

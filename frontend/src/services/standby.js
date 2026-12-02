@@ -35,6 +35,7 @@ export function createStandbyApi() {
       signInWithGoogle: notLive,
       saveGuest: notLive,
       saveGuestWithGoogle: notLive,
+      linkGoogle: notLive,
       logout: async () => {},
       updateProfile: notLive,
       uploadAvatar: notLive,

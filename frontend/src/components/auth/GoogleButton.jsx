@@ -34,7 +34,7 @@ function loadGis() {
   return gisPromise;
 }
 
-export default function GoogleButton({ onCredential, text = 'continue_with', disabled = false }) {
+export default function GoogleButton({ onCredential, text = 'continue_with', disabled = false, fallback = null }) {
   const slot = useRef(null);
   const callback = useRef(onCredential);
   const { mode } = useSettings();
@@ -74,7 +74,9 @@ export default function GoogleButton({ onCredential, text = 'continue_with', dis
     };
   }, [mode, text]);
 
-  if (!env.googleClientId || state === 'failed') return null;
+  if (!env.googleClientId) return null;
+  // Google's script didn't load (offline, blocked): callers may show a note instead
+  if (state === 'failed') return fallback;
 
   return (
     <div className={`google-button ${disabled ? 'google-button--disabled' : ''}`} aria-busy={state === 'loading'}>

@@ -1,0 +1,13 @@
+{
+  "name": "b0ss-controller",
+  "version": "0.1.0",
+  "description": "Always-on laptop controller: start/stop the B0SS server from the Admin page",
+  "private": true,
+  "type": "module",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "node src/controller.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

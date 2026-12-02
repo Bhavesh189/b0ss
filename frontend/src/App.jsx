@@ -9,6 +9,8 @@ import NotFoundPage from './pages/NotFoundPage';
   The chat (home) screen ships in the main bundle so first paint is fast.
   Everything else is its own chunk, fetched the first time it is visited.
 */
+// Admin only; outside RequireAuth so it still works while the API is stopped
+const AdminPage = lazy(() => import('./features/admin/AdminPage'));
 const ArmoryPage = lazy(() => import('./pages/ArmoryPage'));
 const CallScreen = lazy(() => import('./features/call/CallScreen'));
 const FeedPage = lazy(() => import('./pages/FeedPage'));
@@ -31,6 +33,7 @@ export default function App() {
       <Route path="signup" element={page(<SignupPage />)} />
       {/* Legal pages are public: they must be readable before signing up */}
       <Route path="legal/:page" element={page(<LegalPage />)} />
+      <Route path="admin" element={page(<AdminPage />)} />
 
       <Route element={<RequireAuth />}>
         <Route element={<AppLayout />}>

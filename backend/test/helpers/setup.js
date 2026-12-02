@@ -29,6 +29,8 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   process.env.ALLOW_PRIVATE_NETWORK_TARGETS = allowPrivateTargets ? 'true' : 'false';
   process.env.WORKER_MODE = 'inline';
   process.env.CORS_ORIGINS = 'http://localhost:5173';
+  // Most suites send many messages from email accounts; the Google gate has its own suite.
+  process.env.GUEST_MESSAGE_LIMIT ??= '100000';
 
   const { MongoMemoryServer } = await import('mongodb-memory-server');
   // Keep mongod's files inside the test tmp dir so teardown removes them

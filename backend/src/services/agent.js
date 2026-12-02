@@ -26,6 +26,7 @@ import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, search
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
+import { consumeMessage, assertCanReply } from './messageGate.js';
 
 const WAITING = Symbol('waiting-for-user');
 
@@ -71,6 +72,10 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
   if (await chatRunning(userId, chatId)) throw errors.conflict('This hunt is already running', 'already_running');
 
   let userMessage = null;
+  // Google gate: accounts without Google get GUEST_MESSAGE_LIMIT messages, then must link it.
+  if (regenerateOf) await assertCanReply(userId);
+  else await consumeMessage(userId);
+
   if (regenerateOf) {
     // Regenerate: drop the assistant message and everything after it; re-run the user message before it.
     const remaining = (await truncateFrom(userId, chatId, regenerateOf)).remaining;
