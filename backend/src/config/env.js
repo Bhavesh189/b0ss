@@ -62,6 +62,8 @@ const schema = z.object({
   AI_MODEL: str(''),
   // Cheaper model for small jobs (titles, memory extraction, summaries). Falls back to AI_MODEL.
   AI_FAST_MODEL: str(''),
+  // Optional extra model tried when the main ones are overloaded (e.g. gemini-3.5-flash)
+  AI_FALLBACK_MODEL: str(''),
   AI_EMBEDDING_MODEL: str(''),
   AI_CONTEXT_TOKENS: int(64000),
   AI_MAX_OUTPUT_TOKENS: int(4096),

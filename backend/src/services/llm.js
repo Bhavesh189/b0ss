@@ -102,32 +102,36 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     ...(tools?.length ? { tools, tool_choice: 'auto' } : {}),
   };
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.AI_REQUEST_TIMEOUT_MS);
-  const onAbort = () => controller.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
+  /*
+    Providers (Gemini especially) sometimes answer 503 "high demand" or 5xx for a few
+    seconds. Retry the same model with a short backoff, then fall back to the other
+    configured model, so a hunt does not die on a temporary spike.
+  */
+  const candidates = [chosen, ...fallbackModels(chosen)];
+  const TRANSIENT = new Set([500, 502, 503, 504]);
   let res;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${config.AI_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    clearTimeout(timer);
-    if (err.name === 'AbortError') throw errors.server('The AI request timed out');
-    throw errors.server('The AI provider could not be reached');
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
+  let lastError;
+  outer: for (const candidate of candidates) {
+    body.model = candidate;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) await sleep(800 * 2 ** (attempt - 1), signal);
+      res = await sendOnce(url, body, signal);
+      if (res.ok) {
+        if (candidate !== chosen) logger.warn({ from: chosen, to: candidate }, 'AI fell back to another model');
+        break outer;
+      }
+      if (!TRANSIENT.has(res.status)) break outer; // auth, bad request, rate limit: no point retrying
+      lastError = await res.text().catch(() => '');
+      logger.warn({ status: res.status, model: candidate, attempt }, 'AI provider busy, retrying');
+    }
   }
 
   if (!res.ok) {
-    const detail = await res.text().catch(() => '');
+    const detail = res.bodyUsed ? lastError : await res.text().catch(() => '');
     logger.warn({ status: res.status }, 'AI provider error');
     if (res.status === 401 || res.status === 403) throw errors.server('The AI provider rejected the API key');
     if (res.status === 429) throw errors.rateLimited(30);
+    if (TRANSIENT.has(res.status)) throw errors.server('The AI model is busy right now. Please try again in a minute.');
     throw errors.server(`The AI provider answered ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
   }
 
@@ -188,7 +192,7 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     content,
     toolCalls,
     usage: usage ?? { prompt_tokens: estimateTokens(JSON.stringify(messages)), completion_tokens: estimateTokens(content) },
-    model: chosen,
+    model: body.model,
     finishReason,
   };
   if (useCache && !stream) cacheSet(cacheKey(chosen, messages, tools), result);
@@ -216,4 +220,40 @@ export async function embedTexts(texts) {
  */
 export function toWireToolCall(tc) {
   return { id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments }, ...(tc.extra_content && { extra_content: tc.extra_content }) };
+}
+
+/** Other configured models to try when the chosen one is overloaded. */
+function fallbackModels(chosen) {
+  return [...new Set([config.AI_FALLBACK_MODEL, config.AI_MODEL, config.AI_FAST_MODEL].filter((m) => m && m !== chosen))];
+}
+
+/** Waits `ms`, but returns early if the caller aborts. */
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  });
+}
+
+/** One HTTP attempt with its own timeout. Network failures become typed errors. */
+async function sendOnce(url, body, signal) {
+  if (signal?.aborted) throw errors.server('The AI request was cancelled');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.AI_REQUEST_TIMEOUT_MS);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${config.AI_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err.name === 'AbortError') throw errors.server('The AI request timed out');
+    throw errors.server('The AI provider could not be reached');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
