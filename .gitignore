@@ -17,7 +17,7 @@ uploads/
 *.log
 
 # TTS voice models (large, downloaded separately)
-models/
+/backend/models/
 
 # QA output lives outside the repo
 screenshots/
