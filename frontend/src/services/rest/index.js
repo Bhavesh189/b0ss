@@ -18,6 +18,7 @@ import { createSupportApi } from './support';
 import { createVoicesApi } from './voices';
 import { createWalletApi } from './wallet';
 import { createAdminUsageApi } from './adminUsage';
+import { createAdminAnalyticsApi } from './adminAnalytics';
 import { createPlatformApi } from './platform';
 
 export function createRestApi({ onUnauthorized } = {}) {
@@ -31,6 +32,11 @@ export function createRestApi({ onUnauthorized } = {}) {
   return {
     auth: createAuthApi(http),
     chats: createChatsApi(http),
+    // Live sync across devices: one long-lived SSE stream per tab (see services/liveSync.js)
+    sync: {
+      stream: ({ after } = {}, { onEvent, signal }) =>
+        http.stream('/events/stream', { method: 'GET', query: after != null ? { after } : {}, onEvent, signal }),
+    },
     call: createCallApi(http, { voiceSocketUrl: env.voiceSocketUrl }),
     goals: createGoalsApi(http),
     feed: createFeedApi(http),
@@ -41,6 +47,7 @@ export function createRestApi({ onUnauthorized } = {}) {
     connectors: createConnectorsApi(http),
     wallet: createWalletApi(http),
     adminUsage: createAdminUsageApi(http),
+    adminAnalytics: createAdminAnalyticsApi(http),
     platform: createPlatformApi(http),
     permissions: createPermissionsApi(http),
     data: createDataApi(http),

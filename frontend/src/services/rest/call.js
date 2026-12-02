@@ -24,13 +24,30 @@ export function createCallApi(http, { voiceSocketUrl }) {
       const player = createAudioPlayer();
       let recorder = null;
       let micStream = null;
+      let endedByAgent = false;
+      const stopMic = () => {
+        if (recorder && recorder.state !== 'inactive') recorder.stop();
+        micStream?.getTracks().forEach((track) => track.stop());
+      };
 
       const socket = openSocket(url.toString(), {
         onMessage(message) {
           if (message.type === 'audio') player.enqueue(message.data, message.mimeType);
-          else onEvent(message);
+          else if (message.type === 'end_call') {
+            // B0SS hung up because the user asked it to ("call kaat de", "bye").
+            // Same as the End button: stop the mic now, let the goodbye finish
+            // playing (max a few seconds), then leave the call.
+            endedByAgent = true;
+            stopMic();
+            player.whenIdle(5000).then(() => {
+              player.stop();
+              onEvent({ type: 'end_call', reason: message.reason });
+            });
+          } else onEvent(message);
         },
-        onClose: () => onEvent({ type: 'ended' }),
+        onClose: () => {
+          if (!endedByAgent) onEvent({ type: 'ended' });
+        },
         onError: () => onEvent({ type: 'error', error: { code: 'network' } }),
       });
       socket.send({ type: 'auth', token: tokenStore.get() });
@@ -56,8 +73,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         },
         async end() {
           socket.send({ type: 'end' });
-          if (recorder?.state !== 'inactive') recorder?.stop();
-          micStream?.getTracks().forEach((track) => track.stop());
+          stopMic();
           player.stop();
           socket.close();
           await http.post(`/calls/${callId}/end`).catch(() => {});
@@ -80,13 +96,30 @@ function createAudioPlayer() {
     current.onended = () => {
       current = null;
       playNext();
+      notifyIdle();
     };
     current.play().catch(() => {
       current = null;
+      playNext();
+      notifyIdle();
     });
   };
 
+  const idleWaiters = [];
+  const notifyIdle = () => {
+    if (current || queue.length) return;
+    while (idleWaiters.length) idleWaiters.shift()();
+  };
+
   return {
+    /** Resolves once everything queued has played (or after timeoutMs). */
+    whenIdle(timeoutMs = 5000) {
+      if (!current && !queue.length) return Promise.resolve();
+      return new Promise((resolve) => {
+        idleWaiters.push(resolve);
+        setTimeout(resolve, timeoutMs);
+      });
+    },
     enqueue(base64, mimeType = 'audio/mpeg') {
       queue.push(`data:${mimeType};base64,${base64}`);
       playNext();

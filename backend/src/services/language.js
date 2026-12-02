@@ -1,0 +1,87 @@
+/**
+ * Reply-language detection.
+ *
+ * B0SS answers in the language and script the user is using right now,
+ * switching whenever they switch: Hindi (Devanagari) → Hindi, Hinglish (Hindi
+ * in Roman script) → Hinglish, English → English, other scripts → that
+ * language. The saved "reply language" setting is only the fallback for
+ * messages too short or ambiguous to tell ("ok", "👍").
+ */
+
+const SCRIPTS = [
+  { code: 'hi', name: 'Hindi (Devanagari script)', re: /[\u0900-\u097F]/g },
+  { code: 'bn', name: 'Bengali', re: /[\u0980-\u09FF]/g },
+  { code: 'pa', name: 'Punjabi (Gurmukhi)', re: /[\u0A00-\u0A7F]/g },
+  { code: 'gu', name: 'Gujarati', re: /[\u0A80-\u0AFF]/g },
+  { code: 'ta', name: 'Tamil', re: /[\u0B80-\u0BFF]/g },
+  { code: 'te', name: 'Telugu', re: /[\u0C00-\u0C7F]/g },
+  { code: 'kn', name: 'Kannada', re: /[\u0C80-\u0CFF]/g },
+  { code: 'ml', name: 'Malayalam', re: /[\u0D00-\u0D7F]/g },
+  { code: 'ur', name: 'Urdu / Arabic script', re: /[\u0600-\u06FF]/g },
+  { code: 'ru', name: 'Russian (Cyrillic)', re: /[\u0400-\u04FF]/g },
+  { code: 'zh', name: 'Chinese', re: /[\u4E00-\u9FFF]/g },
+  { code: 'ja', name: 'Japanese', re: /[\u3040-\u30FF]/g },
+  { code: 'ko', name: 'Korean', re: /[\uAC00-\uD7AF]/g },
+];
+
+// Common Hindi words written in Roman script. Two or more hits (or one in a
+// very short message) marks the message as Hinglish.
+// Hindi words that are NOT also common English words ("to", "me", "do", "main"
+// and "band" are left out on purpose, or "do it to me" would read as Hinglish).
+const HINGLISH_WORDS = new Set(
+  ('hai hain tha thi kya kyu kyun kaise kaisa kaisi kab kahan kaha kitna kitne kuch koi nahi nahin haan ' +
+    'mera meri mere tera teri tere tum aap hum mai mujhe tujhe humko apna apni ' +
+    'karo kar karna karke kardo karde dena diya liya lena raha rahi rahe hoga hogi ' +
+    'bhai yaar accha acha theek thik sahi abhi phir fir aur bhi toh sab kaam baat bata batao bolo dekh dekho ' +
+    'chahiye chalo wala wali wale matlab samjha samajh pata aaj jaldi zara thoda bahut bohot ek baar ' +
+    'kaat khatam rakh rakho gaya gayi hua hui ke ki ka ko se mein').split(' '),
+);
+// One of these alone is enough in a short message ("theek hai", "nahi").
+const STRONG_HINDI = new Set('hai hain nahi nahin haan kya kyu kyun kaise accha acha theek thik bhai yaar bolo batao chahiye kaat karo kardo mujhe'.split(' '));
+
+const NAMES = { en: 'English', hi: 'Hindi (Devanagari script)', hinglish: 'Hinglish (Hindi in Roman script, casual)' };
+
+/** Returns { code, name } for the message, or null when it can't tell. */
+export function detectLanguage(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return null;
+  for (const { code, name, re } of SCRIPTS) {
+    const hits = s.match(re)?.length ?? 0;
+    if (hits >= 2 || (hits >= 1 && s.length <= 4)) return { code, name };
+  }
+  const words = s.toLowerCase().match(/[a-z']+/g) ?? [];
+  if (!words.length) return null;
+  const hindiHits = words.filter((w) => HINGLISH_WORDS.has(w)).length;
+  const strong = words.some((w) => STRONG_HINDI.has(w));
+  if (hindiHits >= 2 || (strong && words.length <= 4)) {
+    return { code: 'hinglish', name: NAMES.hinglish };
+  }
+  // Too short to judge ("ok", "yes"): let the caller fall back.
+  if (words.length < 2) return null;
+  return { code: 'en', name: NAMES.en };
+}
+
+/** Language for a reply: detected from the user's text, else the saved setting. */
+export function replyLanguageFor(text, fallbackSetting = 'en') {
+  return detectLanguage(text) ?? { code: fallbackSetting, name: NAMES[fallbackSetting] ?? NAMES.en };
+}
+
+/** Short call lines, in the caller's current language. */
+const CALL_LINES = {
+  checkIn: {
+    en: 'Anything else? Otherwise I will hang up.',
+    hinglish: 'Kuch aur batana hai? Nahi to main call kaat dunga.',
+    hi: 'कुछ और बताना है? नहीं तो मैं कॉल काट दूँगा।',
+  },
+  idleBye: {
+    en: 'Okay, ending the call now. Bye!',
+    hinglish: 'Theek hai, call kaat raha hoon. Bye!',
+    hi: 'ठीक है, कॉल काट रहा हूँ। बाय!',
+  },
+  bye: { en: 'Okay, bye!', hinglish: 'Theek hai, bye!', hi: 'ठीक है, बाय!' },
+};
+
+export function callLine(kind, code) {
+  const lines = CALL_LINES[kind];
+  return lines[code] ?? lines.en;
+}

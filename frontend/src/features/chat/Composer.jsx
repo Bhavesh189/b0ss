@@ -7,6 +7,7 @@ import { FEATURES, LIMITS, ROUTES, SHORTCUTS } from '../../config/app';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import GoogleGateCard from '../googleGate/GoogleGateCard';
+import { useCallNotice } from '../call/callNotice';
 import { useHotkeys } from '../../hooks/useHotkeys';
 import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
 import { t } from '../../i18n';
@@ -20,6 +21,7 @@ import './Composer.css';
 export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, placeholder: customPlaceholder, showHint = true, className = '' }) {
   const { settings } = useSettings();
   const { needsGoogle } = useAuth();
+  const callNotice = useCallNotice();
   const [text, setText] = useState(initialText);
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -83,6 +85,11 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
 
   return (
     <div className={`composer ${className}`}>
+      {callNotice && (
+        <p className="composer__notice" role="status">
+          {callNotice}
+        </p>
+      )}
       <div
         className={`composer__box ${dictation.isListening ? 'composer__box--dictating' : ''}`}
         onDragOver={(event) => event.preventDefault()}

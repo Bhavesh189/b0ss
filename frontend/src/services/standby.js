@@ -60,6 +60,10 @@ export function createStandbyApi() {
       getSuggestions: emptyList,
     },
     call: { connect: notLive },
+    sync: {
+      // No server here: nothing to sync. Stays open until aborted.
+      stream: (_, { signal } = {}) => new Promise((resolve) => signal?.addEventListener('abort', resolve)),
+    },
     goals: { list: emptyList, create: notLive, update: notLive, remove: notLive },
     feed: { list: emptyPage },
     library: { list: emptyPage, upload: notLive, remove: notLive, getDownloadUrl: notLive },

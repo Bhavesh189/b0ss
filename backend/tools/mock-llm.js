@@ -50,11 +50,14 @@ function decide(messages) {
   if (system.includes('Summarise this hunt conversation')) {
     return { content: 'Earlier: the user asked for recon; tools ran; findings were recorded.', toolCalls: [] };
   }
-  if (system.includes('You are a sub-agent')) {
-    return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
-  }
-  // Voice call: card tools only
-  if (system.includes('talking on a voice call')) {
+  if (system.includes('You are B0SS, a bug bounty hunting agent, talking on a voice call')) {
+    // Voice turns: hang up / mute on request, else a short spoken reply.
+    if (/call (kaat|cut|end|band)|hang ?up|\bbye\b|end (the )?call/i.test(user)) {
+      return { content: '', toolCalls: [{ id: 'call_end1', name: 'end_call', arguments: JSON.stringify({ goodbye: 'Theek hai, bye! Call end kar raha hoon.' }) }] };
+    }
+    if (/mute (me|kar|karo)|mic (band|off)/i.test(user)) {
+      return { content: '', toolCalls: [{ id: 'call_mute1', name: 'mute_user', arguments: JSON.stringify({ reply: 'Okay, muting your mic.' }) }] };
+    }
     if (/bugcrowd|hackerone/i.test(user)) {
       const platform = /bugcrowd/i.test(user) ? 'bugcrowd' : 'hackerone';
       return { content: '', toolCalls: [{ id: 'call_vc1', name: 'request_platform_connect', arguments: JSON.stringify({ platform, reason: 'To read your programs' }) }] };
@@ -62,7 +65,51 @@ function decide(messages) {
     if (/api key|secure vault/i.test(user)) {
       return { content: '', toolCalls: [{ id: 'call_vv1', name: 'request_vault_secret', arguments: JSON.stringify({ label: 'API key for the target', fields: ['apiKey'] }) }] };
     }
-    return { content: 'Sure, I am listening.', toolCalls: [] };
+    if (/speaking Hindi \(Devanagari script\) right now/.test(system)) return { content: 'ज़रूर, मैं देखता हूँ।', toolCalls: [] };
+    if (/speaking Hinglish/.test(system)) return { content: 'Haan bilkul, main dekh raha hoon.', toolCalls: [] };
+    return { content: 'Sure, I am on it.', toolCalls: [] };
+  }
+  if (system.includes('You are a sub-agent')) {
+    // Nested delegation: a child whose brief says "nested" delegates to a grandchild.
+    if (/Your brief: nested/.test(system) && system.includes('You may delegate')) {
+      if (!hasToolCall(messages, 'spawn_subagent')) {
+        return { content: '', toolCalls: [{ id: 'call_gc1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'Port scan', brief: 'Port scan only, report open ports.' }) }] };
+      }
+      const gc = messages.find((m) => m.role === 'user' && /Sub-agent "Port scan" finished/.test(m.content));
+      if (!gc) return { content: '', toolCalls: [] };
+      return { content: `Child summary. Grandchild said: ${gc.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
+    }
+    if (/Your brief: Port scan/.test(system)) {
+      return { content: 'Grandchild summary: ports 80 and 443 open.', toolCalls: [] };
+    }
+    return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
+  }
+  if (/^Reminder you set:/.test(user)) {
+    if (!hasToolCall(messages, 'task_list')) {
+      return { content: '', toolCalls: [
+        { id: 'call_rt1', name: 'task_list', arguments: '{}' },
+        { id: 'call_rj1', name: 'list_past_jobs', arguments: '{}' },
+      ] };
+    }
+    return { content: 'Reminder handled: I checked my task list and past jobs and continued.', toolCalls: [] };
+  }
+  if (/^Scheduled run of/.test(user)) {
+    return { content: 'Scheduled check done: nothing new since last run.', toolCalls: [] };
+  }
+  if (/set a reminder/i.test(user) && !hasToolCall(messages, 'set_reminder')) {
+    return { content: '', toolCalls: [{ id: 'call_rem1', name: 'set_reminder', arguments: JSON.stringify({ note: 'Check the scan results', inMinutes: 10 }) }] };
+  }
+  if (hasToolCall(messages, 'set_reminder') && /set a reminder/i.test(user)) {
+    return { content: 'Reminder set for 10 minutes from now.', toolCalls: [] };
+  }
+  const askedNested = messages.some((m) => m.role === 'user' && /nested delegation/i.test(String(m.content)));
+  if (askedNested && !hasToolCall(messages, 'spawn_subagent')) {
+    return { content: '', toolCalls: [{ id: 'call_nest1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'Nested recon', brief: 'nested recon: delegate the port scan to your own sub-agent' }) }] };
+  }
+  if (askedNested) {
+    const r = messages.find((m) => m.role === 'user' && /Sub-agent "Nested recon" finished/.test(m.content));
+    if (!r) return { content: '', toolCalls: [] };
+    return { content: `Final: ${r.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
   }
   // Platform connect flow: tool says not connected -> ask for the card -> resume -> retry
   if (messages.some((m) => m.role === 'user' && /my bugcrowd programs/i.test(String(m.content)))) {
@@ -132,6 +179,9 @@ function decide(messages) {
       toolCalls: [],
     };
   }
+  // Language rule: reply in the language the system prompt says the user is using.
+  if (/latest message is in Hindi \(Devanagari/.test(system)) return { content: 'हो गया। मैंने देख लिया और जो मिला वह नोट कर लिया।', toolCalls: [] };
+  if (/latest message is in Hinglish/.test(system)) return { content: 'Ho gaya bhai, maine check kar liya aur jo mila note kar liya.', toolCalls: [] };
   return { content: 'Done. I looked into that and recorded what I found.', toolCalls: [] };
 }
 

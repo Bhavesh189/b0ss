@@ -27,7 +27,7 @@
   aspect-ratio: 1;
 }
 
-.b0ss-avatar__visual > .b0ss-portrait {
+.b0ss-avatar__visual > .b0ss-op {
   position: absolute;
   inset: 0;
 }
@@ -72,6 +72,64 @@
   background: var(--accent);
   box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent);
   animation: b0ss-dot-pulse 1.8s ease-out infinite;
+}
+
+/* Live step title: crossfade between titles, ellipsis when long */
+.b0ss-avatar__label-track {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  max-width: min(36ch, 100%);
+  overflow: hidden;
+}
+
+.b0ss-avatar__label-text {
+  grid-area: 1 / 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.b0ss-avatar__label-text--in {
+  animation: b0ss-label-in 280ms ease-out both;
+}
+
+.b0ss-avatar__label-text--out {
+  animation: b0ss-label-out 280ms ease-in both;
+}
+
+@keyframes b0ss-label-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+@keyframes b0ss-label-out {
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .b0ss-avatar__label-text--in,
+  .b0ss-avatar__label-text--out {
+    animation: none;
+  }
+  .b0ss-avatar__label-text--out {
+    display: none;
+  }
+}
+
+/* Call screen: bigger, easier to read status */
+.call-screen .b0ss-avatar__label {
+  font-size: var(--text-sm, 0.8125rem);
+}
+
+.call-screen .b0ss-avatar__label-track {
+  max-width: min(44ch, 86vw);
 }
 
 /* Idle feels calm: slower pulse. Working/speaking: quicker. */

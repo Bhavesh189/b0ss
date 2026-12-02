@@ -30,6 +30,7 @@ export const SETTINGS_DEFAULTS = Object.freeze({
   improveModels: false,
   sidebarWidth: 256,
   sidebarCollapsed: false,
+  callAutoHangup: true, // end a voice call by itself after a silent check-in
 });
 
 export const PERMISSION_DEFAULTS = Object.freeze({

@@ -125,6 +125,16 @@ const schema = z.object({
   WORKER_CONCURRENCY: int(4),
   JOB_LEASE_MS: int(60000),
 
+  // --- Voice calls: idle auto-hangup (seconds of silence before the check-in, then before hanging up) ---
+  CALL_IDLE_PROMPT_SEC: int(45),
+  CALL_IDLE_HANGUP_SEC: int(15),
+
+  // --- Scheduler (recurring hunts + agent reminders) ---
+  SCHEDULER_POLL_MS: int(30000),
+  SCHEDULE_MAX_ACTIVE_PER_USER: int(20),
+  SCHEDULE_MIN_INTERVAL_MINUTES: int(5),
+  REMINDER_MAX_PENDING_PER_USER: int(50),
+
   // --- Web tools ---
   WEB_SEARCH_PROVIDER: z.enum(['', 'searxng', 'brave']).default(''),
   WEB_SEARCH_URL: str(''),
@@ -170,6 +180,8 @@ const schema = z.object({
   // Messages an account may send before it must link Google (guests AND
   // email/password accounts). Accounts with Google linked are unlimited.
   GUEST_MESSAGE_LIMIT: int(1),
+  // Admin activity log: entries older than this are deleted automatically (Mongo TTL).
+  ACTIVITY_RETENTION_DAYS: int(365),
   SLACK_CLIENT_ID: str(''),
   SLACK_CLIENT_SECRET: str(''),
   NOTION_CLIENT_ID: str(''),

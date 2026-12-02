@@ -2,7 +2,9 @@
  * Settings, permissions, suggestions, goals, feed, spaces and support.
  * (Small CRUD surfaces grouped in one router to keep the routes folder readable.)
  */
+import { recordActivity } from '../services/activity.js';
 import { Router } from 'express';
+import { publishUserEvent, streamUserEvents } from '../services/userEvents.js';
 import { z } from 'zod';
 import { asyncHandler } from '../lib/errors.js';
 import { LIMITS } from '../config/limits.js';
@@ -25,10 +27,22 @@ const SUGGESTIONS = [
 export function accountRoutes() {
   const r = Router();
 
+  // ---- live sync across devices (see services/userEvents.js) ----
+  // SSE. ?after=<seq> resumes; no `after` starts from now. Heartbeat every 20 s.
+  r.get('/events/stream', validate({ query: z.object({ after: z.string().regex(/^\d{1,15}$/).optional() }) }), asyncHandler(async (req, res) => {
+    const after = req.query.after === undefined ? null : Number(req.query.after);
+    await streamUserEvents(req.userId, after, res);
+  }));
+
   // ---- settings & permissions ----
   r.get('/settings', asyncHandler(async (req, res) => res.json(await settings.getSettings(req.userId))));
   r.patch('/settings', validate({ body: settings.settingsPatchSchema }), asyncHandler(async (req, res) => {
-    res.json(await settings.patchSettings(req.userId, req.body));
+    const updated = await settings.patchSettings(req.userId, req.body);
+    // Theme, language, voice… follow the account to the user's other devices.
+    await publishUserEvent(req.userId, 'settings_changed', { settings: updated });
+    // Admin log: which settings changed (key names only, not their values).
+    await recordActivity(req.userId, 'settings_changed', { meta: { keys: Object.keys(req.body ?? {}) } });
+    res.json(updated);
   }));
 
   r.get('/permissions', asyncHandler(async (req, res) => res.json(await settings.getPermissions(req.userId))));

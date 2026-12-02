@@ -384,7 +384,9 @@ export function buildTools(ctx) {
         // Pause this turn until the sub-agent reports back.
         const { Job } = await import('../db/models/ops.js');
         if (job?._id) {
-          await Job.updateOne({ _id: job._id }, { $set: { status: 'waiting', waitingFor: { subagents: [sub._id] } } });
+          // Append (not overwrite): several sub-agents may be spawned in one step.
+          await Job.updateOne({ _id: job._id, 'waitingFor.subagents': { $not: { $type: 'array' } } }, { $set: { waitingFor: { subagents: [] } } });
+          await Job.updateOne({ _id: job._id }, { $set: { status: 'waiting' }, $push: { 'waitingFor.subagents': sub._id } });
         }
         return { ok: true, waiting: true, subagentJobId: String(sub._id), note: 'Paused until the sub-agent finishes. Its summary will arrive here.' };
       },
@@ -400,13 +402,47 @@ export function buildTools(ctx) {
 
     tool(
       'create_schedule',
-      'Schedule a recurring hunt (cron expression, e.g. "0 9 * * 1" for Mondays 09:00).',
+      'Schedule a recurring hunt (cron expression, e.g. "0 9 * * 1" for Mondays 09:00). Runs in its own hunt; the user is notified each run. Minimum interval and a per-user cap apply.',
       obj({ title: str('Schedule title'), prompt: str('What the scheduled hunt should do'), cron: str('Cron expression, 5 fields'), timezone: str('IANA timezone, default Asia/Kolkata') }, ['title', 'prompt', 'cron']),
-      async ({ title, prompt, cron, timezone = 'Asia/Kolkata' }) => {
-        const { userData: ud } = await import('../storage/userData.js');
-        const schedule = { id: `sch_${Date.now().toString(36)}`, title, prompt, cron, timezone, status: 'active', nextRunAt: null, lastRunAt: null, createdAt: new Date().toISOString() };
-        await ud(userId).schedules.insert(schedule);
-        return { ok: true, schedule };
+      async ({ title, prompt, cron, timezone }) => {
+        const { createCronSchedule } = await import('./scheduler.js');
+        return { ok: true, schedule: await createCronSchedule(userId, { title, prompt, cron, timezone: timezone || 'Asia/Kolkata', createdByJobId: job?._id ?? null }) };
+      },
+    ),
+
+    tool(
+      'set_reminder',
+      'Set a ONE-TIME reminder for yourself. When it fires you wake up in this hunt with "Reminder you set: <note>", check task_list and list_past_jobs (sub-agent results), and continue. Use it to come back to slow work later.',
+      obj({ note: str('What to do when it fires'), at: str('ISO date-time with timezone (optional if inMinutes is given)'), inMinutes: { type: 'number', description: 'Minutes from now (optional if at is given)' }, chatId: str('Hunt to wake up in (default: this hunt)') }, ['note']),
+      async ({ note, at, inMinutes, chatId: targetChat }) => {
+        const { createReminder } = await import('./scheduler.js');
+        const target = targetChat || chatId;
+        if (targetChat && targetChat !== chatId) {
+          const { getChatRecord } = await import('./chats.js');
+          await getChatRecord(userId, targetChat); // must be one of this user's hunts
+        }
+        return { ok: true, reminder: await createReminder(userId, { note, at, inMinutes, chatId: target, createdByJobId: job?._id ?? null }) };
+      },
+    ),
+
+    tool(
+      'list_schedules',
+      'List active and paused schedules and pending reminders (with next run times).',
+      obj({ kind: { type: 'string', enum: ['cron', 'reminder'], description: 'Filter (optional)' } }),
+      async ({ kind }) => {
+        const { listSchedules } = await import('./scheduler.js');
+        return { ok: true, schedules: await listSchedules(userId, { kind }) };
+      },
+    ),
+
+    tool(
+      'cancel_schedule',
+      'Cancel a schedule or pending reminder by id (from list_schedules).',
+      obj({ id: str('Schedule or reminder id') }, ['id']),
+      async ({ id: sid }) => {
+        const { cancelSchedule } = await import('./scheduler.js');
+        const ok = await cancelSchedule(userId, sid);
+        return ok ? { ok: true } : { ok: false, error: 'No active schedule or reminder with that id' };
       },
     ),
 

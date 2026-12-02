@@ -4,6 +4,7 @@ import { api } from '../services';
 import { useToast } from './ToastContext';
 import { useAuth } from './AuthContext';
 import { t } from '../i18n';
+import { onLiveEvent } from '../services/liveSync';
 
 const SettingsContext = createContext(null);
 const SAVE_DELAY_MS = 400;
@@ -72,6 +73,21 @@ export function SettingsProvider({ children }) {
       .then((loaded) => setSettings((current) => ({ ...current, ...loaded })))
       .catch(() => {})
       .finally(() => setIsLoaded(true));
+  }, [authStatus]);
+
+  // Settings changed on another device (theme, colours, language, voice…):
+  // apply them here too, except keys this device is about to save itself.
+  useEffect(() => {
+    if (authStatus !== 'signed-in') return undefined;
+    const apply = (incoming) => {
+      const local = pending.current;
+      const merged = Object.fromEntries(Object.entries(incoming ?? {}).filter(([key]) => !(key in local)));
+      setSettings((current) => ({ ...current, ...merged }));
+    };
+    return onLiveEvent((event) => {
+      if (event.type === 'settings_changed') apply(event.settings);
+      else if (event.type === 'resync') api.settings.get().then(apply).catch(() => {});
+    });
   }, [authStatus]);
 
   useEffect(() => {

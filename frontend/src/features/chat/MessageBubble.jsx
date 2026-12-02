@@ -1,3 +1,5 @@
+import Avatar from '../../components/Avatar';
+import { useAuth } from '../../context/AuthContext';
 import { memo, useState } from 'react';
 import BrandMark from '../../components/brand/BrandMark';
 import Button from '../../components/Button';
@@ -26,6 +28,7 @@ export default memo(function MessageBubble({ message, isFirstInGroup, isLastInGr
 });
 
 function UserMessage({ message, groupClass, canEdit, onEdit }) {
+  const { user } = useAuth();
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
 
@@ -73,6 +76,7 @@ function UserMessage({ message, groupClass, canEdit, onEdit }) {
 
   return (
     <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''}`}>
+      <Avatar className="message__user-avatar" name={user?.name} src={user?.avatarUrl} size={26} />
       <div className="message__stack">
         {message.attachments?.length > 0 && <Attachments files={message.attachments} />}
         <div className="message__bubble">{message.content}</div>

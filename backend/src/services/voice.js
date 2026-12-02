@@ -20,6 +20,8 @@ import { appendEvent } from '../storage/eventLog.js';
 import { chatCompletions, pickModel } from './llm.js';
 import { logger } from '../lib/logger.js';
 import { consumeMessage, assertCanReply, GOOGLE_REQUIRED_CODE } from './messageGate.js';
+import { recordActivity } from './activity.js';
+import { detectLanguage, callLine } from './language.js';
 
 // Kokoro's published voice ids (kokoro-v1). Names/genders follow the project docs.
 const KOKORO_VOICES = [
@@ -217,6 +219,139 @@ export async function endCall(userId, callId) {
  * Auth is the first frame {"type":"auth","token":…}; bad auth closes 4401,
  * no auth within 5 s closes the socket. The token never goes in the URL.
  */
+// ---------------------------------------------------------------------------
+// One spoken turn
+// ---------------------------------------------------------------------------
+
+const VOICE_SYSTEM = [
+  'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational. Match the user\'s language (English, Hindi or Hinglish).',
+  'If the user wants to end the call (e.g. "call kaat de", "call cut karo", "call end karo", "phone rakh", "hang up", "bye", "that\'s all, bye"), call the end_call tool with a short goodbye in their language. Do not end the call for anything else.',
+  'If the user asks you to mute them or turn their mic off ("mute me", "mera mic band karo", "mute kar do"), call mute_user with a short confirmation. They can unmute with the button.',
+].join('\n');
+
+const VOICE_TOOLS = [
+  { type: 'function', function: { name: 'end_call', description: 'End this voice call because the user asked to hang up. Say a short goodbye first.', parameters: { type: 'object', properties: { goodbye: { type: 'string', description: 'Short goodbye to speak, in the user\'s language' } }, required: ['goodbye'] } } },
+  { type: 'function', function: { name: 'mute_user', description: 'Mute the user\'s microphone because they asked to be muted.', parameters: { type: 'object', properties: { reply: { type: 'string', description: 'Short confirmation to speak' } }, required: ['reply'] } } },
+];
+
+// Used only if the AI call fails, so "bye"/"call kaat de" still hangs up.
+const HANGUP_FALLBACK = /^(ok(ay)?[, ]*)?(bye|bye bye|goodbye|hang ?up|end (the )?call|call (kaat|cut|end|band|khatam) (de|do|karo|kar do|kardo))[.! ]*$/i;
+
+/**
+ * Produces the assistant's spoken reply for one user utterance on a call,
+ * plus an optional action: 'end_call' (user asked to hang up) or 'mute'.
+ * Only voice-call turns get these tools.
+ */
+export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null }) {
+  const language = lang ?? detectLanguage(text) ?? { code: 'en', name: 'English' };
+  try {
+    const brief = userId ? await reportsBrief(userId) : '';
+    const res = await chatCompletions({
+      ...(userId && { meter: { userId, kind: 'voice' } }),
+      model: pickModel('fast'),
+      messages: [
+        { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
+        ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
+        ...(history.at(-1)?.text === text && history.at(-1)?.role === 'user' ? [] : [{ role: 'user', content: text }]),
+      ],
+      tools: [...VOICE_TOOLS, ...(userId ? CALL_TOOLS : [])],
+      temperature: 0.4,
+    });
+    const call = (res.toolCalls ?? [])[0];
+    if (call?.name === 'end_call' || call?.name === 'mute_user') {
+      let args = {};
+      try {
+        args = JSON.parse(call.arguments || '{}');
+      } catch {
+        /* keep defaults */
+      }
+      if (call.name === 'end_call') return { reply: String(args.goodbye || res.content || callLine('bye', language.code)).slice(0, 300), action: 'end_call' };
+      return { reply: String(args.reply || res.content || 'Okay, muting your mic.').slice(0, 300), action: 'mute' };
+    }
+    if (call && userId && (call.name === 'request_platform_connect' || call.name === 'request_vault_secret')) {
+      const out = await callCard(userId, callId, call).catch((err) => ({ error: err.message }));
+      if (out?.card) {
+        const c = out.card;
+        const said = res.content?.trim() || (c.kind === 'vault' ? "I've put a Secure Vault card on screen. Enter it there, not out loud." : c.needsGoogle ? "I've put a card on screen. Continue with Google first, then you can link it." : `I've put a connect card for ${c.platformName} on screen.`);
+        return { reply: said, action: null, card: c };
+      }
+      if (out?.alreadyConnected) return { reply: res.content?.trim() || 'That platform is already linked.', action: null };
+    }
+    return { reply: res.content || 'Sorry, could you say that again?', action: null };
+  } catch (err) {
+    if (err.code === 'budget_exceeded') return { reply: err.message, action: null };
+    logger.debug({ err: err.message }, 'call reply failed');
+    if (HANGUP_FALLBACK.test(text.trim())) return { reply: callLine('bye', language.code), action: 'end_call' };
+    return { reply: config.aiConfigured ? 'Sorry, I could not answer that just now.' : 'Voice replies need an AI provider configured on the server.', action: null };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Idle auto-hangup
+// ---------------------------------------------------------------------------
+
+/**
+ * Silence timer for one call. Runs only while B0SS is listening (started when
+ * it finishes speaking); pause() while it speaks, thinks or the user is muted.
+ *   listening --promptMs--> onPrompt()  (B0SS asks "anything else?")
+ *   prompted  --hangupMs--> onHangup()  (B0SS says bye and ends the call)
+ * Any user speech (userSpoke) resets it completely.
+ */
+export function createIdleWatch({ promptMs, hangupMs, onPrompt, onHangup }) {
+  let timer = null;
+  let stage = 'idle'; // idle | waiting | prompted | done
+  const clear = () => {
+    clearTimeout(timer);
+    timer = null;
+  };
+  return {
+    get stage() {
+      return stage;
+    },
+    /** B0SS is listening again: (re)start the countdown for the current stage. */
+    start() {
+      if (stage === 'done') return;
+      clear();
+      if (stage === 'prompted') {
+        timer = setTimeout(() => {
+          stage = 'done';
+          onHangup();
+        }, hangupMs);
+      } else {
+        stage = 'waiting';
+        timer = setTimeout(() => {
+          stage = 'prompted';
+          timer = null;
+          onPrompt();
+        }, promptMs);
+      }
+    },
+    /** B0SS is speaking / working, or the user is muted: hold the clock. */
+    pause() {
+      clear();
+    },
+    userSpoke() {
+      clear();
+      if (stage !== 'done') stage = 'idle';
+    },
+    stop() {
+      clear();
+      stage = 'done';
+    },
+  };
+}
+
+/**
+ * The user's chosen voice, unless they are speaking Hindi in Devanagari and
+ * that voice can't read it: then a Hindi voice from the same free engine.
+ */
+export function voiceForLanguage(voiceId, langCode) {
+  if (!voiceId) return voiceId;
+  const m = /^kokoro:([a-z])([fm])_/.exec(voiceId);
+  if (m && langCode === 'hi' && m[1] !== 'h') return m[2] === 'm' ? 'kokoro:hm_omega' : 'kokoro:hf_alpha';
+  return voiceId;
+}
+
 export function attachVoiceServer(httpServer) {
   const wss = new WebSocketServer({ server: httpServer, path: '/v1/voice' });
   wss.on('connection', (ws, req) => {
@@ -224,6 +359,10 @@ export function attachVoiceServer(httpServer) {
     const callId = url.searchParams.get('callId');
     let authed = null;
     let muted = false;
+    let voiceId = null;
+    let lang = { code: 'en', name: 'English' }; // follows the user's last utterance
+    let idle = null; // silence timer (null when auto-hangup is off)
+    let busy = false;
     let audioBuf = [];
     let audioBytes = 0;
     let lastTranscriptAt = 0;
@@ -269,19 +408,43 @@ export function attachVoiceServer(httpServer) {
           if (!call) throw new Error('unknown call');
           authed = { userId: String(user._id), callId };
           clearTimeout(authTimer);
+          const { getSettings } = await import('./settings.js');
+          const prefs = await getSettings(authed.userId).catch(() => ({}));
+          voiceId = prefs.voiceId ?? null;
+          lang = { code: prefs.replyLanguage || 'en', name: prefs.replyLanguage === 'hi' ? 'Hindi (Devanagari script)' : prefs.replyLanguage === 'hinglish' ? 'Hinglish' : 'English' };
+          if (prefs.callAutoHangup !== false) {
+            idle = createIdleWatch({
+              promptMs: Number(config.CALL_IDLE_PROMPT_SEC) * 1000,
+              hangupMs: Number(config.CALL_IDLE_HANGUP_SEC) * 1000,
+              onPrompt: () => idleCheckIn().catch(() => {}),
+              onHangup: () => idleHangup().catch(() => {}),
+            });
+          }
           send({ type: 'state', state: 'listening' });
+          if (!muted) idle?.start();
         } catch {
           ws.close(4401, 'unauthorized');
         }
         return;
       }
+      // Mute is honoured even if it arrives while auth is still finishing.
+      if (msg.type === 'mute') {
+        muted = Boolean(msg.muted);
+        // Never hang up on a muted user; unmuting starts a fresh countdown.
+        if (muted) idle?.pause();
+        else if (authed && !busy) {
+          idle?.userSpoke();
+          idle?.start();
+        }
+      }
       if (!authed) return; // ignore everything until auth succeeds
-      if (msg.type === 'mute') muted = Boolean(msg.muted);
-      // Typed (or browser-transcribed) line during a call
       if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+        // Typed (or on-device recognised) speech: same path as transcribed audio.
         const text = msg.text.trim().slice(0, 2000);
         history.push({ role: 'user', text, at: new Date().toISOString() });
+        send({ type: 'caption', role: 'user', text, final: true });
         await respond(text);
+        return;
       }
       if (msg.type === 'end') {
         await endCall(authed.userId, callId).catch(() => {});
@@ -302,66 +465,91 @@ export function attachVoiceServer(httpServer) {
       return data?.text?.trim() || null;
     }
 
-    async function respond(text) {
-      // Every spoken turn counts as a message for the Google gate.
-      try {
-        await consumeMessage(authed.userId);
-      } catch (err) {
-        send({ type: 'error', error: { code: err.code || GOOGLE_REQUIRED_CODE, message: err.message } });
-        send({ type: 'state', state: 'listening' });
-        return;
-      }
-      send({ type: 'state', state: 'thinking' });
-      let reply = 'Voice replies need an AI provider configured on the server.';
-      try {
-        const res = await chatCompletions({
-          meter: { userId: authed.userId, kind: 'voice' },
-          model: pickModel('fast'),
-          messages: [
-            { role: 'system', content: `${CALL_PROMPT}${await reportsBrief(authed.userId)}` },
-            ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
-            { role: 'user', content: text },
-          ],
-          tools: CALL_TOOLS,
-          temperature: 0.4,
-        });
-        reply = res.content || reply;
-        // Card tools: put the secure card on screen (call view + approvals) and say so.
-        const call = res.toolCalls?.[0];
-        if (call) {
-          const card = await callCard(authed.userId, callId, call).catch((err) => ({ error: err.message }));
-          if (card?.card) {
-            send({ type: 'card', card: card.card });
-            reply = res.content?.trim() || (card.card.kind === 'vault' ? "I've put a Secure Vault card on screen. Enter it there, not out loud." : card.card.needsGoogle ? "I've put a card on screen. Continue with Google first, then you can link it." : `I've put a connect card for ${card.card.platformName} on screen.`);
-          } else if (card?.alreadyConnected) {
-            reply = res.content?.trim() || 'That platform is already linked.';
-          }
-        }
-      } catch (err) {
-        if (err.code === 'budget_exceeded') reply = err.message;
-        logger.debug({ err: err.message }, 'call reply failed');
-      }
-      history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });
+    /** Says one line: caption + audio (when TTS is configured). */
+    async function speak(text) {
       send({ type: 'state', state: 'speaking' });
-      send({ type: 'caption', role: 'assistant', text: reply, final: true });
-      // Speak the reply through the user's chosen voice when TTS is available.
+      send({ type: 'caption', role: 'assistant', text, final: true });
       try {
-        const { getSettings } = await import('./settings.js');
-        const voiceId = (await getSettings(authed.userId)).voiceId;
-        if (voiceId && !voiceId.startsWith('device:')) {
-          const audio = await synthesize({ voiceId, text: reply.slice(0, LIMITS.ttsChars) });
+        const v = voiceForLanguage(voiceId, lang.code);
+        if (v && !v.startsWith('device:')) {
+          const audio = await synthesize({ voiceId: v, text: text.slice(0, LIMITS.ttsChars) });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
         }
       } catch {
         /* no TTS: captions only */
       }
+    }
+
+    async function hangUp(reason, line) {
+      idle?.stop();
+      busy = true;
+      if (line) {
+        history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
+        await speak(line);
+      }
+      await userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason }).catch(() => {});
+      await endCall(authed.userId, callId).catch(() => {});
+      // The client treats this frame exactly like its own End button.
+      send({ type: 'end_call', reason });
+      setTimeout(() => ws.close(1000, 'call ended'), 250);
+    }
+
+    async function idleCheckIn() {
+      if (busy || muted || ws.readyState !== 1) return;
+      busy = true;
+      const line = callLine('checkIn', lang.code);
+      history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
+      await speak(line);
+      busy = false;
       send({ type: 'state', state: 'listening' });
+      if (!muted) idle?.start(); // now counting down to the hang-up
+    }
+
+    async function idleHangup() {
+      if (busy || muted || ws.readyState !== 1) return;
+      await hangUp('idle', callLine('idleBye', lang.code));
+    }
+
+    async function respond(text) {
+      idle?.userSpoke();
+      idle?.pause();
+      lang = detectLanguage(text) ?? lang; // follow the language the user is speaking now
+      // Every spoken turn counts as a message for the Google gate.
+      try {
+        await consumeMessage(authed.userId);
+        await recordActivity(authed.userId, 'message_sent', { meta: { via: 'voice' } });
+      } catch (err) {
+        send({ type: 'error', error: { code: err.code || GOOGLE_REQUIRED_CODE, message: err.message } });
+        send({ type: 'state', state: 'listening' });
+        return;
+      }
+      busy = true;
+      send({ type: 'state', state: 'thinking' });
+      const { reply, action, card } = await voiceReply({ history, text, lang, userId: authed.userId, callId });
+      // Card tools: put the secure card on screen (call view + approvals).
+      if (card) send({ type: 'card', card });
+      if (action === 'end_call') {
+        await hangUp('user_asked', reply);
+        return;
+      }
+      history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });
+      await speak(reply);
       // Persist the transcript on the call record.
       await userData(authed.userId).calls.patch(callId, { transcript: history }).catch(() => {});
+      if (action === 'mute') {
+        muted = true;
+        audioBuf = [];
+        audioBytes = 0;
+        send({ type: 'mute', muted: true });
+      }
+      busy = false;
+      send({ type: 'state', state: 'listening' });
+      if (!muted) idle?.start();
     }
 
     ws.on('close', async () => {
       clearTimeout(authTimer);
+      idle?.stop();
       if (authed) await endCall(authed.userId, callId).catch(() => {});
     });
   });

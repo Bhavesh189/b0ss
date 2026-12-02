@@ -1,0 +1,477 @@
+/*
+  OperatorFigure.css
+  ---------------------------------------------------------------------------
+  Look of the full-body operator and the per-action screen scenes.
+  Live values written by OperatorFigure each frame (no React renders):
+    --voice --v-low --v-mid --v-high   voice level 0..1 (grille light)
+    --look-x --look-y                  where the visor looks (px)
+    --blink                            visor brightness (blink)
+    --glint                            visor glint sweep phase
+    --hood-sway                        hood cloth sway (deg)
+    --desk                             0 → 1 laptop + desk in
+    --key --screen-light --flicker     keyboard / screen light
+  The figure keeps its own dark tactical palette in every theme; only the
+  glow follows the theme (--avatar-glow). Light theme gets a crisper outline.
+*/
+
+.b0ss-op {
+  --op-jacket: #252a32;
+  --op-jacket-hi: #353b46;
+  --op-legs: #1b1f25;
+  --op-boots: #101318;
+  --op-mask: #15181d;
+  --op-hood: #1e232a;
+  --op-line: rgba(255, 255, 255, 0.07);
+  --op-desk: #2b3038;
+  --op-desk-hi: #3a414c;
+  --op-display: #0a0e13;
+  --op-dim: rgba(210, 222, 235, 0.32);
+  --op-err: #f87171;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  color: var(--avatar-glow);
+  contain: layout paint;
+}
+
+.b0ss-op[data-dark] {
+  --op-jacket: #2e343e;
+  --op-jacket-hi: #434b58;
+  --op-hood: #262c35;
+  --op-line: rgba(255, 255, 255, 0.1);
+  --op-desk: #343a44;
+  --op-desk-hi: #4a5260;
+}
+
+.b0ss-op svg {
+  display: block;
+  overflow: visible;
+}
+
+/* --- figure -------------------------------------------------------------- */
+
+.op-shadow {
+  fill: var(--text, #000);
+  opacity: 0.12;
+}
+
+.op-c-jacket-hi {
+  stop-color: var(--op-jacket-hi);
+}
+.op-c-jacket {
+  stop-color: var(--op-jacket);
+}
+
+.op-legs {
+  fill: var(--op-legs);
+}
+.op-boots {
+  fill: var(--op-boots);
+}
+
+.op-jacket {
+  fill: url(#op-jacket);
+  stroke: var(--op-line);
+  stroke-width: 1;
+}
+.op-seam,
+.op-cord {
+  fill: none;
+  stroke: rgba(0, 0, 0, 0.35);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+.op-cord {
+  stroke: rgba(255, 255, 255, 0.18);
+}
+.op-pocket {
+  fill: rgba(0, 0, 0, 0.18);
+  stroke: var(--op-line);
+}
+
+/* Screen light on the chest while the laptop is out */
+.op-light {
+  opacity: calc(var(--desk, 0) * var(--screen-light, 0.4) * 0.55 * var(--flicker, 1));
+}
+
+.op-hood-back {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  transform: skewX(calc(var(--hood-sway, 0) * 1deg));
+}
+.op-hood {
+  fill: var(--op-hood);
+  stroke: var(--op-line);
+  stroke-width: 1.2;
+}
+.op-hood-rim {
+  fill: none;
+  stroke: var(--avatar-glow);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  opacity: 0.35;
+}
+.op-face-shadow {
+  fill: #07090c;
+}
+.op-mask-shell {
+  fill: var(--op-mask);
+  stroke: rgba(255, 255, 255, 0.08);
+}
+
+.op-visor-wrap {
+  transform: translate(calc(var(--look-x, 0) * 1px), calc(var(--look-y, 0) * 1px));
+}
+.op-visor {
+  opacity: var(--blink, 1);
+  filter: drop-shadow(0 0 4px var(--avatar-glow));
+  transition: opacity 60ms linear;
+}
+.op-visor-glint {
+  fill: #fff;
+  opacity: 0.55;
+  transform: translateX(calc(var(--glint, 0) * 30px));
+  mix-blend-mode: overlay;
+}
+.b0ss-op[data-working] .op-visor {
+  filter: drop-shadow(0 0 7px var(--avatar-glow));
+}
+
+.op-band {
+  fill: var(--avatar-glow);
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+}
+.op-band--low {
+  opacity: calc(0.18 + var(--v-low, 0) * 0.82);
+  transform: scaleX(calc(0.55 + var(--v-low, 0) * 0.45));
+}
+.op-band--mid {
+  opacity: calc(0.14 + var(--v-mid, 0) * 0.86);
+  transform: scaleX(calc(0.5 + var(--v-mid, 0) * 0.5));
+}
+.op-band--high {
+  opacity: calc(0.1 + var(--v-high, 0) * 0.9);
+  transform: scaleX(calc(0.45 + var(--v-high, 0) * 0.55));
+}
+
+.op-arm {
+  fill: none;
+  stroke: var(--op-jacket);
+  stroke-width: 17;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.op-hand circle {
+  fill: #101318;
+  stroke: rgba(255, 255, 255, 0.12);
+}
+
+.op-keycard {
+  opacity: 0;
+  transform: scale(0.4);
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  transition: opacity 0.3s ease, transform 0.35s ease;
+}
+.op-keycard rect {
+  fill: var(--avatar-glow);
+  opacity: 0.9;
+}
+.op-keycard circle,
+.op-keycard path {
+  fill: none;
+  stroke: #0a0e13;
+  stroke-width: 1.6;
+}
+.b0ss-op[data-scene='vault'] .op-keycard {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* --- desk + laptop (slide in from the right, fade) ----------------------- */
+
+.op-desk,
+.op-laptop {
+  opacity: var(--desk, 0);
+  transform: translateX(calc((1 - var(--desk, 0)) * 120px));
+}
+.op-desk-top {
+  fill: var(--op-desk-hi);
+}
+.op-desk-edge {
+  fill: var(--op-desk);
+}
+.op-desk-leg {
+  fill: none;
+  stroke: var(--op-desk);
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+.op-base {
+  fill: #1a1e24;
+  stroke: rgba(255, 255, 255, 0.12);
+}
+.op-keys {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.1);
+  stroke-width: 1.4;
+  stroke-dasharray: 3 2.2;
+}
+.op-bezel {
+  fill: #12161b;
+  stroke: rgba(255, 255, 255, 0.14);
+}
+.op-display {
+  fill: var(--op-display);
+}
+.op-display-sheen {
+  fill: #fff;
+  opacity: calc(0.025 + var(--key, 0) * 0.02);
+  pointer-events: none;
+}
+.op-screen-glow {
+  opacity: calc(var(--screen-light, 0.4) * var(--flicker, 1));
+}
+
+/* Dock: head and shoulders; desk hidden, visor shows the work light */
+.b0ss-op--compact .op-desk,
+.b0ss-op--compact .op-laptop,
+.b0ss-op--compact .op-shadow {
+  display: none;
+}
+
+/* --- screen scenes (100 × 80 box) ---------------------------------------- */
+
+.scr-dim {
+  fill: var(--op-dim);
+}
+.scr-dim-stroke {
+  stroke: var(--op-dim);
+  fill: none;
+  stroke-linecap: round;
+}
+.scr-hot {
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 0;
+}
+path.scr-hot.scr-hand {
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+.scr-hot-fill {
+  fill: currentColor;
+  opacity: 0.25;
+}
+.scr-panel {
+  fill: #0f141a;
+}
+.scr-frame {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  opacity: 0.75;
+}
+.scr-panel.scr-frame {
+  fill: #0f141a;
+}
+.scr-block {
+  fill: rgba(210, 222, 235, 0.12);
+}
+.scr-page {
+  fill: rgba(235, 240, 245, 0.92);
+}
+.scr-ink {
+  fill: #1c2430;
+}
+.scr-check,
+.scr-x {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.scr-err {
+  fill: var(--op-err);
+  opacity: 0.25;
+}
+.scr-x {
+  stroke: var(--op-err);
+}
+.scr-err-dim {
+  fill: rgba(248, 113, 113, 0.35);
+}
+
+.scr-scroll {
+  animation: scr-scroll 6s linear infinite;
+}
+.scr-scroll--fast {
+  animation-duration: 2.6s;
+}
+.scr-scroll--slow {
+  animation-duration: 11s;
+}
+@keyframes scr-scroll {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(calc(var(--step, 60px) * -1));
+  }
+}
+
+.scr-blink {
+  animation: scr-blink 1s steps(1) infinite;
+}
+@keyframes scr-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.scr-type {
+  transform-box: fill-box;
+  transform-origin: 0 50%;
+  animation: scr-type 3.2s steps(14) infinite;
+}
+@keyframes scr-type {
+  from {
+    transform: scaleX(0.05);
+  }
+  70%,
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.scr-sweep {
+  transform-box: fill-box;
+  transform-origin: 0% 100%;
+  animation: scr-spin 2.4s linear infinite;
+}
+.scr-hand {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: scr-spin 4s linear infinite;
+}
+@keyframes scr-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.scr-ping {
+  animation: scr-ping 2.1s ease-out infinite;
+}
+@keyframes scr-ping {
+  0%,
+  100% {
+    opacity: 0.15;
+  }
+  20% {
+    opacity: 1;
+  }
+}
+
+.scr-file {
+  animation: scr-file 1.8s ease-in-out infinite;
+  opacity: 0.45;
+}
+@keyframes scr-file {
+  30% {
+    opacity: 1;
+  }
+}
+
+.scr-fill {
+  transform-box: fill-box;
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+  animation: scr-fill 4.6s ease-out infinite;
+}
+@keyframes scr-fill {
+  0% {
+    transform: scaleX(0);
+  }
+  12%,
+  88% {
+    transform: scaleX(1);
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 0;
+  }
+}
+
+.scr-card {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: scr-card 2.7s ease-in-out infinite;
+  opacity: 0;
+}
+@keyframes scr-card {
+  0% {
+    opacity: 0;
+    transform: translateX(24px) scaleX(0.6);
+  }
+  15%,
+  30% {
+    opacity: 1;
+    transform: none;
+  }
+  45%,
+  100% {
+    opacity: 0;
+    transform: translateX(-24px) scaleX(0.6);
+  }
+}
+
+.scr-popup {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: scr-pop 3s ease-out infinite;
+}
+@keyframes scr-pop {
+  0% {
+    transform: scale(0.2);
+    opacity: 0;
+  }
+  15%,
+  85% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.scr-pulse {
+  animation: scr-pulse 1.6s ease-in-out infinite;
+}
+@keyframes scr-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* --- reduced motion: still pose, scenes frozen --------------------------- */
+
+.b0ss-op[data-reduced] *,
+.b0ss-op[data-reduced] *::before {
+  animation: none !important;
+  transition: none !important;
+}
+.b0ss-op[data-reduced] .scr-fill,
+.b0ss-op[data-reduced] .scr-card:first-child,
+.b0ss-op[data-reduced] .scr-popup {
+  transform: none;
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .b0ss-op * {
+    animation: none !important;
+  }
+}

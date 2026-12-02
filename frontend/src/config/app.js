@@ -121,6 +121,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   improveModels: false,
   sidebarWidth: 256,
   sidebarCollapsed: false,
+  callAutoHangup: true,
 });
 
 export const SIDEBAR = Object.freeze({ minWidth: 220, maxWidth: 380, defaultWidth: 256 });

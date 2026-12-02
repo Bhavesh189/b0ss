@@ -6,6 +6,7 @@ import { clientId } from '../../utils/format';
 import { isAbortError } from '../../utils/errors';
 import { setAvatarActivity } from '../avatar';
 import { takeFirstMessage } from './outbox';
+import { onLiveEvent } from '../../services/liveSync';
 import { announceUsageChanged } from '../usage/useTokenUsage';
 
 const HISTORY_PAGE_SIZE = 50;
@@ -65,18 +66,30 @@ export function useChat(chatId) {
         switch (event.type) {
           case 'user_message':
             if (userTempId) setMessages((current) => current.map((message) => (message.id === userTempId ? event.message : message)));
+            else if (event.message) {
+              // Following a turn started on another device: show its message above the reply
+              setMessages((current) => {
+                if (current.some((message) => message.id === event.message.id)) return current;
+                const at = current.findIndex((message) => message.id === replyId);
+                return at === -1 ? [...current, event.message] : [...current.slice(0, at), event.message, ...current.slice(at)];
+              });
+            }
             break;
           case 'status':
-            setAvatarActivity({ state: event.state, label: event.label, streaming: true });
+            setAvatarActivity({ state: event.state, label: event.label, action: event.action, streaming: true });
             break;
           case 'tool':
             setJobs((current) => upsertById(current, event.job ?? event));
             break;
           case 'approval':
-            if (event.approval) setApprovals((current) => upsertById(current, event.approval));
+            if (event.approval) {
+              setApprovals((current) => upsertById(current, event.approval));
+              const isVault = event.approval.kind === 'vault' || event.approval.kind === 'connect';
+              setAvatarActivity({ state: 'thinking', action: isVault ? 'request_vault_secret' : 'request_approval', label: isVault ? 'Needs a key from you' : 'Waiting for your approval' });
+            }
             break;
           case 'delta':
-            setAvatarActivity({ state: 'writing', streaming: true });
+            setAvatarActivity({ state: 'writing', action: 'reply', label: 'Writing the reply…', streaming: true });
             patchMessage(replyId, (message) => ({ content: message.content + event.text }));
             break;
           case 'done':
@@ -94,6 +107,7 @@ export function useChat(chatId) {
         }
       };
 
+      let failed = false;
       try {
         await request({ onEvent, signal: controller.signal });
       } catch (error) {
@@ -109,6 +123,7 @@ export function useChat(chatId) {
           setMessages((current) => current.filter((message) => message.id !== replyId && message.id !== userTempId));
           markNeedsGoogle();
         } else {
+          failed = true;
           patchMessage(replyId, () => ({ isStreaming: false, error }));
         }
       } finally {
@@ -116,7 +131,8 @@ export function useChat(chatId) {
         announceUsageChanged(); // account-menu meter
         if (streamRef.current?.controller === controller) streamRef.current = null;
         setIsReplying(false);
-        setAvatarActivity({ state: 'idle' });
+        // Back to idle; the avatar plays a short nod (done) or head shake (error) first.
+        setAvatarActivity({ state: 'idle', action: failed ? 'error' : 'done' });
       }
     },
     [chatId, patchMessage, upsert, isGated, refreshUser, markNeedsGoogle],
@@ -213,6 +229,53 @@ export function useChat(chatId) {
       }, 0);
     };
   }, [chatId]);
+
+  // Live sync: the same account typing on another device. New messages appear
+  // here, and a reply being written there streams here too (resume() follows
+  // the hunt's own event log). Ignored while this tab is streaming the turn.
+  const reloadQuietly = useCallback(async () => {
+    if (streamRef.current?.chatId === chatId) return;
+    try {
+      const [loadedChat, page] = await Promise.all([api.chats.get(chatId), api.chats.listMessages(chatId, { limit: HISTORY_PAGE_SIZE })]);
+      if (activeChatId.current !== chatId || streamRef.current?.chatId === chatId) return;
+      setChat(loadedChat);
+      setMessages(page.items);
+      setHistoryCursor(page.nextCursor);
+      lastSeq.current = Math.max(lastSeq.current, loadedChat.lastSeq ?? 0);
+      if (loadedChat.running || loadedChat.activeJob) resume();
+    } catch {
+      // Deleted elsewhere or offline: the next resync sorts it out
+    }
+  }, [chatId, resume]);
+
+  useEffect(() => {
+    if (status !== 'ready') return undefined;
+    return onLiveEvent((event) => {
+      const isLocalStream = streamRef.current?.chatId === chatId;
+      if (event.type === 'resync') return reloadQuietly();
+      if (event.chatId !== chatId && event.chat?.id !== chatId) return;
+      switch (event.type) {
+        case 'message_added':
+          if (isLocalStream || !event.message) return;
+          setMessages((current) => (current.some((message) => message.id === event.message.id) ? current : [...current, event.message]));
+          break;
+        case 'chat_status':
+          if (event.running && !isLocalStream) resume();
+          break;
+        case 'chat_updated':
+          setChat((current) => ({ ...current, ...event.chat }));
+          break;
+        case 'messages_truncated':
+          if (!isLocalStream) reloadQuietly();
+          break;
+        case 'chat_deleted':
+          setStatus('not_found');
+          break;
+        default:
+          break;
+      }
+    });
+  }, [chatId, status, resume, reloadQuietly]);
 
   const send = useCallback((payload) => sendInternal(payload), [sendInternal]);
 

@@ -648,11 +648,7 @@
 .wallet-balance__icon {
   display: grid;
   place-items: center;
-  width: 48px;
-  height: 48px;
-  border-radius: var(--radius-lg);
-  background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--text-muted);
 }
 
 .topup {
@@ -983,11 +979,7 @@ a.help-center:hover {
 .help-center__icon {
   display: grid;
   place-items: center;
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-md);
-  background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--text-muted);
 }
 
 .help-center__text {

@@ -24,6 +24,7 @@ import { integrationRoutes, publicIntegrationRoutes } from './routes/integration
 import { dataRoutes, exportDownloadRoutes } from './routes/data.js';
 import { voiceRoutes } from './routes/voice.js';
 import { adminRoutes } from './routes/admin.js';
+import { adminAnalyticsRoutes } from './routes/adminAnalytics.js';
 
 export function createApp() {
   const app = express();
@@ -88,6 +89,7 @@ export function createApp() {
   v1.use(dataRoutes());
   v1.use(voiceRoutes());
   v1.use(adminRoutes());
+  v1.use(adminAnalyticsRoutes());
   app.use('/v1', v1);
 
   app.use(notFoundHandler);

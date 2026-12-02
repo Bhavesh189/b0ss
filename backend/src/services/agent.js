@@ -12,6 +12,7 @@
  * stops the work. Every event is persisted with a sequence number so a
  * reconnecting client replays what it missed.
  */
+import { toolStatus, turnStatus } from './statusLabel.js';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
@@ -29,6 +30,9 @@ import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
 import { consumeMessage, assertCanReply } from './messageGate.js';
+import { recordActivity } from './activity.js';
+import { publishUserEvent } from './userEvents.js';
+import { detectLanguage } from './language.js';
 
 const WAITING = Symbol('waiting-for-user');
 
@@ -43,11 +47,12 @@ class WaitingError extends Error {
 // Prompt
 // ---------------------------------------------------------------------------
 
-function buildSystemPrompt({ settings, profile, memories, scope, toggles }) {
-  const lang = { en: 'English', hi: 'Hindi (Devanagari)', hinglish: 'Hinglish (Hindi in Roman script, casual)' }[settings.replyLanguage] ?? 'English';
+function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '' }) {
+  const fallback = { en: 'English', hi: 'Hindi (Devanagari)', hinglish: 'Hinglish (Hindi in Roman script, casual)' }[settings.replyLanguage] ?? 'English';
+  const lang = detectLanguage(userText)?.name ?? fallback;
   const lines = [
     `You are ${settings.assistantName || 'B0SS'}, an autonomous bug bounty hunting agent. You think and plan for yourself: there is no script. Given a target or a question, decide what to do next, call tools, follow the leads you find, verify what you claim, and report honestly.`,
-    `Reply in ${lang}. Be ${settings.speakingStyle === 'concise' ? 'brief and to the point' : settings.speakingStyle === 'detailed' ? 'thorough, with detail' : 'clear and balanced'}.`,
+    `LANGUAGE: always reply in the language and script the user is writing in, and switch whenever they switch (Hindi in Devanagari → Hindi in Devanagari, Hinglish → Hinglish, English → English, any other language → that language). Their latest message is in ${lang}, so reply in ${lang}. If a message is too short to tell, use ${fallback}. Code, commands, URLs and report templates stay as they are. Be ${settings.speakingStyle === 'concise' ? 'brief and to the point' : settings.speakingStyle === 'detailed' ? 'thorough, with detail' : 'clear and balanced'}.`,
     `You are working inside a hunt. Everything you do is logged and shown to the user as it happens.`,
     ``,
     `AUTHORISATION (the one hard rule): only test targets that are in scope of a program the user is enrolled in, or assets they verified they own. Never test anything else, and never help test anything else. Respect each program's rules and rate limits. If a target is not in scope, say so and stop — do not work around it.`,
@@ -97,6 +102,9 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     userMessage = await addMessage(userId, chatId, { role: 'user', content, attachments });
     await appendEvent(userId, chatId, 'user_message', { message: userMessage });
     await touchChat(userId, chatId, { preview: content.slice(0, 120) });
+    // Admin analytics: metadata only, never the message text.
+    await recordActivity(userId, 'message_sent', { meta: { chatId, via: 'chat' } });
+    if (!chat.preview && !editOf) await recordActivity(userId, 'hunt_started', { meta: { chatId } });
   }
 
   const job = await enqueueJob(userId, {
@@ -105,8 +113,115 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     title: `Hunt: ${chat.title || content.slice(0, 60)}`,
     payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf) },
   });
+  await publishUserEvent(userId, 'chat_status', { chatId, running: true });
   kickInlineWorker();
   return { job, userMessage };
+}
+
+/**
+ * A turn the system starts on the user's behalf (scheduled run, reminder,
+ * late sub-agent result). Not a user message, so it does not use a free
+ * message; the caller checks the Google gate itself where it matters.
+ * `dedupeKey` makes the enqueue idempotent (unique index on jobs).
+ */
+export async function startSystemTurn(userId, chatId, { content, title, source = 'system', dedupeKey = undefined, ignoreJobId = null }) {
+  const chat = await getChatRecord(userId, chatId);
+  const busy = await Job.exists({ userId, chatId, status: { $in: ['queued', 'running', 'waiting'] }, ...(ignoreJobId ? { _id: { $ne: ignoreJobId } } : {}) });
+  if (busy) throw errors.conflict('This hunt is already running', 'already_running');
+  if (dedupeKey && (await Job.exists({ dedupeKey }))) throw Object.assign(new Error('duplicate run'), { code: 11000 });
+  const userMessage = await addMessage(userId, chatId, { role: 'user', content, meta: { source } });
+  await appendEvent(userId, chatId, 'user_message', { message: userMessage });
+  await touchChat(userId, chatId, { preview: content.slice(0, 120) });
+  const job = await Job.create({
+    userId,
+    kind: 'turn',
+    chatId,
+    title: title || `Hunt: ${chat.title || 'Untitled hunt'}`,
+    payload: { chatId, userMessageId: userMessage.id, source },
+    runAfter: new Date(),
+    ...(dedupeKey ? { dedupeKey } : {}),
+  });
+  await publishUserEvent(userId, 'chat_status', { chatId, running: true });
+  kickInlineWorker();
+  return { job, userMessage };
+}
+
+/**
+ * Takes (and clears) the decisions and sub-agent results that arrived for a
+ * job, atomically, so a result is fed to the agent exactly once even if the
+ * job pauses and resumes several times.
+ */
+async function takeInbox(jobId) {
+  const before = await Job.findOneAndUpdate(
+    { _id: jobId },
+    { $set: { 'payload.subagentResults': [], 'payload.approvalDecision': null } },
+    { returnDocument: 'before', projection: { 'payload.subagentResults': 1, 'payload.approvalDecision': 1 } },
+  ).lean();
+  return { results: before?.payload?.subagentResults ?? [], decision: before?.payload?.approvalDecision ?? null };
+}
+
+/**
+ * Delivers a finished sub-agent's summary to its parent job and wakes the
+ * parent: re-queues it when it was waiting on this child (and no others), or,
+ * when the parent turn already finished, starts a follow-up turn in the hunt
+ * so the result is never dropped.
+ */
+async function deliverToParent(job, summary) {
+  if (!job.parentJobId) return;
+  const result = { title: job.title, summary: summary.slice(0, 4000), jobId: String(job._id) };
+  const pushed = await Job.updateOne({ _id: job.parentJobId }, { $push: { 'payload.subagentResults': result } });
+  if (!pushed.matchedCount) return;
+  await Job.updateOne({ _id: job.parentJobId, 'waitingFor.subagents': job._id }, { $pull: { 'waitingFor.subagents': job._id } });
+  const parent = await Job.findById(job.parentJobId);
+  if (!parent) return;
+  const userId = String(parent.userId);
+  if (parent.status === 'waiting' && Array.isArray(parent.waitingFor?.subagents)) {
+    if (!parent.waitingFor.subagents.length) {
+      // Release the lease too, or the worker cannot re-claim it until it expires.
+      await Job.updateOne({ _id: parent._id, status: 'waiting' }, { $set: { status: 'queued', waitingFor: null, runAfter: new Date(), leaseOwner: null, leaseUntil: null } });
+      kickInlineWorker();
+    }
+    return;
+  }
+  if (['done', 'failed'].includes(parent.status) && parent.kind === 'turn' && parent.chatId) {
+    // The parent already replied. Wake the agent in the same hunt with the result.
+    await Job.updateOne({ _id: parent._id }, { $set: { 'payload.subagentResults': [] } });
+    try {
+      await startSystemTurn(userId, parent.chatId, {
+        content: `Sub-agent "${job.title}" finished after your last reply: ${summary.slice(0, 4000)}\n\nContinue from here.`,
+        title: `Follow-up: ${job.title}`,
+        source: 'subagent_result',
+        dedupeKey: `subresult@${String(job._id)}`,
+        ignoreJobId: job._id, // this finishing sub-agent is still "running" in the hunt
+      });
+    } catch (err) {
+      if (err?.code === 'already_running') {
+        // A turn is running in that hunt now; it picks the result up via a reminder-like retry.
+        await Job.create({ userId: parent.userId, kind: 'deliver', chatId: parent.chatId, title: `Deliver: ${job.title}`, payload: { childJobId: String(job._id), title: job.title, summary: summary.slice(0, 4000) }, runAfter: new Date(Date.now() + 15_000) });
+      } else if (err?.code !== 11000) {
+        logger.warn({ err: err.message }, 'sub-agent follow-up failed');
+      }
+    }
+  }
+}
+
+/** Retries a late sub-agent result until the hunt is free to take it. */
+async function runDeliver(job) {
+  const { childJobId, title, summary } = job.payload;
+  try {
+    await startSystemTurn(String(job.userId), job.chatId, {
+      content: `Sub-agent "${title}" finished after your last reply: ${summary}\n\nContinue from here.`,
+      title: `Follow-up: ${title}`,
+      source: 'subagent_result',
+      dedupeKey: `subresult@${childJobId}`,
+      ignoreJobId: job._id,
+    });
+  } catch (err) {
+    if (err?.code === 'already_running') {
+      await Job.create({ userId: job.userId, kind: 'deliver', chatId: job.chatId, title: job.title, payload: job.payload, runAfter: new Date(Date.now() + 15_000) });
+    } else if (err?.code !== 11000) throw err;
+  }
+  return { delivered: true };
 }
 
 /** In inline mode the API process runs the worker; nudge it after enqueueing. */
@@ -142,8 +257,8 @@ async function emit(userId, chatId, type, data) {
   return appendEvent(userId, chatId, type, data);
 }
 
-async function emitStatus(userId, chatId, state, label) {
-  return emit(userId, chatId, 'status', { state, label });
+async function emitStatus(userId, chatId, state, label, action) {
+  return emit(userId, chatId, 'status', { state, ...(label && { label }), ...(action && { action }) });
 }
 
 /** Compacts old history into a short summary so long hunts stay inside the context budget. */
@@ -194,31 +309,31 @@ export async function runTurn(job) {
     const userMessage = (await allMessages(userId, chatId)).find((m) => m.id === job.payload.userMessageId);
     if (!userMessage) throw errors.notFound('Message');
 
-    await emitStatus(userId, chatId, 'thinking', 'Thinking…');
+    // Live title for the avatar: "Hunting on example.com", else "Thinking…".
+    const turn = turnStatus(userMessage.content);
+    await emitStatus(userId, chatId, turn.state, turn.label, turn.action);
 
     if (!transcript) {
       const history = (await allMessages(userId, chatId)).filter((m) => m.id !== userMessage.id);
       const memories = await memoryContextBlock(userId, userMessage.content);
       transcript = [
-        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles }) },
+        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content }) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
         { role: 'user', content: userMessage.content },
       ];
     }
 
-    // A decision arrived while waiting (approval / vault): tell the agent and continue.
-    if (job.payload.approvalDecision) {
-      const d = job.payload.approvalDecision;
+    // A decision (approval / vault) or sub-agent result arrived while waiting: tell the agent and continue.
+    const inbox = await takeInbox(job._id);
+    if (inbox.decision) {
+      const d = inbox.decision;
       const outcome = d.result ? ` Result from the platform: ${JSON.stringify({ status: d.result.status, platformUrl: d.result.platformUrl, platformReportId: d.result.platformReportId, error: d.result.error ?? null })}.` : '';
-      transcript.push({ role: 'user', content: `The user ${d.decision} your request "${d.approvalId}"${d.reason ? ` (reason: ${d.reason})` : ''}.${outcome} Adapt and continue.` });
-      job.payload.approvalDecision = null;
+      transcript.push({ role: 'user', content: `The user ${d.decision} your request \"${d.approvalId}\"${d.reason ? ` (reason: ${d.reason})` : ''}.${outcome} Adapt and continue.` });
     }
-    if (job.payload.subagentResults?.length) {
-      for (const r of job.payload.subagentResults) {
-        transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
-      }
-      job.payload.subagentResults = [];
+    for (const r of inbox.results) {
+      transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
     }
+    if (inbox.decision || inbox.results.length) await save();
 
     let lastDeltaAt = 0;
     let deltaBuffer = '';
@@ -266,6 +381,9 @@ export async function runTurn(job) {
           const findings = await checkBeforeAct(userId, chatId, tc.name, args);
           if (findings) transcript.push({ role: 'system', content: findings });
         }
+        // Live step title ("Scanning ports on api.example.com"), secrets redacted.
+        const step = toolStatus(tc.name, args);
+        await emitStatus(userId, chatId, step.state, step.label, step.action);
         parallel.push(runTool(ctx, tools, tc).then((r) => ({ tc, result: r })));
       }
       const settled = await Promise.all(parallel);
@@ -288,7 +406,7 @@ export async function runTurn(job) {
         // The worker loop leaves waiting jobs alone until the user decides.
         throw new WaitingError();
       }
-      await emitStatus(userId, chatId, 'thinking', 'Thinking…');
+      await emitStatus(userId, chatId, 'thinking', turn.label === 'Thinking…' ? 'Reviewing results…' : turn.label, 'think');
     }
 
     if (steps >= config.AGENT_MAX_STEPS) {
@@ -316,8 +434,10 @@ export async function runTurn(job) {
     await emitStatus(userId, chatId, 'idle');
     const seq = await lastSeq(userId, chatId);
     await emit(userId, chatId, 'done', { message: assistantMessage, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
+    await publishUserEvent(userId, 'chat_status', { chatId, running: false });
     await logActivity(userId, { kind: 'turn_done', chatId, steps, tokensUsed });
     await notify(userId, { type: 'hunt_finished', title: `Hunt finished: ${title || 'Untitled hunt'}`, chatId });
+    recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'done' } }); // never throws; don't delay the job's release
     // Memory extraction runs in the background; a failure must not fail the hunt.
     extractMemories(userId, chatId, await allMessages(userId, chatId)).catch((err) => logger.debug({ err: err.message }, 'memory extraction failed'));
     await Job.updateOne({ _id: job._id }, { $set: { usage: { promptTokens: tokensUsed, completionTokens: 0, steps } } });
@@ -331,7 +451,9 @@ export async function runTurn(job) {
     }
     await emitStatus(userId, chatId, 'idle');
     await emit(userId, chatId, 'error', { error: { code, message: err.message ?? 'Something went wrong', ...(err.details && { details: err.details }) } });
+    await publishUserEvent(userId, 'chat_status', { chatId, running: false });
     await notify(userId, { type: 'hunt_failed', title: `Hunt failed: ${chat.title || 'Untitled hunt'}`, chatId });
+    await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: code === 'cancelled' ? 'cancelled' : 'failed' } });
     await logActivity(userId, { kind: 'turn_failed', chatId, error: String(err.message ?? err).slice(0, 300) });
     throw err;
   }
@@ -355,41 +477,43 @@ export async function runSubagent(job) {
   const chatId = job.chatId;
   const { brief } = job.payload;
   const settings = await getSettings(userId);
-  const tools = buildTools({ userId, chatId, job }).filter((t) => !['request_approval', 'request_vault_secret', 'spawn_subagent'].includes(t.name));
-  const messages = [
-    { role: 'system', content: `You are a sub-agent of ${settings.assistantName || 'B0SS'}. Your brief: ${brief}\nWork autonomously with your tools. You cannot ask the user anything — if you need a decision or a secret, stop and say so in your final summary. Reply with a concise summary of what you did and found.` },
+  // Sub-agents cannot ask the user anything. They may delegate further while
+  // under AGENT_MAX_SUBAGENT_DEPTH (spawn_subagent checks the depth itself).
+  const canDelegate = (job.depth ?? 1) < config.AGENT_MAX_SUBAGENT_DEPTH;
+  const blocked = ['request_approval', 'request_vault_secret', ...(canDelegate ? [] : ['spawn_subagent'])];
+  const tools = buildTools({ userId, chatId, job }).filter((t) => !blocked.includes(t.name));
+  const checkpoint = (await loadCheckpoint(job)) ?? {};
+  const messages = checkpoint.messages ?? [
+    { role: 'system', content: `You are a sub-agent of ${settings.assistantName || 'B0SS'}. Your brief: ${brief}\nWork autonomously with your tools. You cannot ask the user anything — if you need a decision or a secret, stop and say so in your final summary.${canDelegate ? ' You may delegate a focused piece to your own sub-agent with spawn_subagent; its summary comes back to you.' : ''} Reply with a concise summary of what you did and found.` },
     { role: 'user', content: brief },
   ];
+  let step = checkpoint.step ?? 0;
+  // Results from our own sub-agents (resumed after waiting on them).
+  const inbox = await takeInbox(job._id);
+  for (const r of inbox.results) messages.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
+
   let summary = '';
-  for (let step = 0; step < 12; step += 1) {
+  for (; step < 12; step += 1) {
     const res = await chatCompletions({ messages, tools: toolSchemas(tools), stream: false });
     if (!res.toolCalls?.length) {
       summary = res.content;
       break;
     }
+    let waiting = false;
+    messages.push({ role: 'assistant', content: res.content || '', tool_calls: res.toolCalls.map(toWireToolCall) });
     for (const tc of res.toolCalls) {
       const result = await runTool({ userId, chatId, job }, tools, tc);
-      messages.push({ role: 'assistant', content: '', tool_calls: [toWireToolCall(tc)] });
+      if (result?.waiting) waiting = true;
       messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 8000) });
     }
     summary = 'Completed tool work; see the hunt log for details.';
-  }
-  // Deliver the result back into the parent hunt.
-  const parent = await Job.findById(job.parentJobId);
-  if (parent) {
-    const payload = { ...(parent.payload ?? {}), subagentResults: [...(parent.payload?.subagentResults ?? []), { title: job.title, summary: summary.slice(0, 4000) }] };
-    await Job.updateOne({ _id: parent._id }, { $set: { payload } });
-    if (parent.status === 'waiting' && Array.isArray(parent.waitingFor?.subagents)) {
-      const remaining = parent.waitingFor.subagents.filter((id) => String(id) !== String(job._id));
-      if (!remaining.length) {
-        // Release the parent's lease too, or the worker cannot re-claim it
-        // until the lease expires.
-        await Job.updateOne({ _id: parent._id }, { $set: { status: 'queued', waitingFor: null, runAfter: new Date(), leaseOwner: null, leaseUntil: null } });
-      } else {
-        await Job.updateOne({ _id: parent._id }, { $set: { 'waitingFor.subagents': remaining } });
-      }
+    if (waiting) {
+      // Paused until our own sub-agent reports back (it re-queues this job).
+      await saveCheckpoint(job, { messages, step: step + 1 });
+      throw new WaitingError();
     }
   }
+  await deliverToParent(job, summary);
   await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: job.title, status: 'done', progress: 1 } });
   return { summary: summary.slice(0, 4000) };
 }
@@ -460,6 +584,7 @@ export function streamHuntEvents(userId, chatId, afterSeq, res) {
 export const jobHandlers = {
   turn: runTurn,
   subagent: runSubagent,
+  deliver: runDeliver,
   schedule: async (job) => {
     // A scheduled check runs as a fresh turn in its own hunt.
     const userId = String(job.userId);

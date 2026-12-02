@@ -12,6 +12,7 @@ import { t } from '../../i18n';
 import { formatDuration } from '../../utils/date';
 import Avatar from '../avatar';
 import { useCallSession } from './useCallSession';
+import { setCallNotice } from './callNotice';
 import Waveform from './Waveform';
 import './CallScreen.css';
 
@@ -93,6 +94,13 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
   // Go back to wherever the call was opened from, or to the chat if opened directly
   const leave = () => leaveCall(navigate);
 
+  // B0SS ended the call because you asked it to ("call kaat de"): leave like the End button
+  useEffect(() => {
+    if (!call.endedByAgent) return;
+    if (call.endedByAgent === 'idle') setCallNotice(t('call.endedIdle'));
+    leaveCall(navigate);
+  }, [call.endedByAgent, navigate]);
+
   const hangUp = async () => {
     await call.endCall();
     leave();
@@ -118,6 +126,7 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
           name={assistantName}
           state={call.activity?.state ?? AVATAR_STATE[call.phase] ?? 'idle'}
           label={call.activity?.label ?? statusText}
+          followWork
         />
         <Waveform isActive={isListening} />
         <p className="call-screen__caption" aria-live="polite">

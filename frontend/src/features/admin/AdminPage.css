@@ -53,7 +53,7 @@
 .admin__main {
   display: grid;
   gap: var(--space-5);
-  max-width: 920px;
+  max-width: 1040px;
   margin: 0 auto;
   padding: var(--space-6) var(--space-5) var(--space-8);
 }
@@ -301,5 +301,47 @@
 
   .admin-logs__svc {
     width: 56px;
+  }
+}
+
+/* Tabs: Overview | Users | Activity | Server */
+.admin-tabs {
+  display: flex;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.admin-tabs button {
+  flex: 0 0 auto;
+  min-height: 42px;
+  padding: 0 var(--space-4);
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-muted);
+}
+
+.admin-tabs button:hover {
+  color: var(--text);
+}
+
+.admin-tabs button.is-active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.admin-panel,
+.admin-server {
+  display: grid;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+@media (max-width: 480px) {
+  .admin-tabs button {
+    padding: 0 var(--space-3);
   }
 }

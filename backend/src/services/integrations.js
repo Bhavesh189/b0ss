@@ -21,7 +21,8 @@ import { WalletTransaction, Topup } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
 import { ArmoryCredential, ArmoryProgram, ArmoryReport } from '../db/models/secrets.js';
 import { PermissionGrant } from '../db/models/account.js';
-import { Job } from '../db/models/ops.js';
+import { Job, Schedule } from '../db/models/ops.js';
+import { deleteUserEvents } from './userEvents.js';
 import { userData, getStore, wipeUserStorage } from '../storage/userData.js';
 import { enqueueJob } from './jobs.js';
 import { signedUrl } from '../lib/crypto.js';
@@ -190,7 +191,7 @@ export async function runExport(job) {
     spaces: await userData(userId).spaces.all(),
     memories: (await userData(userId).memories.all()).map((m) => ({ content: m.content, source: m.source, createdAt: m.createdAt })),
     tasks: await userData(userId).tasks.all(),
-    schedules: await userData(userId).schedules.all(),
+    schedules: (await Schedule.find({ userId }).lean()).map((x) => ({ id: x.sid, kind: x.kind, title: x.title, prompt: x.prompt, cron: x.cron, timezone: x.timezone, status: x.status, nextRunAt: x.nextRunAt, lastRunAt: x.lastRunAt })),
     files: (await userData(userId).files.all()).map((f) => ({ name: f.name, kind: f.kind, size: f.size, updatedAt: f.updatedAt })),
   };
   // Messages per hunt (capped so the export stays sane).
@@ -235,6 +236,8 @@ export async function resetData(userId) {
     ConnectorToken.deleteMany({ userId }),
     PermissionGrant.deleteMany({ userId }),
     Job.deleteMany({ userId }),
+    Schedule.deleteMany({ userId }),
+    deleteUserEvents(userId),
   ]);
   logger.info({ userId }, 'user data reset');
 }

@@ -1,0 +1,333 @@
+/**
+ * Scheduler: recurring hunts (cron) and one-time agent reminders.
+ *
+ * Every SCHEDULER_POLL_MS (default 30 s) each worker runs `schedulerTick`:
+ *   1. atomically claims one due schedule (status active, nextRunAt <= now)
+ *      by taking a short lease, exactly like the job queue does;
+ *   2. fires it: posts the prompt (cron) or "Reminder you set: …" (reminder)
+ *      into its hunt and enqueues a normal agent `turn` job;
+ *   3. advances nextRunAt (cron) or marks it done (reminder), sets lastRunAt,
+ *      releases the lease and tells the user in-app.
+ *
+ * No double fire: the claim is atomic, and the enqueued job carries a unique
+ * `dedupeKey` (<scheduleId>@<run time>), so if a worker dies between enqueue
+ * and the nextRunAt update, the next worker's re-fire is a no-op.
+ *
+ * All functions take an optional `now` so tests can drive a fake clock.
+ */
+import crypto from 'node:crypto';
+import { CronExpressionParser } from 'cron-parser';
+import { config } from '../config/env.js';
+import { errors } from '../lib/errors.js';
+import { logger } from '../lib/logger.js';
+import { id } from '../lib/crypto.js';
+import { Schedule } from '../db/models/ops.js';
+
+const LEASE_MS = 60_000;
+const MAX_REMINDER_AHEAD_MS = 366 * 24 * 3600 * 1000;
+
+// ---------------------------------------------------------------------------
+// Cron helpers
+// ---------------------------------------------------------------------------
+
+function validTimezone(tz) {
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Next run strictly after `after`, in the schedule's timezone. */
+export function nextCronRun(cron, timezone, after = new Date()) {
+  const it = CronExpressionParser.parse(cron, { tz: timezone, currentDate: after });
+  return it.next().toDate();
+}
+
+/**
+ * Validates a cron expression + timezone and enforces the minimum interval:
+ * the gap between any two of the next 12 runs must be >= the minimum.
+ */
+export function assertValidCron(cron, timezone, now = new Date()) {
+  if (typeof cron !== 'string' || !/^(\S+\s+){4}\S+$/.test(cron.trim())) {
+    throw errors.validation('cron must be a 5-field cron expression, e.g. "0 9 * * 1"', { field: 'cron' });
+  }
+  if (!validTimezone(timezone)) throw errors.validation('Unknown timezone', { field: 'timezone' });
+  let runs;
+  try {
+    const it = CronExpressionParser.parse(cron.trim(), { tz: timezone, currentDate: now });
+    runs = Array.from({ length: 12 }, () => it.next().toDate().getTime());
+  } catch {
+    throw errors.validation('That cron expression is not valid', { field: 'cron' });
+  }
+  const minMs = config.SCHEDULE_MIN_INTERVAL_MINUTES * 60_000;
+  for (let i = 1; i < runs.length; i += 1) {
+    if (runs[i] - runs[i - 1] < minMs) {
+      throw errors.validation(`Schedules can run at most every ${config.SCHEDULE_MIN_INTERVAL_MINUTES} minutes`, { field: 'cron' });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public shape
+// ---------------------------------------------------------------------------
+
+export function toSchedule(s) {
+  return {
+    id: s.sid,
+    kind: s.kind,
+    title: s.title,
+    prompt: s.prompt,
+    cron: s.cron ?? null,
+    cadenceLabel: null,
+    timezone: s.timezone ?? 'Asia/Kolkata',
+    chatId: s.chatId ?? null,
+    status: s.status,
+    nextRunAt: s.nextRunAt ? new Date(s.nextRunAt).toISOString() : null,
+    lastRunAt: s.lastRunAt ? new Date(s.lastRunAt).toISOString() : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CRUD (used by the /schedules routes and the agent tools)
+// ---------------------------------------------------------------------------
+
+export async function listSchedules(userId, { kind, includeFinished = false } = {}) {
+  const filter = { userId };
+  if (kind) filter.kind = kind;
+  if (!includeFinished) filter.status = { $in: ['active', 'paused'] };
+  const rows = await Schedule.find(filter).sort({ createdAt: -1 }).limit(200).lean();
+  return rows.map(toSchedule);
+}
+
+export async function createCronSchedule(userId, { title, prompt, cron, timezone = 'Asia/Kolkata', chatId = null, createdByJobId = null }, now = new Date()) {
+  const tz = timezone || 'Asia/Kolkata';
+  assertValidCron(cron, tz, now);
+  const active = await Schedule.countDocuments({ userId, kind: 'cron', status: { $in: ['active', 'paused'] } });
+  if (active >= config.SCHEDULE_MAX_ACTIVE_PER_USER) {
+    throw errors.validation(`You can have up to ${config.SCHEDULE_MAX_ACTIVE_PER_USER} schedules. Remove one first.`, { field: 'cron' });
+  }
+  const row = await Schedule.create({
+    userId,
+    sid: id('sch'),
+    kind: 'cron',
+    title: String(title).slice(0, 200),
+    prompt: String(prompt).slice(0, 4000),
+    cron: cron.trim(),
+    timezone: tz,
+    chatId,
+    status: 'active',
+    nextRunAt: nextCronRun(cron.trim(), tz, now),
+    createdByJobId,
+  });
+  return toSchedule(row);
+}
+
+/** One-time reminder: `at` (ISO) or `inMinutes`. Fires once into `chatId`. */
+export async function createReminder(userId, { at, inMinutes, note, chatId, createdByJobId = null }, now = new Date()) {
+  if (!chatId) throw errors.validation('A reminder needs a hunt (chatId)', { field: 'chatId' });
+  if (!note || !String(note).trim()) throw errors.validation('note is required', { field: 'note' });
+  let when;
+  if (inMinutes !== undefined && inMinutes !== null && inMinutes !== '') {
+    const mins = Number(inMinutes);
+    if (!Number.isFinite(mins) || mins < 1) throw errors.validation('inMinutes must be at least 1', { field: 'inMinutes' });
+    when = new Date(now.getTime() + mins * 60_000);
+  } else if (at) {
+    when = new Date(at);
+    if (Number.isNaN(when.getTime())) throw errors.validation('at must be an ISO date-time', { field: 'at' });
+    if (when.getTime() < now.getTime() + 30_000) throw errors.validation('at must be in the future', { field: 'at' });
+  } else {
+    throw errors.validation('Give either at (ISO time) or inMinutes', { field: 'at' });
+  }
+  if (when.getTime() - now.getTime() > MAX_REMINDER_AHEAD_MS) throw errors.validation('Reminders can be at most a year ahead', { field: 'at' });
+  const pending = await Schedule.countDocuments({ userId, kind: 'reminder', status: 'active' });
+  if (pending >= config.REMINDER_MAX_PENDING_PER_USER) {
+    throw errors.validation(`Up to ${config.REMINDER_MAX_PENDING_PER_USER} reminders can be pending at once`, { field: 'at' });
+  }
+  const text = String(note).trim().slice(0, 1000);
+  const row = await Schedule.create({
+    userId,
+    sid: id('rem'),
+    kind: 'reminder',
+    title: text.slice(0, 80),
+    prompt: text,
+    chatId,
+    status: 'active',
+    nextRunAt: when,
+    createdByJobId,
+  });
+  return toSchedule(row);
+}
+
+export async function updateSchedule(userId, sid, changes, now = new Date()) {
+  const row = await Schedule.findOne({ userId, sid });
+  if (!row || ['done', 'cancelled'].includes(row.status)) throw errors.notFound('Schedule');
+  if (changes.title !== undefined) row.title = changes.title;
+  if (changes.prompt !== undefined) row.prompt = changes.prompt;
+  if (row.kind === 'cron' && (changes.cron !== undefined || changes.timezone !== undefined)) {
+    const cron = changes.cron ?? row.cron;
+    const tz = changes.timezone ?? row.timezone;
+    assertValidCron(cron, tz, now);
+    row.cron = cron.trim();
+    row.timezone = tz;
+    row.nextRunAt = nextCronRun(row.cron, tz, now);
+  }
+  if (changes.status === 'paused') row.status = 'paused';
+  if (changes.status === 'active' && row.status === 'paused') {
+    row.status = 'active';
+    // Resuming never back-fires missed runs: the next run is the next one from now.
+    if (row.kind === 'cron') row.nextRunAt = nextCronRun(row.cron, row.timezone, now);
+  }
+  await row.save();
+  return toSchedule(row);
+}
+
+export async function cancelSchedule(userId, sid) {
+  const res = await Schedule.updateOne({ userId, sid, status: { $in: ['active', 'paused'] } }, { $set: { status: 'cancelled', nextRunAt: null } });
+  return res.modifiedCount > 0;
+}
+
+export async function deleteSchedule(userId, sid) {
+  const res = await Schedule.deleteOne({ userId, sid });
+  return res.deletedCount > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Firing
+// ---------------------------------------------------------------------------
+
+async function claimDue(ownerId, now) {
+  return Schedule.findOneAndUpdate(
+    {
+      status: 'active',
+      nextRunAt: { $ne: null, $lte: now },
+      $or: [{ leaseUntil: null }, { leaseUntil: { $lt: now } }],
+    },
+    { $set: { leaseOwner: ownerId, leaseUntil: new Date(now.getTime() + LEASE_MS) } },
+    { sort: { nextRunAt: 1 }, returnDocument: 'after' },
+  );
+}
+
+/** Fires one claimed schedule. Returns { fired, jobId?, skipped? }. */
+async function fire(row, ownerId, now) {
+  const { startSystemTurn } = await import('./agent.js');
+  const { createChat, getChatRecord } = await import('./chats.js');
+  const { notify } = await import('./agentCore.js');
+  const { assertCanReply } = await import('./messageGate.js');
+  const userId = String(row.userId);
+  const runAt = row.nextRunAt;
+  const dedupeKey = `${row.sid}@${runAt.toISOString()}`;
+  const advance = row.kind === 'cron' ? { nextRunAt: nextCronRun(row.cron, row.timezone, new Date(Math.max(now.getTime(), runAt.getTime()))) } : { status: 'done', nextRunAt: null };
+  const release = { leaseOwner: null, leaseUntil: null };
+
+  // Accounts that ran out of free messages (no Google linked) cannot run
+  // agent turns in the background either: pause and say why.
+  try {
+    await assertCanReply(userId);
+  } catch {
+    await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'paused', lastError: 'google_login_required', ...release } });
+    await notify(userId, { type: 'schedule_paused', title: `Paused "${row.title || 'schedule'}": sign in with Google to keep it running`, chatId: row.chatId });
+    return { fired: false, skipped: 'google_login_required' };
+  }
+
+  // Which hunt the run goes into. Cron schedules keep one hunt and reuse it.
+  let chatId = row.chatId;
+  if (chatId) {
+    try {
+      await getChatRecord(userId, chatId);
+    } catch {
+      chatId = null; // the hunt was deleted
+    }
+  }
+  if (!chatId) {
+    if (row.kind === 'reminder') {
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'cancelled', lastError: 'hunt_deleted', nextRunAt: null, ...release } });
+      return { fired: false, skipped: 'hunt_deleted' };
+    }
+    const chat = await createChat(userId, { title: row.title || 'Scheduled hunt' });
+    chatId = chat.id;
+  }
+
+  const content = row.kind === 'reminder'
+    ? `Reminder you set: ${row.prompt}\n\n(This is your own one-time reminder firing. Check task_list and list_past_jobs for where things stand, including any sub-agent results, then continue the work.)`
+    : `Scheduled run of "${row.title}": ${row.prompt}`;
+
+  let job = null;
+  try {
+    ({ job } = await startSystemTurn(userId, chatId, {
+      content,
+      title: row.kind === 'reminder' ? `Reminder: ${row.title}` : `Scheduled: ${row.title}`,
+      source: row.kind === 'reminder' ? 'reminder' : 'schedule',
+      dedupeKey,
+    }));
+  } catch (err) {
+    if (err?.code === 11000) {
+      // This exact run was already enqueued (a previous worker died mid-fire).
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { ...advance, lastRunAt: runAt, ...release, chatId } });
+      return { fired: false, skipped: 'duplicate' };
+    }
+    if (err?.code === 'already_running') {
+      // The hunt is busy right now: retry in a minute instead of piling up.
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { nextRunAt: new Date(now.getTime() + 60_000), ...release } });
+      return { fired: false, skipped: 'busy' };
+    }
+    throw err;
+  }
+
+  await Schedule.updateOne(
+    { _id: row._id, leaseOwner: ownerId },
+    { $set: { ...advance, lastRunAt: now, lastError: null, chatId, ...release }, $inc: { runCount: 1 } },
+  );
+  await notify(userId, {
+    type: row.kind === 'reminder' ? 'reminder_fired' : 'schedule_ran',
+    title: row.kind === 'reminder' ? `Reminder: ${row.title}` : `Scheduled hunt started: ${row.title}`,
+    chatId,
+  });
+  return { fired: true, jobId: String(job._id), chatId };
+}
+
+/**
+ * One scheduler pass: fires every schedule due at `now` (bounded per pass so
+ * a backlog cannot starve the job worker). Returns what it did.
+ */
+export async function schedulerTick({ now = new Date(), ownerId = `sched-${crypto.randomBytes(4).toString('hex')}`, max = 25 } = {}) {
+  const results = [];
+  for (let i = 0; i < max; i += 1) {
+    const row = await claimDue(ownerId, now);
+    if (!row) break;
+    try {
+      results.push({ id: row.sid, ...(await fire(row, ownerId, now)) });
+    } catch (err) {
+      logger.warn({ err: err.message, schedule: row.sid }, 'schedule fire failed');
+      // Back off 5 minutes, keep the schedule.
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { nextRunAt: new Date(now.getTime() + 5 * 60_000), lastError: String(err.message ?? err).slice(0, 300), leaseOwner: null, leaseUntil: null } });
+      results.push({ id: row.sid, fired: false, error: err.message });
+    }
+  }
+  return results;
+}
+
+/** Runs the scheduler forever (inline worker and the separate worker). */
+export function runSchedulerLoop({ pollMs = config.SCHEDULER_POLL_MS } = {}) {
+  const ownerId = `sched-${crypto.randomBytes(4).toString('hex')}`;
+  let stopped = false;
+  let timer = null;
+  const loop = async () => {
+    if (stopped) return;
+    try {
+      const fired = await schedulerTick({ ownerId });
+      if (fired.length) logger.info({ fired: fired.length }, 'scheduler fired');
+    } catch (err) {
+      logger.warn({ err: err.message }, 'scheduler tick failed');
+    }
+    if (!stopped) timer = setTimeout(loop, pollMs);
+  };
+  timer = setTimeout(loop, Math.min(pollMs, 5000));
+  return {
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+    },
+  };
+}

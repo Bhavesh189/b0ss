@@ -3,14 +3,15 @@
   adapted by a qualified lawyer before B0SS launches. The UI shows a notice
   saying so on each page. Keep wording plain; edit here, not in components.
 */
-export const LEGAL_UPDATED = '2026-12-01';
+export const LEGAL_UPDATED = '2026-12-02';
 
 export const LEGAL_CONTENT = {
   privacy: [
-    { heading: 'What we collect', body: 'Account details you give us (name, email, a hashed password), the settings you choose, and the content of your hunts: messages, files and results. If you link a bug bounty platform, we store the API token you provide, encrypted.' },
-    { heading: 'How we use it', body: 'To run the hunts you ask for, remember context you want remembered, keep your account secure and improve reliability. We do not sell your personal data.' },
+    { heading: 'What we collect', body: 'Your account details: name and email, a hashed password if you set one, and, when you sign in with or link Google, your Google account ID and Google profile photo (its web address, as Google provides it). We also keep the settings you choose and what you create in B0SS: your hunts and chats, the files you upload or B0SS writes for you, and their results. If you link a bug bounty platform, we store the API token you provide, encrypted. Guest accounts are tied to one browser by a hashed device ID.' },
+    { heading: 'How we use it', body: 'To sign you in, to show your profile (your name and photo, or the first letter of your name if there is no photo), to run the hunts you ask for and remember the context you want remembered, and to keep your account secure. We do not sell your personal data.' },
+    { heading: 'Activity log', body: 'B0SS records account activity: when you sign up, sign in or out (and how: email, Google or guest), link Google, send a message, start or finish a hunt and change settings, with the time and a rough device label such as "Chrome on Android". The log holds no message or chat contents, no passwords or tokens and no IP addresses. The B0SS admin can see this log and your account details (name, email, sign-in type, photo, counts of messages and hunts) to run and support the service. Entries are deleted automatically after 365 days.' },
     { heading: 'Model improvement', body: 'Your content is used to improve AI models only if you turn on "Help improve AI models" in Settings → Data controls. It is off by default and you can change it at any time.' },
-    { heading: 'Platform tokens', body: 'API tokens for HackerOne, Bugcrowd and similar platforms are encrypted at rest, never shown again after you save them, and used only to read the data you asked B0SS to work with. Unlinking deletes the stored token.' },
+    { heading: 'Platform tokens', body: 'API tokens for HackerOne, Bugcrowd and similar platforms are encrypted at rest, never shown again after you save them, and used only for the work you asked B0SS to do, such as reading your programs and, after you approve it, filing a report. Unlinking deletes the stored token.' },
     { heading: 'Retention and deletion', body: 'You can export your data or delete everything with Reset B0SS in Settings → Data controls. Deleting your account removes your data from active systems; backups expire on a fixed schedule.' },
     { heading: 'Contact', body: 'Questions about privacy can be sent through Settings → Help & Support.' },
   ],

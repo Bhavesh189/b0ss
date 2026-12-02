@@ -380,34 +380,25 @@
 .sidebar__empty {
   display: grid;
   justify-items: start;
-  gap: 4px;
+  gap: 2px;
   margin: 2px 4px;
-  padding: var(--space-3);
-  border-radius: var(--radius-lg);
-  background: var(--surface-muted, var(--surface-hover));
-}
-
-.sidebar__empty-icon {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  margin-bottom: 4px;
-  border-radius: var(--radius-md);
-  background: var(--accent-soft);
-  color: var(--accent);
+  padding: var(--space-2) var(--space-3);
 }
 
 .sidebar__empty-title {
   font-size: var(--text-sm);
-  font-weight: var(--weight-semibold);
-  color: var(--text);
+  color: var(--text-muted);
 }
 
-.sidebar__empty-body {
+.sidebar__empty-link {
   font-size: var(--text-xs);
   color: var(--text-muted);
-  line-height: 1.5;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.sidebar__empty-link:hover {
+  color: var(--text);
 }
 
 /* ---------- Footer ---------- */

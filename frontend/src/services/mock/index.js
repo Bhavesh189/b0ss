@@ -14,6 +14,10 @@ export function createMockApi() {
   return {
     auth: { ...mockAuthApi, ...mockAccountApi },
     chats: mockChatsApi,
+    sync: {
+      // No server here: nothing to sync. Stays open until aborted.
+      stream: (_, { signal } = {}) => new Promise((resolve) => signal?.addEventListener('abort', resolve)),
+    },
     call: mockCallApi,
     goals: mockGoalsApi,
     feed: mockFeedApi,
@@ -38,6 +42,14 @@ export function createMockApi() {
         throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
       },
     },
+    adminAnalytics: Object.fromEntries(
+      ['stats', 'users', 'user', 'activity', 'exportCsv'].map((name) => [
+        name,
+        async () => {
+          throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
+        },
+      ]),
+    ),
     platform: { list: async () => ({ items: [] }), get: async () => null, refresh: async () => null, update: async () => null },
     ...mockAgentApis,
   };

@@ -91,10 +91,48 @@ const jobSchema = new Schema(
     usage: { type: Schema.Types.Mixed, default: () => ({ promptTokens: 0, completionTokens: 0, steps: 0 }) },
     startedAt: { type: Date, default: null },
     finishedAt: { type: Date, default: null },
+    // Set on jobs fired by the scheduler ("<scheduleId>@<run time>"). Unique, so a
+    // schedule whose run was interrupted mid-fire can never enqueue the same run twice.
+    dedupeKey: { type: String, default: undefined },
   },
   { timestamps: true, minimize: false, toJSON: publicJson(['leaseOwner', 'leaseUntil', 'payload']) },
 );
 jobSchema.index({ status: 1, runAfter: 1 });
 jobSchema.index({ userId: 1, createdAt: -1 });
 jobSchema.index({ parentJobId: 1 });
+jobSchema.index({ dedupeKey: 1 }, { unique: true, sparse: true });
 export const Job = mongoose.models.Job || mongoose.model('Job', jobSchema);
+
+/**
+ * Schedules and one-time reminders. Kept in Mongo (not per-user files) so the
+ * scheduler can find due work across all users with one indexed query, and so
+ * they survive a wiped /data disk.
+ *  - kind 'cron':     recurring hunt, `cron` + `timezone`, runs `prompt`
+ *  - kind 'reminder': one-time wake-up for the agent in `chatId`, runs once
+ * The scheduler claims a due row with a lease (leaseOwner/leaseUntil) exactly
+ * like the job queue, so two workers never fire the same run.
+ */
+const scheduleSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, required: true },
+    sid: { type: String, required: true, unique: true }, // public id, e.g. sch_… / rem_…
+    kind: { type: String, enum: ['cron', 'reminder'], required: true },
+    title: { type: String, default: '', maxlength: 200 },
+    prompt: { type: String, default: '', maxlength: 4000 }, // cron: what to do; reminder: the note
+    cron: { type: String, default: null },
+    timezone: { type: String, default: 'Asia/Kolkata' },
+    chatId: { type: String, default: null }, // reminder target; cron runs reuse one hunt
+    status: { type: String, enum: ['active', 'paused', 'done', 'cancelled'], default: 'active' },
+    nextRunAt: { type: Date, default: null },
+    lastRunAt: { type: Date, default: null },
+    runCount: { type: Number, default: 0 },
+    lastError: { type: String, default: null },
+    createdByJobId: { type: Schema.Types.ObjectId, default: null },
+    leaseOwner: { type: String, default: null },
+    leaseUntil: { type: Date, default: null },
+  },
+  { timestamps: true },
+);
+scheduleSchema.index({ status: 1, nextRunAt: 1 });
+scheduleSchema.index({ userId: 1, kind: 1, status: 1 });
+export const Schedule = mongoose.models.Schedule || mongoose.model('Schedule', scheduleSchema);

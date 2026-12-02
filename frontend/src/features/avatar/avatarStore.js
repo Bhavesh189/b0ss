@@ -35,10 +35,10 @@ export const DEFAULT_LABELS = {
   idle: 'Online',
   listening: 'Listening…',
   thinking: 'Thinking…',
-  searching: 'Searching…',
-  scanning: 'Scanning target…',
-  recon: 'Running recon…',
-  writing: 'Writing report…',
+  searching: 'Working…',
+  scanning: 'Working…',
+  recon: 'Working…',
+  writing: 'Working…',
   speaking: 'Speaking…',
 };
 
@@ -51,7 +51,7 @@ export function normalizeState(state) {
 /* Activity (React-facing)                                                  */
 /* ------------------------------------------------------------------------ */
 
-let activity = { state: 'idle', label: DEFAULT_LABELS.idle, streaming: false };
+let activity = { state: 'idle', label: DEFAULT_LABELS.idle, streaming: false, action: null };
 const activityListeners = new Set();
 
 /**
@@ -61,18 +61,25 @@ const activityListeners = new Set();
  *   label     – optional custom status text; defaults to DEFAULT_LABELS[state]
  *   streaming – optional; true while a text reply is streaming in, which
  *               lets the mouth "talk" even without any audio
+ *   action    – optional tool/step name (web_search, run_command, done, error…)
+ *               that picks the avatar's per-action scene
  */
-export function setAvatarActivity({ state = 'idle', label, streaming = false } = {}) {
+export function setAvatarActivity({ state = 'idle', label, streaming = false, action = null } = {}) {
   const safeState = normalizeState(state);
-  const nextLabel = label || DEFAULT_LABELS[safeState];
+  // Free-text live title from the server ("Scanning ports on api.example.com");
+  // falls back to the generic word for the state.
+  const text = typeof label === 'string' ? label.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  const nextLabel = text || DEFAULT_LABELS[safeState];
+  const nextAction = action ? String(action) : null;
   if (
     activity.state === safeState &&
     activity.label === nextLabel &&
+    activity.action === nextAction &&
     activity.streaming === Boolean(streaming)
   ) {
     return; // nothing changed: skip a pointless re-render
   }
-  activity = { state: safeState, label: nextLabel, streaming: Boolean(streaming) };
+  activity = { state: safeState, label: nextLabel, streaming: Boolean(streaming), action: nextAction };
   activityListeners.forEach((listener) => listener());
 }
 

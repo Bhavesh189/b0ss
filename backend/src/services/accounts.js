@@ -11,6 +11,10 @@ import { signAccessToken } from '../middleware/auth.js';
 import { publicAvatarUrl } from './files.js';
 import { freeMessagesLeft } from './messageGate.js';
 import { isAdminUser } from '../lib/controlToken.js';
+import { recordActivity } from './activity.js';
+import { safePictureUrl } from '../lib/pictureUrl.js';
+
+export { safePictureUrl };
 
 // OWASP-recommended argon2id parameters (19 MiB, 2 passes).
 const ARGON = { memoryCost: 19456, timeCost: 2, parallelism: 1 };
@@ -20,12 +24,19 @@ let dummyHash = null;
 
 export const hashPassword = (password) => hash(password, ARGON);
 
+/** Saves / refreshes the Google photo from verified ID-token claims. */
+function applyGooglePicture(user, claims) {
+  const picture = safePictureUrl(claims?.picture);
+  if (picture && user.googlePictureUrl !== picture) user.googlePictureUrl = picture;
+}
+
 export function toUser(user) {
   return {
     id: String(user._id),
     name: user.name,
     email: user.isGuest ? null : user.email,
-    avatarUrl: user.avatarKey ? publicAvatarUrl(user) : null,
+    // An uploaded avatar wins; otherwise the Google profile photo.
+    avatarUrl: user.avatarKey ? publicAvatarUrl(user) : safePictureUrl(user.googlePictureUrl),
     isGuest: Boolean(user.isGuest),
     // Lets Settings decide whether "Change password" means change or set.
     hasPassword: Boolean(user.passwordHash),
@@ -66,11 +77,13 @@ export function describeDevice(ua = '') {
   return browser || os || 'Unknown device';
 }
 
-async function createSession(user, req) {
+async function createSession(user, req, method = null) {
   const refreshToken = randomToken();
+  const device = describeDevice(req.get('user-agent'));
+  if (method) await recordActivity(user._id, 'login', { method, device });
   const session = await Session.create({
     userId: user._id,
-    device: describeDevice(req.get('user-agent')),
+    device,
     refreshHash: sha256(refreshToken),
     expiresAt: new Date(Date.now() + config.SESSION_TTL_DAYS * 86400_000),
   });
@@ -82,8 +95,11 @@ async function createSession(user, req) {
 }
 
 /** Every new account (normal, guest or Google) gets its settings and permission rows. */
-async function createAccount(fields) {
+async function createAccount(fields, { method = null, req = null } = {}) {
   const user = await User.create(fields);
+  const device = req ? describeDevice(req.get('user-agent')) : null;
+  await recordActivity(user._id, 'signup', { method, device });
+  if (fields.isGuest) await recordActivity(user._id, 'guest_created', { method: 'guest', device });
   await Promise.all([Settings.create({ userId: user._id }), Permission.create({ userId: user._id })]);
   return user;
 }
@@ -95,8 +111,8 @@ async function assertEmailFree(email, exceptUserId = null) {
 
 export async function signup({ name, email, password }, req) {
   await assertEmailFree(email);
-  const user = await createAccount({ name, email, passwordHash: await hashPassword(password) });
-  return createSession(user, req);
+  const user = await createAccount({ name, email, passwordHash: await hashPassword(password) }, { method: 'email', req });
+  return createSession(user, req, 'email');
 }
 
 /* ------------------------------------------------------------------ guests */
@@ -113,7 +129,7 @@ export async function signup({ name, email, password }, req) {
 export async function continueAsGuest({ deviceId }, req) {
   const guestDeviceHash = sha256(`device:${deviceId}`);
   const existing = await User.findOne({ guestDeviceHash, isGuest: true });
-  if (existing) return createSession(existing, req);
+  if (existing) return createSession(existing, req, 'guest');
 
   // Cap brand-new guests per IP per day. Stored on the account (hashed IP), so the
   // cap survives restarts and works with more than one server instance.
@@ -132,13 +148,13 @@ export async function continueAsGuest({ deviceId }, req) {
       isGuest: true,
       guestDeviceHash,
       guestIpHash,
-    });
-    return createSession(user, req);
+    }, { method: 'guest', req });
+    return createSession(user, req, 'guest');
   } catch (err) {
     // Two tabs racing on first visit: the unique index lets one win; reuse it.
     if (err?.code === 11000) {
       const winner = await User.findOne({ guestDeviceHash, isGuest: true });
-      if (winner) return createSession(winner, req);
+      if (winner) return createSession(winner, req, 'guest');
     }
     throw err;
   }
@@ -156,6 +172,7 @@ export async function upgradeGuest(user, { name, email, password }) {
   // Unlink the device: continuing as guest on it later must never open this (now private) account.
   user.set({ guestDeviceHash: undefined, guestIpHash: undefined });
   await user.save();
+  await recordActivity(user._id, 'guest_upgraded', { method: 'email' });
   return { user: toUser(user) };
 }
 
@@ -181,8 +198,14 @@ export async function signInWithGoogle({ credential }, req) {
     user = await User.findOne({ email: claims.email.toLowerCase(), isGuest: { $ne: true } });
     if (user) {
       user.googleSub = claims.sub;
+      applyGooglePicture(user, claims);
       await user.save();
+      await recordActivity(user._id, 'google_linked', { method: 'google', device: describeDevice(req.get('user-agent')) });
     }
+  } else if (user) {
+    // Returning Google user: keep the profile photo current.
+    applyGooglePicture(user, claims);
+    if (user.isModified('googlePictureUrl')) await user.save();
   }
 
   if (!user) {
@@ -194,9 +217,10 @@ export async function signInWithGoogle({ credential }, req) {
       name: String(claims.name || claims.given_name || claims.email.split('@')[0]).slice(0, 60),
       email: claims.email,
       googleSub: claims.sub,
-    });
+      googlePictureUrl: safePictureUrl(claims.picture) ?? undefined,
+    }, { method: 'google', req });
   }
-  return createSession(user, req);
+  return createSession(user, req, 'google');
 }
 
 /** Saves a guest by linking a Google account to it (keeps all guest data). */
@@ -219,7 +243,9 @@ export async function upgradeGuestWithGoogle(user, { credential }) {
     guestDeviceHash: undefined,
     guestIpHash: undefined,
   });
+  applyGooglePicture(user, claims);
   await user.save();
+  await recordActivity(user._id, 'google_linked', { method: 'google', meta: { via: 'guest_upgrade' } });
   return { user: toUser(user) };
 }
 
@@ -245,6 +271,7 @@ export async function linkGoogle(user, { credential }) {
     throw errors.conflict('That Google account is already linked to another B0SS account.', 'google_taken');
   }
   user.set({ googleSub: claims.sub, googleEmail: claims.email });
+  applyGooglePicture(user, claims);
   try {
     await user.save();
   } catch (err) {
@@ -252,6 +279,7 @@ export async function linkGoogle(user, { credential }) {
     if (err?.code === 11000) throw errors.conflict('That Google account is already linked to another B0SS account.', 'google_taken');
     throw err;
   }
+  await recordActivity(user._id, 'google_linked', { method: 'google', meta: { via: 'link' } });
   return { user: toUser(user) };
 }
 
@@ -261,7 +289,7 @@ export async function login({ email, password }, req) {
   // Google-only accounts have no password: verify against the dummy so they simply fail.
   const ok = await verify(user?.passwordHash ?? dummyHash, password).catch(() => false);
   if (!user?.passwordHash || !ok) throw errors.unauthorized('Email or password is not correct');
-  return createSession(user, req);
+  return createSession(user, req, 'email');
 }
 
 /**
@@ -293,6 +321,7 @@ export async function refresh(rawToken) {
 
 export async function logout(session) {
   await Session.updateOne({ _id: session._id }, { revokedAt: new Date() });
+  await recordActivity(session.userId, 'logout', { device: session.device ?? null });
 }
 
 export async function updateProfile(user, { name, email }) {

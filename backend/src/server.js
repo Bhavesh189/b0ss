@@ -18,6 +18,7 @@ import { startPlatformPoller } from './services/platform.js';
 import { jobHandlers, setInlineWorker } from './services/agent.js';
 import { runExport } from './services/integrations.js';
 import { attachVoiceServer } from './services/voice.js';
+import { runSchedulerLoop } from './services/scheduler.js';
 import { logger } from './lib/logger.js';
 
 async function ensureMongo() {
@@ -46,6 +47,7 @@ async function main() {
     const worker = runWorkerLoop({ ...jobHandlers, export: runExport }, { pollMs: 500 });
     startPlatformPoller(); // checks filed reports for new triage replies
     setInlineWorker(worker);
+    runSchedulerLoop();
     logger.info('Inline worker running (WORKER_MODE=inline)');
   }
 

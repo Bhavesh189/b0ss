@@ -24,6 +24,7 @@ export const settingsPatchSchema = z
     improveModels: z.boolean(),
     sidebarWidth: z.number().int().min(220).max(380),
     sidebarCollapsed: z.boolean(),
+    callAutoHangup: z.boolean(),
   })
   .partial()
   .strict();

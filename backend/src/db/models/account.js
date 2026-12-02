@@ -22,15 +22,23 @@ const userSchema = new Schema(
     googleSub: { type: String, default: undefined },
     // Google email captured when Google is linked to an email/password account.
     googleEmail: { type: String, default: undefined, lowercase: true, trim: true },
+    // Google profile photo URL (the ID token picture claim), refreshed on every Google sign-in.
+    googlePictureUrl: { type: String, default: undefined, maxlength: 1000 },
     // Messages sent while no Google account was linked (see services/messageGate.js).
     // Lives on the account, not in per-user storage, so it survives data wipes and new chats.
     freeMessagesUsed: { type: Number, default: 0, min: 0 },
     avatarKey: { type: String, default: null }, // storage path of the uploaded avatar
+    // Admin analytics counters (kept here so they outlive the activity-log retention).
+    loginCount: { type: Number, default: 0 },
+    messageCount: { type: Number, default: 0 },
+    huntCount: { type: Number, default: 0 },
+    lastLoginAt: { type: Date, default: null },
+    lastActiveAt: { type: Date, default: null },
     // Wallet, cached here and only changed by verified payment webhooks and metered usage.
     credits: { type: Number, default: 0 },
     balanceMinor: { type: Number, default: 0 },
   },
-  { timestamps: true, toJSON: publicJson(['passwordHash', 'guestDeviceHash', 'guestIpHash', 'googleSub', 'googleEmail', 'freeMessagesUsed']) },
+  { timestamps: true, toJSON: publicJson(['passwordHash', 'guestDeviceHash', 'guestIpHash', 'googleSub', 'googleEmail', 'freeMessagesUsed', 'loginCount', 'messageCount', 'huntCount', 'lastLoginAt', 'lastActiveAt']) },
 );
 // Sparse: only documents that have the field take part, so many users can lack it.
 userSchema.index({ guestDeviceHash: 1 }, { unique: true, sparse: true });

@@ -230,3 +230,24 @@
     flex-wrap: wrap;
   }
 }
+
+/* The user's own avatar (Google photo or first letter), right of their bubble */
+.message--user {
+  gap: var(--space-2);
+}
+
+.message__user-avatar {
+  order: 2;
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+.message--user:not(.message--first) .message__user-avatar {
+  visibility: hidden;
+}
+
+@media (max-width: 480px) {
+  .message__user-avatar {
+    display: none;
+  }
+}

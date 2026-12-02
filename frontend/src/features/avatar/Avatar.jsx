@@ -9,13 +9,16 @@
     <Avatar size={220} state="recon" />  // props override the store
     <AvatarDock />                       // compact pill for headers / composer
 
-  The avatar is a photoreal portrait animated in 2.5D (see AvatarPortrait).
-  Reduced motion keeps it still apart from the voice-lit grille.
+  The avatar is a full-body hooded operator rigged in SVG (see
+  OperatorFigure): idle he stands, arms down; given work, a laptop slides in
+  and he types, with a scene per action on its screen. The status line is the
+  live title of the current step, sent by the server.
+  Reduced motion keeps a still pose per state; the voice-lit grille still reacts.
 */
 
-import { useEffect, useMemo, useState } from 'react';
-import AvatarPortrait from './AvatarPortrait';
-import { DEFAULT_LABELS, normalizeState, useAvatarActivity } from './avatarStore';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import OperatorFigure from './OperatorFigure';
+import { DEFAULT_LABELS, WORKING_STATES, normalizeState, useAvatarActivity } from './avatarStore';
 import useThemeColors from './useThemeColors';
 import './Avatar.css';
 
@@ -60,19 +63,27 @@ function useReducedMotion() {
   return Boolean(reduced);
 }
 
-/** Combine props with the global store: props win when given. */
-function useResolvedActivity(stateProp, labelProp) {
+/**
+ * Combine props with the global store: props win when given.
+ * `followWork`: while the store shows real work (a hunt running), show that
+ * instead of a calm prop state such as a call's 'listening'.
+ */
+function useResolvedActivity(stateProp, labelProp, followWork = false) {
   const store = useAvatarActivity();
+  const storeWorking = WORKING_STATES.includes(store.state);
+  if (followWork && storeWorking && (!stateProp || stateProp === 'idle' || stateProp === 'listening')) {
+    return { state: store.state, label: store.label, streaming: store.streaming, action: store.action };
+  }
   const state = normalizeState(stateProp ?? store.state);
   const label = labelProp ?? (stateProp ? DEFAULT_LABELS[state] : store.label);
-  return { state, label, streaming: store.streaming };
+  return { state, label, streaming: store.streaming, action: stateProp ? null : store.action };
 }
 
 /* ------------------------------------------------------------------------ */
 /* Visual only (no status line)                                             */
 /* ------------------------------------------------------------------------ */
 
-function AvatarVisual({ px, state, streaming }) {
+function AvatarVisual({ px, state, streaming, action }) {
   const reducedMotion = useReducedMotion();
   const colors = useThemeColors();
   // Width is fixed in px; CSS may cap it (max-width) and the square follows.
@@ -80,7 +91,7 @@ function AvatarVisual({ px, state, streaming }) {
 
   return (
     <div className="b0ss-avatar__visual" style={style} data-state={state}>
-      <AvatarPortrait px={px} state={state} streaming={streaming} colors={colors} reducedMotion={reducedMotion} />
+      <OperatorFigure px={px} state={state} action={action} streaming={streaming} colors={colors} reducedMotion={reducedMotion} />
     </div>
   );
 }
@@ -99,6 +110,7 @@ function AvatarVisual({ px, state, streaming }) {
  * @param {string} [props.name='B0SS']
  * @param {boolean} [props.showStatus=true]
  * @param {boolean} [props.showName=true]  hide the name when a heading already says it
+ * @param {boolean} [props.followWork=false] show live hunt work over a calm prop state
  * @param {string} [props.className]
  */
 export default function Avatar({
@@ -108,14 +120,15 @@ export default function Avatar({
   name = 'B0SS',
   showStatus = true,
   showName = true,
+  followWork = false,
   className = '',
 }) {
-  const { state, label, streaming } = useResolvedActivity(stateProp, labelProp);
+  const { state, label, streaming, action } = useResolvedActivity(stateProp, labelProp, followWork);
   const px = typeof size === 'number' ? size : SIZES[size] ?? SIZES.sm;
 
   return (
     <figure className={`b0ss-avatar ${className}`.trim()} data-state={state}>
-      <AvatarVisual px={px} state={state} streaming={streaming} />
+      <AvatarVisual px={px} state={state} streaming={streaming} action={action} />
       {showStatus && (
         <figcaption className="b0ss-avatar__status">
           {showName && <span className="b0ss-avatar__name">{name}</span>}
@@ -126,12 +139,35 @@ export default function Avatar({
   );
 }
 
-/** Small mono status text with a pulsing dot. */
+/**
+ * Status text with a pulsing dot. The text is the live step title
+ * ("Scanning ports on api.example.com"); a new title crossfades in over the
+ * old one, long ones end in an ellipsis (full text in the tooltip).
+ */
 function StatusLabel({ state, label }) {
+  const text = label || DEFAULT_LABELS[state] || 'Working…';
+  const [shown, setShown] = useState({ current: text, previous: null, key: 0 });
+  const timer = useRef(0);
+  useEffect(() => {
+    setShown((prev) => (prev.current === text ? prev : { current: text, previous: prev.current, key: prev.key + 1 }));
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setShown((prev) => ({ ...prev, previous: null })), 320);
+    return () => clearTimeout(timer.current);
+  }, [text]);
+
   return (
-    <span className="b0ss-avatar__label" data-state={state} role="status" aria-live="polite">
+    <span className="b0ss-avatar__label" data-state={state} title={text}>
       <span className="b0ss-avatar__dot" aria-hidden="true" />
-      {label}
+      <span className="b0ss-avatar__label-track">
+        {shown.previous && (
+          <span className="b0ss-avatar__label-text b0ss-avatar__label-text--out" aria-hidden="true">
+            {shown.previous}
+          </span>
+        )}
+        <span key={shown.key} className="b0ss-avatar__label-text b0ss-avatar__label-text--in" role="status" aria-live="polite">
+          {shown.current}
+        </span>
+      </span>
     </span>
   );
 }
@@ -141,7 +177,7 @@ function StatusLabel({ state, label }) {
  * Sits in a header or above the composer.
  */
 export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', className = '', onClick }) {
-  const { state, label, streaming } = useResolvedActivity(stateProp, labelProp);
+  const { state, label, streaming, action } = useResolvedActivity(stateProp, labelProp);
   const Tag = onClick ? 'button' : 'div';
 
   return (
@@ -151,7 +187,7 @@ export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', 
       onClick={onClick}
       {...(onClick ? { type: 'button' } : {})}
     >
-      <AvatarVisual px={36} state={state} streaming={streaming} />
+      <AvatarVisual px={36} state={state} streaming={streaming} action={action} />
       <span className="b0ss-avatar-dock__text">
         <span className="b0ss-avatar__name">{name}</span>
         <StatusLabel state={state} label={label} />

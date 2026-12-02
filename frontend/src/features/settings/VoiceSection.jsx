@@ -1,7 +1,8 @@
 import { SPEAKING_STYLES } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
-import { SettingsGroup, SettingsSectionHeader } from './SettingsBlocks';
+import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
+import Toggle from '../../components/Toggle';
 import Avatar from '../avatar';
 import VoicePicker from './VoicePicker';
 
@@ -31,6 +32,12 @@ export default function VoiceSection() {
 
       <SettingsGroup title={t('voice.title')} description={t('voice.hint')}>
         <VoicePicker value={settings.voiceId} onChange={(voiceId) => updateSetting('voiceId', voiceId)} />
+      </SettingsGroup>
+
+      <SettingsGroup title={t('voice.calls')}>
+        <SettingsRow label={t('voice.autoHangup')} hint={t('voice.autoHangupHint')}>
+          <Toggle checked={settings.callAutoHangup !== false} onChange={(value) => updateSetting('callAutoHangup', value)} label={t('voice.autoHangup')} />
+        </SettingsRow>
       </SettingsGroup>
     </>
   );

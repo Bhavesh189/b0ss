@@ -8,11 +8,15 @@ import { ROUTES } from '../../config/app';
 import { env } from '../../config/env';
 import { useAuth } from '../../context/AuthContext';
 import { controlApi, ensureControlToken } from './controlApi';
-import AdminUsage from './AdminUsage';
+import { ActivityTab, OverviewTab, UsersTab } from './AdminAnalytics';
 import './AdminPage.css';
 
 /*
-  /admin: start, stop and restart the B0SS server on the laptop, and read its logs.
+  /admin, four tabs:
+    Overview | Users | Activity  — user analytics from the main B0SS API
+                                   (works while the laptop is off)
+    Server                       — start, stop and restart the B0SS server on
+                                   the laptop, and read its logs.
 
   It talks to the laptop *controller* (env.controlUrl), which stays up while the
   B0SS API is off. Lives outside RequireAuth for that reason: with the API off
@@ -46,7 +50,9 @@ export default function AdminPage() {
     };
   }, [authStatus, user?.isAdmin]);
 
-  if (token === undefined) {
+  const isAdmin = authStatus === 'signed-in' && Boolean(user?.isAdmin);
+
+  if (token === undefined && !isAdmin) {
     return (
       <div className="admin admin--center" role="status" aria-busy="true">
         <BrandMark size={44} state="thinking" />
@@ -54,7 +60,7 @@ export default function AdminPage() {
     );
   }
 
-  if (!token) {
+  if (!token && !isAdmin) {
     return (
       <div className="admin admin--center">
         <BrandMark size={44} />
@@ -64,10 +70,81 @@ export default function AdminPage() {
     );
   }
 
-  return <AdminConsole token={token} onLostAccess={() => setToken(null)} onBack={() => navigate(ROUTES.home)} />;
+  return <AdminShell isAdmin={isAdmin} token={token} onLostAccess={() => setToken(null)} onBack={() => navigate(ROUTES.home)} />;
 }
 
-function AdminConsole({ token, onLostAccess, onBack }) {
+const TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'users', label: 'Users' },
+  { id: 'activity', label: 'Activity' },
+  { id: 'server', label: 'Server' },
+];
+
+/**
+ * Header + tabs. Analytics tabs need a signed-in admin (main API); with only a
+ * saved control token (API stopped, not signed in) just the Server tab shows.
+ */
+function AdminShell({ isAdmin, token, onLostAccess, onBack }) {
+  const tabs = isAdmin ? TABS : TABS.filter((tab) => tab.id === 'server');
+  const [tab, setTab] = useState(() => {
+    const fromHash = window.location.hash.replace('#', '');
+    return tabs.some((t) => t.id === fromHash) ? fromHash : tabs[0].id;
+  });
+  const choose = (id) => {
+    setTab(id);
+    window.history.replaceState(null, '', `#${id}`);
+  };
+  // /admin#users etc. links switch tabs too
+  useEffect(() => {
+    const onHash = () => {
+      const id = window.location.hash.replace('#', '');
+      if (tabs.some((t) => t.id === id)) setTab(id);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, [tabs]);
+
+  return (
+    <div className="admin">
+      <header className="admin__bar">
+        <button type="button" className="admin__back" onClick={onBack}>
+          <Icon name="chevronLeft" size={16} />
+          B0SS
+        </button>
+        <span className="admin__title">Admin</span>
+        <BrandMark size={24} />
+      </header>
+
+      <main className="admin__main">
+        {tabs.length > 1 && (
+          <nav className="admin-tabs" role="tablist" aria-label="Admin sections">
+            {tabs.map((t) => (
+              <button key={t.id} type="button" role="tab" id={`admin-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="admin-panel" className={tab === t.id ? 'is-active' : ''} onClick={() => choose(t.id)}>
+                {t.label}
+              </button>
+            ))}
+          </nav>
+        )}
+        <div id="admin-panel" role="tabpanel" aria-labelledby={`admin-tab-${tab}`} className="admin-panel">
+          {tab === 'overview' && <OverviewTab />}
+          {tab === 'users' && <UsersTab />}
+          {tab === 'activity' && <ActivityTab />}
+          {tab === 'server' &&
+            (token ? (
+              <AdminConsole token={token} onLostAccess={onLostAccess} />
+            ) : (
+              <section className="admin-card">
+                <p className="admin-card__sub">The laptop controller is not set up or not reachable, so the server can’t be controlled from here right now.</p>
+                <p className="admin__foot">Controller: {env.controlUrl || 'not configured (VITE_CONTROL_URL)'}</p>
+              </section>
+            ))}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function AdminConsole({ token, onLostAccess }) {
   const [status, setStatus] = useState(null);
   const [problem, setProblem] = useState(null); // 'offline' | message
   const [pending, setPending] = useState(null);
@@ -112,17 +189,7 @@ function AdminConsole({ token, onLostAccess, onBack }) {
   const api = status?.services?.find((s) => s.service === 'api');
 
   return (
-    <div className="admin">
-      <header className="admin__bar">
-        <button type="button" className="admin__back" onClick={onBack}>
-          <Icon name="chevronLeft" size={16} />
-          B0SS
-        </button>
-        <span className="admin__title">Server control</span>
-        <BrandMark size={24} />
-      </header>
-
-      <main className="admin__main">
+    <div className="admin-server">
         <section className="admin-card" aria-live="polite">
           <div className="admin-card__head">
             <span className={`admin-dot admin-dot--${state === 'offline' ? 'bad' : STATE_TONE[state] || 'busy'}`} aria-hidden="true" />
@@ -185,9 +252,7 @@ function AdminConsole({ token, onLostAccess, onBack }) {
         </section>
 
         <LogViewer token={token} disabled={state === 'offline'} />
-        {state !== 'offline' && <AdminUsage />}
         <p className="admin__foot">Controller: {env.controlUrl}</p>
-      </main>
 
       <Modal
         isOpen={confirmStop}

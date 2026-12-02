@@ -61,7 +61,7 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
 
   const app = createApp();
   const server = http.createServer(app);
-  attachVoiceServer(server);
+  const voiceWss = attachVoiceServer(server);
   const worker = startWorker ? runWorkerLoop({ ...jobHandlers, export: runExport }, { pollMs: 200 }) : null;
   if (worker) setInlineWorker(worker);
   await new Promise((r) => server.listen(0, r));
@@ -129,6 +129,10 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
 
   async function teardown() {
     worker?.stop();
+    // Open call sockets (and SSE streams) would keep server.close() waiting.
+    for (const client of voiceWss?.clients ?? []) client.terminate();
+    voiceWss?.close();
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     await disconnectMongo();
     await mongod.stop();

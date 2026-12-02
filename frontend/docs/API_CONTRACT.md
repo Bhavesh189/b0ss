@@ -152,7 +152,12 @@ frontend skips `/login`, still calls `GET /me`, and expects the server to resolv
 }
 ```
 
-`avatarUrl` may be `null` (the UI shows initials). The greeting uses `name` (not for guests).
+`avatarUrl` is the uploaded avatar if there is one, otherwise the **Google profile photo**
+(the ID token's `picture` claim, saved on Google sign-in, guest upgrade with Google and
+`/auth/link/google`, and refreshed on every Google sign-in). Only `https` URLs on Google's
+photo hosts are passed on. It may be `null`: the UI then shows the first letter of `name` in a
+coloured circle (also when the photo fails to load). Photos load with
+`referrerpolicy="no-referrer"`. The greeting uses `name` (not for guests).
 Guests have `isGuest: true` and `email: null`. `hasPassword: false` (accounts made with
 Google) means `POST /me/password` may omit `currentPassword`.
 
@@ -243,6 +248,31 @@ Invalidates the current session server side. `204`. The frontend clears its toke
 ### `GET /me`
 
 Returns the signed-in **User**.
+
+### Admin analytics (`/admin/stats`, `/admin/users`, `/admin/activity`, `/admin/export.csv`)
+
+Served by this API (not the laptop controller), so they work while the laptop is off. Admins
+only (`ADMIN_EMAILS`); `401` without a token, `403 forbidden` for everyone else (guests too).
+
+| Method | Path | Query | Response |
+| --- | --- | --- | --- |
+| GET | `/admin/stats` | `days=7\|30\|90` (default 30) | `{ totals: { users, guests, google, emailOnly }, newUsers: { today, week, month }, active: { last24h, last7d, last30d }, daily: [{ date, signups, logins }], days, monthly: [{ month, signups, guests }] (last 12), retentionDays, generatedAt }` |
+| GET | `/admin/users` | `page, limit (≤100), q (name/email), type=guest\|google\|email` | `{ items: [AdminUser], page, limit, total, pages }`, newest first |
+| GET | `/admin/users/:id` | | `{ user: AdminUser, activity: [Activity] }` (newest first, up to 100) · `404` |
+| GET | `/admin/activity` | `page, limit (≤200), type, from, to (ISO or YYYY-MM-DD, inclusive day), userId` | `{ items: [Activity], page, limit, total, pages }`, newest first |
+| GET | `/admin/export.csv` | | `text/csv` attachment: every user, then the 12-month signups table. Cells starting with `= + - @` are prefixed with `'` (no spreadsheet formulas). |
+
+`AdminUser`: `{ id, name, email (null for guests), googleEmail, avatarUrl, type, createdAt,
+lastLoginAt, lastActiveAt, loginCount, messageCount, huntCount }`.
+`Activity`: `{ id, userId, userName, type, method, device, meta, at }` where `type` is one of
+`signup, login, logout, guest_created, guest_upgraded, google_linked, message_sent,
+hunt_started, hunt_finished, settings_changed`, `method` is `email|google|guest` (sign-ins),
+`device` is a coarse label such as `"Chrome on Android"`, and `meta` holds only small
+non-content facts (`chatId`, `via: chat|voice|link|guest_upgrade`, hunt `outcome`, the
+*names* of changed settings). **No message or chat contents, no secrets, no IP addresses.**
+Events are deleted automatically after `ACTIVITY_RETENTION_DAYS` (default 365, Mongo TTL).
+The per-user counters live on the account and start counting from the release that added
+them (older accounts start at 0).
 
 ### `POST /admin/control-token`
 Admins only (account email listed in the server's `ADMIN_EMAILS`; empty = no admins). `GET /me`
@@ -439,7 +469,7 @@ data: {"message":{"id":"msg_790","role":"assistant","content":"Found 14 subdomai
 | Event | Data | Meaning |
 | --- | --- | --- |
 | `user_message` | `{ message }` | The saved user message. It replaces the optimistic one, so send it first. |
-| `status` | `{ state, label? }` | Optional. What the assistant is doing right now. See below. |
+| `status` | `{ state, label?, action? }` | Optional. What the assistant is doing right now. See below. |
 | `delta` | `{ text }` | The next chunk of the reply. The UI appends chunks in order. |
 | `tool` | `{ job }` | Optional. A sub-agent / tool job started or progressed. See [Jobs](#jobs). |
 | `approval` | `{ approval }` | Optional. The agent paused for the user's decision. See [Approvals](#approvals). |
@@ -450,14 +480,26 @@ data: {"message":{"id":"msg_790","role":"assistant","content":"Found 14 subdomai
 
 ```
 event: status
-data: {"state":"thinking"|"searching"|"scanning"|"recon"|"writing"|"idle","label"?:string}
+data: {"state":"thinking"|"searching"|"scanning"|"recon"|"writing"|"idle","label"?:string,"action"?:string}
 ```
 
 - Optional, and may be sent **any number of times, at any point** in a reply stream.
 - `state` is one of `thinking`, `searching`, `scanning`, `recon`, `writing`, `idle`.
-- `label` is optional: short, human-readable text such as `"Scanning target…"`,
-  `"Running recon…"` or `"Writing report…"`. When it's omitted the client shows its
-  own default label for the state.
+- `label` is a **live title of the actual current step**, built by the server from the
+  tool name and its key arguments (`backend/src/services/statusLabel.js`), e.g.
+  `"Scanning ports on api.example.com"`, `"Reading HackerOne scope for acme"`,
+  `"Writing report: IDOR in /orders"`, `"Searching CVE-2026-1234"`,
+  `"Hunting on example.com"`. At most ~60 characters (longer is cut with `…`).
+  Labels are **redacted** before they are sent: URL query strings, fragments and
+  user:password parts are dropped; `key=value` pairs whose key looks secret
+  (token, key, secret, password, auth, session, cookie…), `Bearer …` values,
+  JWTs, `ghp_`/`sk-`/`AKIA`/`AIza` style keys and long random strings are
+  replaced with `•••`. When `label` is missing the client shows a generic word
+  (`"Working…"`).
+- `action` (optional) names the tool or step (`nmap`, `web_search`, `write_report`,
+  `memory_search`, `spawn_subagent`, `approval`, `vault`, `reply`, `done`, `error`…).
+  The avatar uses it to pick the animation on its computer screen; `state` still
+  picks the overall pose.
 - When the reply finishes, send `status` with `state: "idle"`, or just send `done`
   (the client treats `done` and `error` as idle too).
 - The client drives the **animated avatar** and the **status line** above the
@@ -523,7 +565,8 @@ frame until auth succeeds; close the socket if no auth frame arrives within 5 se
 | --- | --- |
 | `{"type":"auth","token":"…"}` | Always the first frame. See above. |
 | binary | Microphone audio: `audio/webm;codecs=opus` chunks from `MediaRecorder`, one every 250 ms |
-| `{"type":"mute","muted":true}` | The user muted or unmuted. Audio pauses while muted. |
+| `{"type":"mute","muted":true}` | The user muted or unmuted. Audio pauses while muted (and the idle timer pauses). |
+| `{"type":"text","text":"…"}` | A typed / on-device-recognised utterance, handled like speech. |
 | `{"type":"end"}` | The user hung up. Close the socket. |
 
 **Server → client** (JSON text frames)
@@ -534,9 +577,25 @@ frame until auth succeeds; close the socket if no auth frame arrives within 5 se
 | `{"type":"status","state":"scanning","label":"Scanning target…"}` | Optional. Same `state`/`label` meaning as the chat [`status` event](#status-event), for work done during a call. |
 | `{"type":"caption","role":"assistant","text":"Hi! Bolo…","final":true}` | Live caption. `role` can also be `"user"` for transcripts, which the UI currently ignores. |
 | `{"type":"audio","data":"<base64>","mimeType":"audio/mpeg"}` | A playable chunk of assistant speech. Chunks are queued and played in order; the avatar lip-sync analyses this audio. |
-| `{"type":"error","error":{"code":"…","message":"…"}}` | The UI shows "the call could not connect". |
+| `{"type":"card","card":{…}}` | A Connect / Secure Vault card (same shape as in chat) when the caller asks for something that isn't connected yet. |
+| `{"type":"mute","muted":true}` | The caller said "mute me": the client mutes its mic exactly like the Mute button. |
+| `{"type":"end_call","reason":"user"\|"idle"}` | B0SS ended the call itself, after speaking a short goodbye: the caller said "call kaat de", "call cut karo", "call end karo", "hang up", "bye"… (`reason: "user"`), or nobody spoke (`"idle"`, see below). The server then closes the socket with code 1000. The client handles it like its own End button (stop mic and audio, leave the call screen, keep the transcript); for `idle` it shows "Call ended (no activity)" under the composer. |
+| `{"type":"error","error":{"code":"…","message":"…"}}` | The UI shows "the call could not connect". `google_login_required` shows the Continue-with-Google card instead. |
 
 When the socket closes (or a `state: "ended"` frame arrives), the UI shows "Call ended".
+
+**Idle auto-hang-up.** A per-call silence timer starts when B0SS finishes speaking. After
+`CALL_IDLE_PROMPT_SEC` (default 45) with no speech from the caller, B0SS asks once, in the
+caller's language, whether there is anything else ("Kuch aur batana hai? Nahi to main call
+kaat dunga."). If there is still nothing for `CALL_IDLE_HANGUP_SEC` (default 15), it says bye
+and sends `end_call` with `reason: "idle"`. Any speech resets the timer. The timer is paused
+while B0SS is speaking, while a tool or hunt step runs, and while the caller is muted. Users can
+turn this off in Settings → Voice (`callAutoHangup`, default on).
+
+**Language.** The website UI is always English. B0SS's chat and call replies use the language
+and script the user is speaking or writing in right now (Hindi → Hindi, Hinglish → Hinglish,
+English → English…), switching when the user switches; the call turn detects it per utterance
+and picks a matching TTS voice (e.g. a Hindi voice for Devanagari).
 
 ### `POST /calls/:callId/end`
 
@@ -1532,6 +1591,43 @@ in a hunt; the UI only pauses, resumes and deletes them.
 | POST | `/schedules` | `{ title, prompt, cron, timezone }` → `201` Schedule |
 | PATCH | `/schedules/:id` | Any of `title`, `prompt`, `cron`, `timezone`, `status` (`active`/`paused`) → Schedule |
 | DELETE | `/schedules/:id` | `204` |
+
+**They actually run.** A scheduler loop (inline worker and the separate worker, every
+`SCHEDULER_POLL_MS`, default 30 s) finds due schedules across users, claims each with a
+Mongo lease (no double-fire across restarts or instances), starts a hunt turn with the
+schedule's `prompt` in its chat, advances `nextRunAt` from the cron in the schedule's
+timezone, sets `lastRunAt` and sends an in-app notification. A hunt that is busy is retried a
+minute later. On a free host that sleeps, schedules fire only while the service is awake.
+
+**Agent tools.** `create_schedule`, `list_schedules`, `cancel_schedule`, and
+`set_reminder { at (ISO) | inMinutes, note, chatId? }`: a one-time timer for the agent itself.
+When it fires the agent wakes up in that hunt with "Reminder you set: <note>", checks its
+`task_list` and its sub-agents' results (`list_past_jobs`) and continues. Reminders are
+Schedule rows with `kind: "reminder"`.
+
+**Caps (per user, env):** `SCHEDULE_MAX_ACTIVE_PER_USER` (20) active schedules,
+`SCHEDULE_MIN_INTERVAL_MINUTES` (5) minimum interval between runs,
+`REMINDER_MAX_PENDING_PER_USER` (50) pending reminders. Over the cap: `422`/tool error.
+
+**Sub-agents.** A finished sub-agent's result is fed back to its parent job; if the parent
+already finished its turn, the agent is woken in the hunt with the result. Nesting is allowed up
+to `AGENT_MAX_SUBAGENT_DEPTH` (2).
+
+---
+
+## Live sync (`GET /events/stream?after=<seq>`)
+
+One per-user SSE stream so a second device (phone + laptop on the same account) sees changes
+without a reload. Authenticated like the other streams. Events (each with a per-user `seq`):
+`chat_created`, `chat_updated` (rename/preview), `chat_deleted`, `message_added`,
+`messages_truncated`, `chat_status` (`{ chatId, running }`) and `settings_changed`
+(`{ settings }`, so theme/language/voice follow the account). `after` resumes after the last
+`seq` the client saw; `: ping` heartbeats every 20 s. The client subscribes once, updates the
+sidebar, appends to an open chat, follows `/chats/:id/events` when that chat has a running
+job (to stream the other device's live reply), and refetches on window focus and reconnect.
+
+Caveat: a guest account is tied to one browser, so cross-device sync needs an account the
+user can sign in to elsewhere — in practice a Google-linked one.
 
 ---
 

@@ -1,0 +1,530 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Avatar from '../../components/Avatar';
+import Button from '../../components/Button';
+import Icon from '../../components/Icon';
+import { api } from '../../services';
+import AdminUsage from './AdminUsage';
+import './AdminAnalytics.css';
+
+/*
+  Admin → Overview / Users / Activity. All from the main B0SS API
+  (GET /admin/stats, /admin/users, /admin/users/:id, /admin/activity,
+  /admin/export.csv), so these tabs work while the laptop is off.
+  The activity log holds metadata only: what happened and when, never what
+  anyone wrote. Charts are plain SVG drawn with the theme's colours.
+*/
+
+const TYPE_LABEL = { guest: 'Guest', google: 'Google', email: 'Email' };
+
+export const EVENT_LABEL = {
+  signup: 'Signed up',
+  login: 'Logged in',
+  logout: 'Logged out',
+  guest_created: 'Guest created',
+  guest_upgraded: 'Guest saved',
+  google_linked: 'Google linked',
+  message_sent: 'Message sent',
+  hunt_started: 'Hunt started',
+  hunt_finished: 'Hunt finished',
+  settings_changed: 'Settings changed',
+};
+
+const METHOD_LABEL = { email: 'email', google: 'Google', guest: 'guest' };
+const number = new Intl.NumberFormat('en-IN');
+const fmt = (n) => number.format(n ?? 0);
+
+function formatDate(iso, { time = false } = {}) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return d.toLocaleString('en-IN', time ? { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function relative(iso) {
+  if (!iso) return 'never';
+  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  return days < 31 ? `${days} d ago` : formatDate(iso);
+}
+
+function describeEvent(e) {
+  const base = EVENT_LABEL[e.type] ?? e.type;
+  const bits = [];
+  if (e.method === 'guest') {
+    if (e.type !== 'guest_created') bits.push('as guest');
+  } else if (e.method) bits.push(`with ${METHOD_LABEL[e.method] ?? e.method}`);
+  if (e.meta?.via === 'voice') bits.push('on a call');
+  if (e.meta?.outcome && e.meta.outcome !== 'done') bits.push(`(${e.meta.outcome})`);
+  if (e.meta?.keys?.length) bits.push(`· ${e.meta.keys.join(', ')}`);
+  return [base, ...bits].join(' ');
+}
+
+function useAdminFetch(load, deps) {
+  const [state, setState] = useState({ data: null, error: null, loading: true });
+  const reload = useCallback(() => {
+    let alive = true;
+    setState((s) => ({ ...s, loading: true, error: null }));
+    load()
+      .then((data) => alive && setState({ data, error: null, loading: false }))
+      .catch((error) => alive && setState((s) => ({ data: s.data, error, loading: false })));
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, deps);
+  useEffect(() => reload(), [reload]);
+  return { ...state, reload };
+}
+
+function ErrorLine({ error }) {
+  return (
+    <p className="admin-card__error">
+      <Icon name="alert" size={15} /> {error.code === 'network' ? 'B0SS API is not reachable right now.' : error.message}
+    </p>
+  );
+}
+
+/* ------------------------------------------------------------------ Overview */
+
+export function OverviewTab() {
+  const [days, setDays] = useState(30);
+  const { data, error, loading } = useAdminFetch(() => api.adminAnalytics.stats({ days }), [days]);
+
+  return (
+    <div className="aa">
+      {error && <ErrorLine error={error} />}
+      <div className="aa-stats">
+        <StatCard label="Total users" value={data?.totals.users} hint={data && `${fmt(data.totals.guests)} guests`} />
+        <StatCard label="New this month" value={data?.newUsers.month} hint={data && `${fmt(data.newUsers.today)} today · ${fmt(data.newUsers.week)} this week`} />
+        <StatCard label="Active today" value={data?.active.last24h} hint={data && `${fmt(data.active.last7d)} in 7 days · ${fmt(data.active.last30d)} in 30`} />
+        <StatCard label="Google users" value={data?.totals.google} hint={data && `${fmt(data.totals.emailOnly)} email-only`} />
+      </div>
+
+      <section className="admin-card aa-chart-card" aria-labelledby="aa-daily">
+        <div className="aa-card-head">
+          <h2 id="aa-daily" className="aa-card-title">Signups and logins per day</h2>
+          <div className="admin-seg" role="tablist" aria-label="Period">
+            {[7, 30, 90].map((value) => (
+              <button key={value} type="button" role="tab" aria-selected={days === value} className={days === value ? 'is-active' : ''} onClick={() => setDays(value)}>
+                {value}d
+              </button>
+            ))}
+          </div>
+        </div>
+        {data ? <LineChart rows={data.daily} /> : <p className="admin-card__sub">{loading ? 'Loading…' : '—'}</p>}
+      </section>
+
+      <section className="admin-card aa-chart-card" aria-labelledby="aa-monthly">
+        <div className="aa-card-head">
+          <h2 id="aa-monthly" className="aa-card-title">New users per month</h2>
+        </div>
+        {data ? <BarChart rows={data.monthly} /> : <p className="admin-card__sub">{loading ? 'Loading…' : '—'}</p>}
+      </section>
+
+      <AdminUsage />
+    </div>
+  );
+}
+
+function StatCard({ label, value, hint }) {
+  return (
+    <div className="aa-stat">
+      <span className="aa-stat__label">{label}</span>
+      <strong className="aa-stat__value">{value === undefined ? '—' : fmt(value)}</strong>
+      {hint && <span className="aa-stat__hint">{hint}</span>}
+    </div>
+  );
+}
+
+const shortDay = (key) => new Date(`${key}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+const shortMonth = (key) => new Date(`${key}-01T00:00:00Z`).toLocaleDateString('en-IN', { month: 'short', timeZone: 'UTC' });
+
+/** Chart width follows its container, so axis text stays readable on phones. */
+function useChartWidth(fallback = 640) {
+  const ref = useRef(null);
+  const [width, setWidth] = useState(fallback);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const measure = () => {
+      const w = Math.round(el.clientWidth);
+      if (w > 0) setWidth(Math.max(280, w)); // 0 = not laid out yet: keep the last width
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, width];
+}
+
+/** Two-line daily chart (signups, logins). Hover / tap a day for its numbers. */
+function LineChart({ rows }) {
+  const [hover, setHover] = useState(null);
+  const [boxRef, W] = useChartWidth();
+  const H = W < 480 ? 180 : 210;
+  const pad = { l: 30, r: 10, t: 12, b: 24 };
+  const max = Math.max(1, ...rows.flatMap((r) => [r.signups, r.logins]));
+  const step = (W - pad.l - pad.r) / Math.max(1, rows.length - 1);
+  const x = (i) => pad.l + i * step;
+  const y = (v) => pad.t + (H - pad.t - pad.b) * (1 - v / max);
+  const path = (key) => rows.map((r, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(r[key]).toFixed(1)}`).join(' ');
+  const ticks = [0, Math.ceil(max / 2), max].filter((v, i, a) => a.indexOf(v) === i);
+  const labelEvery = Math.ceil(rows.length / (W < 480 ? 4 : 7));
+  const svgRef = useRef(null);
+
+  const pick = (event) => {
+    const box = svgRef.current?.getBoundingClientRect();
+    if (!box) return;
+    const px = ((event.clientX - box.left) / box.width) * W;
+    setHover(Math.min(rows.length - 1, Math.max(0, Math.round((px - pad.l) / step))));
+  };
+  const active = hover === null ? null : rows[hover];
+  const total = (key) => rows.reduce((sum, r) => sum + r[key], 0);
+
+  return (
+    <div className="aa-chart" ref={boxRef}>
+      <div className="aa-legend">
+        <span className="aa-legend__item aa-legend__item--signups">Signups · {fmt(total('signups'))}</span>
+        <span className="aa-legend__item aa-legend__item--logins">Logins · {fmt(total('logins'))}</span>
+        <span className="aa-legend__focus" aria-live="polite">
+          {active ? `${shortDay(active.date)}: ${active.signups} signups, ${active.logins} logins` : ''}
+        </span>
+      </div>
+      <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="aa-svg" role="img" aria-label="Daily signups and logins" onPointerMove={pick} onPointerDown={pick} onPointerLeave={() => setHover(null)}>
+        {ticks.map((v) => (
+          <g key={v}>
+            <line x1={pad.l} x2={W - pad.r} y1={y(v)} y2={y(v)} className="aa-grid" />
+            <text x={pad.l - 6} y={y(v) + 4} className="aa-axis" textAnchor="end">
+              {v}
+            </text>
+          </g>
+        ))}
+        {rows.map((r, i) =>
+          (i % labelEvery === 0 && rows.length - 1 - i >= labelEvery / 2) || i === rows.length - 1 ? (
+            <text key={r.date} x={x(i)} y={H - 6} className="aa-axis" textAnchor={i === 0 ? 'start' : i === rows.length - 1 ? 'end' : 'middle'}>
+              {shortDay(r.date)}
+            </text>
+          ) : null,
+        )}
+        <path d={path('logins')} className="aa-line aa-line--logins" />
+        <path d={path('signups')} className="aa-line aa-line--signups" />
+        {active && (
+          <g>
+            <line x1={x(hover)} x2={x(hover)} y1={pad.t} y2={H - pad.b} className="aa-cursor" />
+            <circle cx={x(hover)} cy={y(active.logins)} r="4" className="aa-dot aa-dot--logins" />
+            <circle cx={x(hover)} cy={y(active.signups)} r="4" className="aa-dot aa-dot--signups" />
+          </g>
+        )}
+      </svg>
+    </div>
+  );
+}
+
+/** Monthly new users (last 12 months). */
+function BarChart({ rows }) {
+  const [boxRef, W] = useChartWidth();
+  const H = W < 480 ? 170 : 190;
+  const narrow = W < 480;
+  const pad = { l: 8, r: 8, t: 18, b: 24 };
+  const max = Math.max(1, ...rows.map((r) => r.signups));
+  const slot = (W - pad.l - pad.r) / rows.length;
+  const bw = Math.min(34, slot * 0.62);
+  const h = (v) => ((H - pad.t - pad.b) * v) / max;
+  return (
+    <div className="aa-chart" ref={boxRef}>
+      <svg viewBox={`0 0 ${W} ${H}`} className="aa-svg" role="img" aria-label="New users per month">
+        <line x1={pad.l} x2={W - pad.r} y1={H - pad.b} y2={H - pad.b} className="aa-grid" />
+        {rows.map((r, i) => {
+          const cx = pad.l + slot * i + slot / 2;
+          const top = H - pad.b - h(r.signups);
+          return (
+            <g key={r.month}>
+              <title>{`${shortMonth(r.month)}: ${r.signups} new (${r.guests} guests)`}</title>
+              <rect x={cx - bw / 2} y={top} width={bw} height={Math.max(0, h(r.signups))} rx="4" className="aa-bar" />
+              {r.signups > 0 && (
+                <text x={cx} y={top - 5} className="aa-axis aa-axis--strong" textAnchor="middle">
+                  {r.signups}
+                </text>
+              )}
+              {(!narrow || i % 2 === rows.length % 2 || i === rows.length - 1) && (
+                <text x={cx} y={H - 7} className="aa-axis" textAnchor="middle">
+                  {shortMonth(r.month)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+/* --------------------------------------------------------------------- Users */
+
+export function UsersTab() {
+  const [q, setQ] = useState('');
+  const [query, setQuery] = useState('');
+  const [type, setType] = useState('');
+  const [page, setPage] = useState(1);
+  const [openId, setOpenId] = useState(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState(null);
+
+  // Search as you type, lightly debounced.
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setQuery(q.trim());
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(id);
+  }, [q]);
+
+  const { data, error, loading } = useAdminFetch(() => api.adminAnalytics.users({ page, q: query, type, limit: 25 }), [page, query, type]);
+
+  async function exportCsv() {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const blob = await api.adminAnalytics.exportCsv();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `b0ss-users-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (failure) {
+      setExportError(failure);
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  if (openId) return <UserDetail id={openId} onBack={() => setOpenId(null)} />;
+
+  return (
+    <section className="admin-card aa-users" aria-label="Users">
+      <div className="aa-toolbar">
+        <label className="aa-search">
+          <Icon name="search" size={15} />
+          <span className="visually-hidden">Search users</span>
+          <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name or email" maxLength={80} />
+        </label>
+        <div className="admin-seg" role="tablist" aria-label="Account type">
+          {[
+            ['', 'All'],
+            ['google', 'Google'],
+            ['email', 'Email'],
+            ['guest', 'Guests'],
+          ].map(([value, label]) => (
+            <button
+              key={value || 'all'}
+              type="button"
+              role="tab"
+              aria-selected={type === value}
+              className={type === value ? 'is-active' : ''}
+              onClick={() => {
+                setType(value);
+                setPage(1);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <Button size="sm" icon={<Icon name="download" size={15} />} isLoading={exporting} onClick={exportCsv}>
+          Export CSV
+        </Button>
+      </div>
+      {exportError && <ErrorLine error={exportError} />}
+      {error && <ErrorLine error={error} />}
+
+      {data && data.items.length === 0 ? (
+        <p className="aa-empty">{query || type ? 'No users match.' : 'No users yet.'}</p>
+      ) : (
+        <div className="aa-table" role="table" aria-label="Users" aria-busy={loading}>
+          <div className="aa-row aa-row--head" role="row">
+            <span role="columnheader">User</span>
+            <span role="columnheader">Type</span>
+            <span role="columnheader">Joined</span>
+            <span role="columnheader">Last login</span>
+            <span role="columnheader" className="aa-num">Logins</span>
+            <span role="columnheader" className="aa-num">Messages</span>
+            <span role="columnheader" className="aa-num">Hunts</span>
+          </div>
+          {(data?.items ?? []).map((u) => (
+            <button key={u.id} type="button" className="aa-row aa-row--user" role="row" onClick={() => setOpenId(u.id)}>
+              <span className="aa-user" role="cell">
+                <Avatar name={u.name} src={u.avatarUrl} size={30} />
+                <span className="aa-user__text">
+                  <span className="aa-user__name">{u.name}</span>
+                  <span className="aa-user__email">{u.email ?? u.googleEmail ?? 'No email (guest)'}</span>
+                </span>
+              </span>
+              <span role="cell" data-label="Type">
+                <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type]}</span>
+              </span>
+              <span role="cell" data-label="Joined">{formatDate(u.createdAt)}</span>
+              <span role="cell" data-label="Last login">{relative(u.lastLoginAt)}</span>
+              <span role="cell" data-label="Logins" className="aa-num">{fmt(u.loginCount)}</span>
+              <span role="cell" data-label="Messages" className="aa-num">{fmt(u.messageCount)}</span>
+              <span role="cell" data-label="Hunts" className="aa-num">{fmt(u.huntCount)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {data && data.pages > 1 && <Pager page={data.page} pages={data.pages} total={data.total} onPage={setPage} />}
+    </section>
+  );
+}
+
+function Pager({ page, pages, total, onPage }) {
+  return (
+    <div className="aa-pager">
+      <span>
+        Page {page} of {pages} · {fmt(total)} total
+      </span>
+      <div>
+        <Button size="sm" variant="ghost" disabled={page <= 1} onClick={() => onPage(page - 1)}>
+          Previous
+        </Button>
+        <Button size="sm" variant="ghost" disabled={page >= pages} onClick={() => onPage(page + 1)}>
+          Next
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function UserDetail({ id, onBack }) {
+  const { data, error } = useAdminFetch(() => api.adminAnalytics.user(id), [id]);
+  const u = data?.user;
+  return (
+    <section className="admin-card aa-detail" aria-label="User details">
+      <button type="button" className="admin__back aa-detail__back" onClick={onBack}>
+        <Icon name="chevronLeft" size={16} /> All users
+      </button>
+      {error && <ErrorLine error={error} />}
+      {u && (
+        <>
+          <div className="aa-detail__head">
+            <Avatar name={u.name} src={u.avatarUrl} size={52} />
+            <div>
+              <h2 className="aa-detail__name">{u.name}</h2>
+              <p className="aa-detail__email">{u.email ?? u.googleEmail ?? 'Guest (no email)'}</p>
+            </div>
+            <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type]}</span>
+          </div>
+          <dl className="admin-facts aa-detail__facts">
+            <div>
+              <dt>Joined</dt>
+              <dd>{formatDate(u.createdAt)}</dd>
+            </div>
+            <div>
+              <dt>Last login</dt>
+              <dd>{relative(u.lastLoginAt)}</dd>
+            </div>
+            <div>
+              <dt>Logins</dt>
+              <dd>{fmt(u.loginCount)}</dd>
+            </div>
+            <div>
+              <dt>Messages</dt>
+              <dd>{fmt(u.messageCount)}</dd>
+            </div>
+            <div>
+              <dt>Hunts</dt>
+              <dd>{fmt(u.huntCount)}</dd>
+            </div>
+          </dl>
+          <h3 className="aa-card-title">Activity</h3>
+          <Timeline items={data.activity} empty="No activity recorded yet." />
+        </>
+      )}
+    </section>
+  );
+}
+
+function Timeline({ items, empty, showUser = false }) {
+  if (!items?.length) return <p className="aa-empty">{empty}</p>;
+  return (
+    <ol className="aa-timeline">
+      {items.map((e) => (
+        <li key={e.id} className="aa-event">
+          <span className={`aa-event__dot aa-event__dot--${e.type}`} aria-hidden="true" />
+          <span className="aa-event__what">
+            {showUser && <strong className="aa-event__user">{e.userName ?? 'Deleted user'}</strong>}
+            {describeEvent(e)}
+          </span>
+          <span className="aa-event__meta">
+            {e.device && <span>{e.device}</span>}
+            <time dateTime={e.at} title={new Date(e.at).toLocaleString('en-IN')}>
+              {formatDate(e.at, { time: true })}
+            </time>
+          </span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/* ------------------------------------------------------------------ Activity */
+
+const LIVE_REFRESH_MS = 15000;
+
+export function ActivityTab() {
+  const [type, setType] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [page, setPage] = useState(1);
+  const filters = useMemo(() => ({ type, from, to, page }), [type, from, to, page]);
+  const { data, error, reload } = useAdminFetch(() => api.adminAnalytics.activity({ ...filters, limit: 50 }), [filters]);
+
+  // "Live": refresh the first page every few seconds while the tab is visible.
+  useEffect(() => {
+    if (page !== 1) return undefined;
+    const id = setInterval(() => document.visibilityState === 'visible' && reload(), LIVE_REFRESH_MS);
+    return () => clearInterval(id);
+  }, [page, reload]);
+
+  const reset = (fn) => (event) => {
+    fn(event.target.value);
+    setPage(1);
+  };
+
+  return (
+    <section className="admin-card aa-activity" aria-label="Activity">
+      <div className="aa-toolbar">
+        <label className="aa-field">
+          <span>Event</span>
+          <select value={type} onChange={reset(setType)}>
+            <option value="">All events</option>
+            {Object.entries(EVENT_LABEL).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="aa-field">
+          <span>From</span>
+          <input type="date" value={from} max={to || undefined} onChange={reset(setFrom)} />
+        </label>
+        <label className="aa-field">
+          <span>To</span>
+          <input type="date" value={to} min={from || undefined} onChange={reset(setTo)} />
+        </label>
+        {page === 1 && <span className="aa-live">Live</span>}
+      </div>
+      {error && <ErrorLine error={error} />}
+      <Timeline items={data?.items} empty={data ? 'Nothing here for these filters.' : 'Loading…'} showUser />
+      {data && data.pages > 1 && <Pager page={data.page} pages={data.pages} total={data.total} onPage={setPage} />}
+      <p className="aa-note">Only what happened and when is logged — never message contents. Old entries are deleted automatically (365 days by default, set with ACTIVITY_RETENTION_DAYS).</p>
+    </section>
+  );
+}

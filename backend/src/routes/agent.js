@@ -9,6 +9,7 @@ import { listApprovals, decideApproval, createVaultRequest, fulfilVaultRequest, 
 import { listJobs, getJob, cancelJob, pauseJob } from '../services/jobs.js';
 import { listMemories, updateMemory, deleteMemory } from '../services/memory.js';
 import { userData } from '../storage/userData.js';
+import { listSchedules, createCronSchedule, updateSchedule, deleteSchedule } from '../services/scheduler.js';
 import { id } from '../lib/crypto.js';
 
 const idParam = (key) => z.object({ [key]: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
@@ -21,9 +22,6 @@ const scheduleBody = z.object({
   timezone: z.string().max(60).optional(),
 });
 
-function toSchedule(s) {
-  return { id: s.id, title: s.title, prompt: s.prompt, cron: s.cron, cadenceLabel: s.cadenceLabel ?? null, timezone: s.timezone ?? 'Asia/Kolkata', status: s.status, nextRunAt: s.nextRunAt ?? null, lastRunAt: s.lastRunAt ?? null };
-}
 
 export function agentRoutes() {
   const r = Router();
@@ -70,22 +68,18 @@ export function agentRoutes() {
   }));
 
   // ---- schedules ----
+  // Stored in Mongo and fired by the scheduler (services/scheduler.js).
   r.get('/schedules', asyncHandler(async (req, res) => {
-    res.json({ items: (await userData(req.userId).schedules.all()).map(toSchedule) });
+    res.json({ items: await listSchedules(req.userId) });
   }));
   r.post('/schedules', validate({ body: scheduleBody.strict() }), asyncHandler(async (req, res) => {
-    const now = new Date().toISOString();
-    const schedule = { id: id('sch'), ...req.body, timezone: req.body.timezone ?? 'Asia/Kolkata', status: 'active', nextRunAt: null, lastRunAt: null, createdAt: now };
-    await userData(req.userId).schedules.insert(schedule);
-    res.status(201).json(toSchedule(schedule));
+    res.status(201).json(await createCronSchedule(req.userId, { ...req.body, timezone: req.body.timezone ?? 'Asia/Kolkata' }));
   }));
   r.patch('/schedules/:id', validate({ params: idParam('id'), body: scheduleBody.partial().extend({ status: z.enum(['active', 'paused']) }).partial().strict() }), asyncHandler(async (req, res) => {
-    const updated = await userData(req.userId).schedules.patch(req.params.id, req.body);
-    if (!updated) throw errors.notFound('Schedule');
-    res.json(toSchedule(updated));
+    res.json(await updateSchedule(req.userId, req.params.id, req.body));
   }));
   r.delete('/schedules/:id', validate({ params: idParam('id') }), asyncHandler(async (req, res) => {
-    if (!(await userData(req.userId).schedules.remove(req.params.id))) throw errors.notFound('Schedule');
+    if (!(await deleteSchedule(req.userId, req.params.id))) throw errors.notFound('Schedule');
     res.status(204).end();
   }));
 

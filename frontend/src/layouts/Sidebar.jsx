@@ -235,11 +235,11 @@ function RecentHunts({ chats, onClose }) {
   if (chats.items.length === 0) {
     return (
       <div className="sidebar__empty">
-        <span className="sidebar__empty-icon">
-          <Icon name="scope" size={16} />
-        </span>
         <p className="sidebar__empty-title">{t('nav.noChats')}</p>
-        <p className="sidebar__empty-body">{t('nav.noChatsBody')}</p>
+        {/* Same as New Hunt */}
+        <Link to={ROUTES.home} className="sidebar__empty-link" onClick={onClose}>
+          {t('nav.startFirstHunt')}
+        </Link>
       </div>
     );
   }

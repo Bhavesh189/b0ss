@@ -69,6 +69,12 @@ export function createHttpClient({ baseUrl, getToken, timeoutMs, onUnauthorized 
       return response.blob();
     },
 
+    // GET that answers with a file (e.g. a CSV export) -> Blob
+    async download(path, { query, signal, accept = '*/*' } = {}) {
+      const response = await send(path, { method: 'GET', query, signal, accept });
+      return response.blob();
+    },
+
     // Request that answers with text/event-stream (POST to start work, GET to replay / follow it)
     async stream(path, { method = 'POST', body, query, signal, onEvent }) {
       const response = await send(path, { method, body, query, signal, accept: 'text/event-stream' });

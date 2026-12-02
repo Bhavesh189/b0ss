@@ -9,6 +9,7 @@ import { id } from '../lib/crypto.js';
 import { pageArray, newestFirst, oldestFirst, parseLimit, decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { userData, huntDir, getStore } from '../storage/userData.js';
 import { attachmentWithUrl } from './files.js';
+import { publishUserEvent } from './userEvents.js';
 
 export function toChat(c) {
   return { id: c.id, title: c.title ?? '', preview: c.preview ?? '', createdAt: c.createdAt, updatedAt: c.updatedAt };
@@ -33,6 +34,7 @@ export async function createChat(userId, { title } = {}) {
   const now = new Date().toISOString();
   const chat = { id: id('chat'), title: title ?? '', preview: '', createdAt: now, updatedAt: now };
   await userData(userId).chats.insert(chat);
+  await publishUserEvent(userId, 'chat_created', { chat: toChat(chat) });
   return toChat(chat);
 }
 
@@ -45,11 +47,13 @@ export async function getChatRecord(userId, chatId) {
 export async function renameChat(userId, chatId, title) {
   const chat = await userData(userId).chats.patch(chatId, { title, updatedAt: new Date().toISOString() });
   if (!chat) throw errors.notFound('Hunt');
+  await publishUserEvent(userId, 'chat_updated', { chat: toChat(chat) });
   return toChat(chat);
 }
 
 export async function touchChat(userId, chatId, changes = {}) {
   const chat = await userData(userId).chats.patch(chatId, { ...changes, updatedAt: new Date().toISOString() });
+  if (chat) await publishUserEvent(userId, 'chat_updated', { chat: toChat(chat) });
   return chat ? toChat(chat) : null;
 }
 
@@ -57,6 +61,7 @@ export async function deleteChat(userId, chatId) {
   await getChatRecord(userId, chatId);
   await userData(userId).chats.remove(chatId);
   await getStore().remove(huntDir(userId, chatId));
+  await publishUserEvent(userId, 'chat_deleted', { chatId });
 }
 
 /**
@@ -83,12 +88,13 @@ export async function allMessages(userId, chatId) {
 export async function addMessage(userId, chatId, { role, content, attachments, meta }) {
   const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, createdAt: new Date().toISOString(), ...(meta ? { meta } : {}) };
   await userData(userId).messages(chatId).insert(msg);
+  await publishUserEvent(userId, 'message_added', { chatId, message: toMessage(userId, msg) });
   return msg;
 }
 
 /** Deletes a message and everything after it (edit / regenerate). Returns the remaining list. */
 export async function truncateFrom(userId, chatId, messageId) {
-  return userData(userId)
+  const result = await userData(userId)
     .messages(chatId)
     .update((items) => {
       const i = items.findIndex((m) => m.id === messageId);
@@ -96,6 +102,9 @@ export async function truncateFrom(userId, chatId, messageId) {
       const removed = items.splice(i);
       return { removed, remaining: structuredClone(items) };
     });
+  // Other devices drop the removed messages (edit / regenerate).
+  await publishUserEvent(userId, 'messages_truncated', { chatId, fromMessageId: messageId });
+  return result;
 }
 
 export async function setFeedback(userId, chatId, messageId, value) {

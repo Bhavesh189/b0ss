@@ -9,6 +9,8 @@ import { api } from '../../services';
     { type: 'card', card: { kind: 'connect' | 'vault', approvalId, ... } }
     { type: 'error', error: { code } }
     { type: 'ended' }
+    { type: 'end_call' }               B0SS hung up because the user asked it to
+    { type: 'mute', muted }            B0SS muted the user's mic on request ("mute me")
   phase: connecting | listening | thinking | speaking | ended | failed
 */
 export function useCallSession({ voiceId }) {
@@ -20,6 +22,7 @@ export function useCallSession({ voiceId }) {
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [seconds, setSeconds] = useState(0);
+  const [endedByAgent, setEndedByAgent] = useState(false);
   const sessionRef = useRef(null);
 
   useEffect(() => {
@@ -35,6 +38,14 @@ export function useCallSession({ voiceId }) {
       else if (event.type === 'caption' && event.role === 'assistant') setCaption(event.text);
       else if (event.type === 'card' && event.card) setCards((current) => [...current.filter((c) => c.approvalId !== event.card.approvalId), event.card]);
       else if (event.type === 'ended') setPhase((current) => (current === 'failed' ? current : 'ended'));
+      else if (event.type === 'end_call') {
+        sessionRef.current = null; // already torn down by the call service
+        setPhase('ended');
+        setEndedByAgent(event.reason || 'user_asked');
+      } else if (event.type === 'mute') {
+        setIsMuted(Boolean(event.muted));
+        sessionRef.current?.setMuted(Boolean(event.muted));
+      }
       else if (event.type === 'error') {
         const code = event.error?.code ?? 'unknown';
         setErrorCode(code);
@@ -94,5 +105,5 @@ export function useCallSession({ voiceId }) {
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, errorCode, seconds, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
+  return { phase, activity, caption, errorCode, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
 }

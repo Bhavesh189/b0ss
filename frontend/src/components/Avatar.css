@@ -19,3 +19,14 @@
   height: 100%;
   object-fit: cover;
 }
+
+/* No photo: first letter on a soft colour that suits both themes */
+.avatar--letter {
+  background: hsl(var(--avatar-hue, 210) 55% 46%);
+  border-color: transparent;
+  color: #fff;
+}
+
+html[data-theme='dark'] .avatar--letter {
+  background: hsl(var(--avatar-hue, 210) 45% 38%);
+}

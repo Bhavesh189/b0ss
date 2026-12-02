@@ -13,17 +13,20 @@ import { runWorkerLoop } from './services/jobs.js';
 import { startPlatformPoller } from './services/platform.js';
 import { jobHandlers } from './services/agent.js';
 import { runExport } from './services/integrations.js';
+import { runSchedulerLoop } from './services/scheduler.js';
 import { logger } from './lib/logger.js';
 
 async function main() {
   await connectMongo();
   const worker = runWorkerLoop({ ...jobHandlers, export: runExport });
+  const scheduler = runSchedulerLoop();
   startPlatformPoller(); // checks filed reports for new triage replies
-  logger.info('B0SS worker running');
+  logger.info('B0SS worker running (jobs + scheduler)');
 
   const shutdown = async (signal) => {
     logger.info({ signal }, 'worker shutting down');
     worker.stop();
+    scheduler.stop();
     // Give in-flight jobs a moment to finish their current step.
     await new Promise((r) => setTimeout(r, 2000));
     await disconnectMongo().catch(() => {});

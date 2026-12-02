@@ -36,12 +36,26 @@ database and a host are connected (see [Go-live checklist](#go-live-checklist)).
 - **Approvals** — consequential actions pause for your Approve / Deny inside the hunt.
 - **Per-user workspace** — each user gets their own backend workspace for hunt
   files, reports and notes; files the agent shares appear in the Library.
-- **Scheduling & notifications** — scheduled hunts and watchers, in-app
-  notifications when a hunt finishes or fails, and a Feed the agent writes from
-  your activity.
-- **Voice & avatar** — a 3D hacker avatar that lip-syncs, stays alive, and shows
-  what it is doing (Searching, Scanning, Writing report…), plus free voices only
-  (device voices + open-source Kokoro / Piper TTS).
+- **Scheduling, reminders & notifications** — recurring hunts that actually run
+  on the server (cron in your timezone, fired once via a Mongo lease), one-time
+  reminders the agent sets for itself (`set_reminder`), in-app notifications when a
+  hunt finishes or fails, and a Feed the agent writes from your activity.
+- **Live sync** — the same account on phone and laptop stays in sync without a
+  reload (`GET /v1/events/stream`): new hunts, renames, messages, a running reply
+  and settings/theme. Guests are tied to one browser, so cross-device sync needs a
+  Google-linked account.
+- **Voice & avatar** — a hooded operator who is always alive: idle he stands with
+  his arms down, breathing and looking around; given work, a desk and laptop slide
+  in and he types, with a different screen and pose per action (search, recon,
+  terminal, files, report, memory, sub-agent, approval, vault, done, error). The
+  label under him is a live title of the real step ("Scanning ports on
+  api.example.com"), redacted of secrets. Calls show him large. On a call you can
+  say "call kaat de" / "bye" to hang up or "mute me"; idle calls hang up on their
+  own after a check-in. Replies follow your language (Hindi, Hinglish, English…);
+  the UI stays English. Free voices only (device voices + open-source Kokoro / Piper TTS).
+- **Profiles & admin** — your Google photo (or your first letter) as your avatar;
+  an Admin page (`ADMIN_EMAILS` only) with Overview charts, Users, Activity
+  (metadata only, never message contents, kept 365 days) and laptop Server control.
 - **Easy sign-in** — email + password, **Sign in with Google** (when a Google client
   id is configured), or **Continue as guest**: one guest account per device (per
   browser, really — clearing site data makes a new guest). A guest can hunt right
@@ -83,7 +97,7 @@ states. Full API contract: `frontend/docs/API_CONTRACT.md`.
 cd backend
 cp .env.example .env   # fill in MongoDB URI, AI provider, encryption key
 npm install
-npm test               # 31 tests against a self-built mock LLM + mock platforms
+npm test               # full suite against a self-built mock LLM + mock platforms
 npm start              # API on :18080
 npm run worker         # durable hunt worker (separate process)
 ```

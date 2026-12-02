@@ -43,6 +43,11 @@ techniques inside scope — the agent plans its own hunt.
 | Uploads | 25 MB max, 10 attachments/message, type-checked, stored per-user, served only via short-lived HMAC-signed URLs |
 | Errors | Safe messages only — no stack traces, no DB internals, no hint whether an email exists (signup/login behave identically for unknown accounts) |
 | Audit | Every tool call is written to the per-user audit log (tool, args, duration, outcome); auth events and approvals are logged too |
+| Admin analytics | `/admin/stats`, `/admin/users`, `/admin/activity`, `/admin/export.csv` check `ADMIN_EMAILS` on every request (403 for non-admins and guests; the list is env-only, never in source). The activity log (`ActivityEvent`) stores **metadata only**: event type, time, sign-in method, a coarse device label ("Chrome on Android"), and tiny allow-listed meta (`chatId`, `via`, hunt `outcome`, changed setting *names*). Never message/chat contents, secrets or IP addresses (tested). Mongo TTL deletes entries after `ACTIVITY_RETENTION_DAYS` (365). Search is regex-escaped; CSV cells starting with `= + - @` are neutralised (formula injection) |
+| Profile photos | The Google `picture` claim is stored only from a verified ID token and only exposed if it is an `https` URL on a Google photo host (no `javascript:`/`data:`/foreign hosts). Shown with `referrerpolicy="no-referrer"` |
+| Status labels | The live avatar label is built from tool names + arguments, then redacted (URL query/fragment/userinfo, secret-looking `key=value`, `Bearer`, JWT, `ghp_`/`sk-`/`AKIA`/`AIza` keys, long random strings) and capped at ~60 chars (`services/statusLabel.js`, tested) |
+| Schedules & reminders | Per-user caps (`SCHEDULE_MAX_ACTIVE_PER_USER` 20, `SCHEDULE_MIN_INTERVAL_MINUTES` 5, `REMINDER_MAX_PENDING_PER_USER` 50); runs are claimed with a Mongo lease so a run fires once; a scheduled run does not bypass the Google message gate |
+| Voice calls | `end_call` / `mute_user` tools exist only in call turns; idle auto-hang-up (`CALL_IDLE_PROMPT_SEC` 45 / `CALL_IDLE_HANGUP_SEC` 15) caps idle cost and never fires while B0SS speaks, a tool runs or the caller is muted |
 | Dependencies | `npm audit` on every change; lockfile committed |
 
 ## What is NOT restricted (by design)
