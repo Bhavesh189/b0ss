@@ -193,8 +193,7 @@
 
 /* The avatar's px size is inline; cap it so it fits short and narrow screens */
 .call-screen .b0ss-avatar__visual {
-  max-width: min(400px, 80vw, 46vh);
-  max-height: min(400px, 80vw, 46vh);
+  max-width: min(440px, 86vw, 54vh);
 }
 
 .call-screen--standby .call-screen__control {

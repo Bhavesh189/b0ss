@@ -89,6 +89,28 @@ function clampLightness([r, g, b], min, max) {
   return [hue(p, q, h + 1 / 3) * 255, hue(p, q, h) * 255, hue(p, q, h - 1 / 3) * 255];
 }
 
+/**
+ * How far to rotate a photo whose light has hue `baseHue` so it matches
+ * `color`, plus a saturation factor (near-grey themes get a neutral light).
+ * @returns {{ deg: number, saturation: number }}
+ */
+export function hueShiftFor(color, baseHue) {
+  const [r, g, b] = parseColor(color, FALLBACK.accent).map((c) => c / 255);
+  const hi = Math.max(r, g, b);
+  const lo = Math.min(r, g, b);
+  const d = hi - lo;
+  if (d < 0.08) return { deg: 0, saturation: 0 };
+  let h;
+  if (hi === r) h = ((g - b) / d) % 6;
+  else if (hi === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  const hue = (h * 60 + 360) % 360;
+  let deg = hue - baseHue;
+  if (deg > 180) deg -= 360;
+  if (deg < -180) deg += 360;
+  return { deg: Math.round(deg), saturation: 1 };
+}
+
 /** Snapshot the theme from computed styles. */
 export function readThemeColors() {
   if (typeof document === 'undefined') {

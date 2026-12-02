@@ -9,37 +9,33 @@
     <Avatar size={220} state="recon" />  // props override the store
     <AvatarDock />                       // compact pill for headers / composer
 
-  The 3D scene is lazy-loaded (its own chunk). The SVG avatar shows while it
-  loads, and is used permanently for reduced motion, missing WebGL or tiny
-  sizes.
+  The avatar is a photoreal portrait animated in 2.5D (see AvatarPortrait).
+  Reduced motion keeps it still apart from the voice-lit grille.
 */
 
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import Avatar2D from './Avatar2D';
+import { useEffect, useMemo, useState } from 'react';
+import AvatarPortrait from './AvatarPortrait';
 import { DEFAULT_LABELS, normalizeState, useAvatarActivity } from './avatarStore';
 import useThemeColors from './useThemeColors';
 import './Avatar.css';
 
-const AvatarScene3D = lazy(() => import('./AvatarScene3D.jsx'));
-
 /** Named sizes in px. */
-const SIZES = { sm: 96, md: 180, lg: 400 };
-
-/** Below this size the 3D detail is invisible, so the SVG is used instead. */
-const MIN_3D_SIZE = 64;
+const SIZES = { sm: 96, md: 200, lg: 440 };
 
 /* --- capability checks (run once per page) ------------------------------ */
 
 let webglSupport = null;
 
-/** True if the browser can create a WebGL context. */
+/**
+ * True if the browser can create a WebGL context. The portrait avatar no
+ * longer needs WebGL; this stays exported for callers that feature-detect.
+ */
 export function hasWebGL() {
   if (webglSupport !== null) return webglSupport;
   try {
     const canvas = document.createElement('canvas');
     const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
     webglSupport = Boolean(gl);
-    // Release the probe context right away; browsers cap live contexts.
     gl?.getExtension('WEBGL_lose_context')?.loseContext();
   } catch {
     webglSupport = false;
@@ -76,32 +72,15 @@ function useResolvedActivity(stateProp, labelProp) {
 /* Visual only (no status line)                                             */
 /* ------------------------------------------------------------------------ */
 
-function AvatarVisual({ px, state, streaming, renderer = 'auto' }) {
+function AvatarVisual({ px, state, streaming }) {
   const reducedMotion = useReducedMotion();
   const colors = useThemeColors();
-  const [contextLost, setContextLost] = useState(false);
-
-  const use3D =
-    renderer !== '2d' &&
-    !reducedMotion &&
-    !contextLost &&
-    hasWebGL() &&
-    (renderer === '3d' || px >= MIN_3D_SIZE);
-
-  const fallback = <Avatar2D state={state} streaming={streaming} reducedMotion={reducedMotion} />;
-
-  // The glow colour is exposed to CSS so the SVG matches the 3D neon.
-  const style = useMemo(() => ({ width: px, height: px, '--avatar-glow': colors.glow }), [px, colors.glow]);
+  // Width is fixed in px; CSS may cap it (max-width) and the square follows.
+  const style = useMemo(() => ({ width: px, '--avatar-glow': colors.glow }), [px, colors.glow]);
 
   return (
     <div className="b0ss-avatar__visual" style={style} data-state={state}>
-      {use3D ? (
-        <Suspense fallback={fallback}>
-          <AvatarScene3D state={state} streaming={streaming} onContextLost={() => setContextLost(true)} />
-        </Suspense>
-      ) : (
-        fallback
-      )}
+      <AvatarPortrait px={px} state={state} streaming={streaming} colors={colors} reducedMotion={reducedMotion} />
     </div>
   );
 }
@@ -119,7 +98,7 @@ function AvatarVisual({ px, state, streaming, renderer = 'auto' }) {
  * @param {string} [props.label]  overrides the status text
  * @param {string} [props.name='B0SS']
  * @param {boolean} [props.showStatus=true]
- * @param {'auto'|'3d'|'2d'} [props.renderer='auto'] force a renderer
+ * @param {boolean} [props.showName=true]  hide the name when a heading already says it
  * @param {string} [props.className]
  */
 export default function Avatar({
@@ -128,7 +107,7 @@ export default function Avatar({
   label: labelProp,
   name = 'B0SS',
   showStatus = true,
-  renderer = 'auto',
+  showName = true,
   className = '',
 }) {
   const { state, label, streaming } = useResolvedActivity(stateProp, labelProp);
@@ -136,10 +115,10 @@ export default function Avatar({
 
   return (
     <figure className={`b0ss-avatar ${className}`.trim()} data-state={state}>
-      <AvatarVisual px={px} state={state} streaming={streaming} renderer={renderer} />
+      <AvatarVisual px={px} state={state} streaming={streaming} />
       {showStatus && (
         <figcaption className="b0ss-avatar__status">
-          <span className="b0ss-avatar__name">{name}</span>
+          {showName && <span className="b0ss-avatar__name">{name}</span>}
           <StatusLabel state={state} label={label} />
         </figcaption>
       )}
@@ -158,7 +137,7 @@ function StatusLabel({ state, label }) {
 }
 
 /**
- * Compact persistent dock: a 36px avatar, the name and the status.
+ * Compact persistent dock: a 36px face, the name and the status.
  * Sits in a header or above the composer.
  */
 export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', className = '', onClick }) {
@@ -172,7 +151,7 @@ export function AvatarDock({ state: stateProp, label: labelProp, name = 'B0SS', 
       onClick={onClick}
       {...(onClick ? { type: 'button' } : {})}
     >
-      <AvatarVisual px={36} state={state} streaming={streaming} renderer="2d" />
+      <AvatarVisual px={36} state={state} streaming={streaming} />
       <span className="b0ss-avatar-dock__text">
         <span className="b0ss-avatar__name">{name}</span>
         <StatusLabel state={state} label={label} />

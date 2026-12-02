@@ -1,0 +1,369 @@
+/*
+  AvatarPortrait.css
+  ---------------------------------------------------------------------------
+  Layers of the photoreal avatar. Positions of the visor and the voice grille
+  are percentages of the square photo (measured on the source image), so
+  they stay locked to the mask at every size.
+
+  Live values written by AvatarPortrait each frame:
+    --voice, --v-low, --v-mid, --v-high   0..1 voice energy
+    --px, --py                            -1..1 parallax / idle drift
+    --flicker                             ~0.5..1 visor light
+  Theme values: --avatar-glow, --hue-shift, --rim-sat.
+*/
+
+.b0ss-portrait {
+  --voice: 0;
+  --v-low: 0;
+  --v-mid: 0;
+  --v-high: 0;
+  --px: 0;
+  --py: 0;
+  --flicker: 1;
+  --frame-radius: clamp(14px, 9%, 32px);
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  border-radius: var(--frame-radius);
+  /* The operator always sits in a dark booth, in light and dark themes alike. */
+  background: #0a0b0d;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--avatar-glow) 18%, rgba(255, 255, 255, 0.06)),
+    0 24px 60px -24px rgba(0, 0, 0, 0.55),
+    0 0 80px -30px color-mix(in srgb, var(--avatar-glow) 55%, transparent);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Body: photo + everything locked to the mask                        */
+/* ------------------------------------------------------------------ */
+
+.b0ss-portrait__body {
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 100%;
+  translate: calc(var(--px) * -1.4%) calc(var(--py) * -0.9%);
+  rotate: calc(var(--px) * 0.7deg);
+  scale: 1.06;
+  will-change: translate, rotate, scale;
+  animation: b0ss-portrait-breathe 4.6s ease-in-out infinite;
+}
+
+.b0ss-portrait__photo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: hue-rotate(var(--hue-shift, 0deg)) saturate(var(--rim-sat, 1));
+  pointer-events: none;
+}
+
+/* The glowing line across the visor: brighter while listening/speaking. */
+.b0ss-portrait__visor-line {
+  position: absolute;
+  left: 33%;
+  width: 34%;
+  top: 32.6%;
+  height: 3.2%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 50% 50%, var(--avatar-glow), transparent 70%);
+  filter: blur(3px);
+  mix-blend-mode: screen;
+  opacity: calc(0.35 * var(--flicker));
+  transition: opacity 400ms ease;
+}
+
+.b0ss-portrait[data-state='listening'] .b0ss-portrait__visor-line,
+.b0ss-portrait[data-state='speaking'] .b0ss-portrait__visor-line {
+  opacity: calc(0.75 * var(--flicker));
+}
+
+/* HUD sweep reflected in the lenses while working. */
+.b0ss-portrait__visor-hud {
+  position: absolute;
+  left: 32%;
+  width: 36%;
+  top: 33.5%;
+  height: 11%;
+  border-radius: 40% 40% 48% 48%;
+  background:
+    linear-gradient(90deg, transparent 0 40%, color-mix(in srgb, var(--avatar-glow) 70%, transparent) 50%, transparent 60% 100%),
+    repeating-linear-gradient(0deg, color-mix(in srgb, var(--avatar-glow) 22%, transparent) 0 1px, transparent 1px 4px);
+  background-size: 250% 100%, 100% 100%;
+  mix-blend-mode: screen;
+  opacity: 0;
+  transition: opacity 500ms ease;
+}
+
+.b0ss-portrait[data-working] .b0ss-portrait__visor-hud {
+  opacity: 0.55;
+  animation: b0ss-portrait-sweep 2.2s linear infinite;
+}
+
+/* Light from the laptop screen falling on the mask and hood. */
+.b0ss-portrait__screen-light {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 55% 45% at 50% 92%, color-mix(in srgb, var(--avatar-glow) 60%, transparent), transparent 70%);
+  mix-blend-mode: screen;
+  opacity: 0;
+  transition: opacity 600ms ease;
+}
+
+.b0ss-portrait[data-working] .b0ss-portrait__screen-light {
+  opacity: calc(0.42 * var(--flicker));
+}
+
+/* The voice grille: light shines out through the perforations. */
+.b0ss-portrait__grille {
+  position: absolute;
+  inset: 0;
+  clip-path: polygon(41.6% 49.6%, 58.8% 49.6%, 58.5% 60.5%, 52.6% 65.6%, 47.6% 65.6%, 41.8% 60.5%);
+  mix-blend-mode: screen;
+  opacity: calc(0.08 + var(--voice) * 0.82);
+  /* Perforated dot mask, pitch matched to the photo's holes. */
+  -webkit-mask-image: radial-gradient(circle, #000 38%, transparent 62%);
+  mask-image: radial-gradient(circle, #000 38%, transparent 62%);
+  -webkit-mask-size: 0.78% 0.78%;
+  mask-size: 0.78% 0.78%;
+}
+
+.b0ss-portrait__band {
+  position: absolute;
+  left: 40%;
+  width: 20%;
+  border-radius: 50%;
+  background: var(--avatar-glow);
+  transform-origin: 50% 50%;
+}
+
+.b0ss-portrait__band--low {
+  top: 50%;
+  height: 16%;
+  opacity: 0.45;
+  transform: scaleY(calc(0.25 + var(--v-low) * 0.85)) scaleX(calc(0.8 + var(--v-low) * 0.25));
+  filter: blur(4px);
+}
+
+.b0ss-portrait__band--mid {
+  top: 54%;
+  height: 8%;
+  opacity: 0.9;
+  transform: scaleY(calc(0.15 + var(--v-mid) * 1.1));
+  filter: blur(2px);
+}
+
+.b0ss-portrait__band--high {
+  top: 56.6%;
+  height: 3%;
+  background: color-mix(in srgb, var(--avatar-glow) 50%, #fff);
+  transform: scaleX(calc(0.35 + var(--v-high) * 0.7)) scaleY(calc(0.4 + var(--v-high)));
+  filter: blur(1px);
+}
+
+/* ------------------------------------------------------------------ */
+/* Ambience                                                           */
+/* ------------------------------------------------------------------ */
+
+.b0ss-portrait__rim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 22% 60% at 0% 55%, color-mix(in srgb, var(--avatar-glow) 45%, transparent), transparent 70%),
+    radial-gradient(ellipse 22% 60% at 100% 55%, color-mix(in srgb, var(--avatar-glow) 45%, transparent), transparent 70%);
+  mix-blend-mode: screen;
+  opacity: 0.25;
+  animation: b0ss-portrait-rim 6s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.b0ss-portrait__motes {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.b0ss-portrait__motes i {
+  position: absolute;
+  width: 0.7%;
+  min-width: 2px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--avatar-glow);
+  box-shadow: 0 0 6px var(--avatar-glow);
+  opacity: 0;
+  animation: b0ss-portrait-mote 7s ease-in-out infinite;
+}
+
+.b0ss-portrait__scan {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 18%;
+  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--avatar-glow) 9%, transparent), transparent);
+  mix-blend-mode: screen;
+  animation: b0ss-portrait-scan 7s linear infinite;
+  pointer-events: none;
+}
+
+.b0ss-portrait__vignette {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 75% 75% at 50% 42%, transparent 55%, rgba(0, 0, 0, 0.55) 100%),
+    linear-gradient(to bottom, transparent 78%, rgba(0, 0, 0, 0.45));
+  pointer-events: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Laptop / terminal while working                                    */
+/* ------------------------------------------------------------------ */
+
+.b0ss-portrait__laptop {
+  position: absolute;
+  left: 19%;
+  width: 62%;
+  bottom: 3%;
+  perspective: 600px;
+  opacity: 0;
+  translate: 0 40%;
+  transition: opacity 450ms ease, translate 600ms var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  pointer-events: none;
+  z-index: 2;
+}
+
+.b0ss-portrait[data-working] .b0ss-portrait__laptop {
+  opacity: 1;
+  translate: 0 0;
+}
+
+.b0ss-portrait__laptop-screen {
+  position: relative;
+  aspect-ratio: 1.6;
+  padding: 2.4%;
+  border-radius: 6% / 9%;
+  background: linear-gradient(160deg, #2a2d33, #121418 60%);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 0 40px -6px color-mix(in srgb, var(--avatar-glow) 70%, transparent);
+  transform: rotateX(8deg);
+  transform-origin: 50% 100%;
+}
+
+.b0ss-portrait__laptop-screen canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 4% / 6%;
+  background: #050607;
+}
+
+.b0ss-portrait__laptop-deck {
+  height: 0;
+  margin: 0 -6%;
+  border-top: 9px solid #1b1d22;
+  border-left: 14px solid transparent;
+  border-right: 14px solid transparent;
+  filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.6));
+}
+
+/* ------------------------------------------------------------------ */
+/* Compact (dock): face only, voice shown as a ring                   */
+/* ------------------------------------------------------------------ */
+
+.b0ss-portrait--compact {
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--avatar-glow) 35%, transparent),
+    0 0 0 calc(var(--voice) * 3px) color-mix(in srgb, var(--avatar-glow) 55%, transparent);
+}
+
+.b0ss-portrait--compact .b0ss-portrait__body {
+  scale: 1;
+  translate: none;
+  rotate: none;
+  animation: none;
+}
+
+.b0ss-portrait--compact .b0ss-portrait__grille,
+.b0ss-portrait--compact .b0ss-portrait__vignette {
+  display: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Motion                                                             */
+/* ------------------------------------------------------------------ */
+
+@keyframes b0ss-portrait-breathe {
+  0%,
+  100% {
+    scale: 1.06 1.06;
+  }
+  50% {
+    scale: 1.066 1.074;
+  }
+}
+
+@keyframes b0ss-portrait-sweep {
+  from {
+    background-position: 120% 0, 0 0;
+  }
+  to {
+    background-position: -120% 0, 0 12px;
+  }
+}
+
+@keyframes b0ss-portrait-rim {
+  0%,
+  100% {
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 0.38;
+  }
+}
+
+@keyframes b0ss-portrait-mote {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0);
+  }
+  30% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(14px, -38px);
+  }
+}
+
+@keyframes b0ss-portrait-scan {
+  from {
+    transform: translateY(-120%);
+  }
+  to {
+    transform: translateY(560%);
+  }
+}
+
+/* Reduced motion: no movement at all; the grille still lights with the voice. */
+.b0ss-portrait[data-reduced] .b0ss-portrait__body {
+  animation: none;
+  translate: none;
+  rotate: none;
+}
+
+.b0ss-portrait[data-reduced] .b0ss-portrait__rim,
+.b0ss-portrait[data-reduced] .b0ss-portrait__scan,
+.b0ss-portrait[data-reduced] .b0ss-portrait__motes i,
+.b0ss-portrait[data-reduced] .b0ss-portrait__visor-hud {
+  animation: none;
+}
+
+.b0ss-portrait[data-reduced] .b0ss-portrait__laptop {
+  transition: opacity 200ms ease;
+  translate: 0 0;
+}

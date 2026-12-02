@@ -26,7 +26,7 @@ export default function HomeScreen({ children, onStarter }) {
     <div className="home">
       <div className="home__hero">
         <div className="home__avatar-wrap">
-          <Avatar size={116} showStatus={false} className="home__avatar" />
+          <Avatar size={232} showName={false} className="home__avatar" />
         </div>
         <h1 className="home__title">
           {getGreeting()}

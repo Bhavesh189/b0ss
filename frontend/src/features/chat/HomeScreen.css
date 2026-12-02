@@ -21,10 +21,15 @@
 }
 
 /* A faint pool of the theme colour behind the avatar */
+.home__avatar-wrap .b0ss-avatar__visual {
+  max-width: min(232px, 62vw, 30vh);
+  min-width: 160px;
+}
+
 .home__avatar-wrap::before {
   content: '';
   position: absolute;
-  inset: -30%;
+  inset: -22%;
   border-radius: 50%;
   background: radial-gradient(closest-side, var(--accent-soft), transparent);
   pointer-events: none;

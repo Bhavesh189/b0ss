@@ -27,19 +27,9 @@
   aspect-ratio: 1;
 }
 
-.b0ss-avatar__scene {
-  /* Fade the cloak out at the bottom instead of a hard canvas edge. */
-  -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
-}
-
-.b0ss-avatar__scene,
-.b0ss-avatar__scene canvas {
+.b0ss-avatar__visual > .b0ss-portrait {
   position: absolute;
   inset: 0;
-  width: 100% !important;
-  height: 100% !important;
-  display: block;
 }
 
 /* ------------------------------------------------------------------ */
@@ -141,8 +131,6 @@ button.b0ss-avatar-dock:focus-visible {
 
 .b0ss-avatar-dock .b0ss-avatar__visual {
   border-radius: var(--radius-pill);
-  overflow: hidden;
-  background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
 .b0ss-avatar-dock__text {
@@ -154,178 +142,6 @@ button.b0ss-avatar-dock:focus-visible {
 
 .b0ss-avatar-dock .b0ss-avatar__name {
   font-size: var(--text-xs, 0.75rem);
-}
-
-/* ------------------------------------------------------------------ */
-/* SVG avatar                                                         */
-/* ------------------------------------------------------------------ */
-
-.b0ss-avatar2d {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-}
-
-.b0ss-avatar2d__halo {
-  fill: none;
-  stroke: var(--avatar-glow);
-  stroke-width: 1;
-  stroke-dasharray: 3 5;
-  opacity: 0.35;
-}
-
-.b0ss-avatar2d__hood,
-.b0ss-avatar2d__cloak {
-  stroke: color-mix(in srgb, var(--avatar-glow) 55%, transparent);
-  stroke-width: 1.2;
-}
-
-.b0ss-avatar2d__seam {
-  stroke: var(--avatar-glow);
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  opacity: 0.8;
-}
-
-.b0ss-avatar2d__visor {
-  fill: color-mix(in srgb, var(--avatar-glow) 10%, #050608);
-  stroke: color-mix(in srgb, var(--avatar-glow) 35%, transparent);
-  stroke-width: 0.8;
-}
-
-.b0ss-avatar2d__eyes path {
-  fill: var(--avatar-glow);
-}
-
-.b0ss-avatar2d__mouth rect {
-  fill: var(--avatar-glow);
-  transform-box: fill-box;
-  transform-origin: center;
-  opacity: 0.55;
-}
-
-.b0ss-avatar2d__terminal {
-  opacity: 0;
-  transition: opacity var(--duration-slow, 320ms) ease;
-}
-
-.b0ss-avatar2d__terminal > rect:first-child {
-  fill: rgba(6, 8, 10, 0.82);
-  stroke: var(--avatar-glow);
-  stroke-width: 1;
-}
-
-.b0ss-avatar2d__code {
-  fill: var(--avatar-glow);
-  opacity: 0.7;
-}
-
-/* --- state styling (works with and without motion) --- */
-
-.b0ss-avatar2d[data-working] .b0ss-avatar2d__terminal {
-  opacity: 1;
-}
-
-.b0ss-avatar2d[data-state='listening'] .b0ss-avatar2d__eyes,
-.b0ss-avatar2d[data-state='speaking'] .b0ss-avatar2d__eyes {
-  filter: brightness(1.3);
-}
-
-.b0ss-avatar2d[data-state='listening'] .b0ss-avatar2d__halo {
-  opacity: 0.6;
-}
-
-/* --- motion (skipped for reduced motion) --- */
-
-.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__figure {
-  transform-origin: 100px 200px;
-  animation: b0ss-breathe 4.2s ease-in-out infinite;
-}
-
-.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__head {
-  transform-origin: 100px 130px;
-  transition: transform 500ms var(--ease-out, ease);
-}
-
-.b0ss-avatar2d:not([data-reduced])[data-state='listening'] .b0ss-avatar2d__head {
-  transform: rotate(-6deg);
-}
-
-.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__head {
-  transform: translateY(3px) scale(0.98);
-}
-
-.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__eyes {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: b0ss-blink 5.5s infinite;
-}
-
-.b0ss-avatar2d:not([data-reduced]) .b0ss-avatar2d__halo {
-  transform-origin: 100px 80px;
-  animation: b0ss-spin 40s linear infinite;
-}
-
-.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code {
-  transform-box: fill-box;
-  transform-origin: left center;
-  animation: b0ss-type 1.4s steps(6) infinite;
-}
-
-.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code:nth-child(3) {
-  animation-delay: 0.35s;
-}
-
-.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code:nth-child(4) {
-  animation-delay: 0.7s;
-}
-
-.b0ss-avatar2d:not([data-reduced])[data-working] .b0ss-avatar2d__code:nth-child(5) {
-  animation-delay: 1.05s;
-}
-
-/* Reduced motion: a static glow that gently changes opacity only. */
-.b0ss-avatar2d[data-reduced] .b0ss-avatar2d__eyes {
-  animation: b0ss-glow-soft 4s ease-in-out infinite;
-}
-
-@keyframes b0ss-breathe {
-  0%,
-  100% {
-    transform: scale(1, 1);
-  }
-  50% {
-    transform: scale(1.006, 1.014);
-  }
-}
-
-@keyframes b0ss-blink {
-  0%,
-  46%,
-  50%,
-  100% {
-    transform: scaleY(1);
-  }
-  48% {
-    transform: scaleY(0.1);
-  }
-}
-
-@keyframes b0ss-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes b0ss-type {
-  from {
-    transform: scaleX(0.15);
-  }
-  to {
-    transform: scaleX(1);
-  }
 }
 
 @keyframes b0ss-glow-soft {
