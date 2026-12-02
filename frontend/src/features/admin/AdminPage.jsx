@@ -3,7 +3,6 @@ import { Link, useNavigate } from 'react-router-dom';
 import BrandMark from '../../components/brand/BrandMark';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
-import Modal from '../../components/Modal';
 import { ROUTES } from '../../config/app';
 import { env } from '../../config/env';
 import { useAuth } from '../../context/AuthContext';
@@ -152,7 +151,6 @@ function AdminConsole({ token, onLostAccess }) {
   const [status, setStatus] = useState(null);
   const [problem, setProblem] = useState(null); // 'offline' | message
   const [pending, setPending] = useState(null);
-  const [confirmStop, setConfirmStop] = useState(false);
   const [notice, setNotice] = useState(null);
 
   const refresh = useCallback(async () => {
@@ -241,14 +239,33 @@ function AdminConsole({ token, onLostAccess }) {
             </p>
           )}
 
+          {/* One click: the switch starts the server when it is off and stops it when it is on.
+              No confirm dialog (Bhavesh's call); the label always says what a click will do. */}
           <div className="admin-actions">
-            <Button variant="primary" icon={<Icon name="play" size={16} />} isLoading={pending === 'start'} disabled={state === 'offline' || busy || isOn || Boolean(pending)} onClick={() => run('start')}>
-              Start server
-            </Button>
-            <Button variant="danger" icon={<Icon name="stop" size={16} />} isLoading={pending === 'stop'} disabled={state === 'offline' || busy || isOff || Boolean(pending)} onClick={() => setConfirmStop(true)}>
-              Stop server
-            </Button>
-            <Button icon={<Icon name="refresh" size={16} />} isLoading={pending === 'restart'} disabled={state === 'offline' || busy || !isOn || Boolean(pending)} onClick={() => run('restart')}>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={isOn || state === 'starting' || state === 'restarting'}
+              className={`admin-power admin-power--${isOn ? 'on' : busy || pending ? 'busy' : 'off'}`}
+              disabled={state === 'offline' || state === 'docker_unavailable' || busy || Boolean(pending) || !status}
+              onClick={() => run(isOn ? 'stop' : 'start')}
+            >
+              <span className="admin-power__track" aria-hidden="true">
+                <span className="admin-power__thumb" />
+              </span>
+              <span className="admin-power__text">
+                {pending === 'start' || state === 'starting'
+                  ? 'Starting server…'
+                  : pending === 'stop' || state === 'stopping'
+                    ? 'Stopping server…'
+                    : state === 'restarting' || pending === 'restart'
+                      ? 'Restarting…'
+                      : isOn
+                        ? 'Server is on: click to stop'
+                        : 'Server is off: click to start'}
+              </span>
+            </button>
+            <Button variant="ghost" size="sm" icon={<Icon name="refresh" size={16} />} isLoading={pending === 'restart'} disabled={state === 'offline' || busy || !isOn || Boolean(pending)} onClick={() => run('restart')}>
               Restart
             </Button>
           </div>
@@ -258,28 +275,6 @@ function AdminConsole({ token, onLostAccess }) {
         <LogViewer token={token} disabled={state === 'offline'} />
         <p className="admin__foot">Controller: {env.controlUrl}</p>
 
-      <Modal
-        isOpen={confirmStop}
-        onClose={() => setConfirmStop(false)}
-        title="Stop the B0SS server?"
-        description="B0SS goes offline for everyone and running hunts stop. Data is kept."
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setConfirmStop(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              onClick={() => {
-                setConfirmStop(false);
-                run('stop');
-              }}
-            >
-              Stop server
-            </Button>
-          </>
-        }
-      />
     </div>
   );
 }

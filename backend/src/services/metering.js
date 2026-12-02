@@ -46,10 +46,6 @@ function oid(id) {
   return id ? new mongoose.Types.ObjectId(String(id)) : null;
 }
 
-/** Admins (ADMIN_EMAILS, saved accounts only) are not limited by tokens, only by the platform budget. */
-export function isAdminEmail(email) {
-  return isAdminUser({ email, isGuest: false });
-}
 
 export const budgetErrors = {
   noTokens: () =>
@@ -83,7 +79,7 @@ export async function assertWithinBudget(userId) {
     if ((platform?.costUsd ?? 0) >= config.PLATFORM_MONTHLY_BUDGET_USD) throw budgetErrors.platform();
   }
   if (!userId) return;
-  const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1 }).lean();
+  const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
   if (!user) return;
   if (isAdminUser(user)) return;
   if (config.USER_DAILY_TOKEN_CAP > 0) {
@@ -112,7 +108,7 @@ export async function recordUsage({ userId = null, chatId = null, jobId = null, 
     let freeTokens = 0;
     let paidTokens = 0;
     if (userId) {
-      const user = await User.findById(userId, { email: 1, isGuest: 1 }).lean();
+      const user = await User.findById(userId, { email: 1, isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
       const admin = isAdminUser(user);
       freeTokens = Math.min(tokens, await freeRemaining(userId));
       paidTokens = admin ? 0 : tokens - freeTokens;

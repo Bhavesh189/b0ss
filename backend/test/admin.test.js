@@ -17,7 +17,7 @@ let admin;
 let normal;
 
 test('setup users', async () => {
-  admin = await signup('Admin', ADMIN_EMAIL);
+  admin = await t.signupAdmin('Admin', ADMIN_EMAIL);
   normal = await signup('Normal');
 });
 

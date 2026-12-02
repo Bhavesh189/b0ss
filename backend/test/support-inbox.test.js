@@ -20,7 +20,7 @@ let feedbackId;
 let issueId;
 
 test('setup: a user sends feedback and an issue', async () => {
-  admin = await signup('Inbox Admin', ADMIN_EMAIL);
+  admin = await t.signupAdmin('Inbox Admin', ADMIN_EMAIL);
   normal = await signup('Riya Reporter');
   const fb = await request.post('/v1/support/feedback').set(auth(normal.token)).send({ message: 'Love the avatar', rating: 4 });
   assert.equal(fb.status, 201);

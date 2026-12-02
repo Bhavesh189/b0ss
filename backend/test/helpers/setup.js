@@ -84,6 +84,18 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
 
   const auth = (token) => ({ Authorization: `Bearer ${token}` });
 
+  /**
+   * Admin access needs a Google-verified email in ADMIN_EMAILS (a typed email is
+   * not proof of ownership). Tests stand in for "this account signed in with
+   * Google" by writing the verified-Google fields directly.
+   */
+  async function signupAdmin(name, email) {
+    const account = await signup(name, email);
+    const { User } = await import('../../src/db/models/account.js');
+    await User.updateOne({ _id: account.user.id }, { $set: { googleSub: `g-test-${crypto.randomUUID()}`, googleEmail: email.toLowerCase() } });
+    return account;
+  }
+
   /** Reads an SSE stream until a `done`/`error` event, returns all events. */
   async function readStream(url, token, { method = 'POST', body = null, timeoutMs = 30000 } = {}) {
     const res = await fetch(`${base}${url}`, {
@@ -142,5 +154,5 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  return { app, request, base, port, signup, auth, readStream, teardown, tmpDir };
+  return { app, request, base, port, signup, signupAdmin, auth, readStream, teardown, tmpDir };
 }

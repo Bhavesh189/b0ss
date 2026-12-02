@@ -6,11 +6,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && node scripts/static-routes.mjs",
     "preview": "vite preview",
     "check:call": "node scripts/check-call-layout.mjs",
     "test": "node --test test/*.test.mjs",
-    "check:stale-chunk": "node scripts/check-stale-chunk.mjs"
+    "check:stale-chunk": "node scripts/check-stale-chunk.mjs",
+    "check:admin-power": "node scripts/check-admin-power.mjs"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",

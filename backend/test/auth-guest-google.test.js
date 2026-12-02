@@ -14,6 +14,8 @@ const JWKS_PORT = 11437;
 process.env.GOOGLE_CLIENT_ID = CLIENT_ID;
 process.env.GOOGLE_JWKS_URL = `http://127.0.0.1:${JWKS_PORT}/certs`;
 process.env.GUEST_MAX_NEW_PER_IP_PER_DAY = '20';
+const OWNER_EMAIL = `owner-${Date.now()}@gmail.com`;
+process.env.ADMIN_EMAILS = OWNER_EMAIL;
 
 const { setup } = await import('./helpers/setup.js');
 
@@ -203,6 +205,40 @@ test('guest: new guests per IP are capped, returning devices are not', async () 
   assert.ok(capped.headers['retry-after']);
   const back = await request.post('/v1/auth/guest').send({ deviceId: returning });
   assert.equal(back.status, 200, 'a returning device still gets in');
+});
+
+// ---------------------------------------------------------------- admin takeover (security)
+
+test('typing the admin email at sign-up (or in Profile) does not make anyone an admin', async () => {
+  const squatter = await signup('Squatter', OWNER_EMAIL);
+  const me = await request.get('/v1/me').set(auth(squatter.token));
+  assert.equal(me.body.user?.isAdmin ?? me.body.isAdmin, false);
+  for (const path of ['/v1/admin/stats', '/v1/admin/users', '/v1/admin/inbox', '/v1/admin/control-token']) {
+    const res = await request[path.endsWith('control-token') ? 'post' : 'get'](path).set(auth(squatter.token));
+    assert.ok([403, 404].includes(res.status), `${path} -> ${res.status}`);
+  }
+  // Renaming an ordinary account's email to the admin's is refused (taken) — and a
+  // fresh address that later appears in ADMIN_EMAILS still needs Google to count.
+  const other = await signup('Other');
+  const rename = await request.patch('/v1/me').set(auth(other.token)).send({ email: OWNER_EMAIL });
+  assert.ok(rename.status >= 400);
+});
+
+test('the real owner signing in with Google takes the account back: squatter password + sessions die, admin unlocks', async () => {
+  const squatterLogin = await request.post('/v1/auth/login').send({ email: OWNER_EMAIL, password: 'correct-horse-battery' });
+  assert.equal(squatterLogin.status, 200);
+
+  const { credential } = googleToken({ email: OWNER_EMAIL, email_verified: true, name: 'Real Owner' });
+  const owner = await request.post('/v1/auth/google').send({ credential });
+  assert.equal(owner.status, 200);
+  const me = await request.get('/v1/me').set(auth(owner.body.token));
+  assert.equal(me.body.user?.isAdmin ?? me.body.isAdmin, true);
+  assert.equal((await request.get('/v1/admin/stats').set(auth(owner.body.token))).status, 200);
+
+  // The squatter's old session and password no longer work.
+  assert.equal((await request.get('/v1/me').set(auth(squatterLogin.body.token))).status, 401);
+  const again = await request.post('/v1/auth/login').send({ email: OWNER_EMAIL, password: 'correct-horse-battery' });
+  assert.equal(again.status, 401);
 });
 
 test('teardown', async () => {

@@ -20,9 +20,17 @@ export function controlSigningKey(secret = jwtSecret()) {
 }
 
 /** True only for a saved (non-guest) account whose email is in ADMIN_EMAILS. */
+/**
+ * Admin = the account's *Google-verified* email is in ADMIN_EMAILS.
+ * The plain account email is never trusted for this: email/password sign-up and
+ * profile edits do not prove anyone owns an address, so without this check anyone
+ * could register (or rename their account to) the admin's email and get the admin
+ * panel, every user's data and the server switch. Google sign-in, linking Google,
+ * and saving a guest with Google record the verified address in googleEmail.
+ */
 export function isAdminUser(user) {
-  if (!user || user.isGuest || !user.email) return false;
-  return config.adminEmails.includes(String(user.email).toLowerCase());
+  if (!user || user.isGuest || !user.googleSub || !user.googleEmail) return false;
+  return config.adminEmails.includes(String(user.googleEmail).toLowerCase());
 }
 
 export function signControlToken(user) {

@@ -227,7 +227,7 @@ test('no provider configured -> honest "not set up" state', async () => {
 test('admin usage: admins only, with spend, budget, revenue and top users', async () => {
   const denied = await request.get('/v1/admin/usage').set(auth(alice.token));
   assert.equal(denied.status, 403);
-  const admin = await signup('Admin', 'boss-admin@example.com');
+  const admin = await t.signupAdmin('Admin', 'boss-admin@example.com');
   const res = await request.get('/v1/admin/usage').set(auth(admin.token));
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.ok(res.body.spend.tokens > 0);

@@ -197,15 +197,24 @@ export async function signInWithGoogle({ credential }, req) {
   if (!user && claims.email && claims.email_verified) {
     user = await User.findOne({ email: claims.email.toLowerCase(), isGuest: { $ne: true } });
     if (user) {
+      // The existing account's email was never verified, so whoever created it may
+      // not own the address (pre-registration hijack). Google just proved the real
+      // owner is here: drop the old password and sign out every other session, so
+      // only this Google login keeps access.
+      const hadPassword = Boolean(user.passwordHash);
       user.googleSub = claims.sub;
+      user.googleEmail = claims.email.toLowerCase();
+      user.passwordHash = undefined;
       applyGooglePicture(user, claims);
       await user.save();
+      if (hadPassword) await Session.updateMany({ userId: user._id, revokedAt: null }, { revokedAt: new Date() });
       await recordActivity(user._id, 'google_linked', { method: 'google', device: describeDevice(req.get('user-agent')) });
     }
   } else if (user) {
-    // Returning Google user: keep the profile photo current.
+    // Returning Google user: keep the profile photo and verified email current.
     applyGooglePicture(user, claims);
-    if (user.isModified('googlePictureUrl')) await user.save();
+    if (claims.email && claims.email_verified) user.googleEmail = claims.email.toLowerCase();
+    if (user.isModified('googlePictureUrl') || user.isModified('googleEmail')) await user.save();
   }
 
   if (!user) {
@@ -217,6 +226,7 @@ export async function signInWithGoogle({ credential }, req) {
       name: String(claims.name || claims.given_name || claims.email.split('@')[0]).slice(0, 60),
       email: claims.email,
       googleSub: claims.sub,
+      googleEmail: claims.email.toLowerCase(),
       googlePictureUrl: safePictureUrl(claims.picture) ?? undefined,
     }, { method: 'google', req });
   }
@@ -239,6 +249,7 @@ export async function upgradeGuestWithGoogle(user, { credential }) {
     name: String(claims.name || user.name).slice(0, 60),
     email: claims.email,
     googleSub: claims.sub,
+    googleEmail: claims.email.toLowerCase(),
     isGuest: false,
     guestDeviceHash: undefined,
     guestIpHash: undefined,
@@ -270,7 +281,7 @@ export async function linkGoogle(user, { credential }) {
   if (owner && String(owner._id) !== String(user._id)) {
     throw errors.conflict('That Google account is already linked to another B0SS account.', 'google_taken');
   }
-  user.set({ googleSub: claims.sub, googleEmail: claims.email });
+  user.set({ googleSub: claims.sub, googleEmail: claims.email.toLowerCase() });
   applyGooglePicture(user, claims);
   try {
     await user.save();

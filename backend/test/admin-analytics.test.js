@@ -59,7 +59,7 @@ let admin;
 let normal;
 
 test('setup', async () => {
-  admin = await signup('Admin', ADMIN_EMAIL);
+  admin = await t.signupAdmin('Admin', ADMIN_EMAIL);
   normal = await signup('Normal Person');
 });
 
