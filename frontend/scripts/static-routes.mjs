@@ -4,15 +4,15 @@
   GitHub Pages has no SPA routing: a direct visit to /legal/privacy used to be
   answered by 404.html (the app still loaded, but with HTTP status 404). Google's
   OAuth consent screen and search engines read that status, so every legal page
-  gets its own dist/legal/<page>/index.html:
-    - HTTP 200 on direct load,
+  gets its own dist/legal/<page>.html:
+    - HTTP 200 on direct load (written as legal/<page>.html: no trailing-slash redirect),
     - the real policy text already in the HTML (readable with JavaScript off,
       and by crawlers), from the same source the app uses (src/content/legal.js),
     - its own <title>, description and canonical URL.
   The React app boots on top and replaces the static text with the normal page.
   Fixed app routes (/settings/wallet, /armory, …) get a plain copy of the shell.
 */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONTACT_EMAIL, LEGAL_CONTENT, LEGAL_UPDATED } from '../src/content/legal.js';
@@ -65,7 +65,9 @@ ${sectionsHtml(sections)}
   if (!html.includes('rel="canonical"')) html = html.replace('</head>', `  <link rel="canonical" href="${url}" />\n  </head>`);
   if (!html.includes(article)) throw new Error(`static-routes: could not inject /legal/${page} (index.html changed?)`);
 
-  const out = join(dist, 'legal', page, 'index.html');
+  // legal/privacy.html (not legal/privacy/index.html): GitHub Pages serves
+  // /legal/privacy from it with 200 directly; a folder would 301 to a trailing slash.
+  const out = join(dist, 'legal', `${page}.html`);
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, html);
   written += 1;
@@ -79,9 +81,15 @@ const APP_ROUTES = [
   ...['general', 'connectors', 'wallet', 'armory', 'permissions', 'data', 'voice', 'help', 'legal'].map((s) => `settings/${s}`),
 ];
 for (const route of APP_ROUTES) {
-  const out = join(dist, route, 'index.html');
+  const out = join(dist, `${route}.html`);
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, template);
+}
+
+// A route that is also a folder (/settings next to settings/wallet.html): if Pages
+// redirects /settings to /settings/, that must land on the app too.
+for (const route of APP_ROUTES) {
+  if (existsSync(join(dist, route)) && !existsSync(join(dist, route, 'index.html'))) writeFileSync(join(dist, route, 'index.html'), template);
 }
 
 console.log(`static-routes: wrote ${written} legal pages + ${APP_ROUTES.length} app routes`);
