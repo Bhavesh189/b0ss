@@ -11,12 +11,13 @@ export function createAccountState({ seed }) {
     connections: seed ? { github: { account: 'alex-rivera', connectedAt: daysAgo(8) } } : {},
     wallet: {
       balance: { amount: seed ? 125000 : 0, currency: 'INR' },
-      credits: seed ? 1250 : 0,
+      credits: seed ? 1250000 : 0,
+      tokens: seed ? 1250000 : 0,
       paymentsAvailable: false,
       packs: [
-        { id: 'pack_500', credits: 500, price: { amount: 49900, currency: 'INR' } },
-        { id: 'pack_1200', credits: 1200, price: { amount: 99900, currency: 'INR' }, badge: 'Popular' },
-        { id: 'pack_3000', credits: 3000, price: { amount: 229900, currency: 'INR' } },
+        { id: 'starter', name: 'Starter', tokens: 250000, credits: 250000, price: { amount: 9900, currency: 'INR' } },
+        { id: 'hunter', name: 'Hunter', tokens: 1500000, credits: 1500000, price: { amount: 49900, currency: 'INR' }, badge: 'Popular' },
+        { id: 'pro', name: 'Pro', tokens: 5000000, credits: 5000000, price: { amount: 149900, currency: 'INR' } },
       ],
       minCustomAmount: 10000,
     },

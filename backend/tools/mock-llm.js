@@ -53,6 +53,33 @@ function decide(messages) {
   if (system.includes('You are a sub-agent')) {
     return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
   }
+  // Voice call: card tools only
+  if (system.includes('talking on a voice call')) {
+    if (/bugcrowd|hackerone/i.test(user)) {
+      const platform = /bugcrowd/i.test(user) ? 'bugcrowd' : 'hackerone';
+      return { content: '', toolCalls: [{ id: 'call_vc1', name: 'request_platform_connect', arguments: JSON.stringify({ platform, reason: 'To read your programs' }) }] };
+    }
+    if (/api key|secure vault/i.test(user)) {
+      return { content: '', toolCalls: [{ id: 'call_vv1', name: 'request_vault_secret', arguments: JSON.stringify({ label: 'API key for the target', fields: ['apiKey'] }) }] };
+    }
+    return { content: 'Sure, I am listening.', toolCalls: [] };
+  }
+  // Platform connect flow: tool says not connected -> ask for the card -> resume -> retry
+  if (messages.some((m) => m.role === 'user' && /my bugcrowd programs/i.test(String(m.content)))) {
+    const calls = messages.filter((m) => m.role === 'assistant').flatMap((m) => m.tool_calls ?? []).map((tc) => tc.function?.name);
+    const results = toolResultsText(messages);
+    const finds = calls.filter((n) => n === 'find_programs').length;
+    if (finds === 0) return { content: '', toolCalls: [{ id: 'call_fp1', name: 'find_programs', arguments: JSON.stringify({ query: 'any', platform: 'bugcrowd' }) }] };
+    if (results.includes('platform_not_connected') && !calls.includes('request_platform_connect')) {
+      return { content: '', toolCalls: [{ id: 'call_rc1', name: 'request_platform_connect', arguments: JSON.stringify({ platform: 'bugcrowd', reason: 'To list your Bugcrowd programs' }) }] };
+    }
+    if (calls.includes('request_platform_connect') && finds === 1) {
+      const resumed = messages.some((m) => m.role === 'user' && /approved your request/.test(m.content));
+      if (!resumed) return { content: '', toolCalls: [] };
+      return { content: '', toolCalls: [{ id: 'call_fp2', name: 'find_programs', arguments: JSON.stringify({ query: 'any', platform: 'bugcrowd' }) }] };
+    }
+    return { content: `Bugcrowd is linked. Programs: ${(results.match(/"name":"([^"]+)"/g) ?? []).length} found.`, toolCalls: [] };
+  }
   if (/remember|recall/i.test(user)) {
     const memLines = (system.match(/^- .+$/gm) ?? []).slice(0, 3);
     return { content: memLines.length ? `From memory: ${memLines.join('; ')}` : 'I do not remember anything about that yet.', toolCalls: [] };

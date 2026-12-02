@@ -10,6 +10,7 @@
 import { config } from './config/env.js';
 import { connectMongo, disconnectMongo } from './db/mongo.js';
 import { runWorkerLoop } from './services/jobs.js';
+import { startPlatformPoller } from './services/platform.js';
 import { jobHandlers } from './services/agent.js';
 import { runExport } from './services/integrations.js';
 import { logger } from './lib/logger.js';
@@ -17,6 +18,7 @@ import { logger } from './lib/logger.js';
 async function main() {
   await connectMongo();
   const worker = runWorkerLoop({ ...jobHandlers, export: runExport });
+  startPlatformPoller(); // checks filed reports for new triage replies
   logger.info('B0SS worker running');
 
   const shutdown = async (signal) => {

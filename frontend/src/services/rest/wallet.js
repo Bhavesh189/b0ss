@@ -6,8 +6,10 @@
 export function createWalletApi(http) {
   return {
     get: () => http.get('/wallet'),
-    // { packId } or { amount } (minor units) -> { topupId, provider, checkoutUrl } ; 503 payments_unavailable when no gateway is configured
-    createTopup: ({ packId, amount }) => http.post('/wallet/topups', { packId, amount }),
+    // { packId } -> Stripe: { topupId, provider:'stripe', checkoutUrl } | Razorpay: { topupId, provider:'razorpay', keyId, orderId, amount, currency }
+    // 503 payments_unavailable when no provider is configured
+    createTopup: ({ packId }) => http.post('/wallet/topups', { packId }),
+    getTopup: (topupId) => http.get(`/wallet/topups/${topupId}`),
     listTransactions: ({ cursor, limit } = {}) => http.get('/wallet/transactions', { query: { cursor, limit } }),
   };
 }

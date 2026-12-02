@@ -16,6 +16,8 @@ import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { getSettings, getProfile, getToggles } from './settings.js';
+import { assertWithinBudget } from './metering.js';
+import { AppError } from '../lib/errors.js';
 import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm, toWireToolCall } from './llm.js';
 import { buildTools, toolSchemas, runTool, logActivity } from './tools.js';
 import { memoryContextBlock, extractMemories } from './memory.js';
@@ -58,7 +60,12 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles }) {
     toggles.requireApproval ? `Before any consequential action (submitting a report, sending anything outside, changing anything) use request_approval and wait.` : '',
     toggles.activeScanning ? `Active scanning is enabled for in-scope assets.` : `Active scanning is off: prefer passive recon (headers, DNS, public data) unless the user asks for more.`,
     ``,
-    `TOOLS: use them. Prefer facts over guesses: search memory and past hunts before acting (memory_search, read_past_messages), keep notes in the workspace (file_write), and write findings as a report (write_report) when you have something solid. If you need a login or secret, ask with request_vault_secret — never ask the user to paste credentials in chat. When you are done, reply with a clear summary.`,
+    `TOOLS: use them. Prefer facts over guesses: search memory and past hunts before acting (memory_search, read_past_messages), keep notes in the workspace (file_write), and write findings as a report (write_report) when you have something solid. When you are done, reply with a clear summary.`,
+    ``,
+    `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
+    `- Logins/keys for a target or any other service ("where do I put my API key?", "give me the secure vault"): call request_vault_secret. A Secure Vault card appears in the chat; you only get a vault:<id> reference.`,
+    `- HackerOne / Bugcrowd tokens, or any tool answering platform_not_connected: call request_platform_connect({ platform, reason }). A "Connect <platform>" card opens the Armory dialog in place, and the hunt resumes by itself once the token is verified. Don't fail or stop the hunt for a missing link.`,
+    `- After calling either, tell the user in one line that the card is on screen.`,
   ];
   return lines.filter((l) => l !== '').join('\n');
 }
@@ -70,6 +77,8 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles }) {
 export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null }) {
   const chat = await getChatRecord(userId, chatId);
   if (await chatRunning(userId, chatId)) throw errors.conflict('This hunt is already running', 'already_running');
+  // Out of tokens? Answer 402 budget_exceeded now, before the stream starts.
+  await assertWithinBudget(userId);
 
   let userMessage = null;
   // Google gate: accounts without Google get GUEST_MESSAGE_LIMIT messages, then must link it.
@@ -113,7 +122,7 @@ export function kickInlineWorker() {
 // The loop
 // ---------------------------------------------------------------------------
 
-const ACTION_TOOLS = new Set(['http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'feed_post', 'create_schedule']);
+const ACTION_TOOLS = new Set(['http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'feed_post', 'create_schedule', 'submit_platform_report']);
 
 /** "Look back before acting": what memory/activity says about this target/task. */
 async function checkBeforeAct(userId, chatId, toolName, args) {
@@ -200,7 +209,8 @@ export async function runTurn(job) {
     // A decision arrived while waiting (approval / vault): tell the agent and continue.
     if (job.payload.approvalDecision) {
       const d = job.payload.approvalDecision;
-      transcript.push({ role: 'user', content: `The user ${d.decision} your request "${d.approvalId}"${d.reason ? ` (reason: ${d.reason})` : ''}. Adapt and continue.` });
+      const outcome = d.result ? ` Result from the platform: ${JSON.stringify({ status: d.result.status, platformUrl: d.result.platformUrl, platformReportId: d.result.platformReportId, error: d.result.error ?? null })}.` : '';
+      transcript.push({ role: 'user', content: `The user ${d.decision} your request "${d.approvalId}"${d.reason ? ` (reason: ${d.reason})` : ''}.${outcome} Adapt and continue.` });
       job.payload.approvalDecision = null;
     }
     if (job.payload.subagentResults?.length) {
@@ -221,7 +231,7 @@ export async function runTurn(job) {
     for (; steps < config.AGENT_MAX_STEPS; steps += 1) {
       const freshJob = await Job.findById(job._id).lean();
       if (freshJob?.cancelRequested || freshJob?.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
-      if (tokensUsed > budget) throw errors.server('The token budget for this hunt was reached');
+      if (tokensUsed > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
 
       transcript = await compactHistory(transcript);
       const res = await chatCompletions({
@@ -320,7 +330,7 @@ export async function runTurn(job) {
       await addMessage(userId, chatId, { role: 'assistant', content: replyText, meta: { partial: true } }).catch(() => {});
     }
     await emitStatus(userId, chatId, 'idle');
-    await emit(userId, chatId, 'error', { error: { code, message: err.message ?? 'Something went wrong' } });
+    await emit(userId, chatId, 'error', { error: { code, message: err.message ?? 'Something went wrong', ...(err.details && { details: err.details }) } });
     await notify(userId, { type: 'hunt_failed', title: `Hunt failed: ${chat.title || 'Untitled hunt'}`, chatId });
     await logActivity(userId, { kind: 'turn_failed', chatId, error: String(err.message ?? err).slice(0, 300) });
     throw err;

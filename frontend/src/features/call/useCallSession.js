@@ -6,6 +6,7 @@ import { api } from '../../services';
     { type: 'state', state: 'connecting' | 'listening' | 'thinking' | 'speaking' }
     { type: 'status', state, label }   optional finer activity for the avatar
     { type: 'caption', role, text, final }
+    { type: 'card', card: { kind: 'connect' | 'vault', approvalId, ... } }
     { type: 'error', error: { code } }
     { type: 'ended' }
   phase: connecting | listening | thinking | speaking | ended | failed
@@ -15,6 +16,7 @@ export function useCallSession({ voiceId }) {
   const [caption, setCaption] = useState('');
   const [errorCode, setErrorCode] = useState(null);
   const [activity, setActivity] = useState(null); // { state, label } from `status` frames
+  const [cards, setCards] = useState([]); // Connect / Secure Vault cards B0SS put on screen
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [seconds, setSeconds] = useState(0);
@@ -31,6 +33,7 @@ export function useCallSession({ voiceId }) {
         setActivity(null); // a coarse phase change resets any finer status
       } else if (event.type === 'status') setActivity({ state: event.state, label: event.label });
       else if (event.type === 'caption' && event.role === 'assistant') setCaption(event.text);
+      else if (event.type === 'card' && event.card) setCards((current) => [...current.filter((c) => c.approvalId !== event.card.approvalId), event.card]);
       else if (event.type === 'ended') setPhase((current) => (current === 'failed' ? current : 'ended'));
       else if (event.type === 'error') {
         const code = event.error?.code ?? 'unknown';
@@ -89,5 +92,7 @@ export function useCallSession({ voiceId }) {
     await session?.end();
   }, []);
 
-  return { phase, activity, caption, errorCode, seconds, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall };
+  const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
+
+  return { phase, activity, caption, errorCode, seconds, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
 }

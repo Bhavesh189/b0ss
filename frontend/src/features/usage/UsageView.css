@@ -1,0 +1,230 @@
+/* Token usage view: shared by the "See usage" page and Settings → Usage */
+
+.usage-view {
+  display: grid;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.usage-view__summary {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-5);
+}
+
+.usage-view__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.usage-view__label {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.usage-view__percent {
+  font-size: var(--text-3xl);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.usage-bar {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-muted, var(--border));
+  overflow: hidden;
+}
+
+.usage-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+
+.usage-bar--warn > span {
+  background: var(--warning, #d98b1c);
+}
+
+.usage-bar--danger > span {
+  background: var(--danger, #d64545);
+}
+
+.usage-view__numbers {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.usage-view__numbers div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.usage-view__numbers dt {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.usage-view__numbers dd {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-view__numbers small {
+  font-size: var(--text-xs);
+  font-weight: normal;
+  color: var(--text-muted);
+}
+
+.usage-view__note,
+.usage-view__empty {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.usage-view__actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.usage-view__buy {
+  text-decoration: none;
+}
+
+.usage-view__section {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.usage-view__section h2 {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+/* per-day chart */
+.usage-chart {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 140px;
+  padding-bottom: 22px;
+}
+
+.usage-chart__col {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  height: 100%;
+  min-width: 0;
+}
+
+.usage-chart__bar {
+  width: 100%;
+  min-height: 2px;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.usage-chart__col:hover .usage-chart__bar {
+  opacity: 1;
+}
+
+.usage-chart__axis {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+  color: var(--text-faint, var(--text-muted));
+}
+
+/* recent hunts */
+.usage-hunts {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.usage-hunts li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 44px;
+  border-bottom: 1px solid var(--border);
+}
+
+.usage-hunts li:last-child {
+  border-bottom: 0;
+}
+
+.usage-hunts__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.usage-hunts__title:hover {
+  text-decoration: underline;
+}
+
+.usage-hunts__date {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.usage-hunts__tokens {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 560px) {
+  .usage-view__numbers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .usage-view__summary {
+    padding: var(--space-4);
+  }
+
+  .usage-hunts__date {
+    display: none;
+  }
+
+  .usage-hunts li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
+
+.text-link {
+  justify-self: start;
+  font-size: var(--text-sm);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.text-link:hover {
+  text-decoration: underline;
+}

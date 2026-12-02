@@ -75,12 +75,49 @@ const schema = z.object({
   AI_CONTEXT_TOKENS: int(64000),
   AI_MAX_OUTPUT_TOKENS: int(4096),
   AI_REQUEST_TIMEOUT_MS: int(120000),
+  // Optional primary upstream: the AI relay on Bhavesh's laptop (holds the paid key).
+  // When it answers its health check, AI calls go there; otherwise straight to AI_BASE_URL.
+  AI_RELAY_URL: str(''), // e.g. https://api.hackwithai.xyz/ai/v1
+  AI_RELAY_TOKEN: str(''), // same value as AI_RELAY_TOKEN in the laptop .env
 
   // --- Agent limits (cost and safety) ---
   AGENT_MAX_STEPS: int(40),
   AGENT_MAX_SUBAGENT_DEPTH: int(2),
   AGENT_MAX_CONCURRENT_JOBS_PER_USER: int(3),
-  AGENT_TOKEN_BUDGET_PER_HUNT: int(2_000_000),
+  // Hard cap for one hunt turn (prompt + completion tokens across all steps).
+  AGENT_TOKEN_BUDGET_PER_HUNT: int(400_000),
+
+  // --- Spending control (tokens are prompt + completion as reported by the provider) ---
+  // Free tokens every account gets per calendar month (UTC), used before the purchased balance.
+  FREE_MONTHLY_TOKENS: int(100_000),
+  // Abuse guard: max tokens one account may use per UTC day, even with a big balance. 0 = no cap.
+  USER_DAILY_TOKEN_CAP: int(3_000_000),
+  // Hard stop for the whole platform: estimated AI provider spend per calendar month, in USD. 0 = no cap.
+  PLATFORM_MONTHLY_BUDGET_USD: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? 10 : Number(v)))
+    .pipe(z.number().min(0)),
+  // Optional JSON overrides: {"model-prefix":[inputUsdPer1M, outputUsdPer1M]}.
+  AI_PRICE_TABLE: str(''),
+  // Optional JSON list of token packs: [{"id":"starter","name":"Starter","tokens":250000,"price":9900}] (price in paise).
+  TOKEN_PACKS: str(''),
+  // Where Stripe sends the browser back after checkout.
+  FRONTEND_URL: str('https://hackwithai.xyz'),
+  // Override for tests (local Stripe mock).
+  STRIPE_API_BASE: str('https://api.stripe.com/v1'),
+  RAZORPAY_API_BASE: str('https://api.razorpay.com/v1'),
+  // stripe | razorpay. Empty = whichever is fully configured (Razorpay first).
+  PAYMENT_PROVIDER: z.enum(['', 'stripe', 'razorpay']).optional().default(''),
+
+  // --- Platform autopilot ---
+  // How often submitted reports are checked for new triage activity (minutes). 0 = off.
+  PLATFORM_POLL_MINUTES: int(15),
+
+  // --- Optional email (triage-reply alerts) via Resend ---
+  RESEND_API_KEY: str(''),
+  EMAIL_FROM: str(''), // e.g. "B0SS <alerts@hackwithai.xyz>" (domain verified in Resend)
+  RESEND_API_BASE: str('https://api.resend.com'),
 
   // --- Job worker ---
   // "inline" runs the worker inside the API process (handy for dev / single box).
@@ -162,7 +199,9 @@ function load() {
     isTest: env.NODE_ENV === 'test',
     adminEmails: env.ADMIN_EMAILS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
     corsOrigins: env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean),
-    aiConfigured: Boolean(env.AI_BASE_URL && env.AI_MODEL),
+    aiConfigured: Boolean(env.AI_MODEL && ((env.AI_BASE_URL && env.AI_API_KEY) || (env.AI_RELAY_URL && env.AI_RELAY_TOKEN))),
+    aiDirectConfigured: Boolean(env.AI_BASE_URL && env.AI_API_KEY && env.AI_MODEL),
+    aiRelayConfigured: Boolean(env.AI_RELAY_URL && env.AI_RELAY_TOKEN),
     googleSignInConfigured: Boolean(env.GOOGLE_CLIENT_ID),
   };
 }

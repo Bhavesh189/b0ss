@@ -6,6 +6,7 @@ import { Job } from '../db/models/ops.js';
 import { config } from '../config/env.js';
 import { userData, getStore } from '../storage/userData.js';
 import { WalletTransaction } from '../db/models/ops.js';
+import { getTokenUsage } from './metering.js';
 
 export async function getUsage(user) {
   const userId = String(user._id);
@@ -25,11 +26,16 @@ export async function getUsage(user) {
   ]);
 
   const usedBytes = await getStore().sizeOf(getStore().userRoot(userId));
+  // Real AI token usage (metered per call from the provider's own counts).
+  const tokens = await getTokenUsage(userId);
+  const titles = new Map(chats.map((c) => [c.id, c.title]));
+  tokens.hunts = tokens.hunts.map((h) => ({ ...h, title: titles.get(h.chatId) ?? 'Deleted hunt' }));
   return {
     period: { start: start.toISOString(), end: end.toISOString() },
     hunts: { used: huntsThisMonth, limit: null },
     messages: { used: turns, limit: null },
-    credits: { used: Math.abs(spent[0]?.total ?? 0), balance: user.credits ?? 0 },
+    credits: { used: Math.abs(spent[0]?.total ?? 0), balance: Math.max(0, user.credits ?? 0) },
+    tokens,
     storage: { usedBytes, limitBytes: config.USER_QUOTA_BYTES },
   };
 }

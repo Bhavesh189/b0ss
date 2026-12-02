@@ -1,0 +1,13 @@
+{
+  "name": "b0ss-ai-relay",
+  "version": "0.1.0",
+  "description": "Laptop AI relay: lets the B0SS server on Render use the laptop's paid AI key while the laptop is on",
+  "private": true,
+  "type": "module",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "node src/relay.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

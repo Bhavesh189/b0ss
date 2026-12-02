@@ -24,12 +24,27 @@ import { resumeJobDoc } from './jobs.js';
 import { hostOf } from './scope.js';
 
 export function toApproval(a) {
-  return { id: a.id, chatId: a.chatId, title: a.title, description: a.description ?? '', action: a.action ?? null, status: a.status, createdAt: a.createdAt, decidedAt: a.decidedAt ?? null, reason: a.reason ?? null };
+  // kind tells the UI which card to draw: a Connect card, a Secure Vault card, or Approve/Deny.
+  const kind = a.action === 'armory.connect' ? 'connect' : a.vaultId || a.action === 'vault.provide' ? 'vault' : 'approval';
+  return {
+    id: a.id,
+    chatId: a.chatId,
+    title: a.title,
+    description: a.description ?? '',
+    action: a.action ?? null,
+    kind,
+    status: a.status,
+    createdAt: a.createdAt,
+    decidedAt: a.decidedAt ?? null,
+    reason: a.reason ?? null,
+    ...(kind === 'connect' && { platform: a.platform, platformName: a.platformName ?? a.platform, needsGoogle: Boolean(a.needsGoogle) }),
+    ...(kind === 'vault' && { vaultId: a.vaultId ?? null, fields: a.fields ?? ['username', 'password'], allowedHosts: a.allowedHosts ?? [] }),
+  };
 }
 
-export async function createApproval(userId, { chatId, jobId = null, title, description = '', action = null }) {
+export async function createApproval(userId, { chatId, jobId = null, title, description = '', action = null, extra = {} }) {
   const now = new Date().toISOString();
-  const approval = { id: id('apr'), chatId, jobId: jobId ? String(jobId) : null, title, description, action, status: 'pending', createdAt: now, decidedAt: null, reason: null };
+  const approval = { ...extra, id: id('apr'), chatId, jobId: jobId ? String(jobId) : null, title, description, action, status: 'pending', createdAt: now, decidedAt: null, reason: null };
   await userData(userId).approvals.insert(approval);
   await appendEvent(userId, chatId, 'approval', { approval: toApproval(approval) });
   await notify(userId, { type: 'approval_needed', title, chatId });
@@ -47,18 +62,28 @@ export async function listApprovals(userId, { status, chatId, cursor, limit }) {
   return { items: page.items.map(toApproval), nextCursor: page.nextCursor };
 }
 
-export async function decideApproval(userId, approvalId, decision, reason = null) {
+export async function decideApproval(userId, approvalId, decision, reason = null, { internal = false } = {}) {
   const approval = await userData(userId).approvals.get(approvalId);
   if (!approval) throw errors.notFound('Approval');
   if (approval.status !== 'pending') throw errors.conflict('This approval was already decided', 'not_pending');
+  // Connect and vault cards are approved only by doing the thing (verified token / filled secret).
+  if (!internal && decision === 'approved' && (approval.action === 'armory.connect' || approval.vaultId)) {
+    throw errors.conflict(approval.vaultId ? 'Fill in the Secure Vault card instead' : 'Link the platform with the Connect card instead', 'needs_action');
+  }
   const now = new Date().toISOString();
   const updated = await userData(userId).approvals.patch(approvalId, { status: decision, decidedAt: now, reason });
   await appendEvent(userId, approval.chatId, 'approval', { approval: toApproval(updated) });
+  // Report submissions run here, server-side, the moment the user approves.
+  let platformResult = null;
+  if (String(approval.action ?? '').startsWith('platform.')) {
+    const { onApprovalDecided } = await import('./platform.js');
+    platformResult = await onApprovalDecided(userId, approval, decision).catch((err) => ({ error: err.message }));
+  }
   // Wake the waiting job with the answer in its payload.
   if (approval.jobId) {
     const job = await Job.findById(approval.jobId);
     if (job && job.status === 'waiting') {
-      job.payload = { ...job.payload, approvalDecision: { approvalId, decision, reason } };
+      job.payload = { ...job.payload, approvalDecision: { approvalId, decision, reason, ...(platformResult && { result: platformResult }) } };
       await resumeJobDoc(job);
     }
   }
@@ -72,8 +97,14 @@ export async function createVaultRequest(userId, { chatId, jobId = null, label, 
   const doc = await VaultSecret.create({ userId, label, allowedHosts, fields, ...encryptJson({}), chatId });
   const request = { id: String(doc._id), label, allowedHosts, fields, chatId, status: 'pending', createdAt: now };
   // The agent waits on an approval-shaped record so the UI shows one card.
-  const approval = await createApproval(userId, { chatId, jobId, title: `Secret needed: ${label}`, description: 'Enter it in the Secure Vault card. B0SS never sees the value in chat.', action: 'vault.provide' });
-  await userData(userId).approvals.patch(approval.id, { vaultId: request.id });
+  const approval = await createApproval(userId, {
+    chatId,
+    jobId,
+    title: `Secret needed: ${label}`,
+    description: 'Enter it in the Secure Vault card. B0SS never sees the value in chat.',
+    action: 'vault.provide',
+    extra: { vaultId: request.id, fields, allowedHosts },
+  });
   return { ...request, approvalId: approval.id };
 }
 
@@ -90,7 +121,7 @@ export async function fulfilVaultRequest(userId, vaultId, values) {
   await doc.save();
   // Decide the linked approval so the waiting job resumes.
   const approval = (await userData(userId).approvals.find((a) => a.vaultId === vaultId && a.status === 'pending'))[0];
-  if (approval) await decideApproval(userId, approval.id, 'approved');
+  if (approval) await decideApproval(userId, approval.id, 'approved', null, { internal: true });
   return { id: vaultId, status: 'fulfilled' };
 }
 

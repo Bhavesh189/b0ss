@@ -11,6 +11,7 @@ const notFound = () => {
 };
 
 export const mockAgentApis = {
+  vault: { requests: async () => ({ items: [] }), fulfil: notFound },
   approvals: {
     list: async () => ({ items: [] }),
     approve: notFound,

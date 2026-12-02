@@ -31,6 +31,7 @@ export const ROUTES = Object.freeze({
   legal: (page) => `/legal/${page}`,
   login: '/login',
   admin: '/admin',
+  usage: '/usage',
 });
 
 // labelKey points into the i18n dictionary (src/i18n/en.js)

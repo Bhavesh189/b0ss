@@ -10,6 +10,11 @@ export function createAgentApis(http) {
       approve: (approvalId) => http.post(`/approvals/${approvalId}/approve`, {}),
       deny: (approvalId, { reason } = {}) => http.post(`/approvals/${approvalId}/deny`, { reason }),
     },
+    // Secure Vault: the user fills a card the agent asked for; values go once, never come back
+    vault: {
+      requests: () => http.get('/vault/requests'),
+      fulfil: (vaultId, values) => http.post(`/vault/requests/${vaultId}/fulfil`, { values }),
+    },
     jobs: {
       list: ({ chatId, status } = {}) => http.get('/jobs', { query: { chatId, status } }),
     },

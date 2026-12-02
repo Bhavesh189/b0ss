@@ -4,6 +4,7 @@ import Icon from '../../components/Icon';
 import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
+import SecureCard from '../cards/SecureCard';
 import './HuntActivity.css';
 
 /*
@@ -12,15 +13,20 @@ import './HuntActivity.css';
   consequential action that is waiting for the user's decision.
   Renders nothing when there's nothing to show.
 */
-export default function HuntActivity({ jobs, approvals, onDecide }) {
+export default function HuntActivity({ jobs, approvals: allApprovals, onDecide, onResolved }) {
   const activeJobs = jobs.filter((job) => job.status !== 'done');
+  const approvals = allApprovals.filter((approval) => !approval.status || approval.status === 'pending');
   if (!activeJobs.length && !approvals.length) return null;
 
   return (
     <div className="hunt-activity">
-      {approvals.map((approval) => (
-        <ApprovalCard key={approval.id} approval={approval} onDecide={onDecide} />
-      ))}
+      {approvals.map((approval) =>
+        approval.kind === 'connect' || approval.kind === 'vault' ? (
+          <SecureCard key={approval.id} card={{ ...approval, approvalId: approval.id }} onResolved={() => onResolved?.(approval.id)} />
+        ) : (
+          <ApprovalCard key={approval.id} approval={approval} onDecide={onDecide} />
+        ),
+      )}
       {activeJobs.length > 0 && (
         <ul className="job-chips" aria-label={t('hunt.jobs')}>
           {activeJobs.map((job) => (

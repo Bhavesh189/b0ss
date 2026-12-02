@@ -21,6 +21,7 @@ const LoginPage = lazy(() => import('./pages/LoginPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const SignupPage = lazy(() => import('./pages/SignupPage'));
 const SpacesPage = lazy(() => import('./pages/SpacesPage'));
+const UsagePage = lazy(() => import('./pages/UsagePage'));
 
 // A blank frame while a chunk loads: chunks are small, so a spinner would only flash
 const page = (element) => <Suspense fallback={<div className="route-loading" aria-busy="true" />}>{element}</Suspense>;
@@ -44,6 +45,7 @@ export default function App() {
           <Route path="armory" element={page(<ArmoryPage />)} />
           <Route path="library" element={page(<LibraryPage />)} />
           <Route path="spaces" element={page(<SpacesPage />)} />
+          <Route path="usage" element={page(<UsagePage />)} />
           <Route path="settings" element={page(<SettingsPage />)} />
           <Route path="settings/:section" element={page(<SettingsPage />)} />
           <Route path="*" element={<NotFoundPage />} />

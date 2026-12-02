@@ -33,6 +33,18 @@ const REPORTS = [
   { id: '201', title: 'Stored XSS in profile bio', state: 'triaged', severity_rating: 'high', bounty_amount: 750, bounty_currency: 'USD', url: 'https://hackerone.com/reports/201', created_at: '2026-11-20T10:00:00Z', program: { data: { attributes: { handle: 'example', name: 'Example Inc.' } } } },
 ];
 
+// Reports filed through the mock (POST), with a triager comment added on the first status read.
+const FILED_H1 = new Map();
+const FILED_BC = new Map();
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => { try { resolve(JSON.parse(raw || '{}')); } catch { resolve({}); } });
+  });
+}
+
 function json(res, status, obj) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(obj));
@@ -76,6 +88,25 @@ export function createHackerOneMock() {
       const scopes = SCOPES[scopeMatch[1]] ?? [];
       return json(res, 200, { data: scopes.map((s) => ({ id: s.id, type: 'structured-scope', attributes: s })) });
     }
+    if (url.pathname === '/v1/hackers/reports' && req.method === 'POST') {
+      return readBody(req).then((body) => {
+        const a = body?.data?.attributes ?? {};
+        if (!a.team_handle || !a.title || !a.vulnerability_information || !a.impact) return json(res, 422, { errors: [{ status: '422', detail: 'team_handle, title, vulnerability_information and impact are required' }] });
+        if (!SCOPES[a.team_handle]) return json(res, 422, { errors: [{ status: '422', detail: 'Unknown team' }] });
+        const id = String(9000 + FILED_H1.size + 1);
+        FILED_H1.set(id, { id, attributes: { title: a.title, state: 'new', severity_rating: a.severity_rating, created_at: new Date().toISOString() }, reads: 0 });
+        return json(res, 201, { data: { id, type: 'report', attributes: { title: a.title, state: 'new' } } });
+      });
+    }
+    const filed = url.pathname.match(/^\/v1\/hackers\/reports\/(9\d{3})$/);
+    if (filed && FILED_H1.has(filed[1])) {
+      const r = FILED_H1.get(filed[1]);
+      r.reads += 1;
+      const activities = r.reads > 1
+        ? [{ id: `a${r.id}`, type: 'activity-comment', attributes: { message: 'Thanks! Can you share the exact request you used?', internal: false, created_at: new Date().toISOString() }, relationships: { actor: { data: { type: 'user', attributes: { username: 'triager-jane' } } } } }]
+        : [];
+      return json(res, 200, { data: { id: r.id, type: 'report', attributes: { ...r.attributes, state: r.reads > 1 ? 'needs-more-info' : 'new' }, relationships: { activities: { data: activities } } } });
+    }
     if (url.pathname === '/v1/hackers/me/reports') {
       return json(res, 200, { data: REPORTS.map((r) => ({ id: r.id, type: 'report', attributes: r })), links: { next: null } });
     }
@@ -107,6 +138,19 @@ export function createBugcrowdMock() {
     const scopeMatch = url.pathname.match(/^\/v1\/engagements\/(\d+)\/scope$/);
     if (scopeMatch) {
       return json(res, 200, { data: [{ id: 'sc1', attributes: { target: '*.bugcrowd.test', in_scope: true, eligible_for_bounty: true, max_severity: 'high' } }], pagination: { has_more: false } });
+    }
+    if (url.pathname === '/v1/submissions' && req.method === 'POST') {
+      if (url.searchParams.get('draft') !== 'true') return json(res, 403, { errors: [{ status: '403', code: 'draft_submission_required', detail: 'Submissions can only be created as drafts' }] });
+      return readBody(req).then((body) => {
+        if (!body.engagement_id) return json(res, 422, { errors: [{ status: '422', code: 'invalid', detail: 'engagement_id is required' }] });
+        const id = `bc-${FILED_BC.size + 1}`;
+        FILED_BC.set(id, { id, title: body.title });
+        return json(res, 201, { data: { id, type: 'submission', attributes: { title: body.title, state: 'draft' } } });
+      });
+    }
+    const bcFiled = url.pathname.match(/^\/v1\/submissions\/(bc-\d+)$/);
+    if (bcFiled && FILED_BC.has(bcFiled[1])) {
+      return json(res, 200, { data: { id: bcFiled[1], type: 'submission', attributes: { title: FILED_BC.get(bcFiled[1]).title, state: 'draft' } }, included: [] });
     }
     if (url.pathname === '/v1/submissions') {
       return json(res, 200, { data: [{ id: '401', attributes: { title: 'IDOR in invoices', state: 'triaged', severity: 'high', engagement_name: 'Bugcrowd Example', bounty_amount: 500, bounty_currency: 'USD', submitted_at: '2026-11-21T10:00:00Z' } }], pagination: { has_more: false } });

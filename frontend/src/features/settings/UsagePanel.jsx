@@ -4,6 +4,9 @@ import { t } from '../../i18n';
 import { api } from '../../services';
 import { formatBytes } from '../../utils/format';
 import { SettingsGroup, SettingsNote, UsageMeter } from './SettingsBlocks';
+import UsageView from '../usage/UsageView';
+import { Link } from 'react-router-dom';
+import { ROUTES } from '../../config/app';
 
 // This billing period's usage (GET /me/usage). Null before launch / when signed out.
 export default function UsagePanel() {
@@ -17,12 +20,15 @@ export default function UsagePanel() {
       ) : !data ? (
         <SettingsNote>{t('settings.usageEmpty')}</SettingsNote>
       ) : (
+        <>
+        {data.tokens && <UsageView tokens={data.tokens} compact />}
         <div className="usage-grid">
           <UsageMeter label={t('settings.usageHunts')} used={data.hunts.used} limit={data.hunts.limit} />
           <UsageMeter label={t('settings.usageMessages')} used={data.messages.used} limit={data.messages.limit} />
-          <UsageMeter label={t('settings.usageCredits')} used={data.credits.used} limit={data.credits.used + data.credits.balance || null} />
           <UsageMeter label={t('settings.usageStorage')} used={data.storage.usedBytes} limit={data.storage.limitBytes} format={formatBytes} />
         </div>
+        <Link to={ROUTES.usage} className="text-link">{t('account.seeUsage')} →</Link>
+        </>
       )}
     </SettingsGroup>
   );

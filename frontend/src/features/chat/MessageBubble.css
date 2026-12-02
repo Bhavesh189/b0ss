@@ -219,3 +219,14 @@
     opacity: 0;
   }
 }
+
+.message__error-action {
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
+@media (max-width: 480px) {
+  .message__error--budget {
+    flex-wrap: wrap;
+  }
+}

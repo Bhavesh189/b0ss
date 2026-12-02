@@ -1,0 +1,131 @@
+import { useState } from 'react';
+import Button from '../../components/Button';
+import Icon from '../../components/Icon';
+import ConnectPlatformModal from '../armory/ConnectPlatformModal';
+import GoogleGateCard from '../googleGate/GoogleGateCard';
+import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
+import { t } from '../../i18n';
+import { api } from '../../services';
+import { errorMessage } from '../../utils/errors';
+import './SecureCards.css';
+
+/*
+  The two cards B0SS puts on screen instead of ever asking for a secret in chat:
+
+  - Connect card ("Connect Bugcrowd"): opens the Armory token dialog right here.
+    The token goes straight to the server, which verifies it with the platform;
+    the waiting hunt then resumes by itself. Guests see "Continue with Google" first.
+  - Secure Vault card: the login/key fields for a target. Values are sent once to
+    the server and cleared; the agent only ever gets a vault:<id> reference.
+
+  Used in the chat (above the composer) and on the call screen.
+*/
+export default function SecureCard({ card, onResolved, compact = false }) {
+  if (card.kind === 'connect') return <ConnectCard card={card} onResolved={onResolved} compact={compact} />;
+  if (card.kind === 'vault') return <VaultCard card={card} onResolved={onResolved} compact={compact} />;
+  return null;
+}
+
+function ConnectCard({ card, onResolved, compact }) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const [platform, setPlatform] = useState(null); // platform definition while the dialog is open
+  const [isOpening, setIsOpening] = useState(false);
+  const name = card.platformName ?? card.platform;
+
+  if (user?.isGuest) {
+    return <GoogleGateCard className="secure-card secure-card--google" body={t('secureCards.guestConnect', { platform: name })} />;
+  }
+
+  const open = async () => {
+    setIsOpening(true);
+    try {
+      const platforms = await api.armory.listPlatforms();
+      const def = platforms.find((item) => item.id === card.platform);
+      if (!def) throw new Error(t('secureCards.unknownPlatform', { platform: name }));
+      setPlatform(def);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setIsOpening(false);
+    }
+  };
+
+  return (
+    <div className={`secure-card ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title}>
+      <Icon name="link" size={16} className="secure-card__icon" />
+      <div className="secure-card__body">
+        <p className="secure-card__title">{t('secureCards.connectTitle', { platform: name })}</p>
+        <p className="secure-card__text">{card.description || t('secureCards.connectBody', { platform: name })}</p>
+      </div>
+      <div className="secure-card__actions">
+        <Button size="sm" variant="primary" onClick={open} isLoading={isOpening}>
+          {t('secureCards.connect', { platform: name })}
+        </Button>
+      </div>
+      <ConnectPlatformModal platform={platform} onClose={() => setPlatform(null)} onConnected={() => onResolved?.(card)} />
+    </div>
+  );
+}
+
+function VaultCard({ card, onResolved, compact }) {
+  const toast = useToast();
+  const fields = card.fields?.length ? card.fields : ['value'];
+  const [values, setValues] = useState({});
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState('');
+  const label = card.title?.replace(/^Secret needed: /, '') ?? '';
+  const complete = fields.every((field) => String(values[field] ?? '').trim());
+
+  const save = async () => {
+    setIsSaving(true);
+    setError('');
+    try {
+      await api.vault.fulfil(card.vaultId, Object.fromEntries(fields.map((field) => [field, String(values[field])])));
+      setValues({});
+      toast.success(t('secureCards.vaultSaved'));
+      onResolved?.(card);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <div className={`secure-card secure-card--vault ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title}>
+      <Icon name="lock" size={16} className="secure-card__icon" />
+      <div className="secure-card__body">
+        <p className="secure-card__title">{t('secureCards.vaultTitle')}</p>
+        <p className="secure-card__text">
+          {label}
+          {card.allowedHosts?.length ? ` · ${t('secureCards.onlyFor', { hosts: card.allowedHosts.join(', ') })}` : ''}
+        </p>
+        <div className="secure-card__fields">
+          {fields.map((field) => (
+            <label key={field} className="secure-card__field">
+              <span>{humanize(field)}</span>
+              <input
+                type={/user|email|name|login/i.test(field) ? 'text' : 'password'}
+                autoComplete="off"
+                spellCheck={false}
+                value={values[field] ?? ''}
+                onChange={(event) => setValues((current) => ({ ...current, [field]: event.target.value }))}
+              />
+            </label>
+          ))}
+        </div>
+        {error && <p className="secure-card__error">{error}</p>}
+        <p className="secure-card__hint">{t('secureCards.vaultHint')}</p>
+      </div>
+      <div className="secure-card__actions">
+        <Button size="sm" variant="primary" onClick={save} isLoading={isSaving} disabled={!complete}>
+          {t('secureCards.save')}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+const humanize = (key) => key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ').replace(/^\w/, (c) => c.toUpperCase());

@@ -6,6 +6,7 @@ import { ROUTES } from '../../config/app';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import GoogleGateCard from '../googleGate/GoogleGateCard';
+import SecureCard from '../cards/SecureCard';
 import { useVoices } from '../../hooks/useVoices';
 import { t } from '../../i18n';
 import { formatDuration } from '../../utils/date';
@@ -122,6 +123,14 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
         <p className="call-screen__caption" aria-live="polite">
           {call.phase === 'speaking' ? call.caption : '\u00a0'}
         </p>
+
+        {call.cards.length > 0 && (
+          <div className="call-cards" aria-label={t('secureCards.onScreen')}>
+            {call.cards.map((card) => (
+              <SecureCard key={card.approvalId} card={card} compact onResolved={() => call.dropCard(card.approvalId)} />
+            ))}
+          </div>
+        )}
 
         {call.errorCode === 'mic_blocked' && (
           <div className="call-screen__error" role="alert">

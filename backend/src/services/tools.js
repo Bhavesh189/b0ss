@@ -24,6 +24,8 @@ import { readFile, writeFile, listDir, deletePath } from '../storage/workspace.j
 import { shareWorkspaceFile } from './files.js';
 import { addFeedPost } from './content.js';
 import { listPrograms, getProgram } from './armory.js';
+import * as platform from './platform.js';
+import { requestPlatformConnect, isPlatformConnected, notConnectedResult, availablePlatformIds } from './connectCards.js';
 import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore.js';
 import { getStore } from '../storage/userData.js';
 
@@ -75,6 +77,14 @@ const obj = (properties, required = []) => ({ type: 'object', properties, requir
 export function buildTools(ctx) {
   const { userId, chatId, job } = ctx;
   const scopeTarget = async (target) => assertInScope(userId, target);
+  // Platform tools answer platform_not_connected (instead of failing) so the agent asks for a connect card.
+  const missingPlatform = async (only) => {
+    const wanted = only ? [only] : availablePlatformIds();
+    const linked = [];
+    for (const p of wanted) if (await isPlatformConnected(userId, p)) linked.push(p);
+    if (linked.length) return null;
+    return only ? notConnectedResult(only) : { ...notConnectedResult(wanted[0]), platforms: wanted, note: `No bug bounty platform is linked in Armory. Ask which one the user uses, then call request_platform_connect. Never ask for a token in chat.` };
+  };
 
   return [
     tool(
@@ -255,7 +265,7 @@ export function buildTools(ctx) {
       'list_programs',
       'List the user\'s linked bug bounty programs (from Armory) with their scope summaries.',
       obj({ platform: str('hackerone|bugcrowd (optional)') }),
-      async (args) => ({ ok: true, programs: (await listPrograms(userId, args)).items }),
+      async (args) => (await missingPlatform(args.platform)) ?? { ok: true, programs: (await listPrograms(userId, args)).items },
     ),
 
     tool(
@@ -265,7 +275,82 @@ export function buildTools(ctx) {
       async ({ programId }) => ({ ok: true, program: await getProgram(userId, programId) }),
     ),
 
+    // ---- platform autopilot (HackerOne / Bugcrowd) ----
+    tool(
+      'find_programs',
+      'Find programs from the user\'s linked HackerOne/Bugcrowd accounts that match a request, e.g. "fintech APIs with bounties" or "programs like Shopify". Ranks by name, policy and in-scope assets. Sync the platform in Armory first if nothing is found.',
+      obj({ query: str('What to look for'), platform: str('hackerone|bugcrowd (optional)'), assetType: str('e.g. URL, WILDCARD, API, ANDROID (optional)'), bountyOnly: { type: 'boolean', description: 'Only programs that pay bounties' } }, ['query']),
+      async (args) => {
+        const missing = await missingPlatform(args.platform);
+        if (missing) return missing;
+        const programs = await platform.findPrograms(userId, args);
+        return { ok: true, programs, ...(programs.length === 0 && { note: 'No matching programs. The user may need to link or sync HackerOne/Bugcrowd in Armory.' }) };
+      },
+    ),
+
+    tool(
+      'draft_platform_report',
+      'Save a vulnerability report draft for a program (does NOT send it). Write it like a top hunter: clear title, severity, steps to reproduce, PoC description, impact. The asset must be in the program\'s scope.',
+      obj(
+        {
+          programId: str('Program id from find_programs / list_programs'),
+          title: str('Report title'),
+          severity: str('none|low|medium|high|critical'),
+          cvssVector: str('CVSS 3.1 vector, e.g. CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N (optional)'),
+          asset: str('The in-scope asset affected, e.g. api.example.com'),
+          body: str('Markdown: summary, steps to reproduce, proof of concept (requests/responses), remediation'),
+          impact: str('What an attacker can achieve'),
+          weaknessId: str('Platform weakness id / Bugcrowd VRT id (optional)'),
+        },
+        ['programId', 'title', 'severity', 'body', 'impact'],
+      ),
+      async (args) => ({ ok: true, submission: await platform.draftReport(userId, chatId, args) }),
+    ),
+
+    tool(
+      'submit_platform_report',
+      'Ask the user to approve sending a drafted report. On Approve, B0SS files it on HackerOne, or creates a draft on Bugcrowd (Bugcrowd\'s API only allows drafts; the user presses Submit there). The hunt pauses until they decide.',
+      obj({ submissionId: str('Id from draft_platform_report') }, ['submissionId']),
+      async ({ submissionId }) => {
+        const draft = await platform.findSubmission(userId, submissionId);
+        if (draft && !(await isPlatformConnected(userId, draft.platform))) return notConnectedResult(draft.platform);
+        const { approval } = await platform.requestSubmission(userId, submissionId, { chatId, jobId: job?._id });
+        return { ok: true, waiting: true, approvalId: approval.id, note: 'Approval card shown. The report is sent only if the user approves.' };
+      },
+    ),
+
+    tool(
+      'report_status',
+      'Status of the user\'s platform reports: state on the platform, latest triage messages, reply drafts. Pass a reference (title words, report id) for one report, or nothing for a list. Fetches fresh activity from the platform.',
+      obj({ ref: str('Title words, B0SS id or platform report id (optional)') }),
+      async ({ ref }) => {
+        if (!ref) return { ok: true, reports: await platform.listSubmissions(userId, { limit: 15 }) };
+        const sub = await platform.findSubmission(userId, ref);
+        if (!sub) return { ok: false, note: 'No report matches that. Call report_status without ref to list them.' };
+        try {
+          const { submission, newActivities } = await platform.refreshSubmission(userId, sub, { notifyUser: false });
+          return { ok: true, report: submission, newActivities: newActivities.length };
+        } catch (err) {
+          return { ok: true, report: platform.toSubmission(sub), note: `Could not refresh from the platform: ${err.message}` };
+        }
+      },
+    ),
+
+    tool(
+      'draft_triage_reply',
+      'Save a reply to a triager\'s message on one of the user\'s reports. Neither HackerOne\'s nor Bugcrowd\'s hacker API can post comments, so the user sends it on the platform; tell them that and give the link.',
+      obj({ submissionId: str('B0SS report id'), text: str('The reply, professional and specific'), inReplyTo: str('Platform activity id it answers (optional)') }, ['submissionId', 'text']),
+      async (args) => ({ ok: true, ...(await platform.saveReplyDraft(userId, args.submissionId, args)) }),
+    ),
+
     // ---- ask the user ----
+    tool(
+      'request_platform_connect',
+      'Put a secure "Connect <platform>" card on screen when a task needs a bug bounty platform the user has not linked (a tool answered platform_not_connected, or the user asks to connect one / asks where to put their platform API token). The card opens the Armory token dialog right in the chat; the token goes straight to the server, never through you. The hunt pauses and resumes by itself once the token is verified. Guests are first asked to continue with Google.',
+      obj({ platform: str(`One of: ${availablePlatformIds().join(', ')}`), reason: str('One short line the user sees, e.g. "To list your Bugcrowd programs"') }, ['platform']),
+      async ({ platform: platformId, reason }) => requestPlatformConnect(userId, { platform: String(platformId).toLowerCase(), reason, chatId, jobId: job?._id }),
+    ),
+
     tool(
       'request_approval',
       'Ask the user to approve or deny a consequential action (e.g. submitting a report). The hunt pauses until they decide; you get the answer as the tool result on resume.',

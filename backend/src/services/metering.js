@@ -1,0 +1,269 @@
+/**
+ * Spending control: who used how many AI tokens, and whether they may use more.
+ *
+ * Every LLM call made for a user runs inside a metering context (set by the job
+ * worker, the voice call and the chat route). `chatCompletions` asks
+ * `assertWithinBudget` before calling the provider and `recordUsage` after,
+ * with the real token counts the provider reported.
+ *
+ * How a user's tokens are spent:
+ *   1. the free monthly allowance (FREE_MONTHLY_TOKENS), then
+ *   2. the purchased balance (User.credits = tokens bought with token packs).
+ * Abuse guards on top: a per-user daily cap and a platform-wide monthly USD budget.
+ * Admin accounts (ADMIN_EMAILS) skip the balance check but not the platform budget.
+ */
+import { AsyncLocalStorage } from 'node:async_hooks';
+import mongoose from 'mongoose';
+import { config } from '../config/env.js';
+import { costUsd } from '../config/pricing.js';
+import { AppError } from '../lib/errors.js';
+import { isAdminUser } from '../lib/controlToken.js';
+import { logger } from '../lib/logger.js';
+import { User } from '../db/models/account.js';
+import { UsageEvent, UsageCounter } from '../db/models/billing.js';
+
+const als = new AsyncLocalStorage();
+
+/** Runs fn with a metering context ({ userId, chatId?, jobId?, kind? }). */
+export function runMetered(ctx, fn) {
+  return als.run({ ...(als.getStore() ?? {}), ...ctx }, fn);
+}
+
+export function currentMeter() {
+  return als.getStore() ?? null;
+}
+
+// ---- periods -----------------------------------------------------------------
+
+export function dayKey(d = new Date()) {
+  return `d:${d.toISOString().slice(0, 10)}`;
+}
+export function monthKey(d = new Date()) {
+  return `m:${d.toISOString().slice(0, 7)}`;
+}
+
+function oid(id) {
+  return id ? new mongoose.Types.ObjectId(String(id)) : null;
+}
+
+/** Admins (ADMIN_EMAILS, saved accounts only) are not limited by tokens, only by the platform budget. */
+export function isAdminEmail(email) {
+  return isAdminUser({ email, isGuest: false });
+}
+
+export const budgetErrors = {
+  noTokens: () =>
+    new AppError(402, 'budget_exceeded', "You're out of tokens. Buy a token pack to keep hunting.", { reason: 'no_tokens', action: 'buy_tokens' }),
+  dailyCap: () =>
+    new AppError(402, 'budget_exceeded', "You've hit today's usage limit. It resets at midnight UTC.", { reason: 'daily_cap' }),
+  platform: () =>
+    new AppError(402, 'budget_exceeded', 'B0SS has reached its AI spending limit for this month. Please try again later.', { reason: 'platform_budget' }),
+};
+
+async function counter(userId, period) {
+  return UsageCounter.findOne({ userId: oid(userId), period }).lean();
+}
+
+/** Free tokens left this month for a user. */
+async function freeRemaining(userId) {
+  const m = await counter(userId, monthKey());
+  return Math.max(0, config.FREE_MONTHLY_TOKENS - (m?.freeTokens ?? 0));
+}
+
+/**
+ * Throws budget_exceeded (HTTP 402, never logs the user out) when the user or
+ * the platform may not spend more right now.
+ */
+const dbReady = () => mongoose.connection.readyState === 1;
+
+export async function assertWithinBudget(userId) {
+  if (!dbReady()) return; // no database (unit tests / boot): nothing to check against
+  if (config.PLATFORM_MONTHLY_BUDGET_USD > 0) {
+    const platform = await counter(null, monthKey());
+    if ((platform?.costUsd ?? 0) >= config.PLATFORM_MONTHLY_BUDGET_USD) throw budgetErrors.platform();
+  }
+  if (!userId) return;
+  const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1 }).lean();
+  if (!user) return;
+  if (isAdminUser(user)) return;
+  if (config.USER_DAILY_TOKEN_CAP > 0) {
+    const today = await counter(userId, dayKey());
+    if ((today?.tokens ?? 0) >= config.USER_DAILY_TOKEN_CAP) throw budgetErrors.dailyCap();
+  }
+  const available = (await freeRemaining(userId)) + Math.max(0, user.credits ?? 0);
+  if (available <= 0) throw budgetErrors.noTokens();
+}
+
+async function bump(userId, period, inc) {
+  await UsageCounter.updateOne({ userId: oid(userId), period }, { $inc: inc }, { upsert: true });
+}
+
+/**
+ * Records one AI call and takes the tokens from the free allowance first, then
+ * from the purchased balance. Never throws: a metering hiccup must not lose a reply.
+ */
+export async function recordUsage({ userId = null, chatId = null, jobId = null, kind = 'other', model = '', route = 'direct', promptTokens = 0, completionTokens = 0 }) {
+  if (!dbReady()) return null;
+  try {
+    const p = Math.max(0, Math.round(promptTokens || 0));
+    const c = Math.max(0, Math.round(completionTokens || 0));
+    const tokens = p + c;
+    const usd = costUsd(model, p, c);
+    let freeTokens = 0;
+    let paidTokens = 0;
+    if (userId) {
+      const user = await User.findById(userId, { email: 1, isGuest: 1 }).lean();
+      const admin = isAdminUser(user);
+      freeTokens = Math.min(tokens, await freeRemaining(userId));
+      paidTokens = admin ? 0 : tokens - freeTokens;
+      if (paidTokens > 0) await User.updateOne({ _id: userId }, { $inc: { credits: -paidTokens } });
+      const inc = { tokens, freeTokens, costUsd: usd, calls: 1 };
+      await Promise.all([bump(userId, dayKey(), inc), bump(userId, monthKey(), inc)]);
+    }
+    const platformInc = { tokens, costUsd: usd, calls: 1 };
+    await Promise.all([bump(null, monthKey(), platformInc), bump(null, dayKey(), platformInc)]);
+    await UsageEvent.create({ userId: oid(userId), chatId, jobId: jobId ? String(jobId) : null, kind, model, route, promptTokens: p, completionTokens: c, tokens, costUsd: usd, freeTokens, paidTokens });
+    return { tokens, freeTokens, paidTokens, costUsd: usd };
+  } catch (err) {
+    logger.warn({ err: err.message }, 'usage metering failed');
+    return null;
+  }
+}
+
+// ---- reads for the UI ----------------------------------------------------------
+
+/** What Settings → Usage and the "See usage" view show for one user. */
+export async function getTokenUsage(userId, { days = 30 } = {}) {
+  const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1 }).lean();
+  const month = await counter(userId, monthKey());
+  const today = await counter(userId, dayKey());
+  const freeUsed = month?.freeTokens ?? 0;
+  const freeLeft = Math.max(0, config.FREE_MONTHLY_TOKENS - freeUsed);
+  const balance = Math.max(0, user?.credits ?? 0);
+  const usedThisMonth = month?.tokens ?? 0;
+  const available = freeLeft + balance;
+  // Percent of what this user had this month (used + still available).
+  const pool = usedThisMonth + available;
+  const percentUsed = pool > 0 ? Math.min(100, Math.round((usedThisMonth / pool) * 1000) / 10) : 0;
+
+  const since = new Date(Date.now() - days * 24 * 3600 * 1000);
+  const uid = oid(userId);
+  const [daily, hunts] = await Promise.all([
+    UsageEvent.aggregate([
+      { $match: { userId: uid, createdAt: { $gte: since } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, tokens: { $sum: '$tokens' } } },
+      { $sort: { _id: 1 } },
+    ]),
+    UsageEvent.aggregate([
+      { $match: { userId: uid, chatId: { $ne: null }, createdAt: { $gte: since } } },
+      { $group: { _id: '$chatId', tokens: { $sum: '$tokens' }, lastAt: { $max: '$createdAt' } } },
+      { $sort: { lastAt: -1 } },
+      { $limit: 10 },
+    ]),
+  ]);
+  return {
+    period: { month: monthKey().slice(2) },
+    balance,
+    free: { monthly: config.FREE_MONTHLY_TOKENS, used: freeUsed, remaining: freeLeft },
+    usedThisMonth,
+    usedToday: today?.tokens ?? 0,
+    dailyCap: config.USER_DAILY_TOKEN_CAP || null,
+    available,
+    percentUsed,
+    unlimited: isAdminUser(user),
+    daily: fillDays(daily, days),
+    hunts: hunts.map((h) => ({ chatId: h._id, tokens: h.tokens, lastAt: h.lastAt.toISOString() })),
+  };
+}
+
+function fillDays(rows, days) {
+  const map = new Map(rows.map((r) => [r._id, r.tokens]));
+  const out = [];
+  for (let i = days - 1; i >= 0; i -= 1) {
+    const d = new Date(Date.now() - i * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    out.push({ date: d, tokens: map.get(d) ?? 0 });
+  }
+  return out;
+}
+
+/** Admin "Usage" tab: spend, revenue and top spenders. */
+export async function getAdminUsage({ days = 30 } = {}) {
+  const { Topup } = await import('../db/models/ops.js');
+  const since = new Date(Date.now() - days * 24 * 3600 * 1000);
+  const monthStart = new Date(`${monthKey().slice(2)}-01T00:00:00.000Z`);
+  const [platformMonth, perDay, perModel, topUsers, revenueMonth, revenueByDay, packsSold, perRoute] = await Promise.all([
+    counter(null, monthKey()),
+    UsageEvent.aggregate([
+      { $match: { createdAt: { $gte: since } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' } } },
+      { $sort: { _id: 1 } },
+    ]),
+    UsageEvent.aggregate([
+      { $match: { createdAt: { $gte: since } } },
+      { $group: { _id: '$model', tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' }, calls: { $sum: 1 } } },
+      { $sort: { costUsd: -1 } },
+    ]),
+    UsageEvent.aggregate([
+      { $match: { createdAt: { $gte: since }, userId: { $ne: null } } },
+      { $group: { _id: '$userId', tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' } } },
+      { $sort: { tokens: -1 } },
+      { $limit: 10 },
+    ]),
+    Topup.aggregate([
+      { $match: { status: 'succeeded', updatedAt: { $gte: monthStart } } },
+      { $group: { _id: '$amount.currency', amount: { $sum: '$amount.amount' }, tokens: { $sum: '$credits' }, count: { $sum: 1 } } },
+    ]),
+    Topup.aggregate([
+      { $match: { status: 'succeeded', updatedAt: { $gte: since } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$updatedAt' } }, amount: { $sum: '$amount.amount' } } },
+      { $sort: { _id: 1 } },
+    ]),
+    Topup.aggregate([
+      { $match: { status: 'succeeded', updatedAt: { $gte: since } } },
+      { $group: { _id: '$packId', count: { $sum: 1 }, amount: { $sum: '$amount.amount' } } },
+      { $sort: { count: -1 } },
+    ]),
+    UsageEvent.aggregate([
+      { $match: { createdAt: { $gte: since } } },
+      { $group: { _id: { $ifNull: ['$route', 'direct'] }, calls: { $sum: 1 }, tokens: { $sum: '$tokens' } } },
+    ]),
+  ]);
+  const { relayInfo, relayStatus } = await import('./llm.js');
+  await relayStatus().catch(() => {});
+  const routeCalls = Object.fromEntries(perRoute.map((r) => [r._id, r]));
+  const totalCalls = perRoute.reduce((n, r) => n + r.calls, 0);
+  const users = await User.find({ _id: { $in: topUsers.map((u) => u._id) } }, { name: 1, email: 1, isGuest: 1, credits: 1 }).lean();
+  const byId = new Map(users.map((u) => [String(u._id), u]));
+  const spentUsd = platformMonth?.costUsd ?? 0;
+  const budget = config.PLATFORM_MONTHLY_BUDGET_USD;
+  const revDays = new Map(revenueByDay.map((r) => [r._id, r.amount]));
+  const dayMap = new Map(perDay.map((r) => [r._id, r]));
+  const series = [];
+  for (let i = days - 1; i >= 0; i -= 1) {
+    const d = new Date(Date.now() - i * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    series.push({ date: d, tokens: dayMap.get(d)?.tokens ?? 0, costUsd: round(dayMap.get(d)?.costUsd ?? 0), revenueMinor: revDays.get(d) ?? 0 });
+  }
+  return {
+    month: monthKey().slice(2),
+    spend: { usd: round(spentUsd), tokens: platformMonth?.tokens ?? 0, calls: platformMonth?.calls ?? 0 },
+    budget: { usd: budget || null, remainingUsd: budget ? round(Math.max(0, budget - spentUsd)) : null, percentUsed: budget ? Math.min(100, Math.round((spentUsd / budget) * 1000) / 10) : null },
+    revenue: {
+      thisMonth: revenueMonth.map((r) => ({ currency: r._id, amount: r.amount, tokensSold: r.tokens, purchases: r.count })),
+      packs: packsSold.map((p) => ({ packId: p._id, purchases: p.count, amount: p.amount })),
+    },
+    daily: series,
+    routing: {
+      relay: relayInfo(),
+      relayCalls: routeCalls.relay?.calls ?? 0,
+      directCalls: routeCalls.direct?.calls ?? 0,
+      relayPercent: totalCalls ? Math.round(((routeCalls.relay?.calls ?? 0) / totalCalls) * 1000) / 10 : null,
+    },
+    models: perModel.map((m) => ({ model: m._id || 'unknown', tokens: m.tokens, costUsd: round(m.costUsd), calls: m.calls })),
+    topUsers: topUsers.map((u) => {
+      const doc = byId.get(String(u._id));
+      return { userId: String(u._id), name: doc?.name ?? 'Deleted user', email: doc?.isGuest ? null : doc?.email ?? null, tokens: u.tokens, costUsd: round(u.costUsd), balance: Math.max(0, doc?.credits ?? 0) };
+    }),
+  };
+}
+
+const round = (n) => Math.round(n * 10000) / 10000;

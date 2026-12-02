@@ -17,6 +17,8 @@ import { createSpacesApi } from './spaces';
 import { createSupportApi } from './support';
 import { createVoicesApi } from './voices';
 import { createWalletApi } from './wallet';
+import { createAdminUsageApi } from './adminUsage';
+import { createPlatformApi } from './platform';
 
 export function createRestApi({ onUnauthorized } = {}) {
   const http = createHttpClient({
@@ -38,6 +40,8 @@ export function createRestApi({ onUnauthorized } = {}) {
     settings: createSettingsApi(http),
     connectors: createConnectorsApi(http),
     wallet: createWalletApi(http),
+    adminUsage: createAdminUsageApi(http),
+    platform: createPlatformApi(http),
     permissions: createPermissionsApi(http),
     data: createDataApi(http),
     support: createSupportApi(http),

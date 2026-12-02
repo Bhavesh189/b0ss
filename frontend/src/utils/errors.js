@@ -32,6 +32,8 @@ export function errorMessage(error) {
     'rate_limited',
     'not_available',
     'not_connected',
+    'budget_exceeded',
+    'platform_not_connected',
   ];
   return showsServerMessage.includes(error.code) && error.message ? error.message : t('errors.generic');
 }

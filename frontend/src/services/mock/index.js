@@ -33,6 +33,12 @@ export function createMockApi() {
         throw new ApiError({ code: 'tts_unavailable', status: 503, message: 'Text to speech is not configured' });
       },
     },
+    adminUsage: {
+      get: async () => {
+        throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
+      },
+    },
+    platform: { list: async () => ({ items: [] }), get: async () => null, refresh: async () => null, update: async () => null },
     ...mockAgentApis,
   };
 }

@@ -22,7 +22,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
 export const ACTIONS = Object.freeze(['start', 'stop', 'restart']);
-export const LOG_SERVICES = Object.freeze(['all', 'api', 'kokoro', 'controller']);
+export const LOG_SERVICES = Object.freeze(['all', 'api', 'relay', 'kokoro', 'controller']);
 
 // Fixed docker compose arguments per action. Nothing from the request is added.
 const ACTION_ARGS = {

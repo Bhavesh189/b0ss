@@ -69,14 +69,19 @@ export function platformDef(platformId) {
 // Platform HTTP clients
 // ---------------------------------------------------------------------------
 
-async function platformFetch(base, path, { auth, query = {}, retries = 3 } = {}) {
+export async function platformFetch(base, path, { auth, query = {}, retries = 3, method = 'GET', body = undefined, returnErrors = false } = {}) {
   const url = new URL(path, base.endsWith('/') ? base : `${base}/`);
   for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) url.searchParams.set(k, v);
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let res;
     try {
-      res = await fetch(url, { headers: { Accept: 'application/json', ...(auth ?? {}) }, signal: AbortSignal.timeout(20000) });
+      res = await fetch(url, {
+        method,
+        headers: { Accept: 'application/json', ...(body !== undefined && { 'Content-Type': 'application/json' }), ...(auth ?? {}) },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(20000),
+      });
     } catch (err) {
       lastErr = errors.platformUnreachable(url.hostname);
       break;
@@ -88,6 +93,11 @@ async function platformFetch(base, path, { auth, query = {}, retries = 3 } = {})
         continue;
       }
       throw errors.rateLimited(Math.ceil(wait / 1000));
+    }
+    // Writes (report submission) need the platform's own error text so the user knows why.
+    if (returnErrors && !res.ok && res.status !== 401) {
+      const detail = await res.json().catch(() => null);
+      return { __error: true, status: res.status, detail };
     }
     if (res.status === 401 || res.status === 403) throw errors.platformUnauthorized(url.hostname);
     if (!res.ok) throw errors.platformUnreachable(url.hostname);
@@ -104,7 +114,7 @@ async function platformFetch(base, path, { auth, query = {}, retries = 3 } = {})
 const hackerOneAuth = (c) => ({ Authorization: `Basic ${Buffer.from(`${c.username}:${c.token}`).toString('base64')}` });
 const bugcrowdAuth = (c) => ({ Authorization: `Token ${c.token}` });
 
-function authFor(platform, credentials) {
+export function authFor(platform, credentials) {
   return platform === 'hackerone' ? hackerOneAuth(credentials) : bugcrowdAuth(credentials);
 }
 
@@ -370,8 +380,11 @@ export async function connectPlatform(userId, platform, credentials) {
     { $set: { ...encrypted, maskedKey, accountHandle: credentials.username ?? null, status: 'connected', lastError: null, connectedAt: new Date(), lastSyncedAt: null } },
     { upsert: true, new: true },
   );
-  // Best-effort sync; a sync failure must not fail the connect.
-  syncPlatform(userId, platform).catch((err) => logger.warn({ err: err.message }, 'armory sync failed after connect'));
+  // Best-effort sync; a sync failure must not fail the connect. Then wake any hunt
+  // that was waiting on a "Connect <platform>" card (after the sync, so its programs are there).
+  syncPlatform(userId, platform)
+    .catch((err) => logger.warn({ err: err.message }, 'armory sync failed after connect'))
+    .finally(() => import('./connectCards.js').then(({ resolveConnectCards }) => resolveConnectCards(String(userId), platform)).catch(() => {}));
   return toPlatform(userId, def, doc.toObject());
 }
 

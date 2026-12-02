@@ -1,0 +1,179 @@
+/* Admin → Usage & revenue */
+
+.admin-usage {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.admin-usage__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.admin-usage__title {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.admin-usage__kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.admin-usage__kpi {
+  display: grid;
+  gap: 2px;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.admin-usage__kpi dt {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.admin-usage__kpi dd {
+  margin: 0;
+  font-size: var(--text-2xl);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-usage__kpi span {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.admin-usage__kpi.is-warn dd {
+  color: var(--warning, #d98b1c);
+}
+
+.admin-usage__kpi.is-bad dd {
+  color: var(--danger, #d64545);
+}
+
+.admin-usage__bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.admin-usage__bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.admin-usage__sub {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.admin-usage__chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 120px;
+}
+
+.admin-usage__col {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  height: 100%;
+  min-width: 0;
+}
+
+.admin-usage__barcol {
+  width: 100%;
+  min-height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+
+.admin-usage__rev {
+  position: absolute;
+  left: 50%;
+  bottom: -8px;
+  width: 5px;
+  height: 5px;
+  margin-left: -2.5px;
+  border-radius: 50%;
+  background: var(--success, #2f9e63);
+}
+
+.admin-usage__tables {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.admin-usage__tables > div {
+  display: grid;
+  gap: var(--space-2);
+  overflow-x: auto;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.admin-table th {
+  padding: 0 6px 6px;
+  text-align: left;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.admin-table td {
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.admin-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.admin-table .mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  word-break: break-all;
+}
+
+.admin-usage__user {
+  display: block;
+}
+
+.admin-usage__email {
+  display: block;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.admin-usage__route {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}

@@ -17,9 +17,60 @@ import crypto from 'node:crypto';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
+import { currentMeter, assertWithinBudget, recordUsage } from './metering.js';
 
 export function llmConfigured() {
-  return config.aiConfigured && Boolean(config.AI_API_KEY);
+  return config.aiConfigured;
+}
+
+// ---- hybrid routing: laptop relay first, direct key as the safety net -------
+/*
+  AI_RELAY_URL points at the relay on Bhavesh's laptop (paid key). Its health is
+  checked at most every 30 s with a 2 s timeout and cached. Up -> calls go there;
+  any connection error / timeout / 5xx / 429 / auth failure from the relay marks it
+  down and the same call goes to AI_BASE_URL with the normal retry + model fallback.
+  Metering and budgets run the same way on both paths.
+*/
+const RELAY_TTL_MS = 30_000;
+const RELAY_DOWN_TTL_MS = 30_000;
+const relay = { state: 'unknown', checkedAt: 0, lastError: null, served: 0, failed: 0 };
+
+function relayBase() {
+  return config.AI_RELAY_URL.replace(/\/$/, '');
+}
+
+export async function relayStatus({ fresh = false } = {}) {
+  if (!config.aiRelayConfigured) return 'off';
+  const ttl = relay.state === 'down' ? RELAY_DOWN_TTL_MS : RELAY_TTL_MS;
+  if (!fresh && relay.state !== 'unknown' && Date.now() - relay.checkedAt < ttl) return relay.state;
+  try {
+    const res = await fetch(`${relayBase()}/health`, { headers: { 'x-relay-token': config.AI_RELAY_TOKEN }, signal: AbortSignal.timeout(2000) });
+    relay.state = res.ok ? 'up' : 'down';
+    relay.lastError = res.ok ? null : `health ${res.status}`;
+  } catch (err) {
+    relay.state = 'down';
+    relay.lastError = err.name === 'TimeoutError' ? 'timeout' : 'unreachable';
+  }
+  relay.checkedAt = Date.now();
+  return relay.state;
+}
+
+function markRelayDown(reason) {
+  relay.state = 'down';
+  relay.checkedAt = Date.now();
+  relay.lastError = reason;
+  relay.failed += 1;
+  logger.warn({ reason }, 'AI relay unavailable, using the direct key');
+}
+
+/** For /health and the admin page. */
+export function relayInfo() {
+  return { state: config.aiRelayConfigured ? relay.state : 'off', checkedAt: relay.checkedAt ? new Date(relay.checkedAt).toISOString() : null, lastError: relay.lastError, servedSinceStart: relay.served, fallbacksSinceStart: relay.failed };
+}
+
+/** Test hook */
+export function resetRelayCache() {
+  Object.assign(relay, { state: 'unknown', checkedAt: 0, lastError: null, served: 0, failed: 0 });
 }
 
 export function requireLlm() {
@@ -83,10 +134,14 @@ function parseSseChunk(text, onEvent) {
  * - `tools` is an array of OpenAI-style function definitions.
  * Returns `{ content, toolCalls: [{id, name, arguments}], usage, model, finishReason }`.
  */
-export async function chatCompletions({ messages, tools = null, model, stream = false, onDelta = null, signal = null, maxTokens = config.AI_MAX_OUTPUT_TOKENS, temperature = 0.2, useCache = false }) {
+export async function chatCompletions({ messages, tools = null, model, stream = false, onDelta = null, signal = null, maxTokens = config.AI_MAX_OUTPUT_TOKENS, temperature = 0.2, useCache = false, meter = null }) {
   requireLlm();
   const chosen = model || pickModel('strong');
+  // Spending control: who pays for this call (set by the worker / voice call / route).
+  const meterCtx = meter ?? currentMeter();
+  await assertWithinBudget(meterCtx?.userId ?? null);
   const url = `${config.AI_BASE_URL.replace(/\/$/, '')}/chat/completions`;
+  const directAuth = { Authorization: `Bearer ${config.AI_API_KEY}` };
 
   if (useCache && !stream) {
     const hit = cacheGet(cacheKey(chosen, messages, tools));
@@ -111,11 +166,33 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
   const TRANSIENT = new Set([500, 502, 503, 504]);
   let res;
   let lastError;
-  outer: for (const candidate of candidates) {
+  let route = 'direct';
+
+  // 1) Laptop relay, when it's up. One try: if it hiccups, the direct path takes over.
+  if ((await relayStatus()) === 'up') {
+    try {
+      const relayed = await sendOnce(`${relayBase()}/chat/completions`, body, signal, { 'x-relay-token': config.AI_RELAY_TOKEN });
+      if (relayed.ok) {
+        res = relayed;
+        route = 'relay';
+        relay.served += 1;
+      } else {
+        await relayed.text().catch(() => '');
+        markRelayDown(`status ${relayed.status}`);
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      markRelayDown(err.message);
+    }
+  }
+  if (!res && !config.aiDirectConfigured) throw errors.server('The AI server (laptop) is offline and no backup AI key is set on this server.');
+
+  // 2) Direct key (Render's own), with retry + model fallback.
+  if (!res) outer: for (const candidate of candidates) {
     body.model = candidate;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (attempt > 0) await sleep(800 * 2 ** (attempt - 1), signal);
-      res = await sendOnce(url, body, signal);
+      res = await sendOnce(url, body, signal, directAuth);
       if (res.ok) {
         if (candidate !== chosen) logger.warn({ from: chosen, to: candidate }, 'AI fell back to another model');
         break outer;
@@ -194,15 +271,26 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     usage: usage ?? { prompt_tokens: estimateTokens(JSON.stringify(messages)), completion_tokens: estimateTokens(content) },
     model: body.model,
     finishReason,
+    route,
   };
   if (useCache && !stream) cacheSet(cacheKey(chosen, messages, tools), result);
+  await recordUsage({
+    userId: meterCtx?.userId ?? null,
+    chatId: meterCtx?.chatId ?? null,
+    jobId: meterCtx?.jobId ?? null,
+    kind: meterCtx?.kind ?? 'other',
+    model: result.model,
+    route,
+    promptTokens: result.usage?.prompt_tokens ?? 0,
+    completionTokens: result.usage?.completion_tokens ?? 0,
+  });
   return result;
 }
 
 /** Embeddings for memory search; falls back to the local hash embedder (memory.js) when none is configured. */
 export async function embedTexts(texts) {
   requireLlm();
-  if (!config.AI_EMBEDDING_MODEL) return null;
+  if (!config.AI_EMBEDDING_MODEL || !config.aiDirectConfigured) return null;
   const url = `${config.AI_BASE_URL.replace(/\/$/, '')}/embeddings`;
   const res = await fetch(url, {
     method: 'POST',
@@ -236,7 +324,7 @@ function sleep(ms, signal) {
 }
 
 /** One HTTP attempt with its own timeout. Network failures become typed errors. */
-async function sendOnce(url, body, signal) {
+async function sendOnce(url, body, signal, auth) {
   if (signal?.aborted) throw errors.server('The AI request was cancelled');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.AI_REQUEST_TIMEOUT_MS);
@@ -245,7 +333,7 @@ async function sendOnce(url, body, signal) {
   try {
     return await fetch(url, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${config.AI_API_KEY}`, 'Content-Type': 'application/json' },
+      headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
     });

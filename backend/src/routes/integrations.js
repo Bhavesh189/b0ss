@@ -23,6 +23,7 @@ export function publicIntegrationRoutes() {
     if (!['razorpay', 'stripe'].includes(provider)) throw errors.notFound('Provider');
     const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body ?? {}));
     const signature = req.get(provider === 'razorpay' ? 'x-razorpay-signature' : 'stripe-signature');
+    // Answers 4xx on a bad signature so the gateway shows the failure in its dashboard.
     await integrations.handlePaymentWebhook(provider, raw, signature);
     res.json({ received: true });
   }));
@@ -56,9 +57,12 @@ export function integrationRoutes() {
     res.json(await integrations.getWallet(req.user));
   }));
   r.post('/wallet/topups', requireFullAccount(), validate({
-    body: z.object({ packId: z.string().max(40).optional(), amount: z.number().int().positive().max(100_000_000).optional() }).strict(),
+    body: z.object({ packId: z.string().max(40) }).strict(),
   }), asyncHandler(async (req, res) => {
     res.status(201).json(await integrations.createTopup(req.userId, req.body));
+  }));
+  r.get('/wallet/topups/:topupId', validate({ params: z.object({ topupId: z.string().regex(/^[a-f0-9]{24}$/) }) }), asyncHandler(async (req, res) => {
+    res.json(await integrations.getTopup(req.userId, req.params.topupId));
   }));
   r.get('/wallet/transactions', validate({ query: z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }) }), asyncHandler(async (req, res) => {
     res.json(await integrations.listTransactions(req.userId, req.query));

@@ -13,6 +13,7 @@
  */
 import crypto from 'node:crypto';
 import { config } from '../config/env.js';
+import { runMetered } from './metering.js';
 import { errors } from '../lib/errors.js';
 import { Job } from '../db/models/ops.js';
 import { logger } from '../lib/logger.js';
@@ -161,7 +162,8 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       if (!handler) throw new Error(`No handler for job kind ${job.kind}`);
       const fresh = await Job.findById(job._id);
       if (!fresh || fresh.cancelRequested) return;
-      const result = await handler(fresh);
+      // Every AI call this job makes is metered to its user (see services/metering.js).
+      const result = await runMetered({ userId: String(fresh.userId), chatId: fresh.chatId ?? null, jobId: String(fresh._id), kind: fresh.kind }, () => handler(fresh));
       await Job.updateOne(
         { _id: job._id },
         { $set: { status: 'done', result: result ?? null, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } },
@@ -192,7 +194,8 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
         return;
       }
       const attempts = (fresh?.attempts ?? 1) + 1;
-      if (attempts >= 3) {
+      // Out of tokens / over budget: retrying would only fail again.
+      if (attempts >= 3 || err?.code === 'budget_exceeded') {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'failed', error: { message: String(err.message ?? err).slice(0, 500) }, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } });
       } else {
         // Transient failure: re-queue with backoff so a restart resumes from the checkpoint.

@@ -669,6 +669,7 @@
 .topup__pack {
   position: relative;
   display: grid;
+  align-content: start;
   gap: 2px;
   padding: var(--space-4);
   border: 1px solid var(--border);
@@ -706,7 +707,29 @@
 .topup__price {
   margin-top: 6px;
   font-family: var(--font-mono);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+
+.topup__name {
   font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-muted);
+}
+
+.topup__rate {
+  margin-bottom: var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--text-faint, var(--text-muted));
+}
+
+.topup__pack .button {
+  width: 100%;
+  min-height: 40px;
+}
+
+.data-table-wrap {
+  overflow-x: auto;
 }
 
 .topup__custom {

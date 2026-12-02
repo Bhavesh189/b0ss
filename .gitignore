@@ -27,3 +27,6 @@ screenshots/
 Thumbs.db
 .vscode/
 .idea/
+
+# node_modules symlinks in extra worktrees
+node_modules

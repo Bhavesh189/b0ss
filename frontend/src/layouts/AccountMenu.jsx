@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
 import { env } from '../config/env';
 import { t } from '../i18n';
 import { clearControlToken } from '../features/admin/controlApi';
+import { useTokenUsage } from '../features/usage/useTokenUsage';
 import './AccountMenu.css';
 
 /*
@@ -22,8 +23,12 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
   const displayName = user?.name || (isPreview ? t('account.guest') : t('account.you'));
   const meta = isGuestAccount ? t('guest.notSaved') : user?.email || (isPreview ? t('account.preLaunch') : t('nav.settings'));
 
+  const usage = useTokenUsage(status === 'signed-in' && !isPreview);
+  const percent = usage?.unlimited ? null : usage?.percentUsed;
+
   const items = [
     { icon: 'settings', label: t('nav.settings'), run: () => navigate(ROUTES.settings) },
+    { icon: 'chart', label: t('account.seeUsage'), run: () => navigate(ROUTES.usage), meter: percent },
     { icon: 'wallet', label: t('settings.sections.wallet'), run: () => navigate(ROUTES.settingsSection('wallet')) },
     { icon: 'armory', label: t('nav.armory'), run: () => navigate(ROUTES.armory) },
     // Only accounts listed in the server's ADMIN_EMAILS get isAdmin
@@ -96,12 +101,18 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
   );
 }
 
-function MenuItem({ icon, label, run, hint, tone }) {
+function MenuItem({ icon, label, run, hint, tone, meter }) {
   return (
     <Menu.Item className={`dropdown__item ${tone ? `dropdown__item--${tone}` : ''}`} onSelect={run}>
       <Icon name={icon} size={16} />
       <span>{label}</span>
       {hint && <Kbd>{hint}</Kbd>}
+      {typeof meter === 'number' && (
+        <span className={`account-menu__meter ${meter >= 90 ? 'is-high' : ''}`} aria-label={t('account.percentUsed', { percent: meter })}>
+          <span className="account-menu__meter-bar"><span style={{ width: `${Math.min(100, meter)}%` }} /></span>
+          {Math.round(meter)}%
+        </span>
+      )}
     </Menu.Item>
   );
 }

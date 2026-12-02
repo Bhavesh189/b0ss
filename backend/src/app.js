@@ -18,6 +18,8 @@ import { fileRoutes, signedRoutes } from './routes/files.js';
 import { chatRoutes } from './routes/chats.js';
 import { agentRoutes } from './routes/agent.js';
 import { armoryRoutes } from './routes/armory.js';
+import { adminUsageRoutes } from './routes/adminUsage.js';
+import { platformRoutes } from './routes/platform.js';
 import { integrationRoutes, publicIntegrationRoutes } from './routes/integrations.js';
 import { dataRoutes, exportDownloadRoutes } from './routes/data.js';
 import { voiceRoutes } from './routes/voice.js';
@@ -64,8 +66,9 @@ export function createApp() {
     next();
   });
 
-  app.get('/health', (_req, res) => {
-    res.json({ ok: true, db: mongoose.connection.readyState === 1 ? 'up' : 'down', ai: config.aiConfigured ? 'configured' : 'not_configured' });
+  app.get('/health', async (_req, res) => {
+    const { relayStatus } = await import('./services/llm.js');
+    res.json({ ok: true, db: mongoose.connection.readyState === 1 ? 'up' : 'down', ai: config.aiConfigured ? 'configured' : 'not_configured', ai_relay: await relayStatus() });
   });
 
   const v1 = express.Router();
@@ -80,6 +83,8 @@ export function createApp() {
   v1.use(agentRoutes());
   v1.use(armoryRoutes());
   v1.use(integrationRoutes());
+  v1.use(adminUsageRoutes());
+  v1.use(platformRoutes());
   v1.use(dataRoutes());
   v1.use(voiceRoutes());
   v1.use(adminRoutes());

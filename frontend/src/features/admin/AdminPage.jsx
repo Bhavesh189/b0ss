@@ -8,6 +8,7 @@ import { ROUTES } from '../../config/app';
 import { env } from '../../config/env';
 import { useAuth } from '../../context/AuthContext';
 import { controlApi, ensureControlToken } from './controlApi';
+import AdminUsage from './AdminUsage';
 import './AdminPage.css';
 
 /*
@@ -28,7 +29,7 @@ const STATE_LABEL = {
   docker_unavailable: 'Docker not running',
 };
 const STATE_TONE = { on: 'ok', off: 'idle', docker_unavailable: 'bad' };
-const SERVICES = ['all', 'api', 'kokoro', 'controller'];
+const SERVICES = ['all', 'api', 'relay', 'kokoro', 'controller'];
 const MAX_LINES = 2000;
 
 export default function AdminPage() {
@@ -184,6 +185,7 @@ function AdminConsole({ token, onLostAccess, onBack }) {
         </section>
 
         <LogViewer token={token} disabled={state === 'offline'} />
+        {state !== 'offline' && <AdminUsage />}
         <p className="admin__foot">Controller: {env.controlUrl}</p>
       </main>
 

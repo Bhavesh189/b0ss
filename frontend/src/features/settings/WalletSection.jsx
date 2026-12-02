@@ -1,33 +1,61 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import Button from '../../components/Button';
-import { TextField } from '../../components/Field';
 import GuestNotice from '../../components/GuestNotice';
 import Icon from '../../components/Icon';
 import Skeleton from '../../components/Skeleton';
+import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import { useAsync } from '../../hooks/useAsync';
 import { t } from '../../i18n';
 import { api } from '../../services';
+import { openRazorpayCheckout } from '../../services/payments/razorpayCheckout';
 import { formatShortDate } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
-import { SettingsGroup, SettingsNote, SettingsSectionHeader } from './SettingsBlocks';
+import { formatMoney, formatTokens } from '../../utils/tokens';
 import { goToSafeUrl } from '../../utils/url';
-
-// Amounts are in the smallest currency unit (paise for INR), as in the API
-const formatMoney = ({ amount, currency }) =>
-  new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 0 }).format(amount / 100);
+import { announceUsageChanged } from '../usage/useTokenUsage';
+import { SettingsGroup, SettingsNote, SettingsSectionHeader } from './SettingsBlocks';
 
 /*
-  Balance, top-up and history. Top-up only: there are no withdrawals.
-  A top-up asks the server for a checkout session and sends the browser to
-  the gateway. The balance changes only when the gateway confirms the
-  payment to the server (webhook), never on the client. Without a gateway
-  the server says payments_unavailable and we show that plainly.
+  Token wallet: "pay ₹X, get Y tokens". One-time payments, no subscription.
+  Buying asks the server for a checkout (Stripe page or Razorpay popup,
+  whichever the server has set up). Tokens are added ONLY when the payment
+  provider's signed webhook reaches the server; the browser just waits for
+  the purchase to show as succeeded. Without a provider the server says so
+  and Buy stays disabled.
 */
 export default function WalletSection() {
   const wallet = useAsync(() => api.wallet.get().catch(() => null), []);
   const transactions = useAsync(() => api.wallet.listTransactions({ limit: 20 }), []);
+  const usage = useAsync(() => api.auth.getUsage().catch(() => null), []);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const toast = useToast();
   const data = wallet.data;
   const paymentsReady = Boolean(data?.paymentsAvailable);
+  const freeLeft = usage.data?.tokens?.free?.remaining;
+
+  const refresh = () => {
+    wallet.reload();
+    transactions.reload();
+    usage.reload();
+    announceUsageChanged();
+  };
+
+  // Back from Stripe Checkout (?payment=success|cancelled): the webhook may land a moment later.
+  useEffect(() => {
+    const result = searchParams.get('payment');
+    if (!result) return;
+    setSearchParams({}, { replace: true });
+    if (result === 'cancelled') toast.show(t('wallet.cancelled'));
+    if (result === 'success') {
+      toast.show(t('wallet.waiting'));
+      const timers = [2000, 6000, 15000].map((ms) => setTimeout(refresh, ms));
+      return () => timers.forEach(clearTimeout);
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <>
@@ -40,9 +68,12 @@ export default function WalletSection() {
           {wallet.isLoading ? (
             <Skeleton count={1} height={40} />
           ) : (
-            <span className="wallet-balance__amount">{data ? data.credits.toLocaleString('en-IN') : '0'}</span>
+            <span className="wallet-balance__amount">{formatTokens(data?.tokens ?? data?.credits ?? 0)}</span>
           )}
-          <span className="wallet-balance__unit">{t('wallet.credits')}</span>
+          <span className="wallet-balance__unit">
+            {t('wallet.tokens')}
+            {typeof freeLeft === 'number' && ` · ${t('wallet.freeLeft', { free: formatTokens(freeLeft) })}`}
+          </span>
         </div>
         <span className="wallet-balance__icon">
           <Icon name="wallet" size={22} />
@@ -51,7 +82,7 @@ export default function WalletSection() {
 
       <SettingsGroup title={t('wallet.topUp')} description={t('wallet.topUpHint')}>
         {!wallet.isLoading && !paymentsReady && <SettingsNote icon={<Icon name="lock" size={15} />}>{t('wallet.unavailable')}</SettingsNote>}
-        {data?.packs?.length > 0 && <TopUpForm wallet={data} disabled={!paymentsReady} />}
+        {data?.packs?.length > 0 && <PackGrid packs={data.packs} disabled={!paymentsReady} onPurchased={refresh} />}
       </SettingsGroup>
 
       <SettingsGroup title={t('wallet.history')}>
@@ -60,98 +91,92 @@ export default function WalletSection() {
         ) : !transactions.data?.items?.length ? (
           <SettingsNote>{t('wallet.noTransactions')}</SettingsNote>
         ) : (
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>{t('wallet.date')}</th>
-                <th>{t('wallet.description')}</th>
-                <th className="data-table__num">{t('wallet.credits')}</th>
-                <th className="data-table__num">{t('wallet.amount')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {transactions.data.items.map((item) => (
-                <tr key={item.id}>
-                  <td>{formatShortDate(item.createdAt)}</td>
-                  <td>{item.description}</td>
-                  <td className={`data-table__num ${item.credits > 0 ? 'is-positive' : ''}`}>
-                    {item.credits > 0 ? '+' : ''}
-                    {item.credits.toLocaleString('en-IN')}
-                  </td>
-                  <td className="data-table__num">{item.amount ? formatMoney(item.amount) : '—'}</td>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>{t('wallet.date')}</th>
+                  <th>{t('wallet.description')}</th>
+                  <th className="data-table__num">{t('wallet.tokens')}</th>
+                  <th className="data-table__num">{t('wallet.amount')}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {transactions.data.items.map((item) => (
+                  <tr key={item.id}>
+                    <td>{formatShortDate(item.createdAt)}</td>
+                    <td>{item.description}</td>
+                    <td className={`data-table__num ${item.credits > 0 ? 'is-positive' : ''}`}>
+                      {item.credits > 0 ? '+' : ''}
+                      {formatTokens(Math.abs(item.credits))}
+                    </td>
+                    <td className="data-table__num">{item.amount ? formatMoney(item.amount) : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </SettingsGroup>
     </>
   );
 }
 
-function TopUpForm({ wallet, disabled }) {
-  const [packId, setPackId] = useState(wallet.packs[0]?.id ?? null);
-  const [custom, setCustom] = useState('');
-  const [error, setError] = useState('');
-  const [isPaying, setIsPaying] = useState(false);
-  const currency = wallet.packs[0]?.price.currency ?? 'INR';
-  const minCustom = wallet.minCustomAmount ?? 0;
+function PackGrid({ packs, disabled, onPurchased }) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const [busyId, setBusyId] = useState(null);
 
-  const pay = async () => {
-    setError('');
-    const customAmount = Math.round(Number(custom) * 100);
-    if (custom && customAmount < minCustom) return setError(t('wallet.minAmount', { amount: formatMoney({ amount: minCustom, currency }) }));
-    setIsPaying(true);
+  // After the Razorpay popup: wait for the server (webhook) to confirm, then refresh.
+  const waitForCredit = async (topupId) => {
+    for (const ms of [1500, 3000, 5000, 8000, 12000]) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      const purchase = await api.wallet.getTopup(topupId).catch(() => null);
+      if (purchase?.status === 'succeeded') {
+        toast.success(t('wallet.added', { tokens: formatTokens(purchase.tokens) }));
+        onPurchased();
+        return;
+      }
+    }
+    toast.show(t('wallet.stillPending'));
+    onPurchased();
+  };
+
+  const buy = async (pack) => {
+    setBusyId(pack.id);
     try {
-      const intent = await api.wallet.createTopup(custom ? { amount: customAmount } : { packId });
-      // Hosted checkout: leave the app; the server confirms the payment via webhook
-      if (intent?.checkoutUrl) goToSafeUrl(intent.checkoutUrl);
+      const intent = await api.wallet.createTopup({ packId: pack.id });
+      if (intent?.provider === 'razorpay') {
+        const outcome = await openRazorpayCheckout(intent, { name: user?.name, email: user?.email });
+        if (outcome === 'paid') {
+          toast.show(t('wallet.waiting'));
+          await waitForCredit(intent.topupId);
+        }
+      } else if (intent?.checkoutUrl) {
+        goToSafeUrl(intent.checkoutUrl); // Stripe hosted page; comes back to ?payment=success
+      }
     } catch (failure) {
-      setError(errorMessage(failure));
+      toast.error(errorMessage(failure));
     } finally {
-      setIsPaying(false);
+      setBusyId(null);
     }
   };
 
   return (
-    <div className="topup">
-      <div className="topup__packs" role="radiogroup" aria-label={t('wallet.packs')}>
-        {wallet.packs.map((pack) => (
-          <button
-            key={pack.id}
-            type="button"
-            role="radio"
-            aria-checked={!custom && packId === pack.id}
-            className="topup__pack"
-            onClick={() => {
-              setPackId(pack.id);
-              setCustom('');
-            }}
-            disabled={disabled}
-          >
-            {pack.badge && <span className="tag tag--accent">{pack.badge}</span>}
-            <span className="topup__credits">{pack.credits.toLocaleString('en-IN')}</span>
-            <span className="topup__unit">{t('wallet.credits')}</span>
-            <span className="topup__price">{formatMoney(pack.price)}</span>
-          </button>
-        ))}
-      </div>
-      <div className="topup__custom">
-        <TextField
-          label={t('wallet.customAmount', { currency })}
-          type="number"
-          inputMode="decimal"
-          min={minCustom / 100}
-          value={custom}
-          onChange={setCustom}
-          disabled={disabled}
-          error={error || undefined}
-          hint={t('wallet.minAmount', { amount: formatMoney({ amount: minCustom, currency }) })}
-        />
-        <Button variant="primary" onClick={pay} isLoading={isPaying} disabled={disabled}>
-          {t('wallet.continue')}
-        </Button>
-      </div>
+    <div className="topup__packs">
+      {packs.map((pack) => (
+        <div key={pack.id} className="topup__pack">
+          {pack.badge && <span className="tag tag--accent">{pack.badge}</span>}
+          <span className="topup__name">{pack.name}</span>
+          <span className="topup__credits">{formatTokens(pack.tokens)}</span>
+          <span className="topup__unit">{t('wallet.tokens')}</span>
+          <span className="topup__price">{formatMoney(pack.price)}</span>
+          <span className="topup__rate">{t('wallet.perToken', { price: formatMoney({ amount: Math.round((pack.price.amount / pack.tokens) * 1_000_000), currency: pack.price.currency }) })}</span>
+          <Button variant={pack.badge ? 'primary' : 'secondary'} onClick={() => buy(pack)} isLoading={busyId === pack.id} disabled={disabled || (busyId && busyId !== pack.id)}>
+            {t('wallet.buy')}
+          </Button>
+        </div>
+      ))}
     </div>
   );
 }

@@ -6,6 +6,7 @@ import { clientId } from '../../utils/format';
 import { isAbortError } from '../../utils/errors';
 import { setAvatarActivity } from '../avatar';
 import { takeFirstMessage } from './outbox';
+import { announceUsageChanged } from '../usage/useTokenUsage';
 
 const HISTORY_PAGE_SIZE = 50;
 
@@ -112,6 +113,7 @@ export function useChat(chatId) {
         }
       } finally {
         if (isGated) refreshUser();
+        announceUsageChanged(); // account-menu meter
         if (streamRef.current?.controller === controller) streamRef.current = null;
         setIsReplying(false);
         setAvatarActivity({ state: 'idle' });
@@ -226,6 +228,9 @@ export function useChat(chatId) {
     return updated;
   }, []);
 
+  // A connect / vault card was completed: hide it now (the server event follows)
+  const dropApproval = useCallback((approvalId) => setApprovals((current) => current.filter((item) => item.id !== approvalId)), []);
+
   const editAndResend = useCallback(
     (messageId, content) => {
       const messages = messagesRef.current;
@@ -289,6 +294,7 @@ export function useChat(chatId) {
     jobs,
     approvals,
     decideApproval,
+    dropApproval,
     hasEarlier: Boolean(historyCursor),
     send,
     stop,

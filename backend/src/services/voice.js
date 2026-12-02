@@ -139,6 +139,66 @@ export function voiceSocketUrl() {
   return `${base.startsWith('https') ? base.replace('https', 'wss') : base.replace('http', 'ws')}/v1/voice`;
 }
 
+/** Short summary of the user's platform reports so "what's the status of my report?" works on a call. */
+async function reportsBrief(userId) {
+  try {
+    const { listSubmissions } = await import('./platform.js');
+    const reports = await listSubmissions(userId, { limit: 8 });
+    if (!reports.length) return '';
+    const lines = reports.map((r) => {
+      const last = r.activities.filter((a) => a.fromProgram).slice(-1)[0];
+      return `- "${r.title}" (${r.platform}, ${r.programName}): ${r.platformState ?? r.status}${last ? `; latest triage message: ${String(last.message).slice(0, 200)}` : ''}`;
+    });
+    return `\n\nThe user's bug bounty reports (most recent first):\n${lines.join('\n')}`;
+  } catch {
+    return '';
+  }
+}
+
+const CALL_PROMPT = [
+  'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational.',
+  'Never ask the user to say, type or paste a password, API key or token. For a HackerOne/Bugcrowd token call request_platform_connect; for any other login or key call request_vault_secret. A secure card appears on their screen; then say so in one short line.',
+].join(' ');
+
+const CALL_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'request_platform_connect',
+      description: 'Show a secure "Connect <platform>" card on the user\'s screen to link HackerOne or Bugcrowd.',
+      parameters: { type: 'object', properties: { platform: { type: 'string', description: 'hackerone or bugcrowd' }, reason: { type: 'string' } }, required: ['platform'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'request_vault_secret',
+      description: 'Show a Secure Vault card on screen for a login or API key (never collect it by voice).',
+      parameters: { type: 'object', properties: { label: { type: 'string' }, allowedHosts: { type: 'array', items: { type: 'string' } }, fields: { type: 'array', items: { type: 'string' } } }, required: ['label'] },
+    },
+  },
+];
+
+async function callCard(userId, callId, toolCall) {
+  let args = {};
+  try {
+    args = typeof toolCall.arguments === 'string' ? JSON.parse(toolCall.arguments || '{}') : toolCall.arguments ?? {};
+  } catch {
+    /* bad JSON from the model: treat as empty */
+  }
+  if (toolCall.name === 'request_platform_connect') {
+    const { requestPlatformConnect } = await import('./connectCards.js');
+    return requestPlatformConnect(userId, { platform: String(args.platform ?? '').toLowerCase(), reason: args.reason, callId });
+  }
+  if (toolCall.name === 'request_vault_secret') {
+    const { createVaultRequest } = await import('./agentCore.js');
+    const fields = Array.isArray(args.fields) && args.fields.length ? args.fields.map(String).slice(0, 10) : ['value'];
+    const req = await createVaultRequest(userId, { chatId: null, label: String(args.label ?? 'Secret').slice(0, 200), allowedHosts: Array.isArray(args.allowedHosts) ? args.allowedHosts.map(String).slice(0, 20) : [], fields });
+    return { card: { kind: 'vault', approvalId: req.approvalId, vaultId: req.id, title: `Secret needed: ${req.label}`, fields: req.fields, allowedHosts: req.allowedHosts } };
+  }
+  return null;
+}
+
 export async function createCall(userId, { voiceId = null } = {}) {
   // A call is a conversation: no free messages left and no Google means no call.
   await assertCanReply(userId);
@@ -217,6 +277,12 @@ export function attachVoiceServer(httpServer) {
       }
       if (!authed) return; // ignore everything until auth succeeds
       if (msg.type === 'mute') muted = Boolean(msg.muted);
+      // Typed (or browser-transcribed) line during a call
+      if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+        const text = msg.text.trim().slice(0, 2000);
+        history.push({ role: 'user', text, at: new Date().toISOString() });
+        await respond(text);
+      }
       if (msg.type === 'end') {
         await endCall(authed.userId, callId).catch(() => {});
         send({ type: 'state', state: 'ended' });
@@ -249,16 +315,30 @@ export function attachVoiceServer(httpServer) {
       let reply = 'Voice replies need an AI provider configured on the server.';
       try {
         const res = await chatCompletions({
+          meter: { userId: authed.userId, kind: 'voice' },
           model: pickModel('fast'),
           messages: [
-            { role: 'system', content: 'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational.' },
+            { role: 'system', content: `${CALL_PROMPT}${await reportsBrief(authed.userId)}` },
             ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
             { role: 'user', content: text },
           ],
+          tools: CALL_TOOLS,
           temperature: 0.4,
         });
         reply = res.content || reply;
+        // Card tools: put the secure card on screen (call view + approvals) and say so.
+        const call = res.toolCalls?.[0];
+        if (call) {
+          const card = await callCard(authed.userId, callId, call).catch((err) => ({ error: err.message }));
+          if (card?.card) {
+            send({ type: 'card', card: card.card });
+            reply = res.content?.trim() || (card.card.kind === 'vault' ? "I've put a Secure Vault card on screen. Enter it there, not out loud." : card.card.needsGoogle ? "I've put a card on screen. Continue with Google first, then you can link it." : `I've put a connect card for ${card.card.platformName} on screen.`);
+          } else if (card?.alreadyConnected) {
+            reply = res.content?.trim() || 'That platform is already linked.';
+          }
+        }
       } catch (err) {
+        if (err.code === 'budget_exceeded') reply = err.message;
         logger.debug({ err: err.message }, 'call reply failed');
       }
       history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });

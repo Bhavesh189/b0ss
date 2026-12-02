@@ -65,7 +65,7 @@ export default function ExistingChat({ chatId }) {
 
       <div className="chat-page__footer">
         <ScrollToBottomButton isVisible={!isAtBottom && chat.status === 'ready'} onClick={() => scrollToBottom()} />
-        <HuntActivity jobs={chat.jobs} approvals={chat.approvals} onDecide={chat.decideApproval} />
+        <HuntActivity jobs={chat.jobs} approvals={chat.approvals} onDecide={chat.decideApproval} onResolved={chat.dropApproval} />
         <Composer
           onSend={send}
           onStop={chat.stop}

@@ -36,7 +36,8 @@ export const errors = {
   aiNotConfigured: () =>
     new AppError(503, 'ai_not_configured', 'The AI model is not connected yet. Add an AI provider to the server to enable replies.'),
   ttsUnavailable: () => new AppError(503, 'tts_unavailable', 'Text-to-speech is not configured on this server'),
-  paymentsUnavailable: () => new AppError(503, 'payments_unavailable', 'Payments are not available yet'),
+  budgetExceeded: (message, details = {}) => new AppError(402, 'budget_exceeded', message, details),
+  paymentsUnavailable: () => new AppError(503, 'payments_unavailable', 'Payments are not set up yet'),
   rateLimited: (retryAfterSeconds) =>
     Object.assign(new AppError(429, 'rate_limited', 'Too many requests. Please slow down.'), { retryAfterSeconds }),
   server: (message = 'Something went wrong on our side') => new AppError(500, 'server', message),

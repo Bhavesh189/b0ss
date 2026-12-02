@@ -4,7 +4,8 @@ import Button from '../../components/Button';
 import Icon from '../../components/Icon';
 import IconButton from '../../components/IconButton';
 import Markdown from '../../components/markdown/Markdown';
-import { FEATURES } from '../../config/app';
+import { Link } from 'react-router-dom';
+import { FEATURES, ROUTES } from '../../config/app';
 import { t } from '../../i18n';
 import { formatTime } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
@@ -114,7 +115,23 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
           </div>
         )}
 
-        {message.error && (
+        {message.error?.code === 'budget_exceeded' && (
+          <div className="message__error message__error--budget" role="alert">
+            <Icon name="wallet" size={16} />
+            <span>{message.error.message}</span>
+            {message.error.details?.action === 'buy_tokens' ? (
+              <Link to={ROUTES.settingsSection('wallet')} className="message__error-action">
+                <Button size="sm" variant="primary">{t('usage.buy')}</Button>
+              </Link>
+            ) : (
+              <Link to={ROUTES.usage} className="message__error-action">
+                <Button size="sm" variant="secondary">{t('account.seeUsage')}</Button>
+              </Link>
+            )}
+          </div>
+        )}
+
+        {message.error && message.error.code !== 'budget_exceeded' && (
           <div className="message__error" role="alert">
             <Icon name="alert" size={16} />
             <span>

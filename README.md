@@ -94,6 +94,13 @@ live in a separate per-user storage layer (filesystem by default, S3-compatible
 driver optional) — see `backend/docs/ARCHITECTURE.md`. The filesystem driver needs
 a persistent disk on the host; ephemeral filesystems lose data.
 
+## Payments, limits, autopilot, hybrid AI
+
+Token packs (Razorpay or Stripe), per-user and platform spending limits, HackerOne/Bugcrowd
+autopilot with approval cards, in-chat Connect / Secure Vault cards, and the laptop AI relay
+are described in [`backend/docs/PAYMENTS_AND_LIMITS.md`](backend/docs/PAYMENTS_AND_LIMITS.md).
+`relay/` is the laptop AI relay (`npm test`).
+
 ## Go-live checklist
 
 - [ ] MongoDB Atlas URI (via secure link)
