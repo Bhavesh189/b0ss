@@ -83,6 +83,12 @@ Non-paged lists use the same `{ "items": [...] }` wrapper without `nextCursor`.
 | 404 | `not_found` | The resource doesn't exist (also: unknown voice in `POST /tts`) |
 | 409 | `conflict` | Duplicate or state clash |
 | 409 | `email_taken` | `POST /auth/signup` / `PATCH /me`: the email is already registered |
+| 409 | `not_a_guest` | `POST /auth/guest/upgrade*`: the account is already saved |
+| 409 | `google_taken` | `POST /auth/guest/upgrade/google`: that Google account already has a B0SS account |
+| 403 | `guest_restricted` | Guest accounts can't link Armory platforms, connect connectors or top up the wallet |
+| 422 | `google_token_invalid` | Google ID token failed verification (signature, `aud`, `iss`, expiry). Not 401: the client must not log out |
+| 422 | `google_email_unverified` | Google says the email isn't verified, so no account is created or linked |
+| 503 | `google_not_configured` | `GOOGLE_CLIENT_ID` isn't set on the server |
 | 409 | `not_available` | The platform or connector is `coming_soon` |
 | 409 | `not_connected` | Armory action on a platform that isn't linked |
 | 413 | `file_too_large` | Upload over the limit |
@@ -137,10 +143,48 @@ frontend skips `/login`, still calls `GET /me`, and expects the server to resolv
 ### User object
 
 ```json
-{ "id": "usr_1", "name": "Bhavesh", "email": "you@example.com", "avatarUrl": "https://…/avatar.png" }
+{
+  "id": "usr_1", "name": "Bhavesh", "email": "you@example.com", "avatarUrl": "https://…/avatar.png",
+  "isGuest": false, "hasPassword": true, "googleLinked": false
+}
 ```
 
-`avatarUrl` may be `null` (the UI shows initials). The greeting uses `name`.
+`avatarUrl` may be `null` (the UI shows initials). The greeting uses `name` (not for guests).
+Guests have `isGuest: true` and `email: null`. `hasPassword: false` (accounts made with
+Google) means `POST /me/password` may omit `currentPassword`.
+
+### `POST /auth/guest`
+
+"Continue as guest" — one guest account per device.
+
+```json
+// request: deviceId = 128 random bits as 32 hex chars, made once and kept in localStorage `b0ss.deviceId`
+{ "deviceId": "9f2c…32 hex" }
+
+// 200
+{ "token": "eyJhbGciOi…", "user": { "id": "usr_9", "name": "Guest 4F2A", "email": null, "isGuest": true, … } }
+```
+
+The server stores only a SHA-256 of `deviceId`; the same id always returns the same guest.
+Brand-new guests are capped per IP per day (`429 rate_limited`, returning devices are not
+affected). "Device" means that browser's storage: clearing site data makes a new guest.
+
+### `POST /auth/guest/upgrade` · `POST /auth/guest/upgrade/google`
+
+Signed in as a guest. Body `{ "name"?, "email", "password" }` or `{ "credential" }` (Google
+ID token). Returns `{ "user" }` — the **same** user id, so every hunt, file and memory stays.
+The device is unlinked afterwards (continuing as guest there makes a fresh guest).
+Errors: `409 not_a_guest`, `409 email_taken`, `409 google_taken`, `422 google_*`.
+
+### `POST /auth/google`
+
+Sign in with Google (Google Identity Services, ID-token flow). Body `{ "credential": "<ID token>" }`.
+The server verifies the RS256 signature against Google's JWKS, `aud == GOOGLE_CLIENT_ID`,
+`iss` = accounts.google.com and expiry. Finds the account by Google id; otherwise links an
+existing account with the same email **only if** `email_verified`; otherwise creates one.
+Returns `{ token, user }`. Errors: `503 google_not_configured`, `422 google_token_invalid`,
+`422 google_email_unverified`. The frontend hides the Google button when
+`VITE_GOOGLE_CLIENT_ID` is unset.
 
 ### `POST /auth/signup`
 
@@ -193,6 +237,8 @@ with the new `avatarUrl`. Errors: `400 validation` (not an image), `413 file_too
 ```json
 { "currentPassword": "…", "newPassword": "at-least-10-chars" }
 ```
+
+`currentPassword` may be omitted only when the account has no password yet (`hasPassword: false`).
 
 `204`. Errors: `400 validation`, `403 wrong_password`. **Never answer `401` here**: `401`
 means the session expired, and the client would log the user out.
@@ -1261,6 +1307,10 @@ Every user-owned collection has a `userId` and every query filters on it.
 | --- | --- | --- |
 | POST | `/auth/signup` | Login/Sign up |
 | POST | `/auth/login` | Login/Sign up |
+| POST | `/auth/guest` | Login/Sign up → Continue as guest |
+| POST | `/auth/google` | Login/Sign up → Google button |
+| POST | `/auth/guest/upgrade` | Settings → General (save guest account) |
+| POST | `/auth/guest/upgrade/google` | Settings → General (save with Google) |
 | POST | `/auth/logout` | Account menu → Log out |
 | GET | `/me` | App start, sidebar, greeting |
 | PATCH | `/me` | Settings → General (account) |

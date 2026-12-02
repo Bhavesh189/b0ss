@@ -1,0 +1,30 @@
+.google-button {
+  position: relative;
+  display: grid;
+  min-height: 44px;
+}
+
+/* Google's iframe centres itself inside this full-width slot */
+.google-button__slot {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  color-scheme: normal; /* keeps the GIS iframe from inheriting dark scrollbars */
+}
+
+.google-button__placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-faint);
+  font-size: var(--text-sm);
+}
+
+.google-button--disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}

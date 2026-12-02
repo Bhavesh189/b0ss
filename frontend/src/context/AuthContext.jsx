@@ -48,6 +48,34 @@ export function AuthProvider({ children }) {
     return created;
   }, []);
 
+  // Guest sign-in and Google sign-in both end in a signed-in session
+  const continueAsGuest = useCallback(async () => {
+    const guest = await api.auth.continueAsGuest();
+    setUser(guest);
+    setStatus('signed-in');
+    return guest;
+  }, []);
+
+  const signInWithGoogle = useCallback(async (credential) => {
+    const signedIn = await api.auth.signInWithGoogle(credential);
+    setUser(signedIn);
+    setStatus('signed-in');
+    return signedIn;
+  }, []);
+
+  // Guest -> full account; the session and every hunt carry over
+  const saveGuest = useCallback(async (details) => {
+    const saved = await api.auth.saveGuest(details);
+    setUser(saved);
+    return saved;
+  }, []);
+
+  const saveGuestWithGoogle = useCallback(async (credential) => {
+    const saved = await api.auth.saveGuestWithGoogle(credential);
+    setUser(saved);
+    return saved;
+  }, []);
+
   const logout = useCallback(async () => {
     await api.auth.logout();
     setUser(null);
@@ -62,8 +90,22 @@ export function AuthProvider({ children }) {
   }, []);
 
   const value = useMemo(
-    () => ({ user, status, isAuthRequired: env.authEnabled, signup, login, logout, updateProfile }),
-    [user, status, signup, login, logout, updateProfile],
+    () => ({
+      user,
+      status,
+      isAuthRequired: env.authEnabled,
+      // A real guest account (the pre-launch standby placeholder is not one)
+      isGuestAccount: !env.isStandby && Boolean(user?.isGuest),
+      signup,
+      login,
+      continueAsGuest,
+      signInWithGoogle,
+      saveGuest,
+      saveGuestWithGoogle,
+      logout,
+      updateProfile,
+    }),
+    [user, status, signup, login, continueAsGuest, signInWithGoogle, saveGuest, saveGuestWithGoogle, logout, updateProfile],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

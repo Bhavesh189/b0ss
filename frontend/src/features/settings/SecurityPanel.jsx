@@ -3,6 +3,7 @@ import Button from '../../components/Button';
 import { TextField } from '../../components/Field';
 import Icon from '../../components/Icon';
 import Modal from '../../components/Modal';
+import { useAuth } from '../../context/AuthContext';
 import { useAsync } from '../../hooks/useAsync';
 import { t } from '../../i18n';
 import { api } from '../../services';
@@ -76,6 +77,8 @@ export default function SecurityPanel({ isGuest }) {
 
 function ChangePasswordModal({ isOpen, onClose }) {
   const run = useSettingsAction();
+  // Accounts made with Google have no password yet: they just set one
+  const needsCurrent = useAuth().user?.hasPassword !== false;
   const [form, setForm] = useState({ currentPassword: '', newPassword: '', confirm: '' });
   const [error, setError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
@@ -116,14 +119,16 @@ function ChangePasswordModal({ isOpen, onClose }) {
           <Button variant="ghost" onClick={close}>
             {t('common.cancel')}
           </Button>
-          <Button variant="primary" onClick={submit} isLoading={isSaving} disabled={!form.currentPassword || !form.newPassword}>
+          <Button variant="primary" onClick={submit} isLoading={isSaving} disabled={(needsCurrent && !form.currentPassword) || !form.newPassword}>
             {t('settings.updatePassword')}
           </Button>
         </>
       }
     >
       <div className="form-stack">
-        <TextField label={t('settings.currentPassword')} type="password" autoComplete="current-password" value={form.currentPassword} onChange={set('currentPassword')} />
+        {needsCurrent && (
+          <TextField label={t('settings.currentPassword')} type="password" autoComplete="current-password" value={form.currentPassword} onChange={set('currentPassword')} />
+        )}
         <TextField label={t('settings.newPassword')} type="password" autoComplete="new-password" value={form.newPassword} onChange={set('newPassword')} hint={t('auth.passwordRule', { min: MIN_PASSWORD })} />
         <TextField label={t('settings.confirmPassword')} type="password" autoComplete="new-password" value={form.confirm} onChange={set('confirm')} error={error || undefined} />
       </div>

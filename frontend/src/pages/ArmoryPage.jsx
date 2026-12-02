@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import GuestNotice from '../components/GuestNotice';
 import PageHeader from '../components/PageHeader';
 import { t } from '../i18n';
 import PlatformGrid from '../features/armory/PlatformGrid';
@@ -22,6 +23,7 @@ export default function ArmoryPage() {
   return (
     <div className="page armory-page">
       <PageHeader title={t('armory.title')} subtitle={t('armory.subtitle')} />
+      <GuestNotice />
       <TrustNotice />
 
       <section className="armory-page__section" aria-labelledby="armory-platforms">

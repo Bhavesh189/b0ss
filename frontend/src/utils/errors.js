@@ -9,6 +9,9 @@ const keyByCode = {
   not_live: 'errors.notLive',
   payments_unavailable: 'errors.paymentsUnavailable',
   ai_not_configured: 'errors.aiNotConfigured',
+  guest_restricted: 'errors.guestRestricted',
+  google_not_configured: 'errors.googleNotConfigured',
+  google_token_invalid: 'errors.googleFailed',
 };
 
 // Human message for any error the service layer throws
@@ -17,7 +20,18 @@ export function errorMessage(error) {
   const key = keyByCode[error.code];
   if (key) return t(key);
   // These codes carry a message written for people, so show it as is
-  const showsServerMessage = ['validation', 'invalid_credentials', 'conflict', 'not_available', 'not_connected'];
+  const showsServerMessage = [
+    'validation',
+    'invalid_credentials',
+    'conflict',
+    'email_taken',
+    'not_a_guest',
+    'google_taken',
+    'google_email_unverified',
+    'rate_limited',
+    'not_available',
+    'not_connected',
+  ];
   return showsServerMessage.includes(error.code) && error.message ? error.message : t('errors.generic');
 }
 

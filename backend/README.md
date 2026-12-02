@@ -87,7 +87,8 @@ its `VITE_API_BASE_URL` at this API's public URL + `/v1`.
 
 ## Endpoint list (relative to `/v1`)
 
-Auth: `POST /auth/signup|login|logout|refresh` · `GET /me` · `PATCH /me` ·
+Auth: `POST /auth/signup|login|logout|refresh` · `POST /auth/guest` ·
+`POST /auth/guest/upgrade` · `POST /auth/guest/upgrade/google` · `POST /auth/google` · `GET /me` · `PATCH /me` ·
 `POST /me/avatar|password` · `GET /me/sessions` · `DELETE /me/sessions/:id` ·
 `POST /me/sessions/revoke-others` · `GET /me/usage` · `GET|PATCH /settings`
 

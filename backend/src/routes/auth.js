@@ -30,6 +30,27 @@ export function authRoutes() {
     res.json(await accounts.login(req.body, req));
   }));
 
+  // One guest per device: deviceId is the browser's random id (32 hex chars = 128 bits).
+  const deviceId = z.string().regex(/^[a-f0-9]{32}$/i, 'must be 32 hex characters');
+  // Google ID tokens are JWTs; real ones are ~1–1.5 kB.
+  const credential = z.string().min(20).max(4096);
+
+  r.post('/auth/guest', limits.auth(), validate({ body: z.object({ deviceId }).strict() }), asyncHandler(async (req, res) => {
+    res.json(await accounts.continueAsGuest(req.body, req));
+  }));
+
+  r.post('/auth/guest/upgrade', requireAuth(), limits.sensitive(), validate({ body: z.object({ name: name.optional(), email, password }).strict() }), asyncHandler(async (req, res) => {
+    res.json(await accounts.upgradeGuest(req.user, req.body));
+  }));
+
+  r.post('/auth/guest/upgrade/google', requireAuth(), limits.sensitive(), validate({ body: z.object({ credential }).strict() }), asyncHandler(async (req, res) => {
+    res.json(await accounts.upgradeGuestWithGoogle(req.user, req.body));
+  }));
+
+  r.post('/auth/google', limits.auth(), validate({ body: z.object({ credential }).strict() }), asyncHandler(async (req, res) => {
+    res.json(await accounts.signInWithGoogle(req.body, req));
+  }));
+
   // Not used by the current frontend (its access tokens are long-lived), ready for when it is.
   r.post('/auth/refresh', limits.auth(), validate({ body: z.object({ refreshToken: z.string().min(10).max(200) }) }), asyncHandler(async (req, res) => {
     res.json(await accounts.refresh(req.body.refreshToken));
@@ -52,7 +73,7 @@ export function authRoutes() {
     res.json(accounts.toUser(req.user));
   }));
 
-  r.post('/me/password', requireAuth(), limits.sensitive(), validate({ body: z.object({ currentPassword: z.string().min(1).max(LIMITS.passwordMaxChars), newPassword: password }) }), asyncHandler(async (req, res) => {
+  r.post('/me/password', requireAuth(), limits.sensitive(), validate({ body: z.object({ currentPassword: z.string().max(LIMITS.passwordMaxChars).optional(), newPassword: password }) }), asyncHandler(async (req, res) => {
     await accounts.changePassword(req.user, req.session, req.body);
     res.status(204).end();
   }));

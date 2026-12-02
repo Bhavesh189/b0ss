@@ -135,3 +135,22 @@
     animation: none;
   }
 }
+
+/* Small "Guest" pill next to the name while the account isn't saved */
+.guest-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: var(--weight-medium);
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  vertical-align: 1px;
+}
+
+.dropdown__item--accent {
+  color: var(--accent);
+}

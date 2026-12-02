@@ -42,6 +42,10 @@ database and a host are connected (see [Go-live checklist](#go-live-checklist)).
 - **Voice & avatar** — a 3D hacker avatar that lip-syncs, stays alive, and shows
   what it is doing (Searching, Scanning, Writing report…), plus free voices only
   (device voices + open-source Kokoro / Piper TTS).
+- **Easy sign-in** — email + password, **Sign in with Google** (when a Google client
+  id is configured), or **Continue as guest**: one guest account per device (per
+  browser, really — clearing site data makes a new guest). A guest can hunt right
+  away and later save the account with email or Google, keeping everything.
 - **Simple, calm UI** — clean light and dark themes with nine colour themes,
   resizable sidebar, full Settings (account, connectors, wallet, Armory,
   permissions, data controls, voice & avatar, help, legal), fully responsive.

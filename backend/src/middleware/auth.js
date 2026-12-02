@@ -8,7 +8,7 @@
 import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import { config } from '../config/env.js';
-import { errors } from '../lib/errors.js';
+import { AppError, errors } from '../lib/errors.js';
 import { Session, User } from '../db/models/account.js';
 
 let devSecret = null;
@@ -62,5 +62,17 @@ export function requireAuth() {
     } catch (err) {
       next(err);
     }
+  };
+}
+
+/**
+ * For features that hold real credentials or money (Armory platform tokens,
+ * connectors, wallet top-ups). Guests can hunt, but must save their account
+ * first — a guest lives in one browser's storage and is easy to lose.
+ */
+export function requireFullAccount() {
+  return (req, _res, next) => {
+    if (req.user?.isGuest) return next(new AppError(403, 'guest_restricted', 'Create an account to use this'));
+    next();
   };
 }

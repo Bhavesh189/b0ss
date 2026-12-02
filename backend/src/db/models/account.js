@@ -7,15 +7,31 @@ import { SETTINGS_DEFAULTS, PERMISSION_DEFAULTS } from '../../config/limits.js';
 const userSchema = new Schema(
   {
     name: { type: String, required: true, maxlength: 60, trim: true },
+    // Guests get a placeholder on the reserved `.invalid` domain (see GUEST_EMAIL_DOMAIN):
+    // every account keeps exactly one unique email (no sparse/partial index juggling),
+    // the address can never receive mail, and is never shown — toUser() returns email: null for guests.
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
-    passwordHash: { type: String, required: true },
+    // Null for guests and for people who only ever signed in with Google.
+    passwordHash: { type: String, default: null },
+    isGuest: { type: Boolean, default: false },
+    // SHA-256 of the browser's device id: one guest account per device. Cleared on upgrade.
+    guestDeviceHash: { type: String, default: undefined },
+    // SHA-256 of the IP that created the guest, only to cap new guests per IP per day.
+    guestIpHash: { type: String, default: undefined },
+    // Google account id (`sub` claim) once linked through Sign in with Google.
+    googleSub: { type: String, default: undefined },
     avatarKey: { type: String, default: null }, // storage path of the uploaded avatar
     // Wallet, cached here and only changed by verified payment webhooks and metered usage.
     credits: { type: Number, default: 0 },
     balanceMinor: { type: Number, default: 0 },
   },
-  { timestamps: true, toJSON: publicJson(['passwordHash']) },
+  { timestamps: true, toJSON: publicJson(['passwordHash', 'guestDeviceHash', 'guestIpHash', 'googleSub']) },
 );
+// Sparse: only documents that have the field take part, so many users can lack it.
+userSchema.index({ guestDeviceHash: 1 }, { unique: true, sparse: true });
+userSchema.index({ googleSub: 1 }, { unique: true, sparse: true });
+userSchema.index({ guestIpHash: 1, createdAt: -1 }, { sparse: true });
+export const GUEST_EMAIL_DOMAIN = 'guest.b0ss.invalid';
 export const User = mongoose.models.User || mongoose.model('User', userSchema);
 
 /**

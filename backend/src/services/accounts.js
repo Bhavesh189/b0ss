@@ -3,9 +3,10 @@
  */
 import { hash, verify } from '@node-rs/argon2';
 import { config } from '../config/env.js';
-import { errors } from '../lib/errors.js';
+import { AppError, errors } from '../lib/errors.js';
 import { randomToken, sha256 } from '../lib/crypto.js';
-import { User, Session, Settings, Permission } from '../db/models/account.js';
+import { User, Session, Settings, Permission, GUEST_EMAIL_DOMAIN } from '../db/models/account.js';
+import { verifyGoogleIdToken } from '../lib/googleIdToken.js';
 import { signAccessToken } from '../middleware/auth.js';
 import { publicAvatarUrl } from './files.js';
 
@@ -21,8 +22,12 @@ export function toUser(user) {
   return {
     id: String(user._id),
     name: user.name,
-    email: user.email,
+    email: user.isGuest ? null : user.email,
     avatarUrl: user.avatarKey ? publicAvatarUrl(user) : null,
+    isGuest: Boolean(user.isGuest),
+    // Lets Settings decide whether "Change password" means change or set.
+    hasPassword: Boolean(user.passwordHash),
+    googleLinked: Boolean(user.googleSub),
   };
 }
 
@@ -69,18 +74,154 @@ async function createSession(user, req) {
   };
 }
 
-export async function signup({ name, email, password }, req) {
-  if (await User.exists({ email: email.toLowerCase() })) throw errors.conflict('That email is already registered', 'email_taken');
-  const user = await User.create({ name, email, passwordHash: await hashPassword(password) });
+/** Every new account (normal, guest or Google) gets its settings and permission rows. */
+async function createAccount(fields) {
+  const user = await User.create(fields);
   await Promise.all([Settings.create({ userId: user._id }), Permission.create({ userId: user._id })]);
+  return user;
+}
+
+async function assertEmailFree(email, exceptUserId = null) {
+  const filter = { email: email.toLowerCase(), ...(exceptUserId ? { _id: { $ne: exceptUserId } } : {}) };
+  if (await User.exists(filter)) throw errors.conflict('That email is already registered', 'email_taken');
+}
+
+export async function signup({ name, email, password }, req) {
+  await assertEmailFree(email);
+  const user = await createAccount({ name, email, passwordHash: await hashPassword(password) });
   return createSession(user, req);
 }
 
+/* ------------------------------------------------------------------ guests */
+
+/**
+ * "Continue as guest". The browser makes a random 128-bit device id once and
+ * keeps it in localStorage; we store only its SHA-256. The same device id always
+ * returns the same guest account, so one device = one guest.
+ *
+ * Honest limit: on the web a "device" is really that browser's storage. Clearing
+ * site data or using another browser/profile makes a new device id, and so a new
+ * guest. True hardware binding isn't possible (or desirable) from a website.
+ */
+export async function continueAsGuest({ deviceId }, req) {
+  const guestDeviceHash = sha256(`device:${deviceId}`);
+  const existing = await User.findOne({ guestDeviceHash, isGuest: true });
+  if (existing) return createSession(existing, req);
+
+  // Cap brand-new guests per IP per day. Stored on the account (hashed IP), so the
+  // cap survives restarts and works with more than one server instance.
+  const guestIpHash = sha256(`ip:${req.ip}`);
+  const since = new Date(Date.now() - 86400_000);
+  const recent = await User.countDocuments({ guestIpHash, createdAt: { $gte: since } });
+  if (recent >= config.GUEST_MAX_NEW_PER_IP_PER_DAY) {
+    throw Object.assign(errors.rateLimited(3600), { message: 'Too many guest accounts from this network today. Please create an account instead.' });
+  }
+
+  const tag = guestDeviceHash.slice(0, 4).toUpperCase();
+  try {
+    const user = await createAccount({
+      name: `Guest ${tag}`,
+      email: `${randomToken(12).toLowerCase()}@${GUEST_EMAIL_DOMAIN}`,
+      isGuest: true,
+      guestDeviceHash,
+      guestIpHash,
+    });
+    return createSession(user, req);
+  } catch (err) {
+    // Two tabs racing on first visit: the unique index lets one win; reuse it.
+    if (err?.code === 11000) {
+      const winner = await User.findOne({ guestDeviceHash, isGuest: true });
+      if (winner) return createSession(winner, req);
+    }
+    throw err;
+  }
+}
+
+function assertGuest(user) {
+  if (!user.isGuest) throw errors.conflict('This account is already saved', 'not_a_guest');
+}
+
+/** Turns the signed-in guest into a full account. Same user id, so every hunt, file and memory stays. */
+export async function upgradeGuest(user, { name, email, password }) {
+  assertGuest(user);
+  await assertEmailFree(email, user._id);
+  user.set({ name: name || user.name, email, passwordHash: await hashPassword(password), isGuest: false });
+  // Unlink the device: continuing as guest on it later must never open this (now private) account.
+  user.set({ guestDeviceHash: undefined, guestIpHash: undefined });
+  await user.save();
+  return { user: toUser(user) };
+}
+
+/* ------------------------------------------------------------------ google */
+
+function requireGoogle() {
+  if (!config.googleSignInConfigured) {
+    throw new AppError(503, 'google_not_configured', 'Sign in with Google is not set up on this server yet');
+  }
+}
+
+/**
+ * Sign in with Google. Finds the account by Google id; otherwise links an existing
+ * account with the same email — only when Google says the email is verified, or
+ * anyone could claim someone else's address — otherwise creates a new account.
+ */
+export async function signInWithGoogle({ credential }, req) {
+  requireGoogle();
+  const claims = await verifyGoogleIdToken(credential);
+  let user = await User.findOne({ googleSub: claims.sub });
+
+  if (!user && claims.email && claims.email_verified) {
+    user = await User.findOne({ email: claims.email.toLowerCase(), isGuest: { $ne: true } });
+    if (user) {
+      user.googleSub = claims.sub;
+      await user.save();
+    }
+  }
+
+  if (!user) {
+    if (!claims.email || !claims.email_verified) {
+      throw new AppError(422, 'google_email_unverified', 'Your Google account email is not verified');
+    }
+    await assertEmailFree(claims.email);
+    user = await createAccount({
+      name: String(claims.name || claims.given_name || claims.email.split('@')[0]).slice(0, 60),
+      email: claims.email,
+      googleSub: claims.sub,
+    });
+  }
+  return createSession(user, req);
+}
+
+/** Saves a guest by linking a Google account to it (keeps all guest data). */
+export async function upgradeGuestWithGoogle(user, { credential }) {
+  requireGoogle();
+  assertGuest(user);
+  const claims = await verifyGoogleIdToken(credential);
+  if (!claims.email || !claims.email_verified) {
+    throw new AppError(422, 'google_email_unverified', 'Your Google account email is not verified');
+  }
+  if (await User.exists({ googleSub: claims.sub })) {
+    throw errors.conflict('That Google account already has a B0SS account. Sign in with Google instead.', 'google_taken');
+  }
+  await assertEmailFree(claims.email, user._id);
+  user.set({
+    name: String(claims.name || user.name).slice(0, 60),
+    email: claims.email,
+    googleSub: claims.sub,
+    isGuest: false,
+    guestDeviceHash: undefined,
+    guestIpHash: undefined,
+  });
+  await user.save();
+  return { user: toUser(user) };
+}
+
 export async function login({ email, password }, req) {
-  const user = await User.findOne({ email: email.toLowerCase() });
+  const user = await User.findOne({ email: email.toLowerCase(), isGuest: { $ne: true } });
   dummyHash ??= await hashPassword(randomToken());
+  // Google-only accounts have no password: verify against the dummy so they simply fail.
   const ok = await verify(user?.passwordHash ?? dummyHash, password).catch(() => false);
-  if (!user || !ok) throw errors.unauthorized('Email or password is not correct');
+  if (!user?.passwordHash || !ok) throw errors.unauthorized('Email or password is not correct');
   return createSession(user, req);
 }
 
@@ -116,6 +257,7 @@ export async function logout(session) {
 }
 
 export async function updateProfile(user, { name, email }) {
+  if (email && user.isGuest) throw errors.forbidden('Save your account to add an email');
   if (email && email.toLowerCase() !== user.email) {
     if (await User.exists({ email: email.toLowerCase(), _id: { $ne: user._id } })) {
       throw errors.conflict('That email is already registered', 'email_taken');
@@ -128,7 +270,9 @@ export async function updateProfile(user, { name, email }) {
 }
 
 export async function changePassword(user, currentSession, { currentPassword, newPassword }) {
-  const ok = await verify(user.passwordHash, currentPassword).catch(() => false);
+  if (user.isGuest) throw errors.forbidden('Save your account first to set a password');
+  // Accounts created with Google have no password yet; they may set one without a current password.
+  const ok = !user.passwordHash || (await verify(user.passwordHash, currentPassword || '').catch(() => false));
   // 403, never 401: a wrong current password must not log the user out.
   if (!ok) throw errors.wrongPassword();
   user.passwordHash = await hashPassword(newPassword);

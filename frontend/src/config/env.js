@@ -36,6 +36,8 @@ export const env = Object.freeze({
   // Login is skipped with the mock API; with a real backend it is on unless disabled
   authEnabled: !useMocks && !isStandby && raw.VITE_AUTH_ENABLED !== 'false',
   helpCenterUrl: raw.VITE_HELP_CENTER_URL || '',
+  // Public OAuth client id for "Sign in with Google". Unset = the Google button is hidden.
+  googleClientId: raw.VITE_GOOGLE_CLIENT_ID || '',
   requestTimeoutMs: Number(raw.VITE_REQUEST_TIMEOUT_MS) || 20_000,
   isDev,
 });

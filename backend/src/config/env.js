@@ -115,6 +115,12 @@ const schema = z.object({
   GITHUB_CLIENT_SECRET: str(''),
   GOOGLE_CLIENT_ID: str(''),
   GOOGLE_CLIENT_SECRET: str(''),
+  // Google's public signing keys for ID tokens ("Sign in with Google"). Tests point this at a mock.
+  GOOGLE_JWKS_URL: str('https://www.googleapis.com/oauth2/v3/certs'),
+
+  // --- Guest accounts ---
+  // New guest accounts one IP address may create per 24h (returning devices don't count).
+  GUEST_MAX_NEW_PER_IP_PER_DAY: int(10),
   SLACK_CLIENT_ID: str(''),
   SLACK_CLIENT_SECRET: str(''),
   NOTION_CLIENT_ID: str(''),
@@ -144,6 +150,7 @@ function load() {
     isTest: env.NODE_ENV === 'test',
     corsOrigins: env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean),
     aiConfigured: Boolean(env.AI_BASE_URL && env.AI_MODEL),
+    googleSignInConfigured: Boolean(env.GOOGLE_CLIENT_ID),
   };
 }
 

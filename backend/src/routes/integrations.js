@@ -10,6 +10,7 @@ import express, { Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler, errors } from '../lib/errors.js';
 import { validate } from '../middleware/validate.js';
+import { requireFullAccount } from '../middleware/auth.js';
 import * as integrations from '../services/integrations.js';
 
 /** Public routes: webhooks (raw body) + OAuth callbacks (browser redirects). */
@@ -39,7 +40,7 @@ export function integrationRoutes() {
   r.get('/connectors', asyncHandler(async (req, res) => {
     res.json(await integrations.listConnectors(req.userId));
   }));
-  r.post('/connectors/:id/connect', validate({
+  r.post('/connectors/:id/connect', requireFullAccount(), validate({
     params: z.object({ id: z.string().regex(/^[a-z_]+$/) }),
     body: z.object({ redirectUri: z.string().url().max(2000).optional() }).strict(),
   }), asyncHandler(async (req, res) => {
@@ -54,7 +55,7 @@ export function integrationRoutes() {
   r.get('/wallet', asyncHandler(async (req, res) => {
     res.json(await integrations.getWallet(req.user));
   }));
-  r.post('/wallet/topups', validate({
+  r.post('/wallet/topups', requireFullAccount(), validate({
     body: z.object({ packId: z.string().max(40).optional(), amount: z.number().int().positive().max(100_000_000).optional() }).strict(),
   }), asyncHandler(async (req, res) => {
     res.status(201).json(await integrations.createTopup(req.userId, req.body));

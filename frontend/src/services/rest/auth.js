@@ -1,3 +1,4 @@
+import { getDeviceId } from '../http/deviceId';
 import { tokenStore } from '../http/tokenStore';
 
 // Sign-up, sign-in and the signed-in account. Contract: docs/API_CONTRACT.md#auth-and-account
@@ -17,6 +18,21 @@ export function createAuthApi(http) {
       tokenStore.set(token);
       return user;
     },
+    // One guest account per device (see http/deviceId.js)
+    async continueAsGuest() {
+      const { token, user } = await http.post('/auth/guest', { deviceId: getDeviceId() });
+      tokenStore.set(token);
+      return user;
+    },
+    // `credential` is the ID token Google Identity Services hands the page
+    async signInWithGoogle(credential) {
+      const { token, user } = await http.post('/auth/google', { credential });
+      tokenStore.set(token);
+      return user;
+    },
+    // Guest -> full account. Same user id, so hunts and memory stay.
+    saveGuest: async ({ name, email, password }) => (await http.post('/auth/guest/upgrade', { name, email, password })).user,
+    saveGuestWithGoogle: async (credential) => (await http.post('/auth/guest/upgrade/google', { credential })).user,
     async logout() {
       try {
         await http.post('/auth/logout');
@@ -30,7 +46,7 @@ export function createAuthApi(http) {
       form.append('avatar', file);
       return http.upload('/me/avatar', form);
     },
-    changePassword: ({ currentPassword, newPassword }) => http.post('/me/password', { currentPassword, newPassword }),
+    changePassword: ({ currentPassword, newPassword }) => http.post('/me/password', { currentPassword: currentPassword || undefined, newPassword }),
     listSessions: async () => (await http.get('/me/sessions')).items,
     revokeSession: (sessionId) => http.delete(`/me/sessions/${sessionId}`),
     // Signs out every other device; the current session stays signed in

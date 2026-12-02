@@ -1,0 +1,29 @@
+.auth-alt {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.auth-alt__divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.auth-alt__divider::before,
+.auth-alt__divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.auth-alt__hint {
+  margin-top: calc(var(--space-1) * -1);
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  text-align: center;
+}

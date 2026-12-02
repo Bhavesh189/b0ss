@@ -15,6 +15,23 @@ export const mockAuthApi = {
     db.user = { ...db.user, name, email };
     return clone(db.user);
   },
+  async continueAsGuest() {
+    await delay();
+    return clone(db.user);
+  },
+  async signInWithGoogle() {
+    await delay();
+    return clone(db.user);
+  },
+  async saveGuest({ name, email }) {
+    await delay();
+    db.user = { ...db.user, name: name || db.user.name, email, isGuest: false };
+    return clone(db.user);
+  },
+  async saveGuestWithGoogle() {
+    await delay();
+    return clone(db.user);
+  },
   async logout() {
     await delay(100);
   },

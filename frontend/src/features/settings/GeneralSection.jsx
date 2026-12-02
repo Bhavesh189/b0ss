@@ -3,7 +3,9 @@ import Toggle from '../../components/Toggle';
 import { REPLY_LANGUAGES } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
+import { useAuth } from '../../context/AuthContext';
 import AccountPanel from './AccountPanel';
+import SaveAccountPanel from './SaveAccountPanel';
 import AppearancePanel from './AppearancePanel';
 import SecurityPanel from './SecurityPanel';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
@@ -11,11 +13,13 @@ import UsagePanel from './UsagePanel';
 
 export default function GeneralSection({ isGuest }) {
   const { settings, updateSetting } = useSettings();
+  const { isGuestAccount } = useAuth();
 
   return (
     <>
       <SettingsSectionHeader title={t('settings.sections.general')} description={t('settings.descriptions.general')} />
-      <AccountPanel isGuest={isGuest} />
+      {/* Guests save their account here; everyone else edits their profile */}
+      {isGuestAccount ? <SaveAccountPanel /> : <AccountPanel isGuest={isGuest} />}
       <SecurityPanel isGuest={isGuest} />
       <UsagePanel />
 

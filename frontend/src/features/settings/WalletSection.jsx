@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import Button from '../../components/Button';
 import { TextField } from '../../components/Field';
+import GuestNotice from '../../components/GuestNotice';
 import Icon from '../../components/Icon';
 import Skeleton from '../../components/Skeleton';
 import { useAsync } from '../../hooks/useAsync';
@@ -31,6 +32,7 @@ export default function WalletSection() {
   return (
     <>
       <SettingsSectionHeader title={t('settings.sections.wallet')} description={t('settings.descriptions.wallet')} />
+      <GuestNotice />
 
       <div className="wallet-balance card">
         <div>

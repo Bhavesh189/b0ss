@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import Button from '../components/Button';
 import { TextField } from '../components/Field';
+import AuthAlternatives from '../components/auth/AuthAlternatives';
 import { APP, ROUTES } from '../config/app';
 import { env } from '../config/env';
 import { useAuth } from '../context/AuthContext';
@@ -13,7 +14,7 @@ const MIN_PASSWORD = 10;
 
 // POST /auth/signup {name, email, password} -> {token, user}
 export default function SignupPage() {
-  const { status, signup, isAuthRequired } = useAuth();
+  const { status, signup, continueAsGuest, signInWithGoogle, isAuthRequired } = useAuth();
   const navigate = useNavigate();
   const [form, setForm] = useState({ name: '', email: '', password: '' });
   const [error, setError] = useState(null);
@@ -34,6 +35,12 @@ export default function SignupPage() {
       setError(errorMessage(signupError));
       setIsSubmitting(false);
     }
+  };
+
+  // Google and guest sign-in land in the same place as the form
+  const finishWith = (action) => async (...args) => {
+    await action(...args);
+    navigate(ROUTES.home, { replace: true });
   };
 
   const setField = (key) => (value) => setForm((current) => ({ ...current, [key]: value }));
@@ -68,6 +75,7 @@ export default function SignupPage() {
       <Button type="submit" variant="primary" isLoading={isSubmitting} disabled={!form.name || !form.email || !form.password}>
         {t('auth.signUp')}
       </Button>
+      <AuthAlternatives googleText="signup_with" onGoogle={finishWith(signInWithGoogle)} onGuest={finishWith(continueAsGuest)} />
       <p className="auth__legal">
         {t('auth.agree', { terms: '\u0000', privacy: '\u0001' })
           .split(/(\u0000|\u0001)/)

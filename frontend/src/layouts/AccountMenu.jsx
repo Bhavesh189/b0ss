@@ -15,9 +15,11 @@ import './AccountMenu.css';
 */
 export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
   const navigate = useNavigate();
-  const { user, logout, status } = useAuth();
-  const isGuest = env.isStandby || user?.isGuest;
-  const displayName = user?.name || (isGuest ? t('account.guest') : t('account.you'));
+  const { user, logout, status, isGuestAccount } = useAuth();
+  // Standby = pre-launch placeholder user; isGuestAccount = a real guest account
+  const isPreview = env.isStandby;
+  const displayName = user?.name || (isPreview ? t('account.guest') : t('account.you'));
+  const meta = isGuestAccount ? t('guest.notSaved') : user?.email || (isPreview ? t('account.preLaunch') : t('nav.settings'));
 
   const items = [
     { icon: 'settings', label: t('nav.settings'), run: () => navigate(ROUTES.settings) },
@@ -38,8 +40,11 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
         {!collapsed && (
           <>
             <span className="account-trigger__text">
-              <span className="account-trigger__name">{displayName}</span>
-              <span className="account-trigger__meta">{user?.email || (isGuest ? t('account.preLaunch') : t('nav.settings'))}</span>
+              <span className="account-trigger__name">
+                {displayName}
+                {isGuestAccount && <span className="guest-badge">{t('guest.badge')}</span>}
+              </span>
+              <span className="account-trigger__meta">{meta}</span>
             </span>
             <Icon name="more" size={16} className="account-trigger__more" />
           </>
@@ -52,9 +57,15 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
             <Avatar name={displayName} src={user?.avatarUrl} size={36} />
             <span className="account-menu__identity">
               <span className="account-menu__name">{displayName}</span>
-              <span className="account-menu__email">{user?.email || t('account.preLaunchBody')}</span>
+              <span className="account-menu__email">{isGuestAccount ? t('guest.notSaved') : user?.email || t('account.preLaunchBody')}</span>
             </span>
           </div>
+          {isGuestAccount && (
+            <>
+              <Menu.Separator className="dropdown__separator" />
+              <MenuItem icon="key" label={t('guest.save')} run={() => navigate(ROUTES.settingsSection('general'))} tone="accent" />
+            </>
+          )}
           <Menu.Separator className="dropdown__separator" />
           {items.map((item) => (
             <MenuItem key={item.label} {...item} />
@@ -63,13 +74,14 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
           {helpItems.map((item) => (
             <MenuItem key={item.label} {...item} />
           ))}
-          {!isGuest && status === 'signed-in' && (
+          {/* Guests may log out too: "Continue as guest" on this device brings the same account back */}
+          {!isPreview && status === 'signed-in' && (
             <>
               <Menu.Separator className="dropdown__separator" />
               <MenuItem icon="logout" label={t('settings.signOut')} run={logout} tone="danger" />
             </>
           )}
-          {isGuest && (
+          {isPreview && (
             <>
               <Menu.Separator className="dropdown__separator" />
               <MenuItem icon="user" label={t('auth.signIn')} run={() => navigate(ROUTES.login)} />

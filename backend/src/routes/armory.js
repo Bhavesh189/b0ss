@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { asyncHandler } from '../lib/errors.js';
 import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
+import { requireFullAccount } from '../middleware/auth.js';
 import * as armory from '../services/armory.js';
 
 const platformParam = z.object({ platform: z.string().regex(/^[a-z]+$/) });
@@ -18,7 +19,7 @@ export function armoryRoutes() {
     res.json(await armory.listPlatforms(req.userId));
   }));
 
-  r.post('/armory/platforms/:platform/connect', limits.sensitive(), validate({
+  r.post('/armory/platforms/:platform/connect', requireFullAccount(), limits.sensitive(), validate({
     params: platformParam,
     body: z.object({ credentials: z.record(z.string(), z.string().min(1).max(2000)) }).strict(),
   }), asyncHandler(async (req, res) => {

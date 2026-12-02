@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import Button from '../components/Button';
 import { TextField } from '../components/Field';
+import AuthAlternatives from '../components/auth/AuthAlternatives';
 import { APP, ROUTES } from '../config/app';
 import { env } from '../config/env';
 import { useAuth } from '../context/AuthContext';
@@ -11,7 +12,7 @@ import AuthShell from './AuthShell';
 
 // POST /auth/login. Wrong email/password is shown inline, never as a toast.
 export default function LoginPage() {
-  const { status, login, isAuthRequired } = useAuth();
+  const { status, login, continueAsGuest, signInWithGoogle, isAuthRequired } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [form, setForm] = useState({ email: '', password: '' });
@@ -33,6 +34,12 @@ export default function LoginPage() {
       setError(loginError.status === 401 ? t('auth.failed') : errorMessage(loginError));
       setIsSubmitting(false);
     }
+  };
+
+  // Google and guest sign-in land in the same place as the form
+  const finishWith = (action) => async (...args) => {
+    await action(...args);
+    navigate(returnTo, { replace: true });
   };
 
   const setField = (key) => (value) => setForm((current) => ({ ...current, [key]: value }));
@@ -58,6 +65,7 @@ export default function LoginPage() {
       <Button type="submit" variant="primary" isLoading={isSubmitting} disabled={!form.email || !form.password}>
         {t('auth.submit')}
       </Button>
+      <AuthAlternatives googleText="signin_with" onGoogle={finishWith(signInWithGoogle)} onGuest={finishWith(continueAsGuest)} />
     </AuthShell>
   );
 }
