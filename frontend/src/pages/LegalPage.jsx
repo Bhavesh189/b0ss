@@ -1,5 +1,5 @@
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
-import BrandMark from '../components/brand/BrandMark';
+import BrandLockup from '../components/brand/BrandLockup';
 import Icon from '../components/Icon';
 import { LEGAL_PAGES, ROUTES } from '../config/app';
 import { LEGAL_CONTENT, LEGAL_UPDATED } from '../content/legal';
@@ -21,7 +21,7 @@ export default function LegalPage() {
           {t('legal.back')}
         </button>
         <Link to={ROUTES.home} aria-label="B0SS">
-          <BrandMark size={24} />
+          <BrandLockup size={24} />
         </Link>
       </header>
 

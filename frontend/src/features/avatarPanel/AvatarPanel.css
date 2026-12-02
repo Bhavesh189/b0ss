@@ -9,7 +9,8 @@
   padding: var(--space-3) var(--space-4) var(--space-4);
   border-left: 1px solid var(--border);
   background: var(--bg-elevated);
-  overflow-y: auto;
+  /* the step list scrolls on its own; the avatar stays put */
+  overflow: hidden;
   animation: avatar-panel-in var(--duration-slow, 280ms) var(--ease-out, ease-out);
   box-sizing: border-box;
 }
@@ -60,80 +61,115 @@
   color: var(--text);
 }
 
-/* ---------- Step log ---------- */
+/* ---------- Step cards ----------
+   Each step is its own small card: spinner while running, green tick when
+   done. Oldest at the top, the newest added underneath; the list scrolls
+   on its own so the avatar stays in view. */
+
+.avatar-panel__stage {
+  flex: none;
+}
 
 .step-log {
   list-style: none;
-  margin: 0;
-  padding: 0;
+  margin: 0 calc(-1 * var(--space-2));
+  padding: 2px var(--space-2) var(--space-2);
   display: grid;
-  gap: 2px;
+  align-content: start;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
-.step-log__item {
-  position: relative;
+.step-card {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 6px 4px;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 5%, transparent);
   font-size: var(--text-sm);
-  color: var(--text-faint);
-  animation: step-in var(--duration-slow, 280ms) var(--ease-out, ease-out);
+  line-height: 1.35;
+  color: var(--text-muted);
+  box-sizing: border-box;
+  animation: step-in 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: border-color var(--duration-base, 200ms) ease, color var(--duration-base, 200ms) ease, background-color var(--duration-base, 200ms) ease;
 }
 
-/* the thin line joining the dots */
-.step-log__item + .step-log__item::before {
-  content: '';
-  position: absolute;
-  left: 12px;
-  top: -9px;
-  height: 14px;
-  width: 1px;
-  background: var(--border);
+/* A new message started a new run: a little more air above it */
+.step-card--new-turn {
+  margin-top: 8px;
 }
 
-.step-log__item--active {
+.step-card--active {
   color: var(--text);
   font-weight: var(--weight-medium);
+  border-color: color-mix(in srgb, var(--brand, var(--accent)) 45%, var(--border));
+  background: color-mix(in srgb, var(--brand, var(--accent)) 6%, var(--surface));
 }
 
-.step-log__item--error {
+.step-card--error {
   color: var(--danger, #d64545);
 }
 
-.step-log__dot {
+.step-card__mark {
   flex: none;
   display: grid;
   place-items: center;
-  width: 17px;
-  height: 17px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
-  border: 1.5px solid var(--border-strong, var(--border));
+}
+
+.step-card__spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--brand, var(--accent)) 22%, transparent);
+  border-top-color: var(--brand, var(--accent));
+  animation: step-spin 0.8s linear infinite;
+  box-sizing: border-box;
+}
+
+/* Done: a green tick that pops in */
+.step-card--done .step-card__mark {
+  background: var(--success, #1f9d55);
+  color: var(--bg);
+  animation: step-tick 360ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.step-card--error .step-card__mark {
+  background: var(--danger, #d64545);
   color: var(--bg);
 }
 
-.step-log__item--done .step-log__dot {
-  border-color: transparent;
+.step-card--stopped .step-card__mark {
+  border: 1.5px solid var(--text-faint);
+}
+
+.step-card__stop {
+  width: 7px;
+  height: 7px;
+  border-radius: 1.5px;
   background: var(--text-faint);
 }
 
-.step-log__item--active .step-log__dot {
-  border-color: var(--brand);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 22%, transparent);
-  animation: step-pulse 1.6s ease-in-out infinite;
-}
-
-.step-log__item--error .step-log__dot {
-  border-color: currentColor;
-}
-
-.step-log__text {
+.step-card__text {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.step-log__end {
+  height: 0;
 }
 
 .step-log__start {
@@ -165,13 +201,19 @@
 @keyframes step-in {
   from {
     opacity: 0;
-    transform: translateY(-4px);
+    transform: translateY(6px);
   }
 }
 
-@keyframes step-pulse {
-  50% {
-    box-shadow: 0 0 0 5px color-mix(in srgb, var(--brand) 8%, transparent);
+@keyframes step-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes step-tick {
+  from {
+    transform: scale(0.4);
   }
 }
 
@@ -208,8 +250,13 @@
 
 @media (prefers-reduced-motion: reduce) {
   .avatar-panel,
-  .step-log__item,
-  .step-log__item--active .step-log__dot {
+  .step-card,
+  .step-card--done .step-card__mark {
     animation: none;
+  }
+
+  /* still says "running" without spinning */
+  .step-card__spinner {
+    animation-duration: 3s;
   }
 }

@@ -4,7 +4,7 @@ import { useChats } from '../../context/ChatsContext';
 import { api, ApiError } from '../../services';
 import { clientId } from '../../utils/format';
 import { isAbortError } from '../../utils/errors';
-import { finishAvatarRun, resetAvatarSteps, setAvatarActivity, startAvatarRun } from '../avatar';
+import { applyHuntEvent, finishAvatarRun, loadHuntSteps, resetAvatarSteps, setAvatarActivity, startAvatarRun } from '../avatar';
 import { takeFirstMessage } from './outbox';
 import { onLiveEvent } from '../../services/liveSync';
 import { announceUsageChanged } from '../usage/useTokenUsage';
@@ -66,12 +66,13 @@ export function useChat(chatId) {
       const controller = new AbortController();
       streamRef.current = { chatId, controller };
       setIsReplying(true);
-      // Side panel step log: "Started hunt", then each real step from the server
-      startAvatarRun(messagesRef.current.some((message) => message.role === 'assistant' && message.content) ? 'Picked up your message' : 'Started hunt', chatId);
+      // Side panel step list: each real step from the server, live
+      startAvatarRun(chatId);
 
       const onEvent = (event) => {
         // Every server event may carry a sequence number; remember it for resume
         if (typeof event.seq === 'number') lastSeq.current = Math.max(lastSeq.current, event.seq);
+        applyHuntEvent(chatId, event);
 
         switch (event.type) {
           case 'user_message':
@@ -215,6 +216,11 @@ export function useChat(chatId) {
         setHistoryCursor(page.nextCursor);
         setStatus('ready');
         lastSeq.current = loadedChat.lastSeq ?? 0;
+        // The step list beside the avatar, saved with the hunt (survives reloads)
+        api.chats
+          .steps(chatId)
+          .then((saved) => isActive && loadHuntSteps(chatId, saved, loadedChat.lastSeq ?? 0))
+          .catch(() => {});
         // A hunt still running on the server: re-attach and follow it live
         if (loadedChat.running || loadedChat.activeJob) resume();
       })

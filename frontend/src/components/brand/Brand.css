@@ -73,5 +73,38 @@
 }
 
 .wordmark__zero {
-  fill: currentColor;
+  fill: var(--logo-lime);
+}
+
+/* ---------- Final logo: the hooded head (fixed logo colours, transparent) ---------- */
+:root {
+  --logo-lime: #b5ff1f;
+  --logo-hood: #7b7b7d;
+  --logo-rim: #4b4b4e;
+  --logo-face: #2c2c2f;
+}
+html[data-theme='light'] {
+  --logo-zero: #6aae00;
+}
+.brand-mark__hood { fill: var(--logo-hood); }
+.brand-mark__rim { fill: var(--logo-rim); }
+.brand-mark__face { fill: var(--logo-face); }
+.brand-mark__eye { fill: var(--logo-lime); }
+.brand-mark__eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+/* the lime zero needs a deeper green to read on light backgrounds */
+.wordmark__zero { fill: var(--logo-zero, var(--logo-lime)); }
+
+/* Full lockup: the head with the wordmark beside or under it */
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55em;
+  color: var(--text);
+}
+.brand-lockup--stacked {
+  flex-direction: column;
+  gap: 10px;
 }

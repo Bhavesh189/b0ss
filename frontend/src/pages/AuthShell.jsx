@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import BrandMark from '../components/brand/BrandMark';
+import BrandLockup from '../components/brand/BrandLockup';
 import Icon from '../components/Icon';
 import { ROUTES } from '../config/app';
 import { env } from '../config/env';
@@ -17,7 +17,7 @@ export default function AuthShell({ title, subtitle, onSubmit, children, footer 
   return (
     <div className="auth">
       <Link to={ROUTES.home} className="auth__logo" aria-label="B0SS">
-        <BrandMark size={40} />
+        <BrandLockup size={52} layout="stacked" />
       </Link>
       <form className="auth__card" onSubmit={onSubmit} noValidate>
         <header className="auth__header">

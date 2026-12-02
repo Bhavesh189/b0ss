@@ -1,0 +1,207 @@
+/*
+  navIconMotion.css
+  ---------------------------------------------------------------------------
+  Small line-icon animations on the sidebar, like Muse: each icon does one
+  short thing that says what it is, on hover, on keyboard focus, and once on
+  tap (Sidebar sets [data-play] for touch). ~300-500 ms, no loops, plain
+  lucide line icons (no extra assets). Off for reduced motion.
+
+    history  clock hands sweep round, the arrow ticks back
+    search   full 360 spin
+    plus     turns a quarter
+    home     the house draws itself
+    goal     rings pulse, the flag arrow lands
+    feed     the lines slide in
+    library  the folder opens
+    armory   the vault handle turns
+    spaces   (War Room) the nodes pulse one after another
+
+  Selectors target the icon's own SVG parts by order, so Icon.jsx is
+  untouched. If an icon is swapped, its animation falls back to a gentle
+  lift (the [data-anim] rule at the end).
+*/
+
+[data-anim] svg,
+[data-anim] svg > * {
+  transform-box: view-box;
+  transform-origin: 12px 12px;
+}
+
+/* Triggers: hover, keyboard focus (:focus-visible), tap ([data-play]) */
+@media (prefers-reduced-motion: no-preference) {
+  /* history: hands sweep, arrow ticks */
+  :is([data-anim='history']:hover, [data-anim='history']:focus-visible, [data-anim='history'][data-play]) svg > :nth-child(3) {
+    animation: nav-spin 520ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  :is([data-anim='history']:hover, [data-anim='history']:focus-visible, [data-anim='history'][data-play]) svg > :nth-child(-n + 2) {
+    animation: nav-tick-back 520ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  /* search: full spin */
+  :is([data-anim='search']:hover, [data-anim='search']:focus-visible, [data-anim='search'][data-play]) svg {
+    animation: nav-spin 480ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  /* plus: quarter turn with a little give */
+  :is([data-anim='plus']:hover, [data-anim='plus']:focus-visible, [data-anim='plus'][data-play]) svg {
+    animation: nav-quarter 380ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  /* home: draws itself */
+  :is([data-anim='home']:hover, [data-anim='home']:focus-visible, [data-anim='home'][data-play]) svg > :nth-child(2) {
+    stroke-dasharray: 72;
+    animation: nav-draw-72 480ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  :is([data-anim='home']:hover, [data-anim='home']:focus-visible, [data-anim='home'][data-play]) svg > :nth-child(1) {
+    stroke-dasharray: 24;
+    animation: nav-draw-24 300ms 200ms cubic-bezier(0.4, 0, 0.2, 1) backwards;
+  }
+
+  /* goal: rings pulse, the arrow lands */
+  :is([data-anim='goal']:hover, [data-anim='goal']:focus-visible, [data-anim='goal'][data-play]) svg > :nth-child(1) {
+    animation: nav-land 420ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  :is([data-anim='goal']:hover, [data-anim='goal']:focus-visible, [data-anim='goal'][data-play]) svg > :nth-child(n + 2) {
+    transform-origin: 12px 13px;
+    animation: nav-pulse 420ms 140ms ease-out backwards;
+  }
+
+  /* feed: lines slide in */
+  :is([data-anim='feed']:hover, [data-anim='feed']:focus-visible, [data-anim='feed'][data-play]) svg > :is(:nth-child(1), :nth-child(2), :nth-child(4)) {
+    animation: nav-slide-in 360ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+  }
+  :is([data-anim='feed']:hover, [data-anim='feed']:focus-visible, [data-anim='feed'][data-play]) svg > :nth-child(2) {
+    animation-delay: 70ms;
+  }
+  :is([data-anim='feed']:hover, [data-anim='feed']:focus-visible, [data-anim='feed'][data-play]) svg > :nth-child(1) {
+    animation-delay: 140ms;
+  }
+
+  /* library: the folder opens */
+  :is([data-anim='library']:hover, [data-anim='library']:focus-visible, [data-anim='library'][data-play]) svg > * {
+    transform-origin: 4px 20px;
+    animation: nav-open 440ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  /* armory: the vault handle turns (spokes + hub, not the frame or bolts) */
+  :is([data-anim='armory']:hover, [data-anim='armory']:focus-visible, [data-anim='armory'][data-play]) svg > :is(path, :last-child) {
+    animation: nav-half 500ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  /* spaces / War Room: nodes pulse one after another */
+  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > * {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: nav-node 420ms ease-out backwards;
+  }
+  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(2) {
+    animation-delay: 60ms;
+  }
+  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(3) {
+    animation-delay: 120ms;
+  }
+  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(4) {
+    animation-delay: 180ms;
+  }
+  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(n + 5) {
+    animation-delay: 240ms;
+  }
+
+  /* Anything else with data-anim (a renamed icon): a gentle lift */
+  :is([data-anim]:hover, [data-anim]:focus-visible, [data-anim][data-play]):not([data-anim='history'], [data-anim='search'], [data-anim='plus'], [data-anim='home'], [data-anim='goal'], [data-anim='feed'], [data-anim='library'], [data-anim='armory'], :is([data-anim='spaces'], [data-anim='warRoom'])) svg {
+    animation: nav-lift 360ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+}
+
+@keyframes nav-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nav-tick-back {
+  40% {
+    transform: rotate(-28deg);
+  }
+}
+
+@keyframes nav-quarter {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(90deg);
+  }
+}
+
+@keyframes nav-draw-72 {
+  from {
+    stroke-dashoffset: 72;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes nav-draw-24 {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes nav-land {
+  0% {
+    transform: translate(5px, -5px);
+    opacity: 0;
+  }
+  70% {
+    transform: translate(-0.6px, 0.6px);
+    opacity: 1;
+  }
+}
+
+@keyframes nav-pulse {
+  45% {
+    transform: scale(1.12);
+  }
+}
+
+@keyframes nav-slide-in {
+  from {
+    transform: translateX(6px);
+    opacity: 0;
+  }
+}
+
+@keyframes nav-open {
+  45% {
+    transform: skewX(-10deg) scaleY(0.9);
+  }
+}
+
+@keyframes nav-half {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(180deg);
+  }
+}
+
+@keyframes nav-node {
+  45% {
+    transform: scale(0.72);
+  }
+}
+
+@keyframes nav-lift {
+  45% {
+    transform: translateY(-2px);
+  }
+}

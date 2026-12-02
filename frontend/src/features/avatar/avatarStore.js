@@ -14,6 +14,7 @@
 */
 
 import { useSyncExternalStore } from 'react';
+import { emptySteps, reduceSteps, settleSteps, stepsFromServer } from './huntSteps';
 
 /** Every state the avatar knows how to show. */
 export const AVATAR_STATES = [
@@ -81,62 +82,54 @@ export function setAvatarActivity({ state = 'idle', label, streaming = false, ac
   }
   activity = { state: safeState, label: nextLabel, streaming: Boolean(streaming), action: nextAction };
   activityListeners.forEach((listener) => listener());
-  recordStep(safeState, text, nextAction);
 }
 
 /* ------------------------------------------------------------------------ */
-/* Step log: what B0SS has done in the current hunt (newest first)          */
+/* Step log: the hunt's steps, oldest first (see huntSteps.js)              */
 /* ------------------------------------------------------------------------ */
 
-const MAX_STEPS = 5;
-let steps = [];
-let stepsChat = null; // which hunt the log belongs to // [{ id, text, status: 'active' | 'done' | 'error' }]
-let stepSeq = 0;
+let stepModel = emptySteps();
 const stepListeners = new Set();
 
-function emitSteps() {
+function setStepModel(next) {
+  if (next === stepModel) return;
+  stepModel = next;
   stepListeners.forEach((listener) => listener());
 }
 
-function pushStep(text, status = 'active') {
-  // Only the newest step is "active"; earlier ones are finished
-  const settled = steps.map((step) => (step.status === 'active' ? { ...step, status: 'done' } : step));
-  steps = [{ id: ++stepSeq, text, status }, ...settled].slice(0, MAX_STEPS);
-  emitSteps();
+/** Opening a hunt: show its saved steps (server rebuilds them from the log). */
+export function loadHuntSteps(chatId, saved, lastSeq = 0) {
+  const next = stepsFromServer(chatId, saved, lastSeq);
+  // Live steps that arrived while the request was in flight stay on the end
+  const newer = stepModel.chatId === chatId ? stepModel.items.filter((s) => s.seq > next.seq) : [];
+  if (newer.length) {
+    const top = stepModel;
+    setStepModel({ ...next, items: [...next.items, ...newer], seq: top.seq, turn: top.turn, turnEnded: top.turnEnded, wroteReply: top.wroteReply });
+    return;
+  }
+  setStepModel(next);
 }
 
-// Real, server-sent step titles become log lines. Generic fallbacks
-// ("Working…") and reply streaming are not steps.
-function recordStep(state, text, action) {
-  if (!text || !WORKING_STATES.includes(state) || action === 'reply') return;
-  if (steps[0]?.text === text) return;
-  if (steps.length === 0) return; // no run started (e.g. replaying a voice state)
-  pushStep(text);
+/** One live hunt event (status / user_message / delta / done / error). */
+export function applyHuntEvent(chatId, event) {
+  if (!chatId || stepModel.chatId !== chatId) return;
+  setStepModel(reduceSteps(stepModel, event));
 }
 
-/** A new message was sent: start a fresh log for this run. */
-export function startAvatarRun(firstStep = 'Started hunt', chatId = null) {
-  stepsChat = chatId;
-  steps = [];
-  pushStep(firstStep);
+/** A new message was sent from this tab: steps for it follow live. */
+export function startAvatarRun(chatId = null) {
+  if (chatId && stepModel.chatId !== chatId) setStepModel(emptySteps(chatId));
 }
 
-/** The run ended: settle the newest step as done or failed. */
+/** The stream ended: settle a step still shown as running. */
 export function finishAvatarRun(failed = false) {
-  if (steps.length === 0) return;
-  steps = steps.map((step, index) => (index === 0 ? { ...step, status: failed ? 'error' : 'done' } : step));
-  if (failed) pushStep('Stopped with an error', 'error');
-  else emitSteps();
+  setStepModel(settleSteps(stepModel, failed));
 }
 
-/** Leaving the hunt (new hunt / other chat): clear the log. */
+/** Another hunt (or New Hunt): its own, empty list until loaded. */
 export function resetAvatarSteps(keepForChatId) {
-  // Opening the same hunt again (or a re-mount) keeps its log
-  if (keepForChatId && keepForChatId === stepsChat) return;
-  stepsChat = keepForChatId ?? null;
-  if (steps.length === 0) return;
-  steps = [];
-  emitSteps();
+  if (keepForChatId && keepForChatId === stepModel.chatId) return;
+  setStepModel(emptySteps(keepForChatId ?? null));
 }
 
 function subscribeSteps(listener) {
@@ -144,9 +137,9 @@ function subscribeSteps(listener) {
   return () => stepListeners.delete(listener);
 }
 
-const getSteps = () => steps;
+const getSteps = () => stepModel.items;
 
-/** Read the step log (newest first, at most five). */
+/** Read the step list (oldest first). */
 export function useAvatarSteps() {
   return useSyncExternalStore(subscribeSteps, getSteps, getSteps);
 }

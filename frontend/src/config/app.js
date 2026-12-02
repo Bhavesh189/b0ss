@@ -11,9 +11,9 @@ export const APP = Object.freeze({
   version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : 'dev',
 });
 
-// Logo mark: 'zeroCursor' (default) | 'crownPrompt' | 'shieldZero'. See src/components/brand/marks.jsx
+// Logo mark: 'hood' (the final logo) | older concepts 'zeroCursor' | 'crownPrompt' | 'shieldZero'. See src/components/brand/marks.jsx
 export const BRAND = Object.freeze({
-  mark: 'zeroCursor',
+  mark: 'hood',
 });
 
 export const ROUTES = Object.freeze({

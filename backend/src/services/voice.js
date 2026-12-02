@@ -24,6 +24,7 @@ import { detectUserLanguage } from './rechargeText.js';
 import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { detectLanguage, callLine } from './language.js';
+import { isLikelyEcho, estimateSpeechMs } from './voiceTurns.js';
 
 // Kokoro's published voice ids (kokoro-v1). Names/genders follow the project docs.
 const KOKORO_VOICES = [
@@ -203,14 +204,20 @@ async function callCard(userId, callId, toolCall) {
   return null;
 }
 
-export async function createCall(userId, { voiceId = null } = {}) {
+export async function createCall(userId, { voiceId = null, chatId = null } = {}) {
   // A call is a conversation: it needs the free message or a recharged balance.
   const user = await User.findById(userId).lean();
   if (accessMode(user) === 'blocked') throw rechargeRequiredError(user);
+  // Started from a hunt: the call continues that same conversation.
+  if (chatId) {
+    const { getChatRecord } = await import('./chats.js');
+    await getChatRecord(userId, chatId); // 404 for someone else's hunt
+  }
   const callId = id('call');
   const now = new Date().toISOString();
-  await userData(userId).calls.insert({ id: callId, voiceId, status: 'active', startedAt: now, endedAt: null, transcript: [] });
-  return { callId, socketUrl: voiceSocketUrl() };
+  await userData(userId).calls.insert({ id: callId, voiceId, chatId: chatId || null, status: 'active', startedAt: now, endedAt: null, transcript: [] });
+  // `stt`: the server transcribes uploaded audio; without it the client recognises speech on the device
+  return { callId, socketUrl: voiceSocketUrl(), stt: Boolean(config.STT_URL) };
 }
 
 export async function endCall(userId, callId) {
@@ -355,6 +362,30 @@ export function voiceForLanguage(voiceId, langCode) {
   return voiceId;
 }
 
+/**
+ * Voice WebSocket (mounted at /v1/voice?callId=…).
+ *
+ * Turn-taking, like a person on the phone:
+ *  - B0SS lets the user finish. On-device recognition sends one `text` frame
+ *    per finished sentence; if the user keeps talking while B0SS is still
+ *    thinking, the older reply is dropped and B0SS answers everything at once.
+ *  - Barge-in: a `barge_in` frame (the client heard the user start talking
+ *    over B0SS) stops B0SS mid-sentence and it listens again.
+ *  - B0SS never answers its own voice: transcripts that are just a piece of
+ *    what it said a moment ago are ignored (isLikelyEcho), and server-side
+ *    audio received while it speaks is thrown away.
+ *
+ * Clients that send `caps: ['playback']` in the auth frame report when the
+ * spoken reply has actually finished (`{type:'playback', state:'end'}`); only
+ * then does B0SS go back to listening and the idle timer start. Assistant
+ * captions carry `speak: true` when no server audio was sent, so such a
+ * client voices them with a device voice. Older clients keep the old
+ * behaviour (listening right after the reply is sent).
+ *
+ * When the call was started from a hunt (`chatId`), B0SS knows that hunt's
+ * recent messages and every spoken turn is saved into it, so the call is the
+ * same conversation, not a new one.
+ */
 export function attachVoiceServer(httpServer) {
   const wss = new WebSocketServer({ server: httpServer, path: '/v1/voice' });
   wss.on('connection', (ws, req) => {
@@ -369,6 +400,12 @@ export function attachVoiceServer(httpServer) {
     let audioBuf = [];
     let audioBytes = 0;
     let lastTranscriptAt = 0;
+    let chatId = null; // the hunt this call belongs to (optional)
+    let chatContext = []; // that hunt's recent messages, for the model only
+    let playbackAcks = false; // client reports when speech finished
+    let speaking = null; // { done: () => void } while B0SS is talking
+    let turnSeq = 0; // newest user turn; older in-flight replies are dropped
+    const spokenLines = []; // recent B0SS lines, for echo detection
     const history = [];
 
     const send = (obj) => {
@@ -378,9 +415,37 @@ export function attachVoiceServer(httpServer) {
       if (!authed) ws.close(4401, 'auth timeout');
     }, 5000);
 
+    /** Saves one spoken turn into the hunt the call was opened from. */
+    async function saveToChat(role, content) {
+      if (!chatId || !content) return;
+      try {
+        const { addMessage, touchChat } = await import('./chats.js');
+        await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId } });
+        if (role === 'assistant') await touchChat(authed.userId, chatId, { preview: content.replace(/\s+/g, ' ').trim().slice(0, 120) });
+      } catch (err) {
+        logger.debug({ err: err.message }, 'saving a call turn to the hunt failed');
+      }
+    }
+
+    /** One finished user utterance (typed, on-device recognised or server STT). */
+    async function onUserText(rawText) {
+      const text = String(rawText ?? '').trim().slice(0, 2000);
+      if (!text) return;
+      if (isLikelyEcho(text, spokenLines)) {
+        logger.debug('ignored echo of B0SS on a call');
+        return;
+      }
+      if (speaking) stopSpeaking(); // talking over B0SS: it stops and listens
+      history.push({ role: 'user', text, at: new Date().toISOString() });
+      send({ type: 'caption', role: 'user', text, final: true });
+      await respond(text);
+    }
+
     ws.on('message', async (raw, isBinary) => {
       if (isBinary) {
         if (!authed || muted) return;
+        // B0SS's own voice would come back through the mic: drop audio while it talks
+        if (speaking) return;
         audioBuf.push(raw);
         audioBytes += raw.length;
         // Transcribe roughly every 3 s of audio when STT is configured.
@@ -390,11 +455,7 @@ export function attachVoiceServer(httpServer) {
           audioBuf = [];
           audioBytes = 0;
           const text = await transcribe(chunk).catch(() => null);
-          if (text) {
-            history.push({ role: 'user', text, at: new Date().toISOString() });
-            send({ type: 'caption', role: 'user', text, final: true });
-            await respond(text);
-          }
+          if (text) await onUserText(text);
         }
         return;
       }
@@ -411,6 +472,9 @@ export function attachVoiceServer(httpServer) {
           if (!call) throw new Error('unknown call');
           authed = { userId: String(user._id), callId };
           clearTimeout(authTimer);
+          playbackAcks = Array.isArray(msg.caps) && msg.caps.includes('playback');
+          chatId = call.chatId ?? null;
+          if (chatId) chatContext = await recentChatContext(authed.userId, chatId);
           const { getSettings } = await import('./settings.js');
           const prefs = await getSettings(authed.userId).catch(() => ({}));
           voiceId = prefs.voiceId ?? null;
@@ -435,7 +499,7 @@ export function attachVoiceServer(httpServer) {
         muted = Boolean(msg.muted);
         // Never hang up on a muted user; unmuting starts a fresh countdown.
         if (muted) idle?.pause();
-        else if (authed && !busy) {
+        else if (authed && !busy && !speaking) {
           idle?.userSpoke();
           idle?.start();
         }
@@ -443,10 +507,23 @@ export function attachVoiceServer(httpServer) {
       if (!authed) return; // ignore everything until auth succeeds
       if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
         // Typed (or on-device recognised) speech: same path as transcribed audio.
-        const text = msg.text.trim().slice(0, 2000);
-        history.push({ role: 'user', text, at: new Date().toISOString() });
-        send({ type: 'caption', role: 'user', text, final: true });
-        await respond(text);
+        await onUserText(msg.text);
+        return;
+      }
+      if (msg.type === 'barge_in') {
+        // The user started talking over B0SS: stop and listen.
+        idle?.userSpoke();
+        if (speaking) stopSpeaking();
+        return;
+      }
+      if (msg.type === 'user_speaking') {
+        // Speech in progress (not finished yet): it is not silence.
+        idle?.userSpoke();
+        if (!busy && !speaking) idle?.pause();
+        return;
+      }
+      if (msg.type === 'playback' && msg.state === 'end') {
+        speaking?.done();
         return;
       }
       if (msg.type === 'end') {
@@ -468,19 +545,55 @@ export function attachVoiceServer(httpServer) {
       return data?.text?.trim() || null;
     }
 
-    /** Says one line: caption + audio (when TTS is configured). */
+    /** Ends the current spoken line early (barge-in). */
+    function stopSpeaking() {
+      const line = spokenLines.at(-1);
+      if (line) line.endsAt = Date.now();
+      speaking?.done({ interrupted: true });
+    }
+
+    /**
+     * Says one line: caption + audio (when TTS is configured). With playback
+     * acks it resolves when the client finished playing it (or was cut off);
+     * otherwise right away.
+     */
     async function speak(text) {
       send({ type: 'state', state: 'speaking' });
-      send({ type: 'caption', role: 'assistant', text, final: true });
+      idle?.pause();
+      audioBuf = []; // nothing heard before or during this line is the user
+      audioBytes = 0;
+      const startedAt = Date.now();
+      const line = { text, startedAt, endsAt: startedAt + estimateSpeechMs(text) };
+      spokenLines.push(line);
+      if (spokenLines.length > 4) spokenLines.shift();
+      let sentAudio = false;
       try {
         const v = voiceForLanguage(voiceId, lang.code);
         if (v && !v.startsWith('device:')) {
           const audio = await synthesize({ voiceId: v, text: text.slice(0, LIMITS.ttsChars) });
+          send({ type: 'caption', role: 'assistant', text, final: true });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
+          sentAudio = true;
         }
       } catch {
-        /* no TTS: captions only */
+        /* no TTS: the client voices the caption itself */
       }
+      if (!sentAudio) send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: lang.code });
+      if (!playbackAcks) return { interrupted: false };
+      // Wait for the client to say it finished (or a generous safety timeout).
+      const result = await new Promise((resolve) => {
+        const timer = setTimeout(() => finish({ interrupted: false }), estimateSpeechMs(text) * 2 + 4000);
+        function finish(out = { interrupted: false }) {
+          clearTimeout(timer);
+          if (speaking?.done === finish) speaking = null;
+          resolve(out);
+        }
+        speaking = { done: finish };
+      });
+      if (!result.interrupted) line.endsAt = Date.now();
+      audioBuf = [];
+      audioBytes = 0;
+      return result;
     }
 
     async function hangUp(reason, line) {
@@ -498,7 +611,7 @@ export function attachVoiceServer(httpServer) {
     }
 
     async function idleCheckIn() {
-      if (busy || muted || ws.readyState !== 1) return;
+      if (busy || muted || speaking || ws.readyState !== 1) return;
       busy = true;
       const line = callLine('checkIn', lang.code);
       history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
@@ -509,11 +622,12 @@ export function attachVoiceServer(httpServer) {
     }
 
     async function idleHangup() {
-      if (busy || muted || ws.readyState !== 1) return;
+      if (busy || muted || speaking || ws.readyState !== 1) return;
       await hangUp('idle', callLine('idleBye', lang.code));
     }
 
     async function respond(text) {
+      const myTurn = ++turnSeq;
       idle?.userSpoke();
       idle?.pause();
       lang = detectLanguage(text) ?? lang; // follow the language the user is speaking now
@@ -529,17 +643,23 @@ export function attachVoiceServer(httpServer) {
         send({ type: 'state', state: 'listening' });
         return;
       }
+      await saveToChat('user', text);
       busy = true;
       send({ type: 'state', state: 'thinking' });
-      const { reply, action, card } = await voiceReply({ history, text, lang, userId: authed.userId, callId, free: Boolean(gate?.free) });
+      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang, userId: authed.userId, callId, free: Boolean(gate?.free) });
+      // The user said more while B0SS was thinking: that newer turn answers both.
+      if (myTurn !== turnSeq || ws.readyState !== 1) return;
       // Card tools: put the secure card on screen (call view + approvals).
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {
+        await saveToChat('assistant', reply);
         await hangUp('user_asked', reply);
         return;
       }
       history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });
+      await saveToChat('assistant', reply);
       await speak(reply);
+      if (myTurn !== turnSeq) return; // cut off and already answering something newer
       // Persist the transcript on the call record.
       await userData(authed.userId).calls.patch(callId, { transcript: history }).catch(() => {});
       if (action === 'mute') {
@@ -556,8 +676,23 @@ export function attachVoiceServer(httpServer) {
     ws.on('close', async () => {
       clearTimeout(authTimer);
       idle?.stop();
+      speaking?.done({ interrupted: true });
       if (authed) await endCall(authed.userId, callId).catch(() => {});
     });
   });
   return wss;
+}
+
+/** The hunt's last few messages as call context (model only; never re-saved). */
+async function recentChatContext(userId, chatId) {
+  try {
+    const { allMessages } = await import('./chats.js');
+    const all = await allMessages(userId, chatId);
+    return all
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content)
+      .slice(-8)
+      .map((m) => ({ role: m.role, text: String(m.content).slice(0, 600), at: m.createdAt }));
+  } catch {
+    return [];
+  }
 }

@@ -31,6 +31,10 @@ const en = {
     close: 'Hide B0SS panel',
     startHunt: 'Start hunt',
     steps: 'Steps in this hunt',
+    stepRunning: 'In progress',
+    stepDone: 'Done',
+    stepFailed: 'Failed',
+    stepStopped: 'Stopped',
     openSheet: 'Show what B0SS is doing',
   },
   nav: {
@@ -169,8 +173,7 @@ const en = {
     loadFailed: 'Google sign-in could not load. Check your connection and reload the page.',
   },
   call: {
-    transcript: 'Conversation',
-    transcriptEmpty: 'What you and B0SS say on this call shows up here.',
+    chatLabel: 'Hunt on this call',
     you: 'You',
     connecting: 'Connecting…',
     listening: 'Listening',
@@ -189,6 +192,7 @@ const en = {
     defaultVoice: 'Default',
     failed: 'The call could not connect.',
     micBlocked: 'Microphone access is blocked. Allow it in your browser to talk.',
+    noSpeechInput: "This browser can't hear you on a call. Use Chrome, Edge or Safari, or type in the hunt.",
   },
   goals: {
     title: 'Goals',

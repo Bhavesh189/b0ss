@@ -26,12 +26,22 @@ export const mockCallApi = {
     const speak = () => {
       onEvent({ type: 'state', state: 'speaking' });
       // Captions only in a seeded dev session; a real call streams them from the server
-      if (env.mockSeed) onEvent({ type: 'caption', role: 'assistant', text: callScript[turn % callScript.length], final: true });
+      const text = callScript[turn % callScript.length];
+      if (env.mockSeed) {
+        onEvent({ type: 'caption', role: 'assistant', text, final: true });
+        onEvent({ type: 'speech', state: 'start', text, durationMs: SPEAK_MS - 200 });
+      }
       turn += 1;
-      schedule(listen, SPEAK_MS);
+      schedule(() => {
+        if (env.mockSeed) onEvent({ type: 'speech', state: 'end', text });
+        listen();
+      }, SPEAK_MS);
     };
     const listen = () => {
       onEvent({ type: 'state', state: 'listening' });
+      // Live caption of the user (seeded dev session only)
+      if (env.mockSeed) setTimeout(() => !ended && onEvent({ type: 'caption', role: 'user', text: 'Check the login page', final: false }), 1200);
+      if (env.mockSeed) setTimeout(() => !ended && onEvent({ type: 'caption', role: 'user', text: 'Check the login page first', final: true }), 2600);
       schedule(think, LISTEN_MS);
     };
     const think = () => {

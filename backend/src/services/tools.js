@@ -200,6 +200,24 @@ export function buildTools(ctx) {
     ),
 
     tool(
+      'hunt_steps',
+      'List the steps already taken in a hunt (this one by default, or a past one by chatId): what ran, in order, and whether each finished, failed or was stopped. Use it to pick up where a hunt left off instead of redoing work.',
+      obj({ chatId: str('A past hunt id (optional; defaults to this hunt)'), last: { type: 'number', description: 'How many of the newest steps to return (default 40, max 200)' } }),
+      async ({ chatId: other, last }) => {
+        const target = other ? String(other) : chatId;
+        if (!target) return { ok: false, error: 'No hunt to look at' };
+        if (other) {
+          const { getChatRecord } = await import('./chats.js');
+          await getChatRecord(userId, target); // someone else's id → not found
+        }
+        const { huntSteps } = await import('./huntSteps.js');
+        const n = Math.min(200, Math.max(1, Number(last) || 40));
+        const { items, running } = await huntSteps(userId, target);
+        return { ok: true, running, steps: items.slice(-n).map((s) => ({ turn: s.turn, text: s.text, status: s.status, at: s.startedAt })) };
+      },
+    ),
+
+    tool(
       'task_list',
       'List the user\'s tracked tasks (open / in progress / done / blocked) so work is never repeated or contradicted.',
       obj({ status: str('Filter by status (optional)') }),

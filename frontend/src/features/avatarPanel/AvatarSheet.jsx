@@ -15,10 +15,12 @@ import { AgentTitle, StepLog } from './AvatarPanel';
 import AvatarStage from './AvatarStage';
 import { setAvatarSheetOpen, useAvatarPanel } from './avatarPanelStore';
 import './AvatarSheet.css';
+import { useCallPath } from '../call/callLink';
 
 const CLOSE_DRAG_PX = 90;
 
 export default function AvatarSheet() {
+  const callTo = useCallPath(); // a call from a hunt continues that hunt
   const { sheetOpen } = useAvatarPanel();
   const { settings } = useSettings();
   const sheetRef = useRef(null);
@@ -70,13 +72,13 @@ export default function AvatarSheet() {
         {sheetOpen && (
           <>
             <AgentTitle name={settings.assistantName} />
-            <AvatarStage size={210} name={settings.assistantName} showStatus={false} followWork />
+            <AvatarStage shape="circle" size={168} name={settings.assistantName} showStatus={false} followWork />
             <StepLog onStart={() => setAvatarSheetOpen(false)} />
           </>
         )}
         <div className="avatar-sheet__actions">
           {FEATURES.voiceCall && (
-            <Link to={ROUTES.call} className="avatar-sheet__btn avatar-sheet__btn--primary" onClick={() => setAvatarSheetOpen(false)}>
+            <Link to={callTo} className="avatar-sheet__btn avatar-sheet__btn--primary" onClick={() => setAvatarSheetOpen(false)}>
               <Icon name="phone" size={16} />
               {t('chat.call')}
             </Link>

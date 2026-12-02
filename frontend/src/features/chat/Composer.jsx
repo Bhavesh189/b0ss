@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import IconButton from '../../components/IconButton';
 import Kbd from '../../components/Kbd';
-import { FEATURES, LIMITS, ROUTES, SHORTCUTS } from '../../config/app';
+import { FEATURES, LIMITS, SHORTCUTS } from '../../config/app';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import RechargeCard from '../recharge/RechargeCard';
@@ -13,12 +13,15 @@ import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
 import { t } from '../../i18n';
 import { useAttachments } from './useAttachments';
 import './Composer.css';
+import { shouldTypeIntoComposer } from './typeAnywhere';
+import { useCallPath } from '../call/callLink';
 
 /*
   Message box. `draft` lets a parent drop text in (e.g. a home starter):
   pass a new object each time ({ text }) and the composer takes it and focuses.
 */
 export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, placeholder: customPlaceholder, showHint = true, className = '' }) {
+  const callTo = useCallPath(); // a call from a hunt continues that hunt
   const { settings } = useSettings();
   const { needsRecharge, rechargeNotice } = useAuth();
   const callNotice = useCallNotice();
@@ -40,6 +43,22 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
   useEffect(() => {
     if (autoFocus && window.matchMedia('(hover: hover)').matches) textareaRef.current?.focus();
   }, [autoFocus]);
+
+  // Type anywhere: a printable key pressed outside any field lands in the
+  // composer, keeping that first character at the caret.
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      const textarea = textareaRef.current;
+      if (!shouldTypeIntoComposer(event, { composer: textarea })) return;
+      event.preventDefault();
+      textarea.focus();
+      const at = textarea.value.length;
+      setText((current) => current + event.key);
+      requestAnimationFrame(() => textarea.setSelectionRange(at + event.key.length, at + event.key.length));
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (!draft) return;
@@ -154,7 +173,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
               disabled={!FEATURES.dictation || !dictation.isSupported}
               onClick={dictation.toggle}
             />
-            {FEATURES.voiceCall && <IconButton as={Link} to={ROUTES.call} icon="phone" label={t('nav.startCall')} />}
+            {FEATURES.voiceCall && <IconButton as={Link} to={callTo} icon="phone" label={t('nav.startCall')} />}
           </div>
 
           <div className="composer__send-area">

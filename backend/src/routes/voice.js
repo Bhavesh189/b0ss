@@ -24,7 +24,7 @@ export function voiceRoutes() {
   }));
 
   r.post('/calls', validate({
-    body: z.object({ voiceId: z.string().max(200).nullable().optional() }).strict(),
+    body: z.object({ voiceId: z.string().max(200).nullable().optional(), chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).nullable().optional() }).strict(),
   }), asyncHandler(async (req, res) => {
     res.status(201).json(await createCall(req.userId, req.body));
   }));

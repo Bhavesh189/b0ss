@@ -54,6 +54,7 @@ export function createStandbyApi() {
       listMessages: emptyPage,
       events: async () => {},
       cancel: async () => {},
+      steps: async () => ({ items: [], running: false }),
       sendMessage: notLive,
       regenerate: notLive,
       setFeedback: notLive,

@@ -123,3 +123,25 @@
     transition: none;
   }
 }
+
+/* Step cards in the sheet: their own scroll, the sheet keeps its size */
+.avatar-sheet .step-log {
+  flex: none;
+  max-height: min(34dvh, 260px);
+  margin-inline: 0;
+}
+
+/* Phones in landscape (short screens): a smaller portrait and step list so
+   the Call / New Hunt / Close actions stay on screen without scrolling */
+@media (max-height: 520px) {
+  .avatar-sheet .avatar-stage--circle {
+    --stage-size: 92px !important;
+  }
+  .avatar-sheet .step-log {
+    max-height: 22dvh;
+  }
+  .avatar-sheet__panel {
+    max-height: calc(100dvh - 12px);
+    padding-top: 6px;
+  }
+}

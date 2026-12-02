@@ -25,6 +25,9 @@ export function createChatsApi(http) {
     events: (chatId, { after = 0 } = {}, { onEvent, signal }) =>
       http.stream(`/chats/${chatId}/events`, { method: 'GET', query: { after }, onEvent, signal }),
 
+    // The avatar panel's step cards, rebuilt by the server from the hunt's event log
+    steps: (chatId) => http.get(`/chats/${chatId}/steps`),
+
     // Explicit Stop: cancels the server-side job behind the current reply
     cancel: (chatId) => http.post(`/chats/${chatId}/cancel`, {}),
 

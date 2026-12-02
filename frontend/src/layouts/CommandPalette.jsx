@@ -8,6 +8,7 @@ import { useChats } from '../context/ChatsContext';
 import { shortcutLabel } from '../hooks/useHotkeys';
 import { t } from '../i18n';
 import './CommandPalette.css';
+import { useCallPath } from '../features/call/callLink';
 
 const MAX_HUNT_RESULTS = 8;
 
@@ -17,6 +18,7 @@ const MAX_HUNT_RESULTS = 8;
   focus trapping, Escape and the overlay.
 */
 export default function CommandPalette({ isOpen, onClose, onOpenShortcuts }) {
+  const callTo = useCallPath(); // a call from a hunt continues that hunt
   const navigate = useNavigate();
   const chats = useChats();
 
@@ -46,7 +48,7 @@ export default function CommandPalette({ isOpen, onClose, onOpenShortcuts }) {
 
               <Command.Group heading={t('palette.groupActions')} className="palette__group">
                 <PaletteItem icon="plus" label={t('nav.newChat')} shortcut={SHORTCUTS.newChat} onSelect={go(ROUTES.home)} />
-                {FEATURES.voiceCall && <PaletteItem icon="phone" label={t('nav.startCall')} onSelect={go(ROUTES.call)} />}
+                {FEATURES.voiceCall && <PaletteItem icon="phone" label={t('nav.startCall')} onSelect={go(callTo)} />}
                 <PaletteItem icon="keyboard" label={t('account.shortcuts')} onSelect={run(onOpenShortcuts)} />
                 <PaletteItem icon="palette" label={t('palette.appearance')} onSelect={go(ROUTES.settingsSection('general'))} />
               </Command.Group>

@@ -30,7 +30,11 @@ async function streamAssistantReply(chat, promptText, { onEvent, signal }) {
   const reply = pickReply(promptText);
   const message = { id: mockId('msg'), role: 'assistant', content: '', feedback: null, createdAt: new Date().toISOString() };
 
+  // A couple of `status` steps so the avatar panel's step list can be seen in dev
+  onEvent({ type: 'status', state: 'thinking', label: 'Reading your message', action: 'think' });
   await delay(500, signal);
+  onEvent({ type: 'status', state: 'recon', label: 'Checking the scope', action: 'get_program_scope' });
+  await delay(700, signal);
   for (const piece of reply.split(/(\s+)/)) {
     await delay(TOKEN_DELAY_MS, signal);
     message.content += piece;
@@ -132,6 +136,10 @@ export const mockChatsApi = {
   // The local mock has no background jobs: nothing to replay or cancel
   async events() {},
   async cancel() {},
+  // Steps come live from the streamed `status` events; nothing stored here
+  async steps() {
+    return { items: [], running: false };
+  },
 
   async setFeedback(chatId, messageId, value) {
     await delay(100);

@@ -1,5 +1,18 @@
-import { useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+/*
+  CallScreen
+  ---------------------------------------------------------------------------
+  A voice call with B0SS. Opened from a hunt (/call?chat=<id>) it is the SAME
+  conversation: that hunt slides from the centre of the screen to the side
+  as the call starts, the avatar grows in beside it, and every spoken turn
+  is saved into the hunt. Ending the call slides the hunt back to the centre
+  and returns to it.
+
+  In the side chat the user's words appear live as they talk, and B0SS's
+  reply types itself out in step with its voice. No headings, no labels:
+  just the conversation.
+*/
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
 import { ROUTES } from '../../config/app';
@@ -8,19 +21,28 @@ import { useSettings } from '../../context/SettingsContext';
 import RechargeCard from '../recharge/RechargeCard';
 import SecureCard from '../cards/SecureCard';
 import { useVoices } from '../../hooks/useVoices';
+import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { t } from '../../i18n';
 import { formatDuration } from '../../utils/date';
 import Avatar from '../avatar';
+import MessageList from '../chat/MessageList';
+import { useChat } from '../chat/useChat';
 import { useCallSession } from './useCallSession';
 import { setCallNotice } from './callNotice';
+import { typedLength } from './turnTaking';
 import Waveform from './Waveform';
 import './CallScreen.css';
 
 // Call phases the avatar can show directly; anything else (connecting, ended) is idle
 const AVATAR_STATE = { speaking: 'speaking', listening: 'listening', thinking: 'thinking' };
+const MOVE_MS = 520;
+
+const prefersReducedMotion = () => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
 export default function CallScreen() {
   const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const chatId = params.get('chat') || null;
   const { settings, isLoaded } = useSettings();
   const { needsRecharge, rechargeNotice } = useAuth();
 
@@ -38,15 +60,20 @@ export default function CallScreen() {
 
   // Message gate: the free message (or balance) is used, so no call until the wallet
   // is recharged. Once it is, the gate flips and ActiveCall mounts (and connects) fresh.
-  if (needsRecharge) return <RechargeCall assistantName={settings.assistantName} navigate={navigate} notice={rechargeNotice} />;
+  if (needsRecharge) return <RechargeCall assistantName={settings.assistantName} navigate={navigate} notice={rechargeNotice} chatId={chatId} />;
 
-  return <ActiveCall voiceId={settings.voiceId} assistantName={settings.assistantName} navigate={navigate} />;
+  return <ActiveCall voiceId={settings.voiceId} language={settings.replyLanguage} assistantName={settings.assistantName} navigate={navigate} chatId={chatId} />;
 }
 
-const leaveCall = (navigate) => (window.history.state?.idx > 0 ? navigate(-1) : navigate(ROUTES.home));
+/** Back to the hunt the call came from (or wherever it was opened). */
+const leaveCall = (navigate, chatId) => {
+  if (chatId) navigate(ROUTES.chat(chatId), { replace: true });
+  else if (window.history.state?.idx > 0) navigate(-1);
+  else navigate(ROUTES.home);
+};
 
-function RechargeCall({ assistantName, navigate, notice }) {
-  const leave = () => leaveCall(navigate);
+function RechargeCall({ assistantName, navigate, notice, chatId }) {
+  const leave = () => leaveCall(navigate, chatId);
   return (
     <div className="call-screen call-screen--gate">
       <header className="call-screen__header">
@@ -71,11 +98,69 @@ function RechargeCall({ assistantName, navigate, notice }) {
   );
 }
 
-function ActiveCall({ voiceId, assistantName, navigate }) {
-  const call = useCallSession({ voiceId });
+/**
+ * The hunt flies from the centre (where it sat on the hunt screen) to its
+ * place beside the avatar, and back again when the call ends. FLIP with the
+ * Web Animations API; reduced motion skips it.
+ */
+function useCallMotion() {
+  const chatRef = useRef(null);
+  const stageRef = useRef(null);
+
+  // Transform that puts the side chat back where the hunt was: centred, near the top
+  const centreTransform = () => {
+    const node = chatRef.current;
+    if (!node) return null;
+    const rect = node.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const vw = window.innerWidth;
+    const width = Math.min(vw - 32, 760);
+    const scale = Math.max(1, Math.min(width / rect.width, 1.6));
+    const dx = (vw - width) / 2 - rect.left;
+    const dy = 64 - rect.top;
+    return `translate(${Math.round(dx)}px, ${Math.round(dy)}px) scale(${scale.toFixed(3)})`;
+  };
+
+  useLayoutEffect(() => {
+    if (prefersReducedMotion()) return;
+    const from = centreTransform();
+    if (from && chatRef.current?.animate) {
+      chatRef.current.animate([{ transform: from, opacity: 0.85 }, { transform: 'none', opacity: 1 }], { duration: MOVE_MS, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    }
+    stageRef.current?.animate?.([{ transform: 'scale(0.72)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: MOVE_MS, delay: 80, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** Plays the way back to the centre, then calls done(). */
+  const flyBack = useCallback((done) => {
+    const to = prefersReducedMotion() ? null : centreTransform();
+    if (!to || !chatRef.current?.animate) {
+      done();
+      return;
+    }
+    stageRef.current?.animate?.([{ opacity: 1 }, { transform: 'scale(0.8)', opacity: 0 }], { duration: MOVE_MS * 0.6, fill: 'forwards' });
+    const animation = chatRef.current.animate([{ transform: 'none' }, { transform: to }], { duration: MOVE_MS, easing: 'cubic-bezier(.4,0,.2,1)', fill: 'forwards' });
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      done();
+    };
+    animation.onfinish = finish;
+    animation.oncancel = finish;
+    setTimeout(finish, MOVE_MS + 200); // never get stuck on the call screen
+  }, []);
+
+  return { chatRef, stageRef, flyBack };
+}
+
+function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
+  const call = useCallSession({ voiceId, chatId, language });
   const voices = useVoices();
   const voice = voices.items.find((item) => item.id === voiceId);
   const { markNeedsRecharge } = useAuth();
+  const { chatRef, stageRef, flyBack } = useCallMotion();
+  const leavingRef = useRef(false);
 
   // The free message / balance ran out during the call: switch to the recharge card
   useEffect(() => {
@@ -91,18 +176,22 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
       ? t('call.muted')
       : t(`call.${call.phase}`);
 
-  // Go back to wherever the call was opened from, or to the chat if opened directly
-  const leave = () => leaveCall(navigate);
+  // Slide the hunt back to the centre, then return to it
+  const leave = useCallback(() => {
+    if (leavingRef.current) return;
+    leavingRef.current = true;
+    flyBack(() => leaveCall(navigate, chatId));
+  }, [flyBack, navigate, chatId]);
 
   // B0SS ended the call because you asked it to ("call kaat de"): leave like the End button
   useEffect(() => {
     if (!call.endedByAgent) return;
     if (call.endedByAgent === 'idle') setCallNotice(t('call.endedIdle'));
-    leaveCall(navigate);
-  }, [call.endedByAgent, navigate]);
+    leave();
+  }, [call.endedByAgent, leave]);
 
-  const hangUp = async () => {
-    await call.endCall();
+  const hangUp = () => {
+    call.endCall();
     leave();
   };
 
@@ -120,93 +209,172 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
       </header>
 
       <div className="call-screen__body">
-      <div className="call-screen__left">
-      <div className="call-screen__stage">
-        {/* The one place the avatar is shown large */}
-        <Avatar
-          size="lg"
-          variant="full"
-          name={assistantName}
-          state={call.activity?.state ?? AVATAR_STATE[call.phase] ?? 'idle'}
-          label={call.activity?.label ?? statusText}
-          followWork
-        />
-        <Waveform isActive={isListening} />
-        <p className="call-screen__caption" aria-live="polite">
-          {call.phase === 'speaking' ? call.caption : '\u00a0'}
-        </p>
+        <div className="call-screen__left">
+          <div className="call-screen__stage" ref={stageRef}>
+            {/* The one place the avatar is shown large */}
+            <Avatar
+              size="lg"
+              variant="full"
+              name={assistantName}
+              state={call.activity?.state ?? AVATAR_STATE[call.phase] ?? 'idle'}
+              label={call.activity?.label ?? statusText}
+              followWork
+            />
+            <Waveform isActive={isListening} />
 
-        {call.cards.length > 0 && (
-          <div className="call-cards" aria-label={t('secureCards.onScreen')}>
-            {call.cards.map((card) => (
-              <SecureCard key={card.approvalId} card={card} compact onResolved={() => call.dropCard(card.approvalId)} />
-            ))}
+            {call.cards.length > 0 && (
+              <div className="call-cards" aria-label={t('secureCards.onScreen')}>
+                {call.cards.map((card) => (
+                  <SecureCard key={card.approvalId} card={card} compact onResolved={() => call.dropCard(card.approvalId)} />
+                ))}
+              </div>
+            )}
+
+            {(call.errorCode === 'mic_blocked' || call.errorCode === 'no_speech_input') && (
+              <div className="call-screen__error" role="alert">
+                <Icon name="alert" size={16} />
+                <span>{call.errorCode === 'mic_blocked' ? t('call.micBlocked') : t('call.noSpeechInput')}</span>
+              </div>
+            )}
+            {call.phase === 'failed' && (
+              <Button variant="secondary" onClick={leave}>
+                {t('call.back')}
+              </Button>
+            )}
           </div>
-        )}
 
-        {call.errorCode === 'mic_blocked' && (
-          <div className="call-screen__error" role="alert">
-            <Icon name="alert" size={16} />
-            <span>{t('call.micBlocked')}</span>
-          </div>
-        )}
-        {call.phase === 'failed' && (
-          <Button variant="secondary" onClick={leave}>
-            {t('call.back')}
-          </Button>
-        )}
-      </div>
+          <footer className="call-screen__controls">
+            <CallControl
+              icon={call.isMuted ? 'micOff' : 'mic'}
+              label={call.isMuted ? t('call.unmute') : t('call.mute')}
+              isActive={call.isMuted}
+              onClick={call.toggleMute}
+            />
+            <button className="call-screen__end" onClick={hangUp} aria-label={t('call.end')}>
+              <Icon name="phone" size={26} strokeWidth={2} />
+            </button>
+            <CallControl
+              icon="speaker"
+              label={call.isSpeakerOn ? t('call.speakerOn') : t('call.speakerOff')}
+              isActive={!call.isSpeakerOn}
+              onClick={call.toggleSpeaker}
+            />
+          </footer>
+        </div>
 
-      <footer className="call-screen__controls">
-        <CallControl
-          icon={call.isMuted ? 'micOff' : 'mic'}
-          label={call.isMuted ? t('call.unmute') : t('call.mute')}
-          isActive={call.isMuted}
-          onClick={call.toggleMute}
-        />
-        <button className="call-screen__end" onClick={hangUp} aria-label={t('call.end')}>
-          <Icon name="phone" size={26} strokeWidth={2} />
-        </button>
-        <CallControl
-          icon="speaker"
-          label={call.isSpeakerOn ? t('call.speakerOn') : t('call.speakerOff')}
-          isActive={!call.isSpeakerOn}
-          onClick={call.toggleSpeaker}
-        />
-      </footer>
-      </div>
-
-      {/* Wide screens: the conversation sits on the right, the avatar on the left */}
-      <CallTranscript lines={call.transcript} partial={call.partial} assistantName={assistantName} />
+        {/* The conversation itself, beside the avatar: no heading, just the words */}
+        <section className="call-chat" ref={chatRef} aria-label={t('call.chatLabel')}>
+          {chatId ? <HuntOnCall chatId={chatId} call={call} assistantName={assistantName} /> : <CallLines lines={call.transcript} call={call} assistantName={assistantName} />}
+        </section>
       </div>
     </div>
   );
 }
 
-function CallTranscript({ lines, partial, assistantName }) {
-  const endRef = useRef(null);
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' });
-  }, [lines.length, partial?.text]);
+const typingText = (call) => (call.speech && !call.speech.done ? call.speech.text : null);
 
-  const all = partial ? [...lines, { id: 'partial', ...partial, isPartial: true }] : lines;
+/** The running hunt, live (same messages as the hunt screen), plus what is being said now. */
+function HuntOnCall({ chatId, call, assistantName }) {
+  const chat = useChat(chatId);
+  const typing = typingText(call);
+  // The spoken reply is saved into the hunt at once; while it is still typing
+  // out it is shown once, by the typewriter line at the end
+  const messages = typing ? chat.messages.filter((m, i, all) => !(m.role === 'assistant' && m.content === typing && i >= all.length - 2)) : chat.messages;
+  const live = liveLines(call, assistantName);
+  const last = messages.at(-1);
+  const { containerRef } = useStickToBottom(`${messages.length}:${last?.content?.length ?? 0}:${live.key}`);
+
   return (
-    <section className="call-transcript" aria-label={t('call.transcript')}>
-      <h2 className="call-transcript__title">{t('call.transcript')}</h2>
-      {all.length === 0 ? (
-        <p className="call-transcript__empty">{t('call.transcriptEmpty')}</p>
-      ) : (
-        <ol className="call-transcript__list">
-          {all.map((line) => (
-            <li key={line.id} className={`call-line call-line--${line.role === 'user' ? 'user' : 'assistant'} ${line.isPartial ? 'call-line--partial' : ''}`}>
-              <span className="call-line__who">{line.role === 'user' ? t('call.you') : assistantName}</span>
-              <p className="call-line__text">{line.text}</p>
-            </li>
+    <div className="call-chat__scroll" ref={containerRef}>
+      {chat.status === 'ready' && (
+        <MessageList
+          messages={messages}
+          isReplying={chat.isReplying}
+          hasEarlier={chat.hasEarlier}
+          onLoadEarlier={chat.loadEarlier}
+          onEdit={chat.editAndResend}
+          onRegenerate={chat.regenerate}
+          onFeedback={chat.setFeedback}
+          onReact={chat.setReaction}
+        />
+      )}
+      {live.nodes}
+    </div>
+  );
+}
+
+/** A call without a hunt: just this call's lines. */
+function CallLines({ lines, call, assistantName }) {
+  const live = liveLines(call, assistantName);
+  const typing = typingText(call);
+  const shown = typing ? lines.filter((line, i) => !(line.role === 'assistant' && line.text === typing && i === lines.length - 1)) : lines;
+  const { containerRef } = useStickToBottom(`${shown.length}:${live.key}`);
+  return (
+    <div className="call-chat__scroll" ref={containerRef}>
+      {shown.length > 0 && (
+        <ol className="call-lines">
+          {shown.map((line) => (
+            <CallLine key={line.id} role={line.role} who={line.role === 'user' ? t('call.you') : assistantName} text={line.text} />
           ))}
         </ol>
       )}
-      <span ref={endRef} />
-    </section>
+      {live.nodes}
+    </div>
+  );
+}
+
+/** The user's live caption and B0SS's typing reply, at the end of the chat. */
+function liveLines(call, assistantName) {
+  const partial = call.partial?.role === 'user' && call.partial.text ? call.partial.text : null;
+  const speech = call.speech && !call.speech.done ? call.speech : null;
+  const nodes = (partial || speech) && (
+    <ol className="call-lines call-lines--live" aria-live="polite">
+      {partial && <CallLine role="user" who={t('call.you')} text={partial} isPartial />}
+      {speech && <TypedLine key={`${speech.startedAt}`} speech={speech} who={assistantName} />}
+    </ol>
+  );
+  return { nodes, key: `${partial ?? ''}|${speech?.text ?? ''}|${speech?.charIndex ?? ''}` };
+}
+
+function CallLine({ role, who, text, isPartial = false }) {
+  return (
+    <li className={`call-line call-line--${role === 'user' ? 'user' : 'assistant'} ${isPartial ? 'call-line--partial' : ''}`}>
+      <span className="call-line__who">{who}</span>
+      <p className="call-line__text">{text}</p>
+    </li>
+  );
+}
+
+/** B0SS's reply typing itself out with its voice (word by word when the voice reports words). */
+function TypedLine({ speech, who }) {
+  const [shown, setShown] = useState(() => (prefersReducedMotion() ? speech.text.length : 0));
+  useEffect(() => {
+    if (prefersReducedMotion()) {
+      setShown(speech.text.length);
+      return undefined;
+    }
+    let frame = 0;
+    const tick = () => {
+      setShown(typedLength(speech.text, performance.now() - speech.startedAt, { spokenChars: speech.charIndex, durationMs: speech.durationMs }));
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [speech]);
+
+  const { text } = speech;
+  return (
+    <li className="call-line call-line--assistant call-line--typing">
+      <span className="call-line__who">{who}</span>
+      <p className="call-line__text">
+        <span>{text.slice(0, shown)}</span>
+        <span className="call-line__caret" aria-hidden="true" />
+        {/* the rest keeps its space, so the bubble doesn't grow line by line */}
+        <span className="call-line__rest" aria-hidden="true">
+          {text.slice(shown)}
+        </span>
+      </p>
+    </li>
   );
 }
 

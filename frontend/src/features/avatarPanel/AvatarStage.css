@@ -64,3 +64,85 @@
   padding: var(--space-3);
   border-radius: var(--radius-lg);
 }
+
+/* ---------- Round portrait (side panel, phone sheet) ---------- */
+
+.avatar-stage--circle {
+  --ring: 3px;
+  width: min(var(--stage-size), 100%);
+  aspect-ratio: 1;
+  margin: 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.avatar-stage--circle::before {
+  display: none;
+}
+
+/* The disc: page-coloured, hairline edge, soft depth, a little light from above */
+.avatar-stage__disc {
+  position: absolute;
+  inset: var(--ring);
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(90% 70% at 50% 18%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 62%),
+    var(--surface);
+  box-shadow:
+    0 1px 0 color-mix(in srgb, var(--text) 5%, transparent) inset,
+    0 14px 34px -20px color-mix(in srgb, var(--text) 38%, transparent);
+  overflow: hidden;
+  /* Safari keeps the rounded clip on animated children */
+  -webkit-mask-image: -webkit-radial-gradient(white, black);
+}
+
+.avatar-stage__disc .b0ss-avatar {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: end center;
+}
+
+/* The bust fills the circle like a portrait: shoulders run off the bottom edge */
+.avatar-stage__disc .b0ss-avatar__visual {
+  width: 104% !important;
+  max-width: none;
+  transform: translateY(6%);
+}
+
+/* Status ring: faint at rest, a slowly turning arc while working */
+.avatar-stage__ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, color-mix(in srgb, var(--brand, var(--accent)) 0%, transparent), color-mix(in srgb, var(--brand, var(--accent)) 85%, transparent) 30%, transparent 31%);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - var(--ring)), #000 calc(100% - var(--ring) + 0.5px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - var(--ring)), #000 calc(100% - var(--ring) + 0.5px));
+  opacity: 0;
+  transition: opacity var(--duration-slow, 280ms) ease;
+}
+
+.avatar-stage--working .avatar-stage__ring {
+  opacity: 1;
+  animation: avatar-ring-spin 2.4s linear infinite;
+}
+
+@keyframes avatar-ring-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar-stage--working .avatar-stage__ring {
+    animation: none;
+    background: color-mix(in srgb, var(--brand, var(--accent)) 60%, transparent);
+  }
+}

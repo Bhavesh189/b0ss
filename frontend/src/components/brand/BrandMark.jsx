@@ -5,10 +5,10 @@ import './Brand.css';
 /*
   The B0SS logo mark.
   state: 'idle' | 'thinking' | 'listening' | 'speaking'. Anything but idle
-  animates the accent (the cursor blinks, pulses or "talks").
+  animates the accent (the eyes blink, breathe or "talk").
 */
 export default function BrandMark({ size = 28, state = 'idle', variant = BRAND.mark, className = '' }) {
-  const Mark = MARKS[variant] ?? MARKS.zeroCursor;
+  const Mark = MARKS[variant] ?? MARKS.hood;
   return (
     <svg
       className={`brand-mark brand-mark--${state} ${className}`}

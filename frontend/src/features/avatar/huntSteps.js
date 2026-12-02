@@ -1,0 +1,93 @@
+/*
+  huntSteps.js
+  ---------------------------------------------------------------------------
+  The avatar panel's step cards ("Recon on example.com", "Scanning ports" …),
+  folded from the hunt's events. Pure, unit-tested (test/huntSteps.test.mjs).
+
+  The server keeps every step in the hunt's own event log and rebuilds the
+  list with exactly these rules (backend/src/services/huntSteps.js,
+  GET /chats/:id/steps), so a reload shows the same history; live `status`
+  events then extend it here.
+
+    a labelled, non-idle `status` starts a step; the one before it is done
+    the same label twice in a row is one step
+    the first reply text of a turn adds "Writing the reply"
+    `done` settles the open step as done, `error` as error (cancel: stopped)
+*/
+
+export const REPLY_STEP = 'Writing the reply';
+export const MAX_STEPS = 200;
+
+export const emptySteps = (chatId = null) => ({ chatId, items: [], turn: 0, turnEnded: true, wroteReply: false, seq: 0 });
+
+let localSeq = 0;
+
+/** Server steps → model (after a reload). */
+export function stepsFromServer(chatId, { items = [], running = false } = {}, lastSeq = 0) {
+  const list = items.map((s) => ({ id: s.id, seq: s.seq ?? 0, turn: s.turn ?? 0, text: s.text, state: s.state, status: s.status }));
+  const last = list.at(-1);
+  return {
+    chatId,
+    items: list,
+    turn: last?.turn ?? 0,
+    turnEnded: !(running && last?.status === 'active'),
+    wroteReply: last?.text === REPLY_STEP,
+    seq: Math.max(lastSeq, ...list.map((s) => s.seq)),
+  };
+}
+
+const settleOpen = (items, status) => {
+  const last = items.at(-1);
+  if (!last || last.status !== 'active') return items;
+  return [...items.slice(0, -1), { ...last, status }];
+};
+
+/**
+ * Applies one hunt event. Returns the same object when nothing changed.
+ * Events with a `seq` at or below what is already folded are ignored, so a
+ * replay after a reload never duplicates steps.
+ */
+export function reduceSteps(model, event) {
+  if (!event?.type) return model;
+  if (typeof event.seq === 'number') {
+    if (event.seq <= model.seq) return model;
+  }
+  const seq = typeof event.seq === 'number' ? event.seq : model.seq;
+  const at = { ...model, seq };
+
+  const start = (text, state) => {
+    let next = at;
+    if (next.turnEnded) next = { ...next, turn: next.turn + 1, turnEnded: false, wroteReply: false };
+    const last = next.items.at(-1);
+    if (last && last.status === 'active' && last.text === text) return next;
+    const items = settleOpen(next.items, 'done');
+    const id = typeof event.seq === 'number' ? `s${event.seq}` : `l${++localSeq}`;
+    const added = [...items, { id, seq: event.seq ?? 0, turn: next.turn, text, state: state ?? 'thinking', status: 'active' }];
+    return { ...next, items: added.length > MAX_STEPS ? added.slice(-MAX_STEPS) : added };
+  };
+
+  switch (event.type) {
+    case 'user_message':
+      return { ...at, items: settleOpen(at.items, 'done'), turn: at.turn + 1, turnEnded: false, wroteReply: false };
+    case 'status': {
+      const text = typeof event.label === 'string' ? event.label.replace(/\s+/g, ' ').trim() : '';
+      if (!text || !event.state || event.state === 'idle') return at === model ? model : at;
+      return start(text, event.state);
+    }
+    case 'delta':
+      if (at.wroteReply || at.turnEnded) return at;
+      return { ...start(REPLY_STEP, 'writing'), wroteReply: true };
+    case 'done':
+      return { ...at, items: settleOpen(at.items, 'done'), turnEnded: true };
+    case 'error':
+      return { ...at, items: settleOpen(at.items, event.error?.code === 'cancelled' ? 'stopped' : 'error'), turnEnded: true };
+    default:
+      return model;
+  }
+}
+
+/** The stream ended without a done/error event (network, local abort). */
+export function settleSteps(model, failed = false) {
+  if (model.turnEnded) return model;
+  return { ...model, items: settleOpen(model.items, failed ? 'error' : 'done'), turnEnded: true };
+}

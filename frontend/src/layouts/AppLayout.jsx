@@ -24,6 +24,23 @@ const MOBILE_QUERY = '(max-width: 760px)';
 // The avatar gets its own right-hand panel only when there is room for it
 const PANEL_QUERY = '(min-width: 1100px)';
 
+const HUNTS_PANEL_KEY = 'b0ss.huntsPanelOpen';
+// UI preference only (open/closed), not user data
+function readHuntsPanel() {
+  try {
+    return window.localStorage.getItem(HUNTS_PANEL_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+function saveHuntsPanel(open) {
+  try {
+    window.localStorage.setItem(HUNTS_PANEL_KEY, open ? '1' : '0');
+  } catch {
+    /* private mode: just not remembered */
+  }
+}
+
 export default function AppLayout() {
   const navigate = useNavigate();
   const { pathname } = useLocation();
@@ -31,7 +48,8 @@ export default function AppLayout() {
   const isWide = useMediaQuery(PANEL_QUERY);
   const { panelOpen } = useAvatarPanel();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [isFlyoutOpen, setIsFlyoutOpen] = useState(false); // desktop Recent Hunts flyout
+  // Desktop Previous Hunts sidebar: a real sidebar, so it stays open across pages (remembered)
+  const [isFlyoutOpen, setIsFlyoutOpen] = useState(() => readHuntsPanel());
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   // Stays true after the first open so the palette keeps its close animation
   const [hasOpenedPalette, setHasOpenedPalette] = useState(false);
@@ -44,6 +62,7 @@ export default function AppLayout() {
   const closeDrawer = useCallback(() => setIsDrawerOpen(false), []);
   const closeFlyout = useCallback(() => setIsFlyoutOpen(false), []);
   const toggleFlyout = useCallback(() => setIsFlyoutOpen((open) => !open), []);
+  useEffect(() => saveHuntsPanel(isFlyoutOpen), [isFlyoutOpen]);
   const openPalette = useCallback(() => setIsPaletteOpen(true), []);
   const openShortcuts = useCallback(() => setIsShortcutsOpen(true), []);
 
@@ -61,17 +80,15 @@ export default function AppLayout() {
     [SHORTCUTS.showShortcuts, openShortcuts],
   ]);
 
-  // Close the drawer after navigating
+  // Close the drawer after navigating (the desktop hunts sidebar stays, like Muse's)
   useEffect(() => {
     closeDrawer();
-    closeFlyout();
-  }, [pathname, closeDrawer, closeFlyout]);
+  }, [pathname, closeDrawer]);
 
-  // Growing past the phone breakpoint closes the drawer; shrinking closes the flyout
+  // Growing past the phone breakpoint closes the drawer (phones never show the hunts sidebar)
   useEffect(() => {
-    if (isMobile) closeFlyout();
-    else closeDrawer();
-  }, [isMobile, closeDrawer, closeFlyout]);
+    if (!isMobile) closeDrawer();
+  }, [isMobile, closeDrawer]);
 
   return (
     <div className={`app-layout ${panelVisible ? 'app-layout--avatar-panel' : ''} ${isWide ? 'app-layout--wide' : ''}`}>

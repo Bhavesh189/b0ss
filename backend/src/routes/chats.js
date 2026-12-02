@@ -15,6 +15,7 @@ import { startTurn, cancelHunt, streamHuntEvents } from '../services/agent.js';
 import { deviceHashFromReq } from '../services/messageGate.js';
 import { chatRunning, listJobs } from '../services/jobs.js';
 import { lastSeq } from '../storage/eventLog.js';
+import { huntSteps } from '../services/huntSteps.js';
 
 const idParam = z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
 const pageQuery = z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() });
@@ -106,6 +107,18 @@ export function chatRoutes() {
   r.post('/chats/:chatId/cancel', validate({ params: idParam, body: z.object({}).strict() }), asyncHandler(async (req, res) => {
     await cancelHunt(req.userId, req.params.chatId);
     res.status(204).end();
+  }));
+
+  // The avatar panel's step cards, rebuilt from the hunt's own event log (oldest first).
+  r.get('/chats/:chatId/steps', validate({ params: idParam }), asyncHandler(async (req, res) => {
+    await chats.getChatRecord(req.userId, req.params.chatId);
+    const [steps, running] = await Promise.all([huntSteps(req.userId, req.params.chatId), chatRunning(req.userId, req.params.chatId)]);
+    // The log says "still going" but no job is: the run died with the server. Show it as stopped.
+    if (steps.running && !running) {
+      const last = steps.items.at(-1);
+      if (last?.status === 'active') last.status = 'stopped';
+    }
+    res.json({ items: steps.items, running });
   }));
 
   // Jobs for one hunt (chips above the composer come from `tool` events; this is the list view).

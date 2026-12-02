@@ -115,6 +115,7 @@ const TOOLS = {
   memory_search: ['thinking', (a) => (a.query ? `Recalling ${redact(a.query)}` : 'Recalling past notes')],
   read_past_messages: ['thinking', () => 'Reading earlier messages'],
   list_past_jobs: ['thinking', () => 'Checking past work'],
+  hunt_steps: ['thinking', () => 'Looking back at earlier steps'],
   task_list: ['thinking', () => 'Reviewing the plan'],
   task_update: ['thinking', (a) => (a.title ? `Plan: ${redact(a.title)}` : 'Updating the plan')],
   file_read: ['writing', (a) => `Reading ${fileOf(a.path)}`],

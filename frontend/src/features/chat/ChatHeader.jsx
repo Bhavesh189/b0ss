@@ -15,6 +15,7 @@ import { useMediaQuery } from '../../hooks/useMediaQuery';
 import { AvatarDock } from '../avatar';
 import { setAvatarPanelOpen, setAvatarSheetOpen } from '../avatarPanel/avatarPanelStore';
 import './ChatHeader.css';
+import { callPath } from '../call/callLink';
 
 // Wide screens: the DP reopens the side panel; smaller screens: the bottom sheet.
 const openAvatar = () => {
@@ -67,8 +68,9 @@ export default function ChatHeader({ chatId, title, canManage = false }) {
       {chatId ? <h1 className="chat-header__title">{title}</h1> : <h1 className="visually-hidden">{title}</h1>}
 
       <div className="chat-header__actions">
-        {FEATURES.voiceCall && (
-          <Link to={ROUTES.call} className="chat-header__call">
+        {/* Phones: no header Call button (it sat hidden behind the DP); Call lives in the avatar sheet */}
+        {FEATURES.voiceCall && !isPhone && (
+          <Link to={callPath(chatId)} className="chat-header__call">
             <Icon name="phone" size={16} />
             <span>{t('chat.call')}</span>
           </Link>

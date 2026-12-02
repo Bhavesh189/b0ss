@@ -4,12 +4,17 @@
   Desktop (>= 1100px) right-side panel on Home and hunt screens, like an
   assistant side panel:
     header   the B0SS wordmark with the live step title right under it
-    stage    the avatar (bust), which reacts to what it is doing
-    steps    what B0SS has done in this hunt, newest first (max five);
-             with nothing running, a single "Start hunt" action instead
+    stage    the avatar (bust) in a round portrait, which reacts to what
+             it is doing; a ring turns around it while it works
+    steps    every step of this hunt as its own card, oldest at the top:
+             a spinner while it runs, a green tick when done, the next
+             step added underneath. Saved with the hunt (the server
+             rebuilds them from the hunt's log), so they survive reloads.
+             With nothing yet, a single "Start hunt" action instead
   When closed, a small tab on the right edge brings it back. Below 1100px
   the panel is not rendered; the header DP opens <AvatarSheet> instead.
 */
+import { useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import Wordmark from '../../components/brand/Wordmark';
@@ -41,7 +46,7 @@ export default function AvatarPanel() {
           <Icon name="chevronRight" size={16} strokeWidth={2.2} />
         </button>
       </header>
-      <AvatarStage size={190} name={settings.assistantName} showStatus={false} className="avatar-panel__stage" followWork />
+      <AvatarStage shape="circle" size={176} name={settings.assistantName} showStatus={false} className="avatar-panel__stage" followWork />
       <StepLog />
     </aside>
   );
@@ -60,9 +65,18 @@ export function AgentTitle({ name }) {
   );
 }
 
-/** What B0SS has done in this hunt; "Start hunt" when there is nothing yet. */
+const STEP_STATUS = { active: 'avatarPanel.stepRunning', done: 'avatarPanel.stepDone', error: 'avatarPanel.stepFailed', stopped: 'avatarPanel.stepStopped' };
+
+/** Every step of this hunt as a card (oldest first); "Start hunt" when there is nothing yet. */
 export function StepLog({ onStart }) {
   const steps = useAvatarSteps();
+  const endRef = useRef(null);
+  const last = steps.at(-1);
+
+  // Follow the newest step as it is added (or finishes)
+  useEffect(() => {
+    endRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  }, [steps.length, last?.status]);
 
   if (steps.length === 0) {
     return (
@@ -75,16 +89,25 @@ export function StepLog({ onStart }) {
 
   return (
     <ol className="step-log" aria-label={t('avatarPanel.steps')}>
-      {steps.map((step) => (
-        <li key={step.id} className={`step-log__item step-log__item--${step.status}`}>
-          <span className="step-log__dot" aria-hidden="true">
-            {step.status === 'done' && <Icon name="check" size={11} strokeWidth={3} />}
+      {steps.map((step, index) => (
+        <li
+          key={step.id}
+          className={`step-card step-card--${step.status} ${index > 0 && steps[index - 1].turn !== step.turn ? 'step-card--new-turn' : ''}`}
+          aria-current={step.status === 'active' ? 'step' : undefined}
+        >
+          <span className="step-card__mark" aria-hidden="true">
+            {step.status === 'active' && <span className="step-card__spinner" />}
+            {step.status === 'done' && <Icon name="check" size={12} strokeWidth={3} />}
+            {step.status === 'error' && <Icon name="close" size={12} strokeWidth={3} />}
+            {step.status === 'stopped' && <span className="step-card__stop" />}
           </span>
-          <span className="step-log__text" title={step.text}>
+          <span className="step-card__text" title={step.text}>
             {step.text}
           </span>
+          <span className="visually-hidden">{t(STEP_STATUS[step.status] ?? STEP_STATUS.done)}</span>
         </li>
       ))}
+      <li ref={endRef} className="step-log__end" aria-hidden="true" />
     </ol>
   );
 }

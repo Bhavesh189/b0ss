@@ -14,14 +14,20 @@ import { formatRelativeDate } from '../utils/date';
 import AccountMenu from './AccountMenu';
 import NotificationsBell from './NotificationsBell';
 import './Sidebar.css';
+import './navIconMotion.css';
 
 /*
   The app sidebar.
 
-  Desktop (> 760px): a permanent icon rail, like Muse. It never expands into
-  a full column. The "Previous Hunts" button at the top of the rail (or Ctrl/Cmd+B) opens a flyout panel beside the
-  rail with the previous hunts. The flyout closes on an outside click,
-  Escape, or picking a hunt.
+  Desktop (> 760px): a permanent icon rail, like Muse. The "Previous Hunts"
+  button at the top of the rail (or Ctrl/Cmd+B) slides a real sidebar out
+  beside the rail with the previous hunts. It sits in the layout (the page
+  moves over to make room), not over the page, and stays open while you
+  move between hunts until you close it (button, Ctrl/Cmd+B, or Escape
+  inside it).
+
+  Nav icons play a short line animation on hover / keyboard focus (and once
+  on tap); see navIconMotion.css.
 
   Mobile (<= 760px): an off-canvas drawer over a dimmed backdrop with full
   labels and the hunt list. It follows the finger while you swipe left and
@@ -45,33 +51,21 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
     return () => window.removeEventListener('keydown', handleKey);
   }, [isOpen, onClose]);
 
-  // Desktop flyout: focus the first hunt, close on Escape / outside click
-  useEffect(() => {
-    if (!isFlyoutOpen) return undefined;
-    const panel = flyoutRef.current;
-    (panel?.querySelector('.sidebar__hunt.active') || panel?.querySelector('.sidebar__hunt, a, button'))?.focus();
-    const handleKey = (event) => {
-      if (event.key !== 'Escape') return;
-      onCloseFlyout();
-      toggleRef.current?.focus();
-    };
-    const handlePointer = (event) => {
-      if (!asideRef.current?.contains(event.target)) onCloseFlyout();
-    };
-    window.addEventListener('keydown', handleKey);
-    document.addEventListener('pointerdown', handlePointer);
-    return () => {
-      window.removeEventListener('keydown', handleKey);
-      document.removeEventListener('pointerdown', handlePointer);
-    };
-  }, [isFlyoutOpen, onCloseFlyout]);
+  // Desktop hunts sidebar: Escape while inside it closes it (focus back on the toggle)
+  const onPanelKeyDown = (event) => {
+    if (event.key !== 'Escape') return;
+    onCloseFlyout();
+    toggleRef.current?.focus();
+  };
 
   const swipe = useSwipeToClose(asideRef, onClose);
   const flyoutLabel = isFlyoutOpen ? t('nav.hideHunts') : t('nav.showHunts');
 
   return (
+    <>
     <aside
       ref={asideRef}
+      onPointerDown={playIconOnTap}
       className={`sidebar ${isOpen ? 'sidebar--open' : ''} ${isRail ? 'sidebar--rail' : ''} ${isFlyoutOpen ? 'sidebar--flyout' : ''}`}
       aria-label={t('nav.main')}
       {...swipe}
@@ -102,18 +96,19 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         aria-expanded={isFlyoutOpen}
         aria-controls="sidebar-hunts-flyout"
         data-tip={isFlyoutOpen ? undefined : t('nav.showHunts')}
+        data-anim="history"
       >
         <Icon name="history" size={18} />
       </button>
 
       <div className="sidebar__actions">
-        <Link to={ROUTES.home} className="sidebar__new-hunt" onClick={onClose} data-tip={t('nav.newChat')}>
+        <Link to={ROUTES.home} className="sidebar__new-hunt" onClick={onClose} data-tip={t('nav.newChat')} data-anim="plus">
           <Icon name="plus" size={16} strokeWidth={2.4} />
           <span className="sidebar__label">{t('nav.newChat')}</span>
           <Kbd>{shortcutLabel(SHORTCUTS.newChat)}</Kbd>
         </Link>
         {FEATURES.commandPalette && (
-          <button type="button" className="sidebar__item sidebar__search" onClick={onOpenPalette} data-tip={t('nav.search')}>
+          <button type="button" className="sidebar__item sidebar__search" onClick={onOpenPalette} data-tip={t('nav.search')} data-anim="search">
             <Icon name="search" size={17} />
             <span className="sidebar__label">{t('nav.search')}</span>
             <Kbd>{shortcutLabel(SHORTCUTS.commandPalette)}</Kbd>
@@ -123,7 +118,7 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
 
       <nav className="sidebar__nav" aria-label={t('nav.main')}>
         {NAV_ITEMS.map((item) => (
-          <NavLink key={item.to} to={item.to} end={item.end} className="sidebar__item" onClick={onClose} data-tip={t(item.labelKey)}>
+          <NavLink key={item.to} to={item.to} end={item.end} className="sidebar__item" onClick={onClose} data-tip={t(item.labelKey)} data-anim={item.icon}>
             <Icon name={item.icon} size={17} />
             <span className="sidebar__label">{t(item.labelKey)}</span>
           </NavLink>
@@ -145,22 +140,44 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         <AccountMenu collapsed={isRail} onOpenShortcuts={onOpenShortcuts} />
       </div>
 
-      {/* Desktop flyout: previous hunts beside the rail */}
-      {isFlyoutOpen && (
-        <div ref={flyoutRef} id="sidebar-hunts-flyout" className="sidebar__flyout" role="dialog" aria-labelledby="sidebar-flyout-title">
+    </aside>
+
+      {/* Desktop: previous hunts as a real sidebar beside the rail (in the layout, not over it) */}
+      <div className={`hunts-panel ${isFlyoutOpen ? 'hunts-panel--open' : ''}`} inert={!isFlyoutOpen}>
+        <section ref={flyoutRef} id="sidebar-hunts-flyout" className="hunts-panel__inner" aria-labelledby="sidebar-flyout-title" onKeyDown={onPanelKeyDown}>
           <div className="sidebar__flyout-head">
             <h2 id="sidebar-flyout-title" className="sidebar__flyout-title">
               {t('nav.showHunts')}
             </h2>
             {chats.items.length > 0 && <span className="sidebar__count">{chats.items.length}</span>}
-            <IconButton icon="close" label={t('common.close')} className="sidebar__flyout-close" size={16} onClick={onCloseFlyout} />
+            <IconButton icon="panelClose" label={t('common.close')} className="sidebar__flyout-close" size={16} onClick={onCloseFlyout} />
           </div>
-          <RecentHunts chats={chats} onClose={onCloseFlyout} />
-        </div>
-      )}
-    </aside>
+          <Link to={ROUTES.home} className="hunts-panel__new" data-anim="plus" onPointerDown={playIconOnTap}>
+            <Icon name="plus" size={15} strokeWidth={2.4} />
+            {t('nav.newChat')}
+          </Link>
+          <RecentHunts chats={chats} onClose={() => {}} />
+        </section>
+      </div>
+    </>
   );
 }
+
+/*
+  Touch has no hover: a tap on a nav item plays its icon animation once.
+  A data attribute (not a class) so React re-renders don't cut it short.
+*/
+function playIconOnTap(event) {
+  if (event.pointerType === 'mouse') return;
+  const item = event.target.closest?.('[data-anim]');
+  if (!item) return;
+  item.removeAttribute('data-play');
+  void item.offsetWidth; // restart the animation if tapped again
+  item.setAttribute('data-play', '');
+  clearTimeout(item.__playTimer);
+  item.__playTimer = setTimeout(() => item.removeAttribute('data-play'), 700);
+}
+
 
 const SWIPE_CLOSE_PX = 70;
 

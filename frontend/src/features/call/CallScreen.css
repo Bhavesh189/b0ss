@@ -255,86 +255,85 @@
   text-align: left;
 }
 
-/* ---------- Body: avatar column + conversation column ----------
-   Phones / narrow: one column (avatar, caption, controls) exactly as before.
-   >= 900px wide: avatar and controls on the LEFT, conversation on the RIGHT. */
+/* ---------- Body: avatar + the hunt itself ----------
+   Phones (portrait): avatar on top (smaller), the hunt below it, controls
+   at the bottom. Wide screens and phones in landscape: avatar and controls
+   on the LEFT, the hunt on the RIGHT. No headings: just the conversation. */
 
 .call-screen__body {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
+  flex-direction: column;
 }
 
 .call-screen__left {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
 }
 
-.call-transcript {
-  display: none;
+/* Portrait phones: the avatar gives the hunt most of the screen */
+.call-screen .call-screen__left .b0ss-avatar__visual {
+  max-width: max(96px, min(240px, 56vw, calc(36dvh - 40px)));
 }
 
-@media (min-width: 900px) and (min-height: 520px) {
-  .call-screen__body {
-    gap: var(--space-5);
-    padding: 0 var(--space-5) 0 var(--space-5);
-  }
-
-  .call-screen__left {
-    flex: 0 0 46%;
-    max-width: 620px;
-  }
-
-  /* On this layout the conversation panel shows the words; no big caption */
-  .call-screen__caption {
-    display: none;
-  }
-
-  .call-transcript {
-    flex: 1 1 auto;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    margin: var(--space-2) 0 var(--space-5);
-    padding: var(--space-4) var(--space-5);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-xl, 16px);
-    background: color-mix(in srgb, var(--surface) 88%, transparent);
-    backdrop-filter: blur(6px);
-    overflow-y: auto;
-    text-align: left;
-  }
-
-  .call-screen .b0ss-avatar__visual {
-    max-width: max(140px, min(400px, 40vw, calc(100dvh - 360px)));
-  }
+.call-screen__left .call-screen__stage {
+  flex: 0 0 auto;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4) 0;
 }
 
-.call-transcript__title {
-  margin: 0 0 var(--space-3);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-semibold);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+.call-screen__left .call-screen__controls {
+  order: 3;
 }
 
-.call-transcript__empty {
-  margin: auto 0;
-  color: var(--text-faint);
-  font-size: var(--text-sm);
-  text-align: center;
+.call-chat {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: var(--space-2) var(--space-3) 0;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgb(0 0 0 / 6%));
+  overflow: hidden;
+  transform-origin: top left;
+  will-change: transform;
+  text-align: left;
 }
 
-.call-transcript__list {
+.call-chat__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-3) var(--space-3) var(--space-4);
+}
+
+/* The hunt's messages, a size smaller than on the hunt screen */
+.call-chat .message-list {
+  max-width: none;
+  padding: 0;
+  margin: 0;
+}
+
+.call-lines {
   display: grid;
   gap: var(--space-3);
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.call-lines--live {
+  margin-top: var(--space-3);
 }
 
 .call-line {
@@ -363,14 +362,39 @@
   color: var(--text);
   font-size: var(--text-md, 0.9375rem);
   line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
 
 .call-line--user .call-line__text {
   background: var(--accent-soft);
 }
 
+/* Live caption while the user is still talking */
 .call-line--partial .call-line__text {
-  opacity: 0.6;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+/* Typewriter: unrevealed words keep their space (no jumping bubble) */
+.call-line__rest {
+  visibility: hidden;
+}
+
+.call-line__caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin: 0 1px -0.15em;
+  border-radius: 1px;
+  background: var(--brand, var(--accent));
+  animation: call-caret 1s steps(2, start) infinite;
+}
+
+@keyframes call-caret {
+  to {
+    visibility: hidden;
+  }
 }
 
 @keyframes call-line-in {
@@ -380,8 +404,111 @@
   }
 }
 
+/* Wide screens: avatar left, the hunt right */
+@media (min-width: 900px) and (min-height: 520px) {
+  .call-screen__body {
+    flex-direction: row;
+    gap: var(--space-5);
+    padding: 0 var(--space-5);
+  }
+
+  .call-screen__left {
+    flex: 0 0 44%;
+    max-width: 600px;
+  }
+
+  .call-screen__left .call-screen__stage {
+    flex: 1 1 auto;
+    gap: var(--space-4);
+    padding: var(--space-5);
+  }
+
+  .call-screen .call-screen__left .b0ss-avatar__visual {
+    max-width: max(140px, min(400px, 38vw, calc(100dvh - 360px)));
+  }
+
+  .call-chat {
+    margin: var(--space-2) 0 var(--space-5);
+  }
+
+  .call-chat__scroll {
+    padding: var(--space-4) var(--space-5) var(--space-5);
+  }
+}
+
+/* Phones in landscape (and other short, wide windows): two columns too */
+@media (min-width: 600px) and (max-height: 519px) {
+  .call-screen__header {
+    padding: var(--space-1) var(--space-4);
+  }
+
+  .call-screen__body {
+    flex-direction: row;
+    gap: var(--space-3);
+    padding: 0 var(--space-3) var(--space-2);
+  }
+
+  .call-screen__left {
+    flex: 0 0 40%;
+    justify-content: center;
+  }
+
+  .call-screen .call-screen__left .b0ss-avatar__visual {
+    max-width: max(80px, calc(100dvh - 230px));
+  }
+
+  .call-screen__left .call-screen__controls {
+    gap: var(--space-4);
+    padding: var(--space-1) 0 calc(var(--space-1) + env(safe-area-inset-bottom));
+  }
+
+  .call-screen__control {
+    width: 60px;
+  }
+
+  .call-screen__control-icon {
+    width: 44px;
+    height: 44px;
+  }
+
+  .call-screen__end {
+    width: 52px;
+    height: 52px;
+  }
+
+  .call-chat {
+    margin: 0;
+  }
+}
+
+/* Portrait phones: the controls sit at the very bottom, under the hunt */
+@media (max-width: 899px) and (min-height: 520px), (max-width: 599px) {
+  .call-screen__body {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+
+  .call-screen__left {
+    display: contents;
+  }
+
+  .call-screen__left .call-screen__stage {
+    grid-row: 1;
+  }
+
+  .call-chat {
+    grid-row: 2;
+  }
+
+  .call-screen__left .call-screen__controls {
+    grid-row: 3;
+    padding-top: var(--space-3);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .call-line {
+  .call-line,
+  .call-line__caret {
     animation: none;
   }
 }

@@ -526,40 +526,60 @@
 }
 
 
-/* ---------- Desktop Recent Hunts flyout ----------
-   Opens beside the permanent rail, over the page, like Muse's history panel. */
+/* ---------- Desktop Previous Hunts sidebar ----------
+   A real column beside the rail, in the layout (the page moves over to make
+   room), like Muse's history sidebar. It slides open by growing its width;
+   the content inside slides in with it. Desktop only. */
 
-.sidebar__flyout {
+.hunts-panel {
   display: none;
 }
 
 @media (min-width: 761px) {
-  .sidebar__flyout {
-    position: absolute;
-    top: 8px;
-    bottom: 8px;
-    left: calc(100% + 6px);
-    z-index: var(--z-drawer, 40);
+  .hunts-panel {
+    --hunts-width: 280px;
+    display: block;
+    flex: none;
+    width: 0;
+    overflow: hidden;
+    background: var(--bg-elevated);
+    border-right: 1px solid transparent;
+    transition:
+      width var(--duration-slow, 280ms) cubic-bezier(0.32, 0.72, 0, 1),
+      border-color var(--duration-slow, 280ms) ease;
+  }
+
+  .hunts-panel--open {
+    width: var(--hunts-width);
+    border-right-color: var(--border);
+  }
+
+  .hunts-panel__inner {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    width: 292px;
-    max-width: calc(100vw - var(--rail-width) - 24px);
+    width: var(--hunts-width);
+    height: 100%;
     padding: var(--space-3) 8px var(--space-2);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    background: var(--bg-elevated);
-    box-shadow: var(--shadow-lg);
     box-sizing: border-box;
-    animation: flyout-in var(--duration-base, 200ms) var(--ease-out, ease-out);
+    opacity: 0;
+    transform: translateX(-14px);
+    transition:
+      opacity var(--duration-base, 200ms) ease,
+      transform var(--duration-slow, 280ms) cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .hunts-panel--open .hunts-panel__inner {
+    opacity: 1;
+    transform: none;
   }
 
   .sidebar__flyout-head {
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding: 0 4px 0 10px;
-    min-height: 32px;
+    padding: 0 2px 0 10px;
+    min-height: 40px;
   }
 
   .sidebar__flyout-title {
@@ -574,30 +594,46 @@
     color: var(--text-faint);
   }
 
-  .sidebar__flyout .sidebar__hunts {
+  .hunts-panel__new {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 38px;
+    padding: 0 10px;
+    border-radius: var(--radius-md);
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    transition: background-color var(--duration-fast) ease;
+  }
+
+  .hunts-panel__new:hover,
+  .hunts-panel__new:focus-visible {
+    background: var(--surface-hover);
+  }
+
+  .hunts-panel__new svg {
+    color: var(--brand);
+  }
+
+  .hunts-panel .sidebar__hunts {
     flex: 1;
     min-height: 0;
+    overflow-y: auto;
     align-content: start;
   }
 
-  .sidebar__flyout .sidebar__hunt {
+  .hunts-panel .sidebar__hunt {
     height: 36px;
   }
 
-  .sidebar__flyout .sidebar__empty {
+  .hunts-panel .sidebar__empty {
     padding: var(--space-2) 10px;
   }
 
-  /* Rail tooltips would sit under the flyout; hide them while it is open */
-  .sidebar--flyout [data-tip]::after {
+  /* The open toggle on the rail shows its state, no tooltip needed */
+  .sidebar--flyout .sidebar__expand[data-tip]::after {
     display: none;
-  }
-}
-
-@keyframes flyout-in {
-  from {
-    opacity: 0;
-    transform: translateX(-8px);
   }
 }
 
@@ -651,7 +687,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .sidebar,
-  .sidebar__flyout,
+  .hunts-panel,
+  .hunts-panel__inner,
   .sidebar__new-hunt svg,
   .sidebar__hunt-live::after {
     transition: none;

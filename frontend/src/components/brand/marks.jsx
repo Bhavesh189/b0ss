@@ -38,7 +38,32 @@ function ShieldZero() {
   );
 }
 
+// Hood (final logo, 2026-12-03): the hooded bot head with two lime eyes.
+// Transparent: no tile, so it sits on light and dark themes alike.
+export const HOOD_PATHS = Object.freeze({
+  hood: 'M16 1.6C22.6 1.6 27.2 8.4 28.9 15C29.9 19.2 29.6 22.4 26.6 25C23.1 27.8 19.2 29.2 16 30.4C12.8 29.2 8.9 27.8 5.4 25C2.4 22.4 2.1 19.2 3.1 15C4.8 8.4 9.4 1.6 16 1.6Z',
+  rim: 'M16 8.6C20.2 8.6 24.6 11.8 26.6 16.4C27.8 19 27.3 21 25.2 22.8C22.4 25.2 18.8 27.2 16 28.9C13.2 27.2 9.6 25.2 6.8 22.8C4.7 21 4.2 19 5.4 16.4C7.4 11.8 11.8 8.6 16 8.6Z',
+  face: 'M16 10.4C19.6 10.4 23.2 13.1 24.9 16.8C25.8 18.8 25.4 20.3 23.8 21.7C21.4 23.8 18.4 25.6 16 27.2C13.6 25.6 10.6 23.8 8.2 21.7C6.6 20.3 6.2 18.8 7.1 16.8C8.8 13.1 12.4 10.4 16 10.4Z',
+  eyeL: 'M10.2 16.6L14.2 17.9A2 2 0 0 1 10.2 16.6Z',
+  eyeR: 'M21.8 16.6L17.8 17.9A2 2 0 0 0 21.8 16.6Z',
+});
+
+function Hood() {
+  return (
+    <>
+      <path className="brand-mark__hood" d={HOOD_PATHS.hood} />
+      <path className="brand-mark__rim" d={HOOD_PATHS.rim} />
+      <path className="brand-mark__face" d={HOOD_PATHS.face} />
+      <g className="brand-mark__eyes brand-mark__cursor">
+        <path className="brand-mark__eye" d={HOOD_PATHS.eyeL} />
+        <path className="brand-mark__eye" d={HOOD_PATHS.eyeR} />
+      </g>
+    </>
+  );
+}
+
 export const MARKS = Object.freeze({
+  hood: Hood,
   zeroCursor: ZeroCursor,
   crownPrompt: CrownPrompt,
   shieldZero: ShieldZero,

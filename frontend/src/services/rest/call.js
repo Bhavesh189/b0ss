@@ -1,20 +1,47 @@
 import { openSocket } from '../http/socket';
 import { tokenStore } from '../http/tokenStore';
+import { pulseSpeech } from '../../features/avatar/avatarStore';
+import { createBargeInDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho, pickDeviceVoice } from '../../features/call/turnTaking';
 
 const AUDIO_CHUNK_MS = 250;
+const LEVEL_MS = 50;
+
+const Recognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
+const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
 
 /*
   Real voice call:
-    1. POST /calls            -> { callId, socketUrl? }
-    2. open the WebSocket     -> server sends state / caption / audio events
-    3. stream the microphone  -> binary webm/opus chunks every 250 ms
+    1. POST /calls { voiceId, chatId }  -> { callId, socketUrl?, stt }
+    2. open the WebSocket                -> state / caption / audio frames
+    3. listen to the user:
+       - server STT (`stt: true`): stream the mic as webm/opus chunks
+       - otherwise recognise speech on the device (Web Speech API) and send
+         each finished turn as { type: 'text' }
+
+  Turn-taking (see features/call/turnTaking.js):
+    - the mic is opened with echo cancellation, noise suppression and AGC
+    - while B0SS speaks nothing the mic hears is sent, except a barge-in:
+      the user's level staying clearly above B0SS's own echo (or a sentence
+      that is not B0SS's own words). Then B0SS's voice stops at once, the
+      server is told ({ type: 'barge_in' }) and B0SS listens.
+    - transcripts that match what B0SS just said are dropped (never answers
+      itself); the server checks the same thing again
+    - the user's sentences are joined until a short pause, so B0SS lets
+      them finish
+    - the client tells the server when B0SS's spoken reply has finished
+      playing ({ type: 'playback', state: 'end' }), so "listening" means
+      B0SS really is quiet
+
+  Extra events for the call screen (besides the server's own frames):
+    { type: 'caption', role: 'user', text, final: false }  live caption
+    { type: 'speech', state: 'start'|'progress'|'end', text, charIndex?, durationMs?, interrupted? }
+    { type: 'barge_in' }
 */
 export function createCallApi(http, { voiceSocketUrl }) {
   return {
-
-    async connect({ voiceId, onEvent }) {
+    async connect({ voiceId, chatId = null, language = 'en', onEvent }) {
       onEvent({ type: 'state', state: 'connecting' });
-      const { callId, socketUrl } = await http.post('/calls', { voiceId });
+      const { callId, socketUrl, stt: serverStt } = await http.post('/calls', { voiceId, ...(chatId && { chatId }) });
 
       // The session token never goes in the URL (URLs end up in proxy and server
       // logs). It is the first frame instead, queued until the socket opens.
@@ -22,63 +49,332 @@ export function createCallApi(http, { voiceSocketUrl }) {
       url.searchParams.set('callId', callId);
 
       const player = createAudioPlayer();
+      const voice = createDeviceVoice(voiceId);
       let recorder = null;
       let micStream = null;
+      let recognizer = null;
+      let levelMeter = null;
       let endedByAgent = false;
-      const stopMic = () => {
-        if (recorder && recorder.state !== 'inactive') recorder.stop();
-        micStream?.getTracks().forEach((track) => track.stop());
-      };
+      let ended = false;
+      let muted = false;
+      let speaking = null; // { text, startedAt, kind: 'audio' | 'device' }
+      let awaitingAudio = null; // caption that a server audio frame will voice
+      const spoken = []; // recent B0SS lines (echo check)
+      const detector = createBargeInDetector();
+
+      // The user's finished turn (sentences joined until a short pause)
+      const turns = createTurnBuffer({
+        onTurn: (text) => {
+          if (isLikelyEcho(text, spoken, Date.now())) return;
+          socket.send({ type: 'text', text });
+        },
+      });
 
       const socket = openSocket(url.toString(), {
         onMessage(message) {
-          if (message.type === 'audio') player.enqueue(message.data, message.mimeType);
-          else if (message.type === 'end_call') {
+          if (message.type === 'audio') {
+            const text = awaitingAudio ?? '';
+            awaitingAudio = null;
+            startSpeaking(text, 'audio');
+            player.enqueue(message.data, message.mimeType);
+            player.whenIdle(estimateSpeechMs(text) * 3 + 5000).then(() => speaking?.kind === 'audio' && finishSpeaking(false));
+          } else if (message.type === 'caption' && message.role === 'assistant' && message.final !== false) {
+            onEvent(message);
+            if (message.speak) {
+              startSpeaking(message.text, 'device');
+              voice.speak(message.text, message.lang ?? language, {
+                onBoundary: (charIndex) => onEvent({ type: 'speech', state: 'progress', text: message.text, charIndex }),
+                onEnd: () => speaking?.kind === 'device' && finishSpeaking(false),
+              });
+            } else awaitingAudio = message.text;
+          } else if (message.type === 'end_call') {
             // B0SS hung up because the user asked it to ("call kaat de", "bye").
             // Same as the End button: stop the mic now, let the goodbye finish
             // playing (max a few seconds), then leave the call.
             endedByAgent = true;
-            stopMic();
-            player.whenIdle(5000).then(() => {
+            stopListening();
+            Promise.all([player.whenIdle(5000), voice.whenIdle(8000)]).then(() => {
               player.stop();
+              voice.stop();
               onEvent({ type: 'end_call', reason: message.reason });
             });
           } else onEvent(message);
         },
         onClose: () => {
+          ended = true;
+          stopListening();
           if (!endedByAgent) onEvent({ type: 'ended' });
         },
         onError: () => onEvent({ type: 'error', error: { code: 'network' } }),
       });
-      socket.send({ type: 'auth', token: tokenStore.get() });
+      socket.send({ type: 'auth', token: tokenStore.get(), caps: ['playback'] });
+
+      function startSpeaking(text, kind) {
+        const now = Date.now();
+        speaking = { text, startedAt: now, kind };
+        spoken.push({ text, startedAt: now, endsAt: now + estimateSpeechMs(text) });
+        if (spoken.length > 4) spoken.shift();
+        turns.clear(); // nothing half-heard before B0SS spoke is a new turn
+        detector.reset();
+        onEvent({ type: 'speech', state: 'start', text, durationMs: estimateSpeechMs(text) });
+      }
+
+      function finishSpeaking(interrupted) {
+        if (!speaking) return;
+        const line = spoken.at(-1);
+        if (line) line.endsAt = Date.now();
+        const { text } = speaking;
+        speaking = null;
+        onEvent({ type: 'speech', state: 'end', text, interrupted });
+        socket.send({ type: 'playback', state: 'end' });
+      }
+
+      /** The user talks over B0SS: silence it at once and listen. */
+      function bargeIn() {
+        if (!speaking) return;
+        player.stop();
+        voice.stop();
+        socket.send({ type: 'barge_in' });
+        finishSpeaking(true);
+        onEvent({ type: 'barge_in' });
+      }
+
+      function onHeard(text, isFinal) {
+        if (muted || ended) return;
+        const clean = String(text ?? '').trim();
+        if (!clean) return;
+        if (isLikelyEcho(clean, spoken, Date.now())) return; // B0SS hearing itself
+        if (speaking) {
+          // Real words over B0SS that are not its own: a barge-in too
+          if (clean.split(/\s+/).length >= 3) bargeIn();
+          else return;
+        }
+        if (isFinal) {
+          turns.add(clean);
+          onEvent({ type: 'caption', role: 'user', text: turns.pending(), final: false });
+        } else {
+          turns.stillTalking();
+          socket.send({ type: 'user_speaking' });
+          const sofar = turns.pending();
+          onEvent({ type: 'caption', role: 'user', text: sofar ? `${sofar} ${clean}` : clean, final: false });
+        }
+      }
+
+      function stopListening() {
+        if (recorder && recorder.state !== 'inactive') recorder.stop();
+        micStream?.getTracks().forEach((track) => track.stop());
+        recognizer?.stop();
+        levelMeter?.stop();
+        turns.clear();
+      }
 
       try {
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
-        recorder.ondataavailable = (event) => event.data.size && socket.sendBinary(event.data);
-        recorder.start(AUDIO_CHUNK_MS);
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        });
+        levelMeter = createLevelMeter(micStream, (level) => {
+          if (!muted && detector.update(level, Date.now(), { assistantSpeaking: Boolean(speaking) })) bargeIn();
+        });
+        if (serverStt) {
+          recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
+          // The server drops audio while B0SS speaks; don't even send it
+          recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && socket.sendBinary(event.data);
+          recorder.start(AUDIO_CHUNK_MS);
+        } else if (Recognition) {
+          recognizer = createRecognizer({ language, onHeard, isActive: () => !ended && !muted });
+          recognizer.start();
+        } else {
+          onEvent({ type: 'error', error: { code: 'no_speech_input' } });
+        }
       } catch {
         onEvent({ type: 'error', error: { code: 'mic_blocked' } });
       }
 
       return {
-        setMuted(muted) {
-          if (!recorder) return;
-          if (muted && recorder.state === 'recording') recorder.pause();
-          if (!muted && recorder.state === 'paused') recorder.resume();
+        setMuted(value) {
+          muted = Boolean(value);
+          if (recorder) {
+            if (muted && recorder.state === 'recording') recorder.pause();
+            if (!muted && recorder.state === 'paused') recorder.resume();
+          }
+          if (muted) {
+            recognizer?.stop();
+            turns.clear();
+          } else recognizer?.start();
           socket.send({ type: 'mute', muted });
         },
         setSpeaker(on) {
           player.setMuted(!on);
+          voice.setMuted(!on);
         },
         async end() {
+          ended = true;
           socket.send({ type: 'end' });
-          stopMic();
+          stopListening();
           player.stop();
+          voice.stop();
           socket.close();
           await http.post(`/calls/${callId}/end`).catch(() => {});
         },
       };
+    },
+  };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Device speech recognition (continuous, restarts itself)                  */
+/* ------------------------------------------------------------------------ */
+
+const RECOGNITION_LANG = { en: 'en-IN', hi: 'hi-IN', hinglish: 'en-IN' };
+
+function createRecognizer({ language, onHeard, isActive }) {
+  let recognition = null;
+  let running = false;
+  let wanted = false;
+
+  const make = () => {
+    const r = new Recognition();
+    r.lang = RECOGNITION_LANG[language] ?? 'en-IN';
+    r.continuous = true;
+    r.interimResults = true;
+    r.onresult = (event) => {
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        onHeard(result[0]?.transcript ?? '', result.isFinal);
+      }
+    };
+    r.onend = () => {
+      running = false;
+      // Browsers stop after a silence; keep listening for the whole call
+      if (wanted && isActive()) setTimeout(() => wanted && isActive() && start(), 150);
+    };
+    r.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') wanted = false;
+    };
+    return r;
+  };
+
+  function start() {
+    wanted = true;
+    if (running) return;
+    try {
+      recognition = recognition ?? make();
+      recognition.start();
+      running = true;
+    } catch {
+      /* already started */
+    }
+  }
+
+  return {
+    start,
+    stop() {
+      wanted = false;
+      try {
+        recognition?.abort();
+      } catch {
+        /* not started */
+      }
+      running = false;
+    },
+  };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Mic level (RMS) for barge-in                                             */
+/* ------------------------------------------------------------------------ */
+
+function createLevelMeter(stream, onLevel) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return { stop() {} };
+  const ctx = new Ctx();
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser); // analysis only, never to the speakers
+  const data = new Float32Array(analyser.fftSize);
+  const timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(data);
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 1) sum += data[i] * data[i];
+    onLevel(Math.sqrt(sum / data.length));
+  }, LEVEL_MS);
+  return {
+    stop() {
+      clearInterval(timer);
+      source.disconnect();
+      ctx.close().catch(() => {});
+    },
+  };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Device voice (speechSynthesis) for replies without server audio          */
+/* ------------------------------------------------------------------------ */
+
+function createDeviceVoice(voiceId) {
+  const preferredUri = String(voiceId ?? '').startsWith('device:') ? String(voiceId).slice(7) : null;
+  let muted = false;
+  let current = null;
+  let fallbackTimer = null;
+  const idleWaiters = [];
+  const notifyIdle = () => {
+    while (idleWaiters.length) idleWaiters.shift()();
+  };
+
+  return {
+    speak(text, language, { onBoundary, onEnd } = {}) {
+      if (!synth || !text) {
+        // No device voice: the reply still shows; timing follows its length
+        current = { text };
+        const marker = current;
+        fallbackTimer = setTimeout(() => {
+          if (current !== marker) return;
+          current = null;
+          onEnd?.();
+          notifyIdle();
+        }, estimateSpeechMs(text));
+        return;
+      }
+      synth.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      const v = pickDeviceVoice(synth.getVoices(), language, preferredUri);
+      if (v) {
+        utterance.voice = v;
+        utterance.lang = v.lang;
+      }
+      utterance.volume = muted ? 0 : 1;
+      utterance.onboundary = (event) => {
+        onBoundary?.(event.charIndex ?? 0);
+        pulseSpeech(0.9);
+      };
+      const done = () => {
+        if (current !== utterance) return;
+        current = null;
+        onEnd?.();
+        notifyIdle();
+      };
+      utterance.onend = done;
+      utterance.onerror = done;
+      current = utterance;
+      synth.speak(utterance);
+    },
+    whenIdle(timeoutMs = 8000) {
+      if (!current) return Promise.resolve();
+      return new Promise((resolve) => {
+        idleWaiters.push(resolve);
+        setTimeout(resolve, timeoutMs);
+      });
+    },
+    setMuted(value) {
+      muted = value;
+    },
+    stop() {
+      const was = current;
+      current = null;
+      clearTimeout(fallbackTimer);
+      if (was) synth?.cancel();
+      notifyIdle();
     },
   };
 }
@@ -132,6 +428,7 @@ function createAudioPlayer() {
       queue.length = 0;
       current?.pause();
       current = null;
+      notifyIdle();
     },
   };
 }
