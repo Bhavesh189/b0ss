@@ -1,0 +1,377 @@
+/*
+  polish.css
+  ---------------------------------------------------------------------------
+  One premium finishing layer over the components. Everything is scoped
+  with `:root` so it reliably wins over a component's base rule (which may
+  load later from a lazy chunk) without touching each component file.
+
+  Rules of the house: quiet, not "AI-looking". Soft depth instead of loud
+  colour, a little glass only on floating surfaces, consistent radii, eased
+  micro-interactions, and clear focus rings in every theme.
+*/
+
+:root {
+  /* Floating glass: menus, popovers, flyouts, sheets, palette */
+  --glass-bg: color-mix(in srgb, var(--bg-elevated) 82%, transparent);
+  --glass-border: color-mix(in srgb, var(--border-strong) 70%, transparent);
+  --glass-blur: saturate(1.5) blur(18px);
+  /* A hairline top highlight that makes surfaces read as objects */
+  --edge-hi: inset 0 1px 0 color-mix(in srgb, #fff 7%, transparent);
+  --lift: 0 1px 1px rgba(0, 0, 0, 0.04), 0 6px 20px -6px rgba(0, 0, 0, 0.18);
+  --press-scale: 0.97;
+}
+
+[data-theme='dark'] {
+  --edge-hi: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --lift: 0 1px 1px rgba(0, 0, 0, 0.3), 0 10px 28px -8px rgba(0, 0, 0, 0.6);
+}
+
+/* --- text rendering ------------------------------------------------------ */
+
+:root body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+:root h1,
+:root h2,
+:root h3 {
+  text-wrap: balance;
+}
+
+:root p {
+  text-wrap: pretty;
+}
+
+:root ::selection {
+  background: color-mix(in srgb, var(--focus) 28%, transparent);
+}
+
+/* --- buttons + icon buttons ---------------------------------------------- */
+
+:root .button {
+  border-radius: 10px;
+  transition:
+    background-color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    transform 160ms var(--ease-spring),
+    box-shadow var(--duration-base) ease;
+}
+
+:root .button:not(:disabled):active {
+  transform: scale(var(--press-scale));
+}
+
+:root .button--primary {
+  box-shadow: var(--shadow-sm), var(--edge-hi);
+}
+
+:root .button--secondary {
+  box-shadow: var(--shadow-sm), var(--edge-hi);
+}
+
+:root .button:focus-visible,
+:root .icon-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+:root .icon-button {
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    transform 160ms var(--ease-spring);
+}
+
+:root .icon-button:active {
+  transform: scale(0.92);
+}
+
+/* --- fields ---------------------------------------------------------------- */
+
+:root .input {
+  border-radius: 10px;
+  transition: border-color var(--duration-fast) ease, box-shadow var(--duration-base) ease, background-color var(--duration-fast) ease;
+}
+
+:root .input:hover:not(:focus):not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+/* --- floating surfaces: menus, bell, palette, flyout ---------------------- */
+
+:root .menu__popover,
+:root .bell__panel,
+:root .sidebar__flyout {
+  background: var(--glass-bg);
+  border-color: var(--glass-border);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-lg), var(--edge-hi);
+}
+
+:root .menu__popover {
+  border-radius: 12px;
+  padding: 5px;
+}
+
+:root .menu__item {
+  border-radius: 8px;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+
+:root .sidebar__flyout {
+  border-radius: 16px;
+}
+
+:root .palette__panel {
+  border-radius: 18px;
+  box-shadow: var(--shadow-lg), var(--edge-hi);
+}
+
+/* --- modals ---------------------------------------------------------------- */
+
+:root .modal__panel {
+  border-radius: 20px;
+  box-shadow: var(--shadow-lg), var(--edge-hi);
+}
+
+:root .modal::backdrop {
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+/* --- toasts ---------------------------------------------------------------- */
+
+:root .toast {
+  border-radius: 14px !important;
+  border: 1px solid var(--glass-border) !important;
+  background: var(--glass-bg) !important;
+  color: var(--text) !important;
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-lg), var(--edge-hi) !important;
+  font-size: var(--text-sm);
+}
+
+/* --- composer -------------------------------------------------------------- */
+
+:root .composer__box {
+  border-radius: 22px;
+  box-shadow: var(--lift), var(--edge-hi);
+  transition: border-color var(--duration-base) ease, box-shadow var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
+}
+
+:root .composer__box:focus-within {
+  box-shadow: var(--lift), var(--edge-hi), var(--ring);
+}
+
+@media (max-width: 760px) {
+  :root .composer__box {
+    border-radius: 20px;
+  }
+}
+
+/* --- messages -------------------------------------------------------------- */
+
+:root .message--user .message__bubble {
+  box-shadow: var(--edge-hi);
+}
+
+:root .message__actions button {
+  transition: color var(--duration-fast) ease, background-color var(--duration-fast) ease, transform 160ms var(--ease-spring);
+}
+
+:root .message__actions button:active {
+  transform: scale(0.9);
+}
+
+/* --- hunt cards (approvals, secure cards, Google gate) --------------------- */
+
+:root .approval-card,
+:root .secure-card,
+:root .google-gate {
+  border-radius: 16px;
+  box-shadow: var(--lift), var(--edge-hi);
+}
+
+/* --- home starters + recent ----------------------------------------------- */
+
+:root .starter {
+  border-radius: 12px;
+  box-shadow: var(--edge-hi);
+  transition:
+    border-color var(--duration-fast) ease,
+    background-color var(--duration-fast) ease,
+    transform 220ms var(--ease-out),
+    box-shadow 220ms var(--ease-out);
+}
+
+:root .starter:hover {
+  box-shadow: var(--lift), var(--edge-hi);
+}
+
+:root .recent-hunt {
+  border-radius: 10px;
+  padding-inline: 8px;
+  transition: background-color var(--duration-fast) ease;
+}
+
+:root .recent-hunt:hover {
+  background: var(--surface-muted);
+}
+
+/* --- cards: settings, connectors, Armory, goals, spaces, feed, admin ------- */
+
+:root .settings-group,
+:root .connector-card,
+:root .platform-card,
+:root .goal-card,
+:root .space-card,
+:root .feed-post,
+:root .aa-stat,
+:root .admin-usage__kpi,
+:root .usage-view__summary,
+:root .trust-notice,
+:root .help-center {
+  border-radius: 16px;
+  box-shadow: var(--edge-hi);
+}
+
+:root .connector-card,
+:root .platform-card,
+:root .goal-card,
+:root .space-card,
+:root .topup__pack,
+:root .mode-card,
+:root .theme-swatch {
+  transition:
+    border-color var(--duration-fast) ease,
+    box-shadow 220ms var(--ease-out),
+    transform 220ms var(--ease-out);
+}
+
+@media (hover: hover) {
+  :root .connector-card:hover,
+  :root .platform-card:hover,
+  :root .goal-card:hover,
+  :root .space-card:hover,
+  :root .topup__pack:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--lift), var(--edge-hi);
+  }
+}
+
+:root .topup__pack,
+:root .mode-card {
+  border-radius: 14px;
+}
+
+:root .theme-swatch:active,
+:root .mode-card:active,
+:root .topup__pack:active {
+  transform: scale(var(--press-scale));
+}
+
+:root .settings-nav__link {
+  border-radius: 10px;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+
+:root .data-table-wrap,
+:root .scope-table-wrap {
+  border-radius: 14px;
+}
+
+/* Numbers in stats line up and read as data */
+:root .aa-stat__value,
+:root .admin-usage__kpi,
+:root .wallet-balance__amount,
+:root .usage-meter__value,
+:root .data-table__num {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+/* --- avatar panel + sheet ------------------------------------------------- */
+
+:root .avatar-sheet__panel {
+  border-radius: 24px 24px 0 0;
+  box-shadow: var(--shadow-lg), var(--edge-hi);
+}
+
+@media (min-width: 600px) {
+  :root .avatar-sheet__panel {
+    border-radius: 24px;
+    bottom: 12px;
+  }
+}
+
+/* --- call screen ---------------------------------------------------------- */
+
+:root .call-screen__control,
+:root .call-screen__end {
+  transition: transform 180ms var(--ease-spring), background-color var(--duration-fast) ease, box-shadow var(--duration-base) ease;
+}
+
+:root .call-screen__control:active,
+:root .call-screen__end:active {
+  transform: scale(0.92);
+}
+
+:root .call-transcript {
+  border-radius: 18px;
+}
+
+/* --- auth ----------------------------------------------------------------- */
+
+:root .auth__card {
+  border-radius: 22px;
+  box-shadow: var(--shadow-lg), var(--edge-hi);
+}
+
+@media (max-width: 480px) {
+  :root .auth__card {
+    border-radius: 18px;
+  }
+}
+
+/* --- legal ---------------------------------------------------------------- */
+
+:root .legal__article {
+  line-height: 1.7;
+}
+
+:root .legal__article h2 {
+  letter-spacing: -0.02em;
+}
+
+/* --- empty states --------------------------------------------------------- */
+
+:root .state-message__title {
+  letter-spacing: -0.02em;
+}
+
+/* --- skeletons: a calm shimmer ------------------------------------------- */
+
+:root .skeleton {
+  border-radius: 8px;
+}
+
+/* --- motion off ----------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  :root .button,
+  :root .icon-button,
+  :root .starter,
+  :root .connector-card,
+  :root .platform-card,
+  :root .goal-card,
+  :root .space-card,
+  :root .topup__pack {
+    transition: none;
+    transform: none !important;
+  }
+}

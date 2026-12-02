@@ -13,6 +13,7 @@ import '@fontsource-variable/geist-mono';
 import './styles/variables.css';
 import './styles/themes.css';
 import './styles/base.css';
+import './styles/polish.css';
 
 // Vite fires this when a chunk's preload fails (old tab after a deploy): pick up the new build
 window.addEventListener('vite:preloadError', (event) => {
