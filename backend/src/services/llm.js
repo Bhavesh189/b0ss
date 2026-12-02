@@ -18,6 +18,8 @@ import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { currentMeter, assertWithinBudget, recordUsage } from './metering.js';
+import { readUsage, isTrainingTierModel } from '../config/pricing.js';
+import { redactSecrets } from '../lib/redact.js';
 
 export function llmConfigured() {
   return config.aiConfigured;
@@ -137,9 +139,13 @@ function parseSseChunk(text, onEvent) {
 export async function chatCompletions({ messages, tools = null, model, stream = false, onDelta = null, signal = null, maxTokens = config.AI_MAX_OUTPUT_TOKENS, temperature = 0.2, useCache = false, meter = null }) {
   requireLlm();
   const chosen = model || pickModel('strong');
+  // Contributor-tier models let the provider train on the traffic: never with user data.
+  if (isTrainingTierModel(chosen) && config.AI_ALLOW_TRAINING_TIER !== 'true') {
+    throw errors.server('This AI model is a training-tier model and is turned off for user data.');
+  }
   // Spending control: who pays for this call (set by the worker / voice call / route).
   const meterCtx = meter ?? currentMeter();
-  await assertWithinBudget(meterCtx?.userId ?? null);
+  await assertWithinBudget(meterCtx?.userId ?? null, { free: Boolean(meterCtx?.free) });
   const url = `${config.AI_BASE_URL.replace(/\/$/, '')}/chat/completions`;
   const directAuth = { Authorization: `Bearer ${config.AI_API_KEY}` };
 
@@ -154,8 +160,11 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     temperature,
     max_tokens: maxTokens,
     stream,
+    // Ask for the token counts on streams too (sent as a last chunk), so usage is never guessed.
+    ...(stream ? { stream_options: { include_usage: true } } : {}),
     ...(tools?.length ? { tools, tool_choice: 'auto' } : {}),
   };
+  applyReasoningEffort(body);
 
   /*
     Providers (Gemini especially) sometimes answer 503 "high demand" or 5xx for a few
@@ -190,6 +199,8 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
   // 2) Direct key (Render's own), with retry + model fallback.
   if (!res) outer: for (const candidate of candidates) {
     body.model = candidate;
+    applyReasoningEffort(body);
+    if (isTrainingTierModel(candidate) && config.AI_ALLOW_TRAINING_TIER !== 'true') continue;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (attempt > 0) await sleep(800 * 2 ** (attempt - 1), signal);
       res = await sendOnce(url, body, signal, directAuth);
@@ -209,7 +220,9 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     if (res.status === 401 || res.status === 403) throw errors.server('The AI provider rejected the API key');
     if (res.status === 429) throw errors.rateLimited(30);
     if (TRANSIENT.has(res.status)) throw errors.server('The AI model is busy right now. Please try again in a minute.');
-    throw errors.server(`The AI provider answered ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+    // The provider's own error text goes to the log only (redacted); the user gets a clean message.
+    if (detail) logger.warn({ status: res.status, detail: redactSecrets(detail.slice(0, 300)) }, 'AI provider error body');
+    throw errors.server(`The AI provider could not answer this request (status ${res.status}). Please try again.`);
   }
 
   let content = '';
@@ -232,10 +245,9 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
       buffer = buffer.slice(splitAt + 2);
       parseSseChunk(chunk, (event) => {
         const choice = event.choices?.[0];
-        if (!choice) {
-          if (event.usage) usage = event.usage;
-          return;
-        }
+        // Usage arrives on the final chunk (with or without an empty choices array).
+        if (event.usage) usage = event.usage;
+        if (!choice) return;
         const delta = choice.delta ?? {};
         if (delta.content) {
           content += delta.content;
@@ -265,10 +277,16 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     toolCalls = (choice?.message?.tool_calls ?? []).map((tc) => ({ id: tc.id, name: tc.function?.name, arguments: tc.function?.arguments ?? '{}', ...(tc.extra_content && { extra_content: tc.extra_content }) }));
   }
 
+  // Only the provider's own counts are money. When it sends none, the call is
+  // marked "usage not reported"; a rough estimate is kept apart, used only for
+  // the per-hunt cap and the user's balance so a missing field can't be free.
+  const reported = readUsage(usage);
+  const estimate = { prompt_tokens: estimateTokens(JSON.stringify(messages)), completion_tokens: estimateTokens(content) };
   const result = {
     content,
     toolCalls,
-    usage: usage ?? { prompt_tokens: estimateTokens(JSON.stringify(messages)), completion_tokens: estimateTokens(content) },
+    usage: reported ? { prompt_tokens: reported.promptTokens, completion_tokens: reported.completionTokens, cached_tokens: reported.cachedTokens, reasoning_tokens: reported.reasoningTokens } : estimate,
+    usageReported: Boolean(reported),
     model: body.model,
     finishReason,
     route,
@@ -281,8 +299,13 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     kind: meterCtx?.kind ?? 'other',
     model: result.model,
     route,
-    promptTokens: result.usage?.prompt_tokens ?? 0,
-    completionTokens: result.usage?.completion_tokens ?? 0,
+    usageReported: Boolean(reported),
+    promptTokens: reported?.promptTokens ?? 0,
+    completionTokens: reported?.completionTokens ?? 0,
+    cachedTokens: reported?.cachedTokens ?? 0,
+    reasoningTokens: reported?.reasoningTokens ?? 0,
+    estimatedTokens: reported ? 0 : estimate.prompt_tokens + estimate.completion_tokens,
+    free: Boolean(meterCtx?.free),
   });
   return result;
 }
@@ -308,6 +331,23 @@ export async function embedTexts(texts) {
  */
 export function toWireToolCall(tc) {
   return { id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments }, ...(tc.extra_content && { extra_content: tc.extra_content }) };
+}
+
+/**
+ * `reasoning_effort` for a model, or null to leave it out of the request.
+ * The fast model has its own knob; everything else uses AI_REASONING_EFFORT.
+ */
+export function reasoningEffortFor(model) {
+  const fast = config.AI_FAST_MODEL && model === config.AI_FAST_MODEL && model !== config.AI_MODEL;
+  const effort = (fast ? config.AI_FAST_REASONING_EFFORT || config.AI_REASONING_EFFORT : config.AI_REASONING_EFFORT).trim();
+  return effort || null;
+}
+
+/** Sets or removes reasoning_effort on a request body for the model it is about to use. */
+function applyReasoningEffort(body) {
+  const effort = reasoningEffortFor(body.model);
+  if (effort) body.reasoning_effort = effort;
+  else delete body.reasoning_effort;
 }
 
 /** Other configured models to try when the chosen one is overloaded. */

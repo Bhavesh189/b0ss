@@ -10,8 +10,17 @@
  */
 import { config } from './env.js';
 
-// USD per 1M tokens: [input, output]. Public list prices, checked Dec 2026.
+// USD per 1M tokens: [input, output, cachedInput?]. Public list prices, checked Dec 2026.
+// When cachedInput is missing, cached prompt tokens are priced at the full input rate
+// (never under-counts). Longer keys win over shorter prefixes (see findPrice).
 const DEFAULT_PRICES = {
+  // Meta Model API (dev.meta.ai). Reasoning tokens are part of completion_tokens.
+  'muse-spark-1.3': [1.25, 4.25, 0.15],
+  'muse-spark-1.1': [1.25, 4.25, 0.15],
+  // Contributor tier: same checkpoint, cheap, BUT Meta trains on prompts and
+  // replies. Never use it for user data (see config/env.js check).
+  'muse-spark-1.3-contributor': [0.1, 0.2],
+  'muse-spark-1.1-contributor': [0.1, 0.2],
   'gemini-4-neon': [3.0, 15.0],
   'gemini-4-hydrogen': [1.5, 7.5],
   'gemini-4-argon': [4.0, 20.0],
@@ -41,12 +50,62 @@ export function priceTable() {
   return { ...DEFAULT_PRICES, ...parseJson(config.AI_PRICE_TABLE, {}) };
 }
 
-/** Estimated provider cost in USD for one call. */
-export function costUsd(model, promptTokens, completionTokens) {
+/** Normalises a model id: "meta/muse-spark-1.3:low" -> "muse-spark-1.3". */
+function baseModel(model) {
+  return String(model ?? '').toLowerCase().replace(/^.*\//, '').replace(/:.*$/, '');
+}
+
+/**
+ * Price row for a model: { key, input, output, cachedInput, known }.
+ * Exact match first, then the LONGEST matching prefix, so
+ * "muse-spark-1.3-contributor" never gets the standard price or vice versa.
+ */
+export function findPrice(model) {
   const table = priceTable();
-  const key = Object.keys(table).find((k) => String(model ?? '').toLowerCase().startsWith(k)) ?? null;
-  const [inP, outP] = key ? table[key] : UNKNOWN_MODEL_PRICE;
-  return (promptTokens * inP + completionTokens * outP) / 1_000_000;
+  const id = baseModel(model);
+  const key = table[id] ? id : Object.keys(table).filter((k) => id.startsWith(k)).sort((a, b) => b.length - a.length)[0] ?? null;
+  const [input, output, cached] = key ? table[key] : UNKNOWN_MODEL_PRICE;
+  return { key, input, output, cachedInput: Number.isFinite(cached) ? cached : input, known: Boolean(key) };
+}
+
+/**
+ * Cost in USD for one call, from the provider's own token counts.
+ * `cachedTokens` is the part of `promptTokens` served from the prompt cache.
+ * Reasoning tokens are already inside `completionTokens` (OpenAI convention,
+ * also how the Meta Model API reports them), so they are not added again.
+ */
+export function costUsd(model, promptTokens, completionTokens, cachedTokens = 0) {
+  const price = findPrice(model);
+  const prompt = Math.max(0, promptTokens || 0);
+  const cached = Math.min(prompt, Math.max(0, cachedTokens || 0));
+  return ((prompt - cached) * price.input + cached * price.cachedInput + Math.max(0, completionTokens || 0) * price.output) / 1_000_000;
+}
+
+/**
+ * Reads an OpenAI-style `usage` object into plain numbers.
+ * Returns null when the provider sent no usage at all (the call is then
+ * marked "usage not reported" and never guessed).
+ * If a provider reports reasoning tokens OUTSIDE completion_tokens (detected
+ * when total_tokens covers prompt + completion + reasoning), they are added
+ * to the billed output.
+ */
+export function readUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const n = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+  const prompt = n(usage.prompt_tokens ?? usage.input_tokens);
+  let completion = n(usage.completion_tokens ?? usage.output_tokens);
+  const cached = Math.min(prompt, n(usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens ?? usage.cached_tokens));
+  const reasoning = n(usage.completion_tokens_details?.reasoning_tokens ?? usage.output_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens);
+  const total = n(usage.total_tokens);
+  const reasoningSeparate = reasoning > 0 && total > 0 && total >= prompt + completion + reasoning;
+  if (reasoningSeparate) completion += reasoning;
+  if (!prompt && !completion && !total) return null;
+  return { promptTokens: prompt, cachedTokens: cached, completionTokens: completion, reasoningTokens: reasoning, reasoningSeparate };
+}
+
+/** True for model ids where the provider trains on the traffic. */
+export function isTrainingTierModel(model) {
+  return /-contributor\b/.test(baseModel(model));
 }
 
 // Placeholder packs (INR, amounts in paise). Bhavesh sets the final prices via TOKEN_PACKS.

@@ -163,7 +163,7 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       const fresh = await Job.findById(job._id);
       if (!fresh || fresh.cancelRequested) return;
       // Every AI call this job makes is metered to its user (see services/metering.js).
-      const result = await runMetered({ userId: String(fresh.userId), chatId: fresh.chatId ?? null, jobId: String(fresh._id), kind: fresh.kind }, () => handler(fresh));
+      const result = await runMetered({ userId: String(fresh.userId), chatId: fresh.chatId ?? null, jobId: String(fresh._id), kind: fresh.kind, free: Boolean(fresh.payload?.freeTurn) }, () => handler(fresh));
       await Job.updateOne(
         { _id: job._id },
         { $set: { status: 'done', result: result ?? null, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } },

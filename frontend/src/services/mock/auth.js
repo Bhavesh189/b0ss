@@ -30,12 +30,12 @@ export const mockAuthApi = {
   },
   async saveGuestWithGoogle() {
     await delay();
-    db.user = { ...db.user, isGuest: false, googleLinked: true, needsGoogle: false, freeMessagesLeft: null };
+    db.user = { ...db.user, isGuest: false, googleLinked: true, needsRecharge: false };
     return clone(db.user);
   },
   async linkGoogle() {
     await delay();
-    db.user = { ...db.user, googleLinked: true, needsGoogle: false, freeMessagesLeft: null };
+    db.user = { ...db.user, googleLinked: true, needsRecharge: false };
     return clone(db.user);
   },
   async logout() {

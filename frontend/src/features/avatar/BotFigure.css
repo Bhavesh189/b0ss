@@ -24,7 +24,7 @@
   --bb-screen-hi: #2c2f35;
   --bb-line: rgba(0, 0, 0, 0.22);
   --bb-outline: rgba(0, 0, 0, 0.28);
-  --bb-hand: #3d4046;
+  --bb-hand: #5a5f68;
   --bb-legs: #2f3237;
   --bb-boots: #1c1e22;
   --op-display: #0a0e13;
@@ -260,6 +260,9 @@
   stroke-linejoin: round;
 }
 .bb-finger {
+  /* soft cel highlight along each finger */
+  paint-order: stroke;
+  filter: drop-shadow(-0.4px -0.3px 0 rgba(255, 255, 255, 0.3));
   transform-box: fill-box;
   transform-origin: center top;
 }
@@ -273,6 +276,10 @@
   stroke: rgba(0, 0, 0, 0.35);
   stroke-width: 0.8;
   stroke-linecap: round;
+}
+.bb-palm-shade {
+  fill: rgba(0, 0, 0, 0.22);
+  stroke: none;
 }
 .bb-palm-hi {
   fill: none;

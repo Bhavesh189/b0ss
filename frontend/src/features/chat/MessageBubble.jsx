@@ -13,6 +13,7 @@ import { formatTime } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
 import { formatBytes } from '../../utils/format';
 import TypingIndicator from './TypingIndicator';
+import RechargeCard from '../recharge/RechargeCard';
 import { ReactionBadge, ReactionPicker, useLongPress } from './Reactions';
 import './MessageBubble.css';
 
@@ -130,7 +131,14 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
             className={`${message.isStreaming ? 'message__content message__content--streaming' : 'message__content'} ${longPress.pressed ? 'message__content--pressed' : ''}`}
             {...(canReact ? longPress.handlers : {})}
           >
-            <Markdown text={message.content} />
+            {message.notice?.kind === 'recharge' ? (
+              // Predefined text in the user's language (RTL where needed), never Markdown.
+              <p className="message__notice" dir={message.notice.dir || 'auto'} lang={message.notice.language === 'hinglish' ? 'hi-Latn' : message.notice.language || undefined}>
+                {message.content}
+              </p>
+            ) : (
+              <Markdown text={message.content} />
+            )}
             {isPicking && <ReactionPicker current={myReaction} onPick={(emoji) => onReact(message.id, emoji)} onClose={() => setIsPicking(false)} />}
           </div>
         )}
@@ -140,6 +148,8 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
             <ReactionBadge emoji={myReaction} by="user" onClick={() => onReact(message.id, null)} />
           </div>
         )}
+
+        {message.notice?.kind === 'recharge' && <RechargeCard variant="inline" notice={message.notice} hideBody />}
 
         {message.error?.code === 'budget_exceeded' && (
           <div className="message__error message__error--budget" role="alert">

@@ -12,6 +12,7 @@ import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
 import * as chats from '../services/chats.js';
 import { startTurn, cancelHunt, streamHuntEvents } from '../services/agent.js';
+import { deviceHashFromReq } from '../services/messageGate.js';
 import { chatRunning, listJobs } from '../services/jobs.js';
 import { lastSeq } from '../storage/eventLog.js';
 
@@ -65,7 +66,7 @@ export function chatRoutes() {
   }), asyncHandler(async (req, res) => {
     // Stream only this turn's events (replay from just before the new user message).
     const before = await lastSeq(req.userId, req.params.chatId);
-    await startTurn(req.userId, req.params.chatId, req.body);
+    await startTurn(req.userId, req.params.chatId, req.body, { deviceHash: deviceHashFromReq(req) });
     streamHuntEvents(req.userId, req.params.chatId, before, res);
   }));
 

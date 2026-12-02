@@ -1,5 +1,6 @@
 import { ApiError, codeForStatus, errorFromResponse, toApiError } from './errors';
 import { readEventStream } from './sse';
+import { getDeviceId } from './deviceId';
 
 /*
   The single HTTP client for the real backend.
@@ -23,6 +24,8 @@ export function createHttpClient({ baseUrl, getToken, timeoutMs, onUnauthorized 
       Accept: accept ?? 'application/json',
       ...(body !== undefined && !isFormData && { 'Content-Type': 'application/json' }),
       ...(token && { Authorization: `Bearer ${token}` }),
+      // Browser device id (random, hashed on the server): one free message per device.
+      ...(token && { 'X-B0SS-Device': getDeviceId() }),
       ...headers,
     };
 

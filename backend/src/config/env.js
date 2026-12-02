@@ -71,6 +71,14 @@ const schema = z.object({
   AI_FAST_MODEL: str(''),
   // Optional extra model tried when the main ones are overloaded (e.g. gemini-3.5-flash)
   AI_FALLBACK_MODEL: str(''),
+  // Optional reasoning depth sent as `reasoning_effort` (Meta Muse Spark: minimal | low |
+  // medium | high | xhigh | max). Empty = not sent (provider default). Reasoning tokens
+  // are billed as output, so lower effort = cheaper hunts.
+  AI_REASONING_EFFORT: str(''),
+  AI_FAST_REASONING_EFFORT: str(''),
+  // Contributor-tier models (e.g. muse-spark-1.3-contributor) let the provider train on
+  // the traffic. B0SS carries user data, so they are refused unless this is "true".
+  AI_ALLOW_TRAINING_TIER: str('false'),
   AI_EMBEDDING_MODEL: str(''),
   AI_CONTEXT_TOKENS: int(64000),
   AI_MAX_OUTPUT_TOKENS: int(4096),
@@ -88,8 +96,17 @@ const schema = z.object({
   AGENT_TOKEN_BUDGET_PER_HUNT: int(400_000),
 
   // --- Spending control (tokens are prompt + completion as reported by the provider) ---
-  // Free tokens every account gets per calendar month (UTC), used before the purchased balance.
-  FREE_MONTHLY_TOKENS: int(100_000),
+  // Free tokens every account gets per calendar month (UTC), used before the purchased
+  // balance. 0 under the one-free-message rule (services/messageGate.js).
+  FREE_MONTHLY_TOKENS: int(0),
+  // Token cap for the single free message (all agent steps of that one reply).
+  FREE_MESSAGE_TOKEN_BUDGET: int(30_000),
+  // Agent steps (tool rounds) the free message may take before it must answer.
+  FREE_MESSAGE_MAX_STEPS: int(6),
+  // Also allow only one free message per signup IP (hashed). "false" turns that part off.
+  FREE_MESSAGE_PER_IP: str('true'),
+  // New email/password or Google accounts one IP may create per hour.
+  SIGNUP_MAX_PER_IP_PER_HOUR: int(5),
   // Abuse guard: max tokens one account may use per UTC day, even with a big balance. 0 = no cap.
   USER_DAILY_TOKEN_CAP: int(3_000_000),
   // Hard stop for the whole platform: estimated AI provider spend per calendar month, in USD. 0 = no cap.
@@ -177,8 +194,8 @@ const schema = z.object({
   // --- Guest accounts ---
   // New guest accounts one IP address may create per 24h (returning devices don't count).
   GUEST_MAX_NEW_PER_IP_PER_DAY: int(10),
-  // Messages an account may send before it must link Google (guests AND
-  // email/password accounts). Accounts with Google linked are unlimited.
+  // Free messages every non-admin account gets in its lifetime (one message, one
+  // reply). After that a recharged balance is needed. See services/messageGate.js.
   GUEST_MESSAGE_LIMIT: int(1),
   // Admin activity log: entries older than this are deleted automatically (Mongo TTL).
   ACTIVITY_RETENTION_DAYS: int(365),

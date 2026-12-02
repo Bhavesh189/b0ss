@@ -13,6 +13,7 @@ const keyByCode = {
   google_not_configured: 'errors.googleNotConfigured',
   google_token_invalid: 'errors.googleFailed',
   google_login_required: 'errors.googleRequired',
+  recharge_required: 'errors.rechargeRequired',
 };
 
 // Human message for any error the service layer throws

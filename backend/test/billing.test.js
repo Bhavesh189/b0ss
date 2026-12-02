@@ -46,6 +46,9 @@ process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp_whsec_mock';
 process.env.RAZORPAY_API_BASE = `${gw}/razorpay/v1`;
 process.env.PAYMENT_PROVIDER = 'stripe';
 process.env.FREE_MONTHLY_TOKENS = '1000';
+// The wallet itself is under test: no free message, no starting balance.
+process.env.GUEST_MESSAGE_LIMIT = '0';
+process.env.TEST_SIGNUP_CREDITS = '0';
 process.env.ADMIN_EMAILS = 'boss-admin@example.com';
 
 const { setup } = await import('./helpers/setup.js');
@@ -75,7 +78,13 @@ test('a hunt turn is metered with the provider-reported tokens and model', async
   const rows = await UsageEvent.find({ userId: alice.user.id }).lean();
   assert.ok(rows.length >= 1);
   assert.ok(rows.every((r) => r.model === 'mock-model' && r.tokens === r.promptTokens + r.completionTokens));
-  const usage = await request.get('/v1/me/usage').set(auth(alice.token));
+  // The usage counter is written right after the stream's done event: allow it a moment.
+  let usage;
+  for (let i = 0; i < 20; i += 1) {
+    usage = await request.get('/v1/me/usage').set(auth(alice.token));
+    if (usage.body?.tokens?.usedThisMonth > 0) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
   assert.equal(usage.status, 200);
   assert.ok(usage.body.tokens.usedThisMonth > 0);
   assert.equal(usage.body.tokens.free.monthly, 1000);
@@ -84,15 +93,15 @@ test('a hunt turn is metered with the provider-reported tokens and model', async
   assert.equal(usage.body.tokens.hunts[0].title, 'metering');
 });
 
-test('out of tokens -> 402 budget_exceeded with a buy action; the session stays valid', async () => {
+test('out of tokens -> 402 recharge_required with a recharge action; the session stays valid', async () => {
   const bob = await signup('Bob');
   // Use up the free allowance.
   await recordUsage({ userId: bob.user.id, model: 'mock-model', promptTokens: 900, completionTokens: 200 });
   const chat = await request.post('/v1/chats').set(auth(bob.token)).send({ title: 'broke' });
   const res = await request.post(`/v1/chats/${chat.body.id}/messages`).set(auth(bob.token)).send({ content: 'hi' });
   assert.equal(res.status, 402);
-  assert.equal(res.body.error.code, 'budget_exceeded');
-  assert.equal(res.body.error.details.action, 'buy_tokens');
+  assert.equal(res.body.error.code, 'recharge_required');
+  assert.equal(res.body.error.details.action, 'recharge');
   const me = await request.get('/v1/me').set(auth(bob.token));
   assert.equal(me.status, 200, 'still signed in');
   // Bought tokens are spent after the free allowance.
@@ -238,6 +247,48 @@ test('admin usage: admins only, with spend, budget, revenue and top users', asyn
   assert.ok(res.body.models.some((m) => m.model === 'mock-model'));
   const platform = await UsageCounter.findOne({ userId: null, period: monthKey() }).lean();
   assert.ok(platform.tokens > 0);
+});
+
+test('admin usage: exact per-user cost from provider usage, cached rate, unreported calls, CSV', async () => {
+  const admin = await t.signupAdmin('Usage Admin', 'boss-admin@example.com').catch(async () => {
+    // Already created by the test above: sign in again.
+    const login = await request.post('/v1/auth/login').send({ email: 'boss-admin@example.com', password: 'correct-horse-battery' });
+    return { token: login.body.token, user: login.body.user };
+  });
+  const dave = await signup('Dave Fixture');
+  // Fixed fixtures on Meta Muse Spark 1.3 ($1.25 in / $0.15 cached / $4.25 out per 1M):
+  // call 1: 10,000 prompt (4,000 cached) + 2,000 completion (1,500 reasoning)
+  //   = 6,000*1.25 + 4,000*0.15 + 2,000*4.25 = 7,500 + 600 + 8,500 = 16,600 / 1e6 = $0.0166
+  // call 2: 1,000 prompt + 100 completion = 1,250 + 425 = $0.001675
+  // call 3: provider sent no usage -> 0 cost, flagged, balance charged by the estimate only
+  await recordUsage({ userId: dave.user.id, model: 'muse-spark-1.3', promptTokens: 10_000, cachedTokens: 4_000, completionTokens: 2_000, reasoningTokens: 1_500 });
+  await recordUsage({ userId: dave.user.id, model: 'muse-spark-1.3', promptTokens: 1_000, completionTokens: 100 });
+  await User.updateOne({ _id: dave.user.id }, { $set: { credits: 1_000 } });
+  await recordUsage({ userId: dave.user.id, model: 'muse-spark-1.3', usageReported: false, estimatedTokens: 300 });
+  assert.equal((await User.findById(dave.user.id).lean()).credits, 700, 'missing usage still charges the estimate');
+
+  const res = await request.get('/v1/admin/usage').set(auth(admin.token));
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const row = res.body.users.find((u) => u.userId === dave.user.id);
+  assert.equal(row.calls, 3);
+  assert.equal(row.unreportedCalls, 1);
+  assert.equal(row.promptTokens, 11_000);
+  assert.equal(row.cachedTokens, 4_000);
+  assert.equal(row.completionTokens, 2_100);
+  assert.equal(row.reasoningTokens, 1_500);
+  assert.equal(row.costUsd, 0.0183); // 0.0166 + 0.001675 = 0.018275 -> 4 decimals
+  assert.ok(res.body.totals.allTime.costUsd >= 0.0183);
+  assert.ok(res.body.totals.unreportedCalls >= 1);
+  assert.match(res.body.accuracy.note, /dev\.meta\.ai/);
+  const model = res.body.models.find((m) => m.model === 'muse-spark-1.3');
+  assert.equal(model.cachedTokens, 4_000);
+
+  const csv = await request.get('/v1/admin/usage.csv').set(auth(admin.token));
+  assert.equal(csv.status, 200);
+  assert.match(csv.headers['content-type'], /text\/csv/);
+  const line = csv.text.split('\n').find((l) => l.startsWith(dave.user.id));
+  assert.ok(line.includes(',11000,4000,2100,1500,13100,0.0183,'), line);
+  assert.equal((await request.get('/v1/admin/usage.csv').set(auth(dave.token))).status, 403);
 });
 
 test('teardown', async () => {

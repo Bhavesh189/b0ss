@@ -29,7 +29,11 @@ import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, search
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
-import { consumeMessage, assertCanReply } from './messageGate.js';
+import { consumeMessage, assertCanReply, rememberLanguage } from './messageGate.js';
+import { detectUserLanguage } from './rechargeText.js';
+import { redactSecrets } from '../lib/redact.js';
+import { isAdminUser } from '../lib/controlToken.js';
+import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { publishUserEvent } from './userEvents.js';
 import { detectLanguage } from './language.js';
@@ -81,16 +85,22 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
 // Turn entry point (called from the chats route)
 // ---------------------------------------------------------------------------
 
-export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null }) {
+export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null }, { deviceHash = null } = {}) {
   const chat = await getChatRecord(userId, chatId);
   if (await chatRunning(userId, chatId)) throw errors.conflict('This hunt is already running', 'already_running');
-  // Out of tokens? Answer 402 budget_exceeded now, before the stream starts.
-  await assertWithinBudget(userId);
+
+  // The user's language, detected locally (no AI) and kept on the account, so a
+  // blocked message can be answered with the predefined text in that language.
+  const language = regenerateOf ? null : detectUserLanguage(content);
+  if (language) await rememberLanguage(userId, language);
+
+  // Message gate: one free message per account (and device/network), then a
+  // recharged balance. Throws 402 recharge_required with the localized text.
+  const gate = regenerateOf ? await assertCanReply(userId, { language }) : await consumeMessage(userId, { language, deviceHash });
+  // Out of tokens / platform budget? Answer 402 now, before the stream starts.
+  await assertWithinBudget(userId, { free: Boolean(gate.free) });
 
   let userMessage = null;
-  // Google gate: accounts without Google get GUEST_MESSAGE_LIMIT messages, then must link it.
-  if (regenerateOf) await assertCanReply(userId);
-  else await consumeMessage(userId);
 
   if (regenerateOf) {
     // Regenerate: drop the assistant message and everything after it; re-run the user message before it.
@@ -113,7 +123,7 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     kind: 'turn',
     chatId,
     title: `Hunt: ${chat.title || content.slice(0, 60)}`,
-    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf) },
+    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf), ...(gate.free ? { freeTurn: true } : {}) },
   });
   await publishUserEvent(userId, 'chat_status', { chatId, running: true });
   kickInlineWorker();
@@ -290,13 +300,16 @@ export async function runTurn(job) {
   const chat = await getChatRecord(userId, chatId);
   const checkpoint = (await loadCheckpoint(job)) ?? {};
   const ctx = { userId, chatId, job };
-  const tools = buildTools(ctx);
+  // The one free message gets the hunting tools but no sub-agents (cost guard).
+  const tools = job.payload?.freeTurn ? buildTools(ctx).filter((tl) => tl.name !== 'spawn_subagent') : buildTools(ctx);
 
   let transcript = checkpoint.messages ?? null; // LLM messages (system + history), restored on resume
   let steps = checkpoint.steps ?? 0;
   let tokensUsed = checkpoint.tokensUsed ?? 0;
   let replyText = checkpoint.replyText ?? '';
-  const budget = config.AGENT_TOKEN_BUDGET_PER_HUNT;
+  // Per-turn token cap: small for the one free message, none for admins.
+  const owner = await User.findById(userId, { isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
+  const budget = job.payload?.freeTurn ? config.FREE_MESSAGE_TOKEN_BUDGET : isAdminUser(owner) ? Infinity : config.AGENT_TOKEN_BUDGET_PER_HUNT;
 
   const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, replyText });
 
@@ -353,11 +366,14 @@ export async function runTurn(job) {
       const freshJob = await Job.findById(job._id).lean();
       if (freshJob?.cancelRequested || freshJob?.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
       if (tokensUsed > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
+      // The one free message: once 60% of its small budget (or 6 steps) is used,
+      // the model gets no more tools and must answer, so the reply always lands.
+      const wrapUp = Boolean(job.payload?.freeTurn) && (tokensUsed > budget * 0.6 || steps >= config.FREE_MESSAGE_MAX_STEPS);
 
       transcript = await compactHistory(transcript);
       const res = await chatCompletions({
         messages: transcript,
-        tools: toolSchemas(tools),
+        tools: wrapUp ? null : toolSchemas(tools),
         stream: true,
         onDelta: async (text) => {
           replyText += text;
@@ -461,7 +477,7 @@ export async function runTurn(job) {
       await addMessage(userId, chatId, { role: 'assistant', content: replyText, meta: { partial: true } }).catch(() => {});
     }
     await emitStatus(userId, chatId, 'idle');
-    await emit(userId, chatId, 'error', { error: { code, message: err.message ?? 'Something went wrong', ...(err.details && { details: err.details }) } });
+    await emit(userId, chatId, 'error', { error: { code, message: err instanceof AppError ? redactSecrets(err.message) : 'Something went wrong on our side. Please try again.', ...(err.details && { details: err.details }) } });
     await publishUserEvent(userId, 'chat_status', { chatId, running: false });
     await notify(userId, { type: 'hunt_failed', title: `Hunt failed: ${chat.title || 'Untitled hunt'}`, chatId });
     await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: code === 'cancelled' ? 'cancelled' : 'failed' } });
@@ -545,6 +561,15 @@ export async function cancelHunt(userId, chatId) {
  */
 export function streamHuntEvents(userId, chatId, afterSeq, res) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  // Early heartbeat: proxies (Render, Cloudflare) see bytes at once and the
+  // browser knows the stream is alive; then a comment ping every 15 s so idle
+  // proxies never cut a long tool step. SSE comments are ignored by parsers.
+  res.write(': connected\n\n');
+  res.flushHeaders?.();
+  const ping = setInterval(() => {
+    if (!res.writableEnded) res.write(': ping\n\n');
+  }, 15_000);
+  ping.unref?.();
   let tail = null;
   let closed = false;
   const send = (event) => {
@@ -553,12 +578,14 @@ export function streamHuntEvents(userId, chatId, afterSeq, res) {
     res.write(`data: ${JSON.stringify({ seq: event.seq, ...event.data })}\n\n`);
   };
   const finish = () => {
+    clearInterval(ping);
     if (closed) return;
     closed = true;
     tail?.stop();
     if (!res.writableEnded) res.end();
   };
   res.on('close', () => {
+    clearInterval(ping);
     closed = true;
     tail?.stop();
   });
@@ -577,7 +604,11 @@ export function streamHuntEvents(userId, chatId, afterSeq, res) {
       send(event);
       if (event.type === 'done' || event.type === 'error') finish();
     });
-  }).catch(() => finish());
+  }).catch(() => {
+    // Never hang: a storage error ends the stream with a clean JSON error event.
+    send({ type: 'error', seq: afterSeq + 1, data: { error: { code: 'server', message: 'The hunt stream could not be read. Please refresh.' } } });
+    finish();
+  });
   // If nothing is running, close with a (non-persisted) done so the client doesn't hang.
   setTimeout(async () => {
     if (closed) return;

@@ -72,7 +72,7 @@ export default function WalletSection() {
           )}
           <span className="wallet-balance__unit">
             {t('wallet.tokens')}
-            {typeof freeLeft === 'number' && ` · ${t('wallet.freeLeft', { free: formatTokens(freeLeft) })}`}
+            {typeof freeLeft === 'number' && freeLeft > 0 && ` · ${t('wallet.freeLeft', { free: formatTokens(freeLeft) })}`}
           </span>
         </div>
         <span className="wallet-balance__icon">

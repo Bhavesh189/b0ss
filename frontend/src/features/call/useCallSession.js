@@ -21,6 +21,7 @@ export function useCallSession({ voiceId }) {
   const [transcript, setTranscript] = useState([]);
   const [partial, setPartial] = useState(null); // { role, text }
   const [errorCode, setErrorCode] = useState(null);
+  const [errorDetails, setErrorDetails] = useState(null); // e.g. the localized recharge text
   const [activity, setActivity] = useState(null); // { state, label } from `status` frames
   const [cards, setCards] = useState([]); // Connect / Secure Vault cards B0SS put on screen
   const [isMuted, setIsMuted] = useState(false);
@@ -59,6 +60,7 @@ export function useCallSession({ voiceId }) {
       }
       else if (event.type === 'error') {
         const code = event.error?.code ?? 'unknown';
+        setErrorDetails(event.error?.details ?? null);
         setErrorCode(code);
         // A blocked mic still lets you hear the assistant; anything else ends the call
         if (code !== 'mic_blocked') setPhase('failed');
@@ -74,6 +76,7 @@ export function useCallSession({ voiceId }) {
       })
       .catch((error) => {
         if (!isActive) return;
+        setErrorDetails(error.details ?? null);
         setErrorCode(error.code ?? 'unknown');
         setPhase('failed');
       });
@@ -116,5 +119,5 @@ export function useCallSession({ voiceId }) {
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, errorCode, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
+  return { phase, activity, caption, transcript, partial, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
 }

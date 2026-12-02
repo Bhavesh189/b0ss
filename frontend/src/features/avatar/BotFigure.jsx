@@ -70,6 +70,8 @@ const FINGERS = [
   [1.7, 9.1, -2],
   [4.8, 7.4, -7],
 ];
+/** Hands are drawn a little larger than the rig units so fingers read at small sizes. */
+const HAND_SCALE = 1.42;
 const FINGER_PHASE = [0, 1.7, 3.1, 4.6];
 
 /* --- small helpers ------------------------------------------------------- */
@@ -84,8 +86,8 @@ const f1 = (n) => n.toFixed(1);
 function handTargets(pose, p) {
   const keysL = [KEYS.l[0] + p.typeL[0], KEYS.l[1] + p.typeL[1]];
   const keysR = [KEYS.r[0] + p.typeR[0], KEYS.r[1] + p.typeR[1]];
-  const restL = [54 + p.swing, 234 + p.breath];
-  const restR = [186 - p.swing, 234 + p.breath];
+  const restL = [56 + p.swing, 222 + p.breath];
+  const restR = [184 - p.swing, 222 + p.breath];
   switch (pose) {
     case 'chin':
       return { l: keysL, r: [134 + p.yaw * 4, 140 + Math.sin(p.t * 1.4) * 1.5] };
@@ -333,7 +335,7 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
         const ex = (shoulder[0] + hand[0]) / 2 + (side === 'l' ? -10 : 10);
         const ey = (shoulder[1] + hand[1]) / 2 + 6;
         const angle = (Math.atan2(hand[1] - ey, hand[0] - ex) * 180) / Math.PI - 90;
-        P[`hand${S}`]?.setAttribute('transform', `translate(${f1(hand[0])} ${f1(hand[1])}) rotate(${f1(angle)})`);
+        P[`hand${S}`]?.setAttribute('transform', `translate(${f1(hand[0])} ${f1(hand[1])}) rotate(${f1(angle)}) scale(${HAND_SCALE})`);
       }
       // Fingers: relaxed curl at rest, quick natural presses while typing
       for (const [side, phaseShift] of [['l', 0], ['r', 2.4]]) {
@@ -427,7 +429,7 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
 
   const style = useMemo(() => ({ '--avatar-glow': colors.glow }), [colors.glow]);
   // Square crops: head for the DP, head-to-belly bust, or the whole body.
-  const viewBox = headOnly ? '44 10 152 152' : full ? '-70 0 380 380' : '0 4 240 240';
+  const viewBox = headOnly ? '44 10 152 152' : full ? '-70 0 380 380' : '-6 2 252 252';
   const uid = useMemo(() => `bf${Math.random().toString(36).slice(2, 8)}`, []);
   const id = (name) => `${uid}-${name}`;
 
@@ -677,6 +679,8 @@ function Hand({ side, fingerRefs }) {
       <path className="bb-palm" d="M-7.6 -3.5 C-8.4 2 -7.2 6 -4.6 6.6 L4.6 6.6 C7.2 6 8.4 2 7.6 -3.5 C5 -6 -5 -6 -7.6 -3.5 Z" />
       <path className="bb-knuckles" d="M-5.8 4.2 Q-4.9 5.6 -3.2 4.4 Q-1.6 5.9 0 4.6 Q1.6 5.9 3.2 4.5 Q4.8 5.5 5.8 4.2" />
       <path className="bb-palm-hi" d="M-5.4 -2.8 Q-3 -4.6 1 -4.4" />
+      {/* cel shadow on the outer edge of the palm */}
+      <path className="bb-palm-shade" transform={`scale(${mirror} 1)`} d="M4.4 -4.4 C7 -3.6 7.9 0.5 7.1 3.6 C6.6 5.6 5.6 6.4 4.4 6.6 C5.6 3.6 5.6 -0.6 4.4 -4.4 Z" />
       {/* thumb, on the inner side */}
       <path className="bb-thumb" transform={`scale(${-mirror} 1)`} d="M6.6 -1.8 C10.6 -0.4 11.6 4 9.6 6.4 C8.6 7.4 7.2 6.8 7.4 5.4 C7.8 3.2 6.8 1.6 5.2 0.8 Z" />
     </g>

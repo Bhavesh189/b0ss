@@ -1,0 +1,80 @@
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import Button from '../../components/Button';
+import GoogleButton, { isGoogleSignInAvailable } from '../../components/auth/GoogleButton';
+import { useAuth } from '../../context/AuthContext';
+import { ROUTES } from '../../config/app';
+import { t } from '../../i18n';
+import { errorMessage } from '../../utils/errors';
+import './RechargeCard.css';
+
+/*
+  Recharge card: shown when the message gate says no (HTTP 402 recharge_required).
+
+  Every account gets one free message; after that a recharged wallet is needed.
+  `notice` is the server's `error.details`: the predefined text in the user's
+  own language (no AI tokens spent), its direction (RTL for Arabic, Urdu...),
+  and which variant it is ("free" message used / "balance" finished).
+
+  Guests have no wallet, so they sign in with Google first (same account and
+  hunts), then the Recharge button appears.
+
+  variant="inline"   inside a B0SS message bubble
+  variant="composer" in place of the input box
+*/
+export default function RechargeCard({ notice = null, variant = 'composer', hideBody = false, className = '' }) {
+  const { user, continueWithGoogle } = useAuth();
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const isBalance = (notice?.variant ?? (user?.rechargedAt ? 'balance' : 'free')) === 'balance';
+  const needsAccount = Boolean(user?.isGuest);
+  const localized = notice?.text && notice?.language && notice.language !== 'en' ? notice : null;
+
+  const onCredential = async (credential) => {
+    setIsSaving(true);
+    setError('');
+    try {
+      await continueWithGoogle(credential, { isGuest: true });
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <section className={`recharge-card recharge-card--${variant} ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
+      <div className="recharge-card__text">
+        <h2 id={`recharge-title-${variant}`} className="recharge-card__title">
+          {isBalance ? t('recharge.balanceTitle') : t('recharge.freeTitle')}
+        </h2>
+        {hideBody ? null : localized ? (
+          <p className="recharge-card__body" dir={localized.dir} lang={localized.language === 'hinglish' ? 'hi-Latn' : localized.language}>
+            {localized.text}
+          </p>
+        ) : (
+          <p className="recharge-card__body">{needsAccount ? t('recharge.guestBody') : t('recharge.body')}</p>
+        )}
+      </div>
+      <div className="recharge-card__action">
+        {needsAccount ? (
+          isGoogleSignInAvailable() ? (
+            <GoogleButton onCredential={onCredential} text="continue_with" disabled={isSaving} fallback={<p className="recharge-card__note">{t('gate.loadFailed')}</p>} />
+          ) : (
+            <p className="recharge-card__note">{t('errors.googleNotConfigured')}</p>
+          )
+        ) : (
+          <Link to={ROUTES.settingsSection('wallet')} className="recharge-card__link">
+            <Button variant="primary" size={variant === 'inline' ? 'sm' : 'md'}>{t('recharge.cta')}</Button>
+          </Link>
+        )}
+        {error && (
+          <p className="recharge-card__error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}

@@ -93,9 +93,14 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
-  // The server said Google is needed: show the card right away
-  const markNeedsGoogle = useCallback(() => {
-    setUser((current) => (current ? { ...current, needsGoogle: true, freeMessagesLeft: 0 } : current));
+  // The server said the free message / balance is used (402 recharge_required):
+  // show the recharge card right away. `details` carries the localized text.
+  const markNeedsRecharge = useCallback((details = null) => {
+    setUser((current) =>
+      current
+        ? { ...current, needsRecharge: true, access: 'blocked', freeMessagesLeft: 0, rechargeNotice: details, ...(details?.language && { language: details.language }) }
+        : current,
+    );
   }, []);
 
   const logout = useCallback(async () => {
@@ -126,13 +131,15 @@ export function AuthProvider({ children }) {
       saveGuestWithGoogle,
       continueWithGoogle,
       refreshUser,
-      markNeedsGoogle,
-      // True once a non-Google account used its free message(s)
-      needsGoogle: !env.isStandby && Boolean(user?.needsGoogle),
+      markNeedsRecharge,
+      // True once a non-admin account used its free message and has no balance
+      needsRecharge: !env.isStandby && Boolean(user?.needsRecharge),
+      // The predefined message in the user's language (from the last 402), if any
+      rechargeNotice: user?.rechargeNotice ?? null,
       logout,
       updateProfile,
     }),
-    [user, status, signup, login, continueAsGuest, signInWithGoogle, saveGuest, saveGuestWithGoogle, continueWithGoogle, refreshUser, markNeedsGoogle, logout, updateProfile],
+    [user, status, signup, login, continueAsGuest, signInWithGoogle, saveGuest, saveGuestWithGoogle, continueWithGoogle, refreshUser, markNeedsRecharge, logout, updateProfile],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

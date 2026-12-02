@@ -20,9 +20,20 @@ const usageEventSchema = new Schema(
     kind: { type: String, default: 'chat' }, // turn | subagent | voice | memory | title | summary | other
     model: { type: String, default: '' },
     promptTokens: { type: Number, default: 0 },
-    completionTokens: { type: Number, default: 0 },
+    completionTokens: { type: Number, default: 0 }, // includes reasoning tokens
+    // Part of promptTokens served from the provider's prompt cache (cheaper rate).
+    cachedTokens: { type: Number, default: 0 },
+    // Part of completionTokens the model spent thinking (reported, never guessed).
+    reasoningTokens: { type: Number, default: 0 },
     tokens: { type: Number, default: 0 },
     costUsd: { type: Number, default: 0 },
+    // False when the provider sent no usage: tokens and cost are 0 and the
+    // Admin view shows "usage not reported" instead of a guess.
+    usageReported: { type: Boolean, default: true },
+    // Rough size used only to charge the user's balance when usage was missing.
+    estimatedTokens: { type: Number, default: 0 },
+    // USD per 1M tokens at the time of the call, so old rows keep their real price.
+    price: { type: new Schema({ input: Number, cachedInput: Number, output: Number, known: Boolean }, { _id: false }), default: null },
     // Tokens taken from the free allowance vs the purchased balance.
     freeTokens: { type: Number, default: 0 },
     paidTokens: { type: Number, default: 0 },
@@ -37,7 +48,7 @@ export const UsageEvent = mongoose.models.UsageEvent || mongoose.model('UsageEve
 const usageCounterSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, default: null },
-    period: { type: String, required: true }, // d:YYYY-MM-DD | m:YYYY-MM
+    period: { type: String, required: true }, // d:YYYY-MM-DD | m:YYYY-MM | all
     tokens: { type: Number, default: 0 },
     freeTokens: { type: Number, default: 0 },
     costUsd: { type: Number, default: 0 },

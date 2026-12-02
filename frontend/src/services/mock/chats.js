@@ -88,6 +88,14 @@ export const mockChatsApi = {
 
   async sendMessage(chatId, { content, attachmentIds = [], editOf }, { onEvent, signal }) {
     const chat = findChat(chatId);
+    // Dev-only: preview the recharge card (VITE_MOCK_RECHARGE=ar|hi|en...).
+    if (import.meta.env.DEV && import.meta.env.VITE_MOCK_RECHARGE) {
+      const language = import.meta.env.VITE_MOCK_RECHARGE;
+      const text = language === 'ar'
+        ? 'تم استخدام رسالتكم المجانية. لمواصلة استخدام B0SS، يُرجى إعادة شحن محفظتكم. شكرًا لاختياركم B0SS.'
+        : 'Your free message has been used. To continue using B0SS, please recharge your wallet. Thank you for choosing B0SS.';
+      throw new ApiError({ code: 'recharge_required', status: 402, message: text, details: { variant: 'free', language, dir: language === 'ar' ? 'rtl' : 'ltr', text, action: 'recharge' } });
+    }
     const messages = messagesOf(chatId);
 
     // Editing a message drops it and everything after it, then re-asks

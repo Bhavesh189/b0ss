@@ -5,7 +5,7 @@ import Icon from '../../components/Icon';
 import { ROUTES } from '../../config/app';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
-import GoogleGateCard from '../googleGate/GoogleGateCard';
+import RechargeCard from '../recharge/RechargeCard';
 import SecureCard from '../cards/SecureCard';
 import { useVoices } from '../../hooks/useVoices';
 import { t } from '../../i18n';
@@ -22,7 +22,7 @@ const AVATAR_STATE = { speaking: 'speaking', listening: 'listening', thinking: '
 export default function CallScreen() {
   const navigate = useNavigate();
   const { settings, isLoaded } = useSettings();
-  const { needsGoogle } = useAuth();
+  const { needsRecharge, rechargeNotice } = useAuth();
 
   // Wait for settings so we connect with the user's chosen voice
   if (!isLoaded) {
@@ -36,16 +36,16 @@ export default function CallScreen() {
     );
   }
 
-  // Google message gate: no free messages left, so no call until Google is linked.
-  // Once linked, the gate flips and ActiveCall mounts (and connects) fresh.
-  if (needsGoogle) return <GoogleGateCall assistantName={settings.assistantName} navigate={navigate} />;
+  // Message gate: the free message (or balance) is used, so no call until the wallet
+  // is recharged. Once it is, the gate flips and ActiveCall mounts (and connects) fresh.
+  if (needsRecharge) return <RechargeCall assistantName={settings.assistantName} navigate={navigate} notice={rechargeNotice} />;
 
   return <ActiveCall voiceId={settings.voiceId} assistantName={settings.assistantName} navigate={navigate} />;
 }
 
 const leaveCall = (navigate) => (window.history.state?.idx > 0 ? navigate(-1) : navigate(ROUTES.home));
 
-function GoogleGateCall({ assistantName, navigate }) {
+function RechargeCall({ assistantName, navigate, notice }) {
   const leave = () => leaveCall(navigate);
   return (
     <div className="call-screen call-screen--gate">
@@ -59,8 +59,8 @@ function GoogleGateCall({ assistantName, navigate }) {
         <span />
       </header>
       <div className="call-screen__stage">
-        <Avatar size="lg" variant="full" name={assistantName} state="idle" label={t('gate.title')} />
-        <GoogleGateCard className="call-screen__gate" body={t('gate.callBody')} />
+        <Avatar size="lg" variant="full" name={assistantName} state="idle" label={t('recharge.cta')} />
+        <RechargeCard className="call-screen__gate" notice={notice} />
       </div>
       <footer className="call-screen__controls">
         <button className="call-screen__end" onClick={leave} aria-label={t('call.end')}>
@@ -75,12 +75,12 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
   const call = useCallSession({ voiceId });
   const voices = useVoices();
   const voice = voices.items.find((item) => item.id === voiceId);
-  const { markNeedsGoogle } = useAuth();
+  const { markNeedsRecharge } = useAuth();
 
-  // The server ran out of free messages for this account: switch to the Google card
+  // The free message / balance ran out during the call: switch to the recharge card
   useEffect(() => {
-    if (call.errorCode === 'google_login_required') markNeedsGoogle();
-  }, [call.errorCode, markNeedsGoogle]);
+    if (call.errorCode === 'recharge_required') markNeedsRecharge(call.errorDetails ?? null);
+  }, [call.errorCode, call.errorDetails, markNeedsRecharge]);
 
   const isListening = call.phase === 'listening' && !call.isMuted;
   // Before launch there is no voice server; say so calmly instead of "failed"

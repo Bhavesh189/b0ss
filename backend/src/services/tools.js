@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from '../config/env.js';
+import { maskServerSecrets } from '../lib/redact.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { assertInScope, hostOf, safeFetch } from './scope.js';
@@ -496,13 +497,14 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
     return { ok: false, error: 'Tool arguments were not valid JSON' };
   }
   try {
-    const result = await tool.handler(args, ctx);
+    // Safety net: B0SS's own secrets never reach the model, whatever a tool read.
+    const result = maskServerSecrets(await tool.handler(args, ctx));
     await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: true, ms: Date.now() - started });
     return result;
   } catch (err) {
     await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: false, ms: Date.now() - started, error: err.message });
     logger.warn({ tool: name, err: err.message }, 'tool failed');
-    return { ok: false, error: err.message ?? 'Tool failed' };
+    return { ok: false, error: maskServerSecrets(err.message ?? 'Tool failed') };
   }
 }
 

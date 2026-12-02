@@ -9,7 +9,7 @@ import { User, Session, Settings, Permission, GUEST_EMAIL_DOMAIN } from '../db/m
 import { verifyGoogleIdToken } from '../lib/googleIdToken.js';
 import { signAccessToken } from '../middleware/auth.js';
 import { publicAvatarUrl } from './files.js';
-import { freeMessagesLeft } from './messageGate.js';
+import { freeMessagesLeft, accessMode } from './messageGate.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { recordActivity } from './activity.js';
 import { safePictureUrl } from '../lib/pictureUrl.js';
@@ -41,9 +41,12 @@ export function toUser(user) {
     // Lets Settings decide whether "Change password" means change or set.
     hasPassword: Boolean(user.passwordHash),
     googleLinked: Boolean(user.googleSub),
-    // Google gate: messages left before Google must be linked (null = unlimited).
+    // Message gate: the one free message, then a recharged wallet (null = unlimited/admin).
     freeMessagesLeft: freeMessagesLeft(user),
-    needsGoogle: freeMessagesLeft(user) === 0,
+    access: accessMode(user), // admin | paid | free | blocked
+    needsRecharge: accessMode(user) === 'blocked',
+    // Language detected locally from the user's messages (for zero-token notices).
+    language: user.language ?? null,
     // Only true for emails listed in ADMIN_EMAILS; shows the Admin page.
     isAdmin: isAdminUser(user),
   };
@@ -95,8 +98,23 @@ async function createSession(user, req, method = null) {
 }
 
 /** Every new account (normal, guest or Google) gets its settings and permission rows. */
+/**
+ * Caps brand-new accounts per network (SIGNUP_MAX_PER_IP_PER_HOUR), on top of the
+ * route rate limit. Uses the hashed IP stored on each account, so it holds across
+ * restarts and server instances.
+ */
+async function assertSignupAllowed(ipHash) {
+  // Tests sign up many accounts from 127.0.0.1; they get a much bigger bucket.
+  const max = config.SIGNUP_MAX_PER_IP_PER_HOUR * (config.isTest ? 100 : 1);
+  if (!ipHash || !max) return;
+  const recent = await User.countDocuments({ signupIpHash: ipHash, createdAt: { $gte: new Date(Date.now() - 3600_000) } });
+  if (recent >= max) throw Object.assign(errors.rateLimited(3600), { message: 'Too many new accounts from this network. Please try again later.' });
+}
+
 async function createAccount(fields, { method = null, req = null } = {}) {
-  const user = await User.create(fields);
+  const signupIpHash = req?.ip ? sha256(`ip:${req.ip}`) : undefined;
+  if (!fields.isGuest) await assertSignupAllowed(signupIpHash);
+  const user = await User.create({ ...fields, ...(signupIpHash && { signupIpHash }) });
   const device = req ? describeDevice(req.get('user-agent')) : null;
   await recordActivity(user._id, 'signup', { method, device });
   if (fields.isGuest) await recordActivity(user._id, 'guest_created', { method: 'guest', device });

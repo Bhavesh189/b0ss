@@ -41,6 +41,9 @@ export function createMockApi() {
       get: async () => {
         throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
       },
+      exportCsv: async () => {
+        throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
+      },
     },
     adminAnalytics: Object.fromEntries(
       ['stats', 'users', 'user', 'activity', 'exportCsv'].map((name) => [

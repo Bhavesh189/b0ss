@@ -7,17 +7,25 @@
  * with the real token counts the provider reported.
  *
  * How a user's tokens are spent:
- *   1. the free monthly allowance (FREE_MONTHLY_TOKENS), then
+ *   0. the one free message (messageGate.js): its turn runs with `free: true`
+ *      in the metering context and is capped by FREE_MESSAGE_TOKEN_BUDGET;
+ *   1. the free monthly allowance (FREE_MONTHLY_TOKENS, 0 by default), then
  *   2. the purchased balance (User.credits = tokens bought with token packs).
  * Abuse guards on top: a per-user daily cap and a platform-wide monthly USD budget.
- * Admin accounts (ADMIN_EMAILS) skip the balance check but not the platform budget.
+ * Admin accounts (Google-verified ADMIN_EMAILS) skip every limit; their usage
+ * is still recorded for the Admin usage view.
+ *
+ * Accuracy: money and token totals use ONLY the provider's `usage` numbers.
+ * A call without usage is stored with usageReported: false and zero cost;
+ * its rough estimate (estimatedTokens) only protects the user's balance.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import mongoose from 'mongoose';
 import { config } from '../config/env.js';
-import { costUsd } from '../config/pricing.js';
+import { costUsd, findPrice } from '../config/pricing.js';
 import { AppError } from '../lib/errors.js';
 import { isAdminUser } from '../lib/controlToken.js';
+import { rechargeRequiredError } from './messageGate.js';
 import { logger } from '../lib/logger.js';
 import { User } from '../db/models/account.js';
 import { UsageEvent, UsageCounter } from '../db/models/billing.js';
@@ -61,6 +69,10 @@ async function counter(userId, period) {
 }
 
 /** Free tokens left this month for a user. */
+export async function monthlyFreeLeft(userId) {
+  return freeRemaining(userId);
+}
+
 async function freeRemaining(userId) {
   const m = await counter(userId, monthKey());
   return Math.max(0, config.FREE_MONTHLY_TOKENS - (m?.freeTokens ?? 0));
@@ -72,22 +84,26 @@ async function freeRemaining(userId) {
  */
 const dbReady = () => mongoose.connection.readyState === 1;
 
-export async function assertWithinBudget(userId) {
+export async function assertWithinBudget(userId, { free = currentMeter()?.free ?? false } = {}) {
   if (!dbReady()) return; // no database (unit tests / boot): nothing to check against
+  const user = userId
+    ? await User.findById(userId, { email: 1, credits: 1, isGuest: 1, googleSub: 1, googleEmail: 1, rechargedAt: 1, balanceMinor: 1, language: 1, freeMessagesUsed: 1 }).lean()
+    : null;
+  // Admins are never limited (not even by the platform budget).
+  if (user && isAdminUser(user)) return;
   if (config.PLATFORM_MONTHLY_BUDGET_USD > 0) {
     const platform = await counter(null, monthKey());
     if ((platform?.costUsd ?? 0) >= config.PLATFORM_MONTHLY_BUDGET_USD) throw budgetErrors.platform();
   }
-  if (!userId) return;
-  const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
   if (!user) return;
-  if (isAdminUser(user)) return;
   if (config.USER_DAILY_TOKEN_CAP > 0) {
     const today = await counter(userId, dayKey());
     if ((today?.tokens ?? 0) >= config.USER_DAILY_TOKEN_CAP) throw budgetErrors.dailyCap();
   }
+  // The one free message: its own small cap is enforced by the agent loop.
+  if (free) return;
   const available = (await freeRemaining(userId)) + Math.max(0, user.credits ?? 0);
-  if (available <= 0) throw budgetErrors.noTokens();
+  if (available <= 0) throw rechargeRequiredError(user);
 }
 
 async function bump(userId, period, inc) {
@@ -98,27 +114,43 @@ async function bump(userId, period, inc) {
  * Records one AI call and takes the tokens from the free allowance first, then
  * from the purchased balance. Never throws: a metering hiccup must not lose a reply.
  */
-export async function recordUsage({ userId = null, chatId = null, jobId = null, kind = 'other', model = '', route = 'direct', promptTokens = 0, completionTokens = 0 }) {
+export async function recordUsage({
+  userId = null, chatId = null, jobId = null, kind = 'other', model = '', route = 'direct',
+  promptTokens = 0, completionTokens = 0, cachedTokens = 0, reasoningTokens = 0,
+  usageReported = true, estimatedTokens = 0, free = false,
+}) {
   if (!dbReady()) return null;
   try {
     const p = Math.max(0, Math.round(promptTokens || 0));
     const c = Math.max(0, Math.round(completionTokens || 0));
+    const cached = Math.min(p, Math.max(0, Math.round(cachedTokens || 0)));
+    const reasoning = Math.max(0, Math.round(reasoningTokens || 0));
     const tokens = p + c;
-    const usd = costUsd(model, p, c);
+    // Price at the time of the call, stored on the event (prices can change later).
+    const price = findPrice(model);
+    const usd = usageReported ? costUsd(model, p, c, cached) : 0;
+    // What the user's balance is charged: real tokens, or the estimate when the
+    // provider sent no usage (a missing field must not make a call free).
+    const billable = usageReported ? tokens : Math.max(0, Math.round(estimatedTokens || 0));
     let freeTokens = 0;
     let paidTokens = 0;
     if (userId) {
       const user = await User.findById(userId, { email: 1, isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
       const admin = isAdminUser(user);
-      freeTokens = Math.min(tokens, await freeRemaining(userId));
-      paidTokens = admin ? 0 : tokens - freeTokens;
+      freeTokens = free ? billable : Math.min(billable, await freeRemaining(userId));
+      paidTokens = admin ? 0 : billable - freeTokens;
       if (paidTokens > 0) await User.updateOne({ _id: userId }, { $inc: { credits: -paidTokens } });
       const inc = { tokens, freeTokens, costUsd: usd, calls: 1 };
-      await Promise.all([bump(userId, dayKey(), inc), bump(userId, monthKey(), inc)]);
+      await Promise.all([bump(userId, dayKey(), inc), bump(userId, monthKey(), inc), bump(userId, 'all', inc)]);
     }
     const platformInc = { tokens, costUsd: usd, calls: 1 };
-    await Promise.all([bump(null, monthKey(), platformInc), bump(null, dayKey(), platformInc)]);
-    await UsageEvent.create({ userId: oid(userId), chatId, jobId: jobId ? String(jobId) : null, kind, model, route, promptTokens: p, completionTokens: c, tokens, costUsd: usd, freeTokens, paidTokens });
+    await Promise.all([bump(null, monthKey(), platformInc), bump(null, dayKey(), platformInc), bump(null, 'all', platformInc)]);
+    await UsageEvent.create({
+      userId: oid(userId), chatId, jobId: jobId ? String(jobId) : null, kind, model, route,
+      promptTokens: p, completionTokens: c, cachedTokens: cached, reasoningTokens: reasoning, tokens,
+      costUsd: usd, freeTokens, paidTokens, usageReported: Boolean(usageReported), estimatedTokens: usageReported ? 0 : billable,
+      price: { input: price.input, cachedInput: price.cachedInput, output: price.output, known: price.known },
+    });
     return { tokens, freeTokens, paidTokens, costUsd: usd };
   } catch (err) {
     logger.warn({ err: err.message }, 'usage metering failed');
@@ -196,7 +228,7 @@ export async function getAdminUsage({ days = 30 } = {}) {
     ]),
     UsageEvent.aggregate([
       { $match: { createdAt: { $gte: since } } },
-      { $group: { _id: '$model', tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' }, calls: { $sum: 1 } } },
+      { $group: { _id: '$model', ...USAGE_SUMS } },
       { $sort: { costUsd: -1 } },
     ]),
     UsageEvent.aggregate([
@@ -228,6 +260,7 @@ export async function getAdminUsage({ days = 30 } = {}) {
   await relayStatus().catch(() => {});
   const routeCalls = Object.fromEntries(perRoute.map((r) => [r._id, r]));
   const totalCalls = perRoute.reduce((n, r) => n + r.calls, 0);
+  const [perUser, totals] = await Promise.all([usagePerUser({ since }), usageTotals()]);
   const users = await User.find({ _id: { $in: topUsers.map((u) => u._id) } }, { name: 1, email: 1, isGuest: 1, credits: 1 }).lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
   const spentUsd = platformMonth?.costUsd ?? 0;
@@ -254,7 +287,14 @@ export async function getAdminUsage({ days = 30 } = {}) {
       directCalls: routeCalls.direct?.calls ?? 0,
       relayPercent: totalCalls ? Math.round(((routeCalls.relay?.calls ?? 0) / totalCalls) * 1000) / 10 : null,
     },
-    models: perModel.map((m) => ({ model: m._id || 'unknown', tokens: m.tokens, costUsd: round(m.costUsd), calls: m.calls })),
+    models: perModel.map((m) => ({ model: m._id || 'unknown', ...usageRow(m) })),
+    // Exact per-user figures (provider-reported tokens only) and today / month / all-time totals.
+    totals,
+    users: perUser,
+    accuracy: {
+      source: 'provider_usage',
+      note: 'Estimated from the token counts the AI provider reported. The provider billing page (dev.meta.ai) is the final word.',
+    },
     topUsers: topUsers.map((u) => {
       const doc = byId.get(String(u._id));
       return { userId: String(u._id), name: doc?.name ?? 'Deleted user', email: doc?.isGuest ? null : doc?.email ?? null, tokens: u.tokens, costUsd: round(u.costUsd), balance: Math.max(0, doc?.credits ?? 0) };
@@ -263,3 +303,82 @@ export async function getAdminUsage({ days = 30 } = {}) {
 }
 
 const round = (n) => Math.round(n * 10000) / 10000;
+
+// Sums every Admin usage row needs. Only reported calls carry tokens and cost.
+const USAGE_SUMS = {
+  calls: { $sum: 1 },
+  unreportedCalls: { $sum: { $cond: [{ $eq: ['$usageReported', false] }, 1, 0] } },
+  promptTokens: { $sum: '$promptTokens' },
+  cachedTokens: { $sum: { $ifNull: ['$cachedTokens', 0] } },
+  completionTokens: { $sum: '$completionTokens' },
+  reasoningTokens: { $sum: { $ifNull: ['$reasoningTokens', 0] } },
+  tokens: { $sum: '$tokens' },
+  costUsd: { $sum: '$costUsd' },
+  lastAt: { $max: '$createdAt' },
+};
+
+function usageRow(g) {
+  return {
+    calls: g.calls ?? 0,
+    unreportedCalls: g.unreportedCalls ?? 0,
+    promptTokens: g.promptTokens ?? 0,
+    cachedTokens: g.cachedTokens ?? 0,
+    completionTokens: g.completionTokens ?? 0,
+    reasoningTokens: g.reasoningTokens ?? 0,
+    tokens: g.tokens ?? 0,
+    costUsd: round(g.costUsd ?? 0),
+    lastAt: g.lastAt ? new Date(g.lastAt).toISOString() : null,
+  };
+}
+
+/** Per-user AI usage since a date (admins included), most expensive first. */
+export async function usagePerUser({ since = null, limit = 500 } = {}) {
+  const match = { userId: { $ne: null }, ...(since ? { createdAt: { $gte: since } } : {}) };
+  const rows = await UsageEvent.aggregate([
+    { $match: match },
+    { $group: { _id: '$userId', ...USAGE_SUMS } },
+    { $sort: { costUsd: -1, tokens: -1 } },
+    { $limit: limit },
+  ]);
+  const users = await User.find({ _id: { $in: rows.map((r) => r._id) } }, { name: 1, email: 1, isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1 }).lean();
+  const byId = new Map(users.map((u) => [String(u._id), u]));
+  return rows.map((r) => {
+    const u = byId.get(String(r._id));
+    return {
+      userId: String(r._id),
+      name: u?.name ?? 'Deleted user',
+      email: u ? (u.isGuest ? null : u.googleEmail || u.email) : null,
+      isGuest: Boolean(u?.isGuest),
+      isAdmin: isAdminUser(u),
+      balance: Math.max(0, u?.credits ?? 0),
+      ...usageRow(r),
+    };
+  });
+}
+
+/** Today / this month / all time, from the running counters (O(1), survive event expiry). */
+async function usageTotals() {
+  const [today, month, all, unreported] = await Promise.all([
+    counter(null, dayKey()),
+    counter(null, monthKey()),
+    counter(null, 'all'),
+    UsageEvent.countDocuments({ usageReported: false }),
+  ]);
+  const pick = (c) => ({ tokens: c?.tokens ?? 0, costUsd: round(c?.costUsd ?? 0), calls: c?.calls ?? 0 });
+  return { today: pick(today), month: pick(month), allTime: pick(all), unreportedCalls: unreported };
+}
+
+/** CSV of per-user usage for the Admin export button. */
+export async function adminUsageCsv({ days = 30 } = {}) {
+  const since = days ? new Date(Date.now() - days * 24 * 3600 * 1000) : null;
+  const rows = await usagePerUser({ since, limit: 10_000 });
+  const head = ['user_id', 'name', 'email', 'admin', 'calls', 'usage_not_reported_calls', 'prompt_tokens', 'cached_tokens', 'completion_tokens', 'reasoning_tokens', 'total_tokens', 'cost_usd', 'balance_tokens', 'last_call_at'];
+  const cell = (v) => {
+    let t = v === null || v === undefined ? '' : String(v);
+    // CSV/formula injection guard for spreadsheet apps.
+    if (/^[=+\-@\t\r]/.test(t)) t = `'${t}`;
+    return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+  };
+  const lines = rows.map((r) => [r.userId, r.name, r.email, r.isAdmin ? 'yes' : 'no', r.calls, r.unreportedCalls, r.promptTokens, r.cachedTokens, r.completionTokens, r.reasoningTokens, r.tokens, r.costUsd.toFixed(r.costUsd < 1 ? 4 : 2), r.balance, r.lastAt].map(cell).join(','));
+  return [head.join(','), ...lines].join('\n') + '\n';
+}

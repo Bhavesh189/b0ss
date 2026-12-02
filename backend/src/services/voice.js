@@ -19,7 +19,9 @@ import { userData } from '../storage/userData.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { chatCompletions, pickModel } from './llm.js';
 import { logger } from '../lib/logger.js';
-import { consumeMessage, assertCanReply, GOOGLE_REQUIRED_CODE } from './messageGate.js';
+import { consumeMessage, accessMode, rechargeRequiredError, RECHARGE_REQUIRED_CODE, rememberLanguage } from './messageGate.js';
+import { detectUserLanguage } from './rechargeText.js';
+import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { detectLanguage, callLine } from './language.js';
 
@@ -202,8 +204,9 @@ async function callCard(userId, callId, toolCall) {
 }
 
 export async function createCall(userId, { voiceId = null } = {}) {
-  // A call is a conversation: no free messages left and no Google means no call.
-  await assertCanReply(userId);
+  // A call is a conversation: it needs the free message or a recharged balance.
+  const user = await User.findById(userId).lean();
+  if (accessMode(user) === 'blocked') throw rechargeRequiredError(user);
   const callId = id('call');
   const now = new Date().toISOString();
   await userData(userId).calls.insert({ id: callId, voiceId, status: 'active', startedAt: now, endedAt: null, transcript: [] });
@@ -242,12 +245,12 @@ const HANGUP_FALLBACK = /^(ok(ay)?[, ]*)?(bye|bye bye|goodbye|hang ?up|end (the 
  * plus an optional action: 'end_call' (user asked to hang up) or 'mute'.
  * Only voice-call turns get these tools.
  */
-export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null }) {
+export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, free = false }) {
   const language = lang ?? detectLanguage(text) ?? { code: 'en', name: 'English' };
   try {
     const brief = userId ? await reportsBrief(userId) : '';
     const res = await chatCompletions({
-      ...(userId && { meter: { userId, kind: 'voice' } }),
+      ...(userId && { meter: { userId, kind: 'voice', free } }),
       model: pickModel('fast'),
       messages: [
         { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
@@ -514,18 +517,21 @@ export function attachVoiceServer(httpServer) {
       idle?.userSpoke();
       idle?.pause();
       lang = detectLanguage(text) ?? lang; // follow the language the user is speaking now
-      // Every spoken turn counts as a message for the Google gate.
+      // Every spoken turn counts as a message for the message gate.
+      let gate;
       try {
-        await consumeMessage(authed.userId);
+        const spoken = detectUserLanguage(text);
+        if (spoken) await rememberLanguage(authed.userId, spoken);
+        gate = await consumeMessage(authed.userId, { language: spoken });
         await recordActivity(authed.userId, 'message_sent', { meta: { via: 'voice' } });
       } catch (err) {
-        send({ type: 'error', error: { code: err.code || GOOGLE_REQUIRED_CODE, message: err.message } });
+        send({ type: 'error', error: { code: err.code || RECHARGE_REQUIRED_CODE, message: err.message, ...(err.details && { details: err.details }) } });
         send({ type: 'state', state: 'listening' });
         return;
       }
       busy = true;
       send({ type: 'state', state: 'thinking' });
-      const { reply, action, card } = await voiceReply({ history, text, lang, userId: authed.userId, callId });
+      const { reply, action, card } = await voiceReply({ history, text, lang, userId: authed.userId, callId, free: Boolean(gate?.free) });
       // Card tools: put the secure card on screen (call view + approvals).
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {

@@ -231,7 +231,7 @@ export async function handlePaymentWebhook(providerId, rawBody, signature) {
   );
   if (!claimed) return { ignored: true, duplicate: true };
 
-  await User.updateOne({ _id: topup.userId }, { $inc: { credits: topup.credits, balanceMinor: topup.amount.amount } });
+  await User.updateOne({ _id: topup.userId }, { $inc: { credits: topup.credits, balanceMinor: topup.amount.amount }, $set: { rechargedAt: new Date() } });
   await WalletTransaction.create({
     userId: topup.userId,
     type: 'topup',

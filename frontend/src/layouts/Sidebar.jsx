@@ -19,8 +19,7 @@ import './Sidebar.css';
   The app sidebar.
 
   Desktop (> 760px): a permanent icon rail, like Muse. It never expands into
-  a full column. The "Recent Hunts" button at the top of the rail (and the
-  small tab on its edge, and Ctrl/Cmd+B) opens a flyout panel beside the
+  a full column. The "Previous Hunts" button at the top of the rail (or Ctrl/Cmd+B) opens a flyout panel beside the
   rail with the previous hunts. The flyout closes on an outside click,
   Escape, or picking a hunt.
 
@@ -93,7 +92,7 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         </div>
       </div>
 
-      {/* Rail only: opens the Recent Hunts flyout beside the rail */}
+      {/* Rail only: opens the Previous Hunts flyout beside the rail */}
       <button
         ref={toggleRef}
         type="button"
@@ -104,7 +103,7 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         aria-controls="sidebar-hunts-flyout"
         data-tip={isFlyoutOpen ? undefined : t('nav.showHunts')}
       >
-        <Icon name="panelOpen" size={17} />
+        <Icon name="history" size={18} />
       </button>
 
       <div className="sidebar__actions">
@@ -146,17 +145,12 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         <AccountMenu collapsed={isRail} onOpenShortcuts={onOpenShortcuts} />
       </div>
 
-      {/* Edge tab on the rail: the same Recent Hunts toggle, easy to find */}
-      <button type="button" className="sidebar__edge-tab" onClick={onToggleFlyout} aria-label={flyoutLabel} title={flyoutLabel} tabIndex={-1}>
-        <Icon name={isFlyoutOpen ? 'chevronLeft' : 'chevronRight'} size={15} strokeWidth={2.2} />
-      </button>
-
       {/* Desktop flyout: previous hunts beside the rail */}
       {isFlyoutOpen && (
         <div ref={flyoutRef} id="sidebar-hunts-flyout" className="sidebar__flyout" role="dialog" aria-labelledby="sidebar-flyout-title">
           <div className="sidebar__flyout-head">
             <h2 id="sidebar-flyout-title" className="sidebar__flyout-title">
-              {t('nav.recentChats')}
+              {t('nav.showHunts')}
             </h2>
             {chats.items.length > 0 && <span className="sidebar__count">{chats.items.length}</span>}
             <IconButton icon="close" label={t('common.close')} className="sidebar__flyout-close" size={16} onClick={onCloseFlyout} />

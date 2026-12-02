@@ -31,6 +31,13 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   process.env.CORS_ORIGINS = 'http://localhost:5173';
   // Most suites send many messages from email accounts; the Google gate has its own suite.
   process.env.GUEST_MESSAGE_LIMIT ??= '100000';
+  // Every test account signs up from 127.0.0.1; the per-network rule has its own suite.
+  process.env.FREE_MESSAGE_PER_IP ??= 'false';
+  // Most suites test hunting, not the wallet: new test accounts start with a balance.
+  // The gate and billing suites set this to 0.
+  process.env.TEST_SIGNUP_CREDITS ??= '100000000';
+  process.env.FREE_MESSAGE_TOKEN_BUDGET ??= '400000';
+  process.env.FREE_MESSAGE_MAX_STEPS ??= '1000';
 
   const { MongoMemoryServer } = await import('mongodb-memory-server');
   // Keep mongod's files inside the test tmp dir so teardown removes them
@@ -79,6 +86,11 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   async function signup(name = 'Test User', email = `test-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`) {
     const res = await request.post('/v1/auth/signup').send({ name, email, password: 'correct-horse-battery' });
     if (res.status !== 201) throw new Error(`signup failed: ${res.status} ${JSON.stringify(res.body)}`);
+    const credits = Number(process.env.TEST_SIGNUP_CREDITS || 0);
+    if (credits > 0) {
+      const { User } = await import('../../src/db/models/account.js');
+      await User.updateOne({ _id: res.body.user.id }, { $set: { credits } });
+    }
     return { token: res.body.token, user: res.body.user, refreshToken: res.body.refreshToken };
   }
 

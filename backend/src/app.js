@@ -52,7 +52,7 @@ export function createApp() {
     cors({
       origin: (origin, cb) => cb(null, !origin || allowed.has(origin)),
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-      allowedHeaders: ['Authorization', 'Content-Type', 'Accept', 'Last-Event-ID'],
+      allowedHeaders: ['Authorization', 'Content-Type', 'Accept', 'Last-Event-ID', 'X-B0SS-Device'],
       exposedHeaders: ['Retry-After', 'X-Request-Id'],
       maxAge: 600,
     }),

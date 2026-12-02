@@ -6,20 +6,48 @@ import { formatMoney, formatTokens } from '../../utils/tokens';
 import './AdminUsage.css';
 
 /*
-  Admin → Usage: what the AI costs B0SS (estimated from provider token counts
-  × the model price table) against the monthly budget, what token packs
-  earned, per day / per model, and the top spenders. GET /admin/usage.
+  Admin → Usage: what the AI costs B0SS against the monthly budget, today /
+  this month / all time, per day, per model and per user (admin included),
+  plus token-pack revenue. GET /admin/usage, CSV via GET /admin/usage.csv.
+
+  Accuracy: figures use ONLY the token counts the provider returned in each
+  response (prompt, cached, completion incl. reasoning) priced per model at
+  the time of the call. Calls without usage are counted as "usage not
+  reported", never guessed. The provider's billing page is the final word.
   Needs the normal B0SS API (not the laptop controller), so it only loads
   while the server is up and you are signed in.
 */
 const RELAY_LABEL = { up: 'On — using the laptop key', down: 'Off — using this server\'s key', off: 'Not set up', unknown: 'Checking' };
-const usd = (n) => `$${Number(n ?? 0).toFixed(n >= 100 ? 0 : 2)}`;
+// Money: 4 decimals under $1 (small calls matter), 2 above, none from $100.
+const usd = (n) => {
+  const v = Number(n ?? 0);
+  return `$${v.toFixed(v >= 100 ? 0 : v >= 1 ? 2 : 4)}`;
+};
+const num = (n) => Number(n ?? 0).toLocaleString('en-IN');
 
 export default function AdminUsage() {
   const { status } = useAuth();
   const [days, setDays] = useState(30);
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
+  const [isExporting, setIsExporting] = useState(false);
+
+  const exportCsv = async () => {
+    setIsExporting(true);
+    try {
+      const blob = await api.adminUsage.exportCsv({ days });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `b0ss-ai-usage-${new Date().toISOString().slice(0, 10)}.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setIsExporting(false);
+    }
+  };
 
   useEffect(() => {
     if (status !== 'signed-in') return undefined;
@@ -49,6 +77,9 @@ export default function AdminUsage() {
             </button>
           ))}
         </div>
+        <button type="button" className="admin-usage__export" onClick={exportCsv} disabled={isExporting || !data}>
+          <Icon name="download" size={14} /> {isExporting ? 'Exporting…' : 'Export CSV'}
+        </button>
       </div>
 
       {error ? (
@@ -59,8 +90,14 @@ export default function AdminUsage() {
         <p className="admin-card__sub">Loading…</p>
       ) : (
         <>
+          {data.totals && (
+            <dl className="admin-usage__kpis">
+              <Kpi label="AI cost today" value={usd(data.totals.today.costUsd)} sub={`${formatTokens(data.totals.today.tokens)} tokens · ${num(data.totals.today.calls)} calls`} />
+              <Kpi label="AI cost this month" value={usd(data.totals.month.costUsd)} sub={`${formatTokens(data.totals.month.tokens)} tokens · ${num(data.totals.month.calls)} calls`} />
+              <Kpi label="AI cost all time" value={usd(data.totals.allTime.costUsd)} sub={`${formatTokens(data.totals.allTime.tokens)} tokens · ${num(data.totals.allTime.calls)} calls`} />
+            </dl>
+          )}
           <dl className="admin-usage__kpis">
-            <Kpi label={`AI spend (${data.month})`} value={usd(data.spend.usd)} sub={`${formatTokens(data.spend.tokens)} tokens · ${data.spend.calls} calls`} />
             <Kpi
               label="Budget left"
               value={data.budget.usd ? usd(data.budget.remainingUsd) : 'No cap'}
@@ -95,33 +132,86 @@ export default function AdminUsage() {
           <h3 className="admin-usage__sub">Spend per day</h3>
           <DayChart daily={data.daily} />
 
+          <h3 className="admin-usage__sub">Per user ({days}d)</h3>
+          <div className="admin-usage__scroll">
+            <table className="admin-table admin-table--wide">
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th className="num">Calls</th>
+                  <th className="num">Prompt</th>
+                  <th className="num">Cached</th>
+                  <th className="num">Completion</th>
+                  <th className="num">of which reasoning</th>
+                  <th className="num">Cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.users?.length ? (
+                  data.users.map((u) => (
+                    <tr key={u.userId}>
+                      <td>
+                        <span className="admin-usage__user">
+                          {u.name}
+                          {u.isAdmin && <span className="admin-usage__tag">Admin</span>}
+                        </span>
+                        <span className="admin-usage__email">{u.email ?? 'guest'}</span>
+                      </td>
+                      <td className="num">
+                        {num(u.calls)}
+                        {u.unreportedCalls > 0 && <span className="admin-usage__flag" title="The provider sent no token counts for these calls">{num(u.unreportedCalls)} usage not reported</span>}
+                      </td>
+                      <td className="num">{num(u.promptTokens)}</td>
+                      <td className="num">{num(u.cachedTokens)}</td>
+                      <td className="num">{num(u.completionTokens)}</td>
+                      <td className="num">{num(u.reasoningTokens)}</td>
+                      <td className="num">{usd(u.costUsd)}</td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={7}>No AI calls yet.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
           <div className="admin-usage__tables">
             <div>
               <h3 className="admin-usage__sub">Per model</h3>
-              <table className="admin-table">
-                <thead>
-                  <tr>
-                    <th>Model</th>
-                    <th className="num">Tokens</th>
-                    <th className="num">Cost</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.models.length ? (
-                    data.models.map((m) => (
-                      <tr key={m.model}>
-                        <td className="mono">{m.model}</td>
-                        <td className="num">{formatTokens(m.tokens)}</td>
-                        <td className="num">{usd(m.costUsd)}</td>
-                      </tr>
-                    ))
-                  ) : (
+              <div className="admin-usage__scroll">
+                <table className="admin-table">
+                  <thead>
                     <tr>
-                      <td colSpan={3}>No AI calls yet.</td>
+                      <th>Model</th>
+                      <th className="num">Calls</th>
+                      <th className="num">Prompt / cached</th>
+                      <th className="num">Completion</th>
+                      <th className="num">Cost</th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {data.models.length ? (
+                      data.models.map((m) => (
+                        <tr key={m.model}>
+                          <td className="mono">{m.model}</td>
+                          <td className="num">{num(m.calls)}</td>
+                          <td className="num">
+                            {formatTokens(m.promptTokens ?? m.tokens)} / {formatTokens(m.cachedTokens ?? 0)}
+                          </td>
+                          <td className="num">{formatTokens(m.completionTokens ?? 0)}</td>
+                          <td className="num">{usd(m.costUsd)}</td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={5}>No AI calls yet.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
             <div>
               <h3 className="admin-usage__sub">Top spenders</h3>
@@ -159,7 +249,10 @@ export default function AdminUsage() {
               Packs sold ({days}d): {data.revenue.packs.map((p) => `${p.packId} × ${p.purchases}`).join(' · ')}
             </p>
           )}
-          <p className="admin-card__hint">Spend is an estimate: provider token counts × the price table in backend/src/config/pricing.js (override with AI_PRICE_TABLE). Check the real bill in Google AI Studio.</p>
+          <p className="admin-card__hint">
+            Estimated from token counts: only the numbers the AI provider returned with each reply, priced per model at the time of the call (cached input at the cached rate).
+            {data.totals?.unreportedCalls > 0 && ` ${num(data.totals.unreportedCalls)} calls had no usage reported and are not counted in cost.`} The provider&apos;s billing page (dev.meta.ai) is the final word.
+          </p>
         </>
       )}
     </section>

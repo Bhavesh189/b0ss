@@ -221,14 +221,14 @@ async function fire(row, ownerId, now) {
   const advance = row.kind === 'cron' ? { nextRunAt: nextCronRun(row.cron, row.timezone, new Date(Math.max(now.getTime(), runAt.getTime()))) } : { status: 'done', nextRunAt: null };
   const release = { leaseOwner: null, leaseUntil: null };
 
-  // Accounts that ran out of free messages (no Google linked) cannot run
-  // agent turns in the background either: pause and say why.
+  // Background runs never use the free message: they need a recharged
+  // balance (admins are exempt). Otherwise pause and say why.
   try {
     await assertCanReply(userId);
   } catch {
-    await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'paused', lastError: 'google_login_required', ...release } });
-    await notify(userId, { type: 'schedule_paused', title: `Paused "${row.title || 'schedule'}": sign in with Google to keep it running`, chatId: row.chatId });
-    return { fired: false, skipped: 'google_login_required' };
+    await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'paused', lastError: 'recharge_required', ...release } });
+    await notify(userId, { type: 'schedule_paused', title: `Paused "${row.title || 'schedule'}": recharge your wallet to keep it running`, chatId: row.chatId });
+    return { fired: false, skipped: 'recharge_required' };
   }
 
   // Which hunt the run goes into. Cron schedules keep one hunt and reuse it.

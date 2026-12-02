@@ -27,6 +27,14 @@ const userSchema = new Schema(
     // Messages sent while no Google account was linked (see services/messageGate.js).
     // Lives on the account, not in per-user storage, so it survives data wipes and new chats.
     freeMessagesUsed: { type: Number, default: 0, min: 0 },
+    // SHA-256 of the IP that created the account (every kind). Caps signups per IP and
+    // backs the one-free-message-per-network rule. Never shown, never the raw IP.
+    signupIpHash: { type: String, default: undefined },
+    // Last language detected locally from the user's own messages (no AI). Used for
+    // the predefined recharge message; see config/rechargeMessages.js.
+    language: { type: String, default: null, maxlength: 16 },
+    // Set by the first successful wallet top-up (picks the "balance used" wording).
+    rechargedAt: { type: Date, default: null },
     avatarKey: { type: String, default: null }, // storage path of the uploaded avatar
     // Admin analytics counters (kept here so they outlive the activity-log retention).
     loginCount: { type: Number, default: 0 },
@@ -38,14 +46,29 @@ const userSchema = new Schema(
     credits: { type: Number, default: 0 },
     balanceMinor: { type: Number, default: 0 },
   },
-  { timestamps: true, toJSON: publicJson(['passwordHash', 'guestDeviceHash', 'guestIpHash', 'googleSub', 'googleEmail', 'freeMessagesUsed', 'loginCount', 'messageCount', 'huntCount', 'lastLoginAt', 'lastActiveAt']) },
+  { timestamps: true, toJSON: publicJson(['passwordHash', 'guestDeviceHash', 'guestIpHash', 'signupIpHash', 'googleSub', 'googleEmail', 'freeMessagesUsed', 'loginCount', 'messageCount', 'huntCount', 'lastLoginAt', 'lastActiveAt']) },
 );
 // Sparse: only documents that have the field take part, so many users can lack it.
 userSchema.index({ guestDeviceHash: 1 }, { unique: true, sparse: true });
 userSchema.index({ googleSub: 1 }, { unique: true, sparse: true });
 userSchema.index({ guestIpHash: 1, createdAt: -1 }, { sparse: true });
+userSchema.index({ signupIpHash: 1, createdAt: -1 }, { sparse: true });
 export const GUEST_EMAIL_DOMAIN = 'guest.b0ss.invalid';
 export const User = mongoose.models.User || mongoose.model('User', userSchema);
+
+/**
+ * One row per free message ever given, keyed by "device:<hash>" or "ip:<hash>".
+ * The unique key is what stops a second account on the same device or network
+ * from getting another free message. Kept forever on purpose (tiny rows).
+ */
+const freeClaimSchema = new Schema(
+  {
+    key: { type: String, required: true, unique: true },
+    userId: { type: Schema.Types.ObjectId, required: true },
+  },
+  { timestamps: true },
+);
+export const FreeMessageClaim = mongoose.models.FreeMessageClaim || mongoose.model('FreeMessageClaim', freeClaimSchema);
 
 /**
  * One session per sign-in. The access JWT carries the session id (`sid`) so a

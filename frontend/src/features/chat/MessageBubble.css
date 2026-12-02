@@ -292,3 +292,13 @@
     -webkit-touch-callout: none;
   }
 }
+
+/* Predefined notices (e.g. recharge) in the user's own language */
+.message__notice {
+  margin: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.message__notice[dir='rtl'] {
+  text-align: right;
+}

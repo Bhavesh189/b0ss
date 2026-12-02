@@ -408,48 +408,7 @@
   align-items: center;
   padding-top: var(--space-2);
   border-top: 1px solid var(--border);
-}
-
-/* ---------- Edge tab (Recent Hunts) ----------
-   A small box just inside the rail's right edge; it opens the same Recent
-   Hunts flyout as the button at the top of the rail. */
-
-.sidebar__edge-tab {
-  display: none;
-}
-
-@media (min-width: 761px) {
-  .sidebar__edge-tab {
-    position: absolute;
-    top: 50%;
-    right: 5px;
-    z-index: 3;
-    display: grid;
-    place-items: center;
-    width: 20px;
-    height: 52px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-faint);
-    box-shadow: var(--shadow-sm);
-    transform: translateY(-50%);
-    opacity: 0;
-    transition: opacity var(--duration-fast) ease, color var(--duration-fast) ease, border-color var(--duration-fast) ease, transform var(--duration-fast) var(--ease-out);
-  }
-
-  .sidebar:hover .sidebar__edge-tab,
-  .sidebar__edge-tab:focus-visible,
-  .sidebar--rail .sidebar__edge-tab {
-    opacity: 1;
-  }
-
-  .sidebar__edge-tab:hover {
-    color: var(--text);
-    border-color: var(--border-strong);
-    transform: translateY(-50%) scale(1.06);
-  }
-}
+}@media (min-width: 761px) {}
 
 /* ---------- Desktop rail ---------- */
 
@@ -669,16 +628,7 @@
 
   .sidebar__close {
     display: inline-grid;
-  }
-
-  /* The mobile top bar has its own bell; there is no rail on phones */
-  .sidebar__bell,
-  .sidebar__expand,
-  .sidebar__edge-tab {
-    display: none;
-  }
-
-  /* Comfortable touch targets */
+  }/* Comfortable touch targets */
   .sidebar__item,
   .sidebar__hunt {
     height: 44px;
