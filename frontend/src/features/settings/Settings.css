@@ -1115,3 +1115,13 @@ a.help-center:hover {
 .save-account__google .google-button {
   max-width: 400px;
 }
+
+/* Small trust line under the token packs ("processed securely by Stripe"). */
+.wallet-secure-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted, inherit);
+}

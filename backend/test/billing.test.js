@@ -189,6 +189,27 @@ test('Razorpay: order + checkout params, signature-verified webhook credits once
   assert.equal((await User.findById(alice.user.id).lean()).credits, before + pack.tokens);
 });
 
+test('PAYMENT_PROVIDER unset: Stripe is the default, Razorpay only a fallback', async () => {
+  const savedStripe = process.env.STRIPE_SECRET_KEY;
+  process.env.PAYMENT_PROVIDER = '';
+  reloadConfig();
+  // Both configured -> Stripe wins.
+  let wallet = await request.get('/v1/wallet').set(auth(alice.token));
+  assert.equal(wallet.body.provider, 'stripe');
+  const res = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: wallet.body.packs[0].id });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  assert.equal(res.body.provider, 'stripe');
+  // Stripe missing -> Razorpay backup takes over.
+  process.env.STRIPE_SECRET_KEY = '';
+  reloadConfig();
+  wallet = await request.get('/v1/wallet').set(auth(alice.token));
+  assert.equal(wallet.body.provider, 'razorpay');
+  assert.equal(wallet.body.paymentsAvailable, true);
+  process.env.STRIPE_SECRET_KEY = savedStripe;
+  process.env.PAYMENT_PROVIDER = 'razorpay';
+  reloadConfig();
+});
+
 test('no provider configured -> honest "not set up" state', async () => {
   const saved = process.env.RAZORPAY_KEY_ID;
   process.env.RAZORPAY_KEY_ID = '';

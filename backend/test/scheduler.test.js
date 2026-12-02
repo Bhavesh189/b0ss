@@ -116,6 +116,8 @@ test('scheduler fires a due cron schedule once, advances nextRunAt, notifies', a
   const row2 = await Schedule.findOne({ sid: sch.id }).lean();
   assert.equal(row2.chatId, row.chatId);
   assert.equal(row2.runCount, 2);
+  // Let the second run's agent turn finish so it can't touch Mongo after teardown.
+  await waitFor(async () => !(await Job.exists({ chatId: row.chatId, status: { $in: ['queued', 'running', 'waiting'] } })), { label: 'second turn finished' });
 });
 
 test('no double fire: a re-fire of the same run (crash mid-fire) is a no-op', async () => {

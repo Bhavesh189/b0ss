@@ -35,19 +35,32 @@ signature-verified webhook (amount and currency re-checked, credited once).
  {"id":"pro","tokens":5000000,"price":149900},{"id":"elite","tokens":15000000,"price":399900,"badge":"Best value"}]
 ```
 
-### Razorpay (recommended in India)
+### Stripe (primary)
 
-1. Razorpay Dashboard → switch to **Test mode** first → Settings → API Keys → Generate.
+Stripe is B0SS's payment provider. With `PAYMENT_PROVIDER` left empty the server
+uses Stripe whenever it is configured; Razorpay is only picked when Stripe is not.
+
+1. Stripe Dashboard → stay in **Test mode** first → Developers → API keys → copy the secret key (`sk_test_…`).
+2. Developers → Webhooks → Add endpoint `https://b0ss.onrender.com/v1/payments/webhook/stripe`,
+   events `checkout.session.completed` and `checkout.session.async_payment_succeeded`.
+   Copy the endpoint's signing secret (`whsec_…`).
+3. Render → b0ss → Environment: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`
+   (optionally `PAYMENT_PROVIDER=stripe` to pin it). Save; Render redeploys.
+4. Buy the smallest pack with test card `4242 4242 4242 4242` and check the tokens arrive.
+   Then repeat steps 1–3 with live keys and a live-mode webhook.
+
+Card details are entered on Stripe's hosted Checkout page and never reach B0SS.
+Tokens are credited only after the signed webhook arrives.
+
+### Razorpay (optional backup)
+
+Kept as a fallback, not required. Used only when Stripe is not configured, or when
+`PAYMENT_PROVIDER=razorpay` is set explicitly.
+
+1. Razorpay Dashboard → **Test mode** → Settings → API Keys → Generate.
 2. Settings → Webhooks → Add: URL `https://b0ss.onrender.com/v1/payments/webhook/razorpay`,
    events `payment.captured` and `order.paid`, set a webhook secret.
-3. Render env: `PAYMENT_PROVIDER=razorpay`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`.
-
-### Stripe (if you get an India account)
-
-1. Dashboard (test mode) → Developers → API keys → secret key.
-2. Webhooks → endpoint `https://b0ss.onrender.com/v1/payments/webhook/stripe`,
-   events `checkout.session.completed`, `checkout.session.async_payment_succeeded`.
-3. Render env: `PAYMENT_PROVIDER=stripe`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`.
+3. Render env: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`.
 
 `FRONTEND_URL` (default `https://hackwithai.xyz`) is where Stripe sends people back.
 With neither provider set, the Wallet shows "Payments are not set up yet".

@@ -2,11 +2,11 @@
  * Token packs and payments ("pay ₹X, get Y tokens").
  *
  * One small provider interface, two real implementations:
- *   - stripe    Checkout Session (one-time payment) + `Stripe-Signature` webhook
- *   - razorpay  Orders API + Razorpay Checkout popup + `X-Razorpay-Signature` webhook
+ *   - stripe    PRIMARY. Checkout Session (one-time payment) + `Stripe-Signature` webhook
+ *   - razorpay  optional backup. Orders API + Checkout popup + `X-Razorpay-Signature` webhook
  *
- * Pick one with PAYMENT_PROVIDER=stripe|razorpay. If unset, whichever is fully
- * configured is used (Razorpay first: Stripe India is invite-only). If neither
+ * Force one with PAYMENT_PROVIDER=stripe|razorpay. If unset, Stripe is used when
+ * it is fully configured; Razorpay is only a fallback when Stripe is not. If neither
  * is configured the wallet says "Payments not set up yet" and Buy is disabled.
  *
  * Tokens are ONLY credited by a signature-verified webhook, exactly once per
@@ -129,11 +129,14 @@ const razorpay = {
 
 const PROVIDERS = { stripe, razorpay };
 
+/** Auto-pick order when PAYMENT_PROVIDER is unset: Stripe first, Razorpay as fallback. */
+export const PROVIDER_ORDER = Object.freeze(['stripe', 'razorpay']);
+
 /** The active provider, or null when payments are not set up. */
 export function activeProvider() {
   const wanted = String(config.PAYMENT_PROVIDER ?? '').toLowerCase();
   if (wanted) return PROVIDERS[wanted]?.configured() ? PROVIDERS[wanted] : null;
-  return [razorpay, stripe].find((p) => p.configured()) ?? null;
+  return PROVIDER_ORDER.map((key) => PROVIDERS[key]).find((p) => p.configured()) ?? null;
 }
 
 export const gatewayConfigured = () => activeProvider()?.id ?? null;

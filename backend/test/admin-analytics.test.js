@@ -265,6 +265,7 @@ test('GET /admin/export.csv: users + monthly table, formula-injection safe', asy
 });
 
 test('activity events expire: TTL index uses ACTIVITY_RETENTION_DAYS', async () => {
+  await ActivityEvent.init(); // index builds are async; wait for them instead of racing
   const indexes = await ActivityEvent.collection.indexes();
   const ttl = indexes.find((i) => i.key?.at === 1 && 'expireAfterSeconds' in i);
   assert.ok(ttl, JSON.stringify(indexes));

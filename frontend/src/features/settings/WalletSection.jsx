@@ -19,7 +19,7 @@ import { SettingsGroup, SettingsNote, SettingsSectionHeader } from './SettingsBl
 
 /*
   Token wallet: "pay ₹X, get Y tokens". One-time payments, no subscription.
-  Buying asks the server for a checkout (Stripe page or Razorpay popup,
+  Buying asks the server for a checkout (Stripe hosted page, primary; Razorpay popup only as a backup,
   whichever the server has set up). Tokens are added ONLY when the payment
   provider's signed webhook reaches the server; the browser just waits for
   the purchase to show as succeeded. Without a provider the server says so
@@ -83,6 +83,12 @@ export default function WalletSection() {
       <SettingsGroup title={t('wallet.topUp')} description={t('wallet.topUpHint')}>
         {!wallet.isLoading && !paymentsReady && <SettingsNote icon={<Icon name="lock" size={15} />}>{t('wallet.unavailable')}</SettingsNote>}
         {data?.packs?.length > 0 && <PackGrid packs={data.packs} disabled={!paymentsReady} onPurchased={refresh} />}
+        {paymentsReady && (
+          <p className="wallet-secure-note">
+            <Icon name="lock" size={13} />
+            {t(data?.provider === 'razorpay' ? 'wallet.secureCheckoutBackup' : 'wallet.secureCheckout')}
+          </p>
+        )}
       </SettingsGroup>
 
       <SettingsGroup title={t('wallet.history')}>

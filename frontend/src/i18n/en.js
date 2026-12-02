@@ -430,6 +430,8 @@ const en = {
     freeLeft: '{free} free tokens left this month',
     topUp: 'Buy tokens',
     topUpHint: 'One-time payment. No subscription. Tokens never expire.',
+    secureCheckout: 'Payments are processed securely by Stripe. Card details never reach B0SS.',
+    secureCheckoutBackup: 'Payments are processed securely by Razorpay. Card details never reach B0SS.',
     unavailable: 'Payments are not set up yet. You can keep using your free tokens; nothing will be charged.',
     packs: 'Token packs',
     buy: 'Buy',
