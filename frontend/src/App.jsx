@@ -1,13 +1,16 @@
-import { lazy, Suspense } from 'react';
+import { Suspense } from 'react';
 import { Route, Routes } from 'react-router-dom';
 import RequireAuth from './components/RequireAuth';
 import ChatPage from './features/chat/ChatPage';
 import AppLayout from './layouts/AppLayout';
 import NotFoundPage from './pages/NotFoundPage';
+import { lazyWithReload as lazy } from './utils/lazyWithReload';
 
 /*
   The chat (home) screen ships in the main bundle so first paint is fast.
   Everything else is its own chunk, fetched the first time it is visited.
+  `lazy` here is lazyWithReload: a chunk removed by a newer deploy reloads
+  the tab instead of blanking it.
 */
 // Admin only; outside RequireAuth so it still works while the API is stopped
 const AdminPage = lazy(() => import('./features/admin/AdminPage'));

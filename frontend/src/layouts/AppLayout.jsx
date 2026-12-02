@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { FEATURES, ROUTES, SHORTCUTS } from '../config/app';
 import { env } from '../config/env';
@@ -11,7 +11,9 @@ import MobileTopBar from './MobileTopBar';
 import ShortcutsDialog from './ShortcutsDialog';
 
 // cmdk is only needed once the palette opens, so it loads on first use
-const CommandPalette = lazy(() => import('./CommandPalette'));
+const CommandPalette = lazyWithReload(() => import('./CommandPalette'));
+import ErrorBoundary from '../components/ErrorBoundary';
+import { lazyWithReload } from '../utils/lazyWithReload';
 import Sidebar from './Sidebar';
 import StandbyBanner from './StandbyBanner';
 import './AppLayout.css';
@@ -77,9 +79,12 @@ export default function AppLayout() {
       </div>
 
       {FEATURES.commandPalette && hasOpenedPalette && (
-        <Suspense fallback={null}>
-          <CommandPalette isOpen={isPaletteOpen} onClose={() => setIsPaletteOpen(false)} onOpenShortcuts={openShortcuts} />
-        </Suspense>
+        // If the palette ever fails it just closes; it can never take the app down
+        <ErrorBoundary fallback={null} onReset={() => setIsPaletteOpen(false)}>
+          <Suspense fallback={null}>
+            <CommandPalette isOpen={isPaletteOpen} onClose={() => setIsPaletteOpen(false)} onOpenShortcuts={openShortcuts} />
+          </Suspense>
+        </ErrorBoundary>
       )}
       <ShortcutsDialog isOpen={isShortcutsOpen} onClose={() => setIsShortcutsOpen(false)} />
     </div>
