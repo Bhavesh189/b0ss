@@ -1,0 +1,73 @@
+/*
+  AvatarSheet
+  ---------------------------------------------------------------------------
+  Phones and small tablets: the avatar opens as a bottom sheet (from the
+  avatar dock in the hunt header). Swipe down, tap the backdrop or press
+  Escape to close. Desktop uses <AvatarPanel> instead.
+*/
+import { useEffect, useRef } from 'react';
+import { useSettings } from '../../context/SettingsContext';
+import { t } from '../../i18n';
+import AvatarStage from './AvatarStage';
+import { setAvatarSheetOpen, useAvatarPanel } from './avatarPanelStore';
+import './AvatarSheet.css';
+
+const CLOSE_DRAG_PX = 90;
+
+export default function AvatarSheet() {
+  const { sheetOpen } = useAvatarPanel();
+  const { settings } = useSettings();
+  const sheetRef = useRef(null);
+  const drag = useRef(null);
+
+  useEffect(() => {
+    if (!sheetOpen) return undefined;
+    const onKey = (event) => event.key === 'Escape' && setAvatarSheetOpen(false);
+    window.addEventListener('keydown', onKey);
+    sheetRef.current?.focus();
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sheetOpen]);
+
+  const onTouchStart = (event) => {
+    drag.current = { y: event.touches[0].clientY, dy: 0 };
+  };
+  const onTouchMove = (event) => {
+    if (!drag.current || !sheetRef.current) return;
+    drag.current.dy = Math.max(0, event.touches[0].clientY - drag.current.y);
+    sheetRef.current.style.transition = 'none';
+    sheetRef.current.style.transform = `translateY(${drag.current.dy}px)`;
+  };
+  const onTouchEnd = () => {
+    const dy = drag.current?.dy ?? 0;
+    drag.current = null;
+    if (sheetRef.current) {
+      sheetRef.current.style.removeProperty('transition');
+      sheetRef.current.style.removeProperty('transform');
+    }
+    if (dy > CLOSE_DRAG_PX) setAvatarSheetOpen(false);
+  };
+
+  return (
+    <div className={`avatar-sheet ${sheetOpen ? 'avatar-sheet--open' : ''}`} aria-hidden={!sheetOpen}>
+      <div className="avatar-sheet__backdrop" onClick={() => setAvatarSheetOpen(false)} />
+      <div
+        ref={sheetRef}
+        className="avatar-sheet__panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('avatarPanel.label')}
+        tabIndex={-1}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+      >
+        <span className="avatar-sheet__grabber" aria-hidden="true" />
+        {/* Only mounted while open, so the animation doesn't run off-screen */}
+        {sheetOpen && <AvatarStage size={240} name={settings.assistantName} followWork />}
+        <button type="button" className="avatar-sheet__done" onClick={() => setAvatarSheetOpen(false)}>
+          {t('common.close')}
+        </button>
+      </div>
+    </div>
+  );
+}

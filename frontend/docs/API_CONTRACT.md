@@ -256,7 +256,7 @@ only (`ADMIN_EMAILS`); `401` without a token, `403 forbidden` for everyone else 
 
 | Method | Path | Query | Response |
 | --- | --- | --- | --- |
-| GET | `/admin/stats` | `days=7\|30\|90` (default 30) | `{ totals: { users, guests, google, emailOnly }, newUsers: { today, week, month }, active: { last24h, last7d, last30d }, daily: [{ date, signups, logins }], days, monthly: [{ month, signups, guests }] (last 12), retentionDays, generatedAt }` |
+| GET | `/admin/stats` | `days=7\|30\|90` (default 30) | `{ totals: { users, guests, google, emailOnly }, newUsers: { today, week, month }, active: { last24h, last7d, last30d }, daily: [{ date, signups, logins }], days, monthly: [{ month, signups, guests }] (last 12), retentionDays, generatedAt, inboxOpen }` (`inboxOpen` = open support items, see [Support](#support)) |
 | GET | `/admin/users` | `page, limit (≤100), q (name/email), type=guest\|google\|email` | `{ items: [AdminUser], page, limit, total, pages }`, newest first |
 | GET | `/admin/users/:id` | | `{ user: AdminUser, activity: [Activity] }` (newest first, up to 100) · `404` |
 | GET | `/admin/activity` | `page, limit (≤200), type, from, to (ISO or YYYY-MM-DD, inclusive day), userId` | `{ items: [Activity], page, limit, total, pages }`, newest first |
@@ -375,6 +375,7 @@ user message, or with a short LLM-generated title, and return it in the `done` e
     { "id": "file_9", "name": "scope.pdf", "size": 52011, "mimeType": "application/pdf", "url": "https://…" }
   ],
   "feedback": null,
+  "reactions": { "user": null, "agent": null },
   "createdAt": "2026-12-01T10:00:00.000Z"
 }
 ```
@@ -383,6 +384,10 @@ user message, or with a short LLM-generated title, and return it in the `done` e
 - `content` is Markdown. The UI renders headings, **bold**, *italic*, `inline code`,
   fenced code blocks, lists and `http(s)`/`mailto` links. Raw HTML is shown as text, never executed.
 - `feedback` is `"up"`, `"down"` or `null`, and only applies to assistant messages.
+- `reactions` is always present: `{ user: emoji|null, agent: emoji|null }`, one reaction per
+  side. `user` is the user's reaction to an **assistant** message; `agent` is B0SS's reaction
+  to a **user** message. Allowed emoji (server constant `REACTION_EMOJI`):
+  `👍 ❤️ 😂 😮 🙏 🔥 👀 ✅`.
 - `attachments` is optional, and is usually only present on user messages.
 
 ### `GET /chats?cursor=&limit=`
@@ -473,6 +478,7 @@ data: {"message":{"id":"msg_790","role":"assistant","content":"Found 14 subdomai
 | `delta` | `{ text }` | The next chunk of the reply. The UI appends chunks in order. |
 | `tool` | `{ job }` | Optional. A sub-agent / tool job started or progressed. See [Jobs](#jobs). |
 | `approval` | `{ approval }` | Optional. The agent paused for the user's decision. See [Approvals](#approvals). |
+| `reaction` | `{ messageId, side: "agent", emoji }` | Optional. B0SS reacted to the user's message `messageId` (the one that started this turn). Show it on that bubble. |
 | `done` | `{ message, chat }` | The final saved assistant message plus the updated chat (new title/preview/`updatedAt`). End the stream after this. |
 | `error` | `{ error: { code, message } }` | Something failed mid-stream. The UI keeps the partial text and offers "Try again". |
 
@@ -529,6 +535,28 @@ new reply to the user message before it. Body `{}`. Same events as above (includ
 ```
 
 Answer `200 { "ok": true }` or `204`.
+
+### `PUT /chats/:chatId/messages/:messageId/reaction`
+
+```json
+{ "emoji": "🔥" }   // one of 👍 ❤️ 😂 😮 🙏 🔥 👀 ✅, or null to clear
+// 200
+{ "ok": true, "reactions": { "user": "🔥", "agent": null } }
+```
+
+- Body is strict: only `emoji`. One reaction per side: a new emoji replaces the old one.
+- Only on **assistant** messages. Reacting to a user message, an emoji outside the set or
+  an extra field → `400 validation` (the API's usual validation status, see Conventions).
+  Unknown chat/message → `404 not_found`.
+- The user's other devices get a `message_reaction` [live-sync](#live-sync-get-eventsstreamafterseq) event.
+- Setting a reaction queues a one-line note for B0SS's **next** turn in this hunt
+  (`The user reacted 🔥 to your earlier message: "<first 80 chars>".`), consumed once, so it
+  may acknowledge it briefly. No extra AI call is made for the reaction itself.
+
+**B0SS's reactions.** The agent has a `react_to_message` tool it uses rarely (thanks, a win,
+a clear joke), at most once per turn, on the user message that started the turn. It arrives
+as the hunt `reaction` event and a `message_reaction` live-sync event, and is saved in that
+message's `reactions.agent`. It does **not** produce a `status` step or a `tool` chip.
 
 ---
 
@@ -1157,8 +1185,11 @@ The toggle values above are the defaults for a new user. `connectorId` may be `n
 **Export.** The client polls `GET /data/export/:exportId` until `status` is `"ready"`.
 `downloadUrl` is a short-lived signed URL to a JSON or zip file.
 
-**Reset** wipes chats, messages, goals, files, spaces, memory, Armory credentials and
-synced data, connector tokens and permission grants. It **keeps the account and settings**.
+**Reset** wipes chats, messages, goals, files, spaces, memory (and the learned profile),
+Armory credentials and synced data, Secure Vault secrets, platform submissions, connector
+tokens, permission grants, schedules, call transcripts, live-sync events and the user's
+admin activity-log entries. It **keeps the account, settings, sessions, wallet history and
+support tickets**. There is no account-deletion endpoint yet.
 Errors: `400 validation` if `confirmation` isn't exactly `"RESET B0SS"`.
 
 The "Improve the models" switch is `settings.improveModels` (`PATCH /settings`).
@@ -1173,6 +1204,36 @@ The "Improve the models" switch is `settings.improveModels` (`PATCH /settings`).
 | POST | `/support/issues` | `{ title, description, includeDiagnostics: boolean, diagnostics?: { userAgent, url, appVersion } }` | `201 { id }` |
 
 `diagnostics` is only sent when `includeDiagnostics` is `true`.
+
+### Admin support inbox
+
+Every feedback and issue lands in the Admin panel's inbox with `status` `open` (then `read`,
+`resolved`). Admins only (same guard as `/admin/stats`: `401` without a token, `403` for
+everyone else).
+
+| Method | Path | Query / body | Response |
+| --- | --- | --- | --- |
+| GET | `/admin/inbox` | `type=all\|feedback\|issue` (default all), `status=all\|open\|read\|resolved` (default all), `cursor`, `limit` (≤100, default 20) | `{ items: [InboxItem], nextCursor, counts: { open, read, resolved } }`, newest first |
+| PATCH | `/admin/inbox/:type/:id` | `:type` = `feedback\|issue`; body `{ status }` (strict) | the updated `InboxItem` · `404 not_found` for an unknown id (or wrong type) · `400 validation` for a bad status |
+
+```json
+// InboxItem
+{
+  "id": "6750…",
+  "type": "issue",              // "feedback" | "issue"
+  "status": "open",             // "open" | "read" | "resolved"
+  "createdAt": "…",
+  "updatedAt": "…",             // moves when the status changes
+  "user": { "id": "…", "name": "Riya", "email": "riya@example.com", "avatarUrl": null },  // null if the account is gone; email null for guests
+  "title": "Search crashes",    // issues only, else null
+  "message": "Ctrl+K blanks…",  // feedback message, or the issue description
+  "rating": null,               // feedback only (1-5 or null)
+  "diagnostics": { "userAgent": "…", "url": "…", "appVersion": "…" }  // issues with diagnostics only, else null
+}
+```
+
+`counts` covers the selected `type` (ignores the `status` filter), so the tabs can show
+badges. Overview's `/admin/stats` carries `inboxOpen` (open feedback + issues).
 
 ---
 
@@ -1620,8 +1681,10 @@ to `AGENT_MAX_SUBAGENT_DEPTH` (2).
 One per-user SSE stream so a second device (phone + laptop on the same account) sees changes
 without a reload. Authenticated like the other streams. Events (each with a per-user `seq`):
 `chat_created`, `chat_updated` (rename/preview), `chat_deleted`, `message_added`,
-`messages_truncated`, `chat_status` (`{ chatId, running }`) and `settings_changed`
-(`{ settings }`, so theme/language/voice follow the account). `after` resumes after the last
+`messages_truncated`, `chat_status` (`{ chatId, running }`), `message_reaction`
+(`{ chatId, messageId, reactions: { user, agent } }`, the full reactions of that message after
+a user or B0SS reaction) and `settings_changed` (`{ settings }`, so theme/language/voice follow
+the account). `after` resumes after the last
 `seq` the client saw; `: ping` heartbeats every 20 s. The client subscribes once, updates the
 sidebar, appends to an open chat, follows `/chats/:id/events` when that chat has a running
 job (to stream the other device's live reply), and refetches on window focus and reconnect.

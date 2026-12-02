@@ -429,3 +429,12 @@ html[data-font-size='large'] {
     inset: -12px -4px;
   }
 }
+
+/* UI lists (any list with a class) never show bullets; plain lists inside
+   chat messages and legal text keep theirs. */
+ul[class],
+ol[class] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}

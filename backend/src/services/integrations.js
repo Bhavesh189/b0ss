@@ -19,10 +19,12 @@ import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
 import { ConnectorToken, OAuthState } from '../db/models/secrets.js';
 import { WalletTransaction, Topup } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
-import { ArmoryCredential, ArmoryProgram, ArmoryReport } from '../db/models/secrets.js';
-import { PermissionGrant } from '../db/models/account.js';
+import { ArmoryCredential, ArmoryProgram, ArmoryReport, VaultSecret } from '../db/models/secrets.js';
+import { PlatformSubmission } from '../db/models/billing.js';
+import { PermissionGrant, Settings } from '../db/models/account.js';
 import { Job, Schedule } from '../db/models/ops.js';
 import { deleteUserEvents } from './userEvents.js';
+import { deleteUserActivity } from './activity.js';
 import { userData, getStore, wipeUserStorage } from '../storage/userData.js';
 import { enqueueJob } from './jobs.js';
 import { signedUrl } from '../lib/crypto.js';
@@ -226,7 +228,12 @@ export async function importMemory(userId, buffer) {
   return { imported };
 }
 
-/** Reset B0SS: wipes hunts, memory, files, Armory, connectors, grants — keeps the account and settings. */
+/**
+ * Reset B0SS: wipes hunts, memory (and the learned profile), files, Armory,
+ * Secure Vault secrets, platform submissions, connectors, grants, sync events
+ * and the user's admin activity-log entries — keeps the account, settings,
+ * sessions, wallet/usage history and support tickets (those belong to the account).
+ */
 export async function resetData(userId) {
   await wipeUserStorage(userId);
   await Promise.all([
@@ -238,6 +245,10 @@ export async function resetData(userId) {
     Job.deleteMany({ userId }),
     Schedule.deleteMany({ userId }),
     deleteUserEvents(userId),
+    deleteUserActivity(userId),
+    VaultSecret.deleteMany({ userId }),
+    PlatformSubmission.deleteMany({ userId }),
+    Settings.updateOne({ userId }, { $set: { profile: {} } }),
   ]);
   logger.info({ userId }, 'user data reset');
 }

@@ -8,7 +8,7 @@ import { groupMessages } from './groupMessages';
 import MessageBubble from './MessageBubble';
 import './MessageList.css';
 
-export default function MessageList({ messages, isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback }) {
+export default function MessageList({ messages, isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact }) {
   const { settings } = useSettings();
   const speech = useSpeechSynthesis();
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
@@ -53,6 +53,7 @@ export default function MessageList({ messages, isReplying, hasEarlier, onLoadEa
             onEdit={onEdit}
             onRegenerate={onRegenerate}
             onFeedback={onFeedback}
+            onReact={onReact}
             speech={speech}
           />
         ),

@@ -37,7 +37,7 @@ export default function HomeScreen({ children, onStarter }) {
 
       {children}
 
-      <section className="home__section" aria-labelledby="home-starters">
+      <section className="home__section home__section--starters" aria-labelledby="home-starters">
         <h2 id="home-starters" className="home__label">
           {t('home.starters')}
         </h2>

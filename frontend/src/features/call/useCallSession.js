@@ -16,6 +16,10 @@ import { api } from '../../services';
 export function useCallSession({ voiceId }) {
   const [phase, setPhase] = useState('connecting');
   const [caption, setCaption] = useState('');
+  // The conversation so far, shown beside the avatar on wide screens.
+  // Final captions become lines; a partial one is the live line at the end.
+  const [transcript, setTranscript] = useState([]);
+  const [partial, setPartial] = useState(null); // { role, text }
   const [errorCode, setErrorCode] = useState(null);
   const [activity, setActivity] = useState(null); // { state, label } from `status` frames
   const [cards, setCards] = useState([]); // Connect / Secure Vault cards B0SS put on screen
@@ -35,7 +39,14 @@ export function useCallSession({ voiceId }) {
         setPhase(event.state);
         setActivity(null); // a coarse phase change resets any finer status
       } else if (event.type === 'status') setActivity({ state: event.state, label: event.label });
-      else if (event.type === 'caption' && event.role === 'assistant') setCaption(event.text);
+      else if (event.type === 'caption') {
+        if (event.role === 'assistant') setCaption(event.text);
+        if (event.final === false) setPartial({ role: event.role, text: event.text });
+        else if (event.text?.trim()) {
+          setPartial(null);
+          setTranscript((lines) => [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text }]);
+        }
+      }
       else if (event.type === 'card' && event.card) setCards((current) => [...current.filter((c) => c.approvalId !== event.card.approvalId), event.card]);
       else if (event.type === 'ended') setPhase((current) => (current === 'failed' ? current : 'ended'));
       else if (event.type === 'end_call') {
@@ -105,5 +116,5 @@ export function useCallSession({ voiceId }) {
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, errorCode, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
+  return { phase, activity, caption, transcript, partial, errorCode, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard };
 }

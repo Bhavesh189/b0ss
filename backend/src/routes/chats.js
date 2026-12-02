@@ -86,6 +86,16 @@ export function chatRoutes() {
     res.json({ ok: true });
   }));
 
+  // Emoji reaction on a B0SS reply (one per side; null clears). The other
+  // devices get a `message_reaction` live-sync event.
+  r.put('/chats/:chatId/messages/:messageId/reaction', validate({
+    params: z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/), messageId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/) }),
+    body: z.object({ emoji: z.enum(chats.REACTION_EMOJI).nullable() }).strict(),
+  }), asyncHandler(async (req, res) => {
+    const reactions = await chats.setUserReaction(req.userId, req.params.chatId, req.params.messageId, req.body.emoji);
+    res.json({ ok: true, reactions });
+  }));
+
   // Resume: replay events after `after`, then follow live.
   r.get('/chats/:chatId/events', validate({ params: idParam, query: z.object({ after: z.string().regex(/^\d+$/).optional() }) }), asyncHandler(async (req, res) => {
     await chats.getChatRecord(req.userId, req.params.chatId);

@@ -59,6 +59,7 @@ export default function ExistingChat({ chatId }) {
             onEdit={chat.editAndResend}
             onRegenerate={chat.regenerate}
             onFeedback={chat.setFeedback}
+            onReact={chat.setReaction}
           />
         )}
       </div>

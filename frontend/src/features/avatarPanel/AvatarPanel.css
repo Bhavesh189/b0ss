@@ -1,0 +1,93 @@
+/* Right-side avatar panel (desktop only; see AppLayout for the breakpoint) */
+
+.avatar-panel {
+  flex: none;
+  width: clamp(280px, 24vw, 340px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  border-left: 1px solid var(--border);
+  background: var(--bg-elevated);
+  overflow-y: auto;
+  animation: avatar-panel-in var(--duration-slow, 280ms) var(--ease-out, ease-out);
+  box-sizing: border-box;
+}
+
+.avatar-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 40px;
+}
+
+.avatar-panel__title {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.avatar-panel__close {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md);
+  color: var(--text-faint);
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+
+.avatar-panel__close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.avatar-panel__stage .b0ss-avatar__label {
+  font-size: var(--text-xs, 0.75rem);
+}
+
+.avatar-panel__hint {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+/* Reopen tab on the right edge of the window */
+.avatar-panel-tab {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 52px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-faint);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-50%);
+  transition: color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+.avatar-panel-tab:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+@keyframes avatar-panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar-panel {
+    animation: none;
+  }
+}

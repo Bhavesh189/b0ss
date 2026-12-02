@@ -12,7 +12,7 @@
  * stops the work. Every event is persisted with a sequence number so a
  * reconnecting client replays what it missed.
  */
-import { toolStatus, turnStatus } from './statusLabel.js';
+import { toolStatus, turnStatus, isQuietTool } from './statusLabel.js';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
@@ -25,7 +25,7 @@ import { memoryContextBlock, extractMemories } from './memory.js';
 import { resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
-import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat } from './chats.js';
+import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes } from './chats.js';
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
@@ -71,6 +71,8 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `- Logins/keys for a target or any other service ("where do I put my API key?", "give me the secure vault"): call request_vault_secret. A Secure Vault card appears in the chat; you only get a vault:<id> reference.`,
     `- HackerOne / Bugcrowd tokens, or any tool answering platform_not_connected: call request_platform_connect({ platform, reason }). A "Connect <platform>" card opens the Armory dialog in place, and the hunt resumes by itself once the token is verified. Don't fail or stop the hunt for a missing link.`,
     `- After calling either, tell the user in one line that the card is on screen.`,
+    ``,
+    `REACTIONS: you may react to the user's message with react_to_message, but rarely — only when it genuinely fits (they thank you, share a win, make a clear joke). Never on routine requests or questions, never more than once per turn, and still write your normal reply. If a note says the user reacted to one of your messages, you may acknowledge it in a few words when natural; otherwise ignore it.`,
   ];
   return lines.filter((l) => l !== '').join('\n');
 }
@@ -316,11 +318,15 @@ export async function runTurn(job) {
     if (!transcript) {
       const history = (await allMessages(userId, chatId)).filter((m) => m.id !== userMessage.id);
       const memories = await memoryContextBlock(userId, userMessage.content);
+      // Reactions the user left since the last turn: told to the agent once (taken = cleared).
+      const reactionNotes = await takeReactionNotes(userId, chatId);
       transcript = [
         { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content }) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
+        ...(reactionNotes.length ? [{ role: 'system', content: reactionNotes.join('\n') }] : []),
         { role: 'user', content: userMessage.content },
       ];
+      if (reactionNotes.length) await save(); // checkpoint now, so a resumed job keeps the (already taken) note
     }
 
     // A decision (approval / vault) or sub-agent result arrived while waiting: tell the agent and continue.
@@ -382,8 +388,11 @@ export async function runTurn(job) {
           if (findings) transcript.push({ role: 'system', content: findings });
         }
         // Live step title ("Scanning ports on api.example.com"), secrets redacted.
-        const step = toolStatus(tc.name, args);
-        await emitStatus(userId, chatId, step.state, step.label, step.action);
+        // Quiet tools (an emoji reaction) are not shown as a step.
+        if (!isQuietTool(tc.name)) {
+          const step = toolStatus(tc.name, args);
+          await emitStatus(userId, chatId, step.state, step.label, step.action);
+        }
         parallel.push(runTool(ctx, tools, tc).then((r) => ({ tc, result: r })));
       }
       const settled = await Promise.all(parallel);
@@ -396,7 +405,7 @@ export async function runTurn(job) {
       for (const { tc, result } of settled) {
         results.push({ tc, result });
         transcript.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 8000) });
-        await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: `${tc.name}`, status: 'done', progress: 1 } });
+        if (!isQuietTool(tc.name)) await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: `${tc.name}`, status: 'done', progress: 1 } });
       }
       await save();
 
@@ -406,7 +415,9 @@ export async function runTurn(job) {
         // The worker loop leaves waiting jobs alone until the user decides.
         throw new WaitingError();
       }
-      await emitStatus(userId, chatId, 'thinking', turn.label === 'Thinking…' ? 'Reviewing results…' : turn.label, 'think');
+      if (!res.toolCalls.every((tc) => isQuietTool(tc.name))) {
+        await emitStatus(userId, chatId, 'thinking', turn.label === 'Thinking…' ? 'Reviewing results…' : turn.label, 'think');
+      }
     }
 
     if (steps >= config.AGENT_MAX_STEPS) {
@@ -480,7 +491,7 @@ export async function runSubagent(job) {
   // Sub-agents cannot ask the user anything. They may delegate further while
   // under AGENT_MAX_SUBAGENT_DEPTH (spawn_subagent checks the depth itself).
   const canDelegate = (job.depth ?? 1) < config.AGENT_MAX_SUBAGENT_DEPTH;
-  const blocked = ['request_approval', 'request_vault_secret', ...(canDelegate ? [] : ['spawn_subagent'])];
+  const blocked = ['request_approval', 'request_vault_secret', 'react_to_message', ...(canDelegate ? [] : ['spawn_subagent'])];
   const tools = buildTools({ userId, chatId, job }).filter((t) => !blocked.includes(t.name));
   const checkpoint = (await loadCheckpoint(job)) ?? {};
   const messages = checkpoint.messages ?? [

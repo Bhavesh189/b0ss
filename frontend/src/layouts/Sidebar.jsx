@@ -148,6 +148,12 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         <AccountMenu collapsed={isRail} onOpenShortcuts={onOpenShortcuts} />
       </div>
 
+      {/* Edge tab: always visible on the closed rail so the sidebar can be reopened;
+          on the open column it appears when hovering the edge. */}
+      <button type="button" className="sidebar__edge-tab" onClick={onToggleDesktop} aria-label={toggleLabel} title={toggleLabel}>
+        <Icon name={isRail ? 'chevronRight' : 'chevronLeft'} size={15} strokeWidth={2.2} />
+      </button>
+
       {!isRail && (
         <div
           className="sidebar__resizer"

@@ -134,8 +134,17 @@ const TOOLS = {
   set_reminder: ['thinking', (a) => (a.note ? `Reminder: ${redact(a.note)}` : 'Setting a reminder')],
   list_schedules: ['thinking', () => 'Checking schedules'],
   cancel_schedule: ['thinking', () => 'Cancelling a schedule'],
+  react_to_message: ['thinking', () => 'Reacting'],
   create_goal: ['thinking', (a) => (a.title ? `New goal: ${redact(a.title)}` : 'Setting a goal')],
 };
+
+/**
+ * Tools that are not real "work" steps (an emoji reaction). The agent loop
+ * emits no status / tool-chip events for them, so the avatar and status line
+ * don't flash a step the user would read as noise.
+ */
+export const QUIET_TOOLS = new Set(['react_to_message']);
+export const isQuietTool = (name) => QUIET_TOOLS.has(String(name ?? ''));
 
 /** Readable fallback for tools without a builder: "submit_report" → "Submit report". */
 function genericTitle(name) {

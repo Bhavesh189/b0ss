@@ -516,3 +516,9 @@
     font-size: 21px;
   }
 }
+
+.aa-inbox-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}

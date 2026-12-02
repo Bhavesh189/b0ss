@@ -69,3 +69,14 @@
 .app-layout__main {
   position: relative;
 }
+
+/* Desktop with the avatar side panel open: the panel is the avatar's home,
+   so the Home hero keeps only the greeting. */
+.app-layout--avatar-panel .home__avatar-wrap {
+  display: none;
+}
+
+/* On wide screens the chat header's small dock is redundant with the panel */
+.app-layout--avatar-panel .chat-header__dock {
+  display: none;
+}

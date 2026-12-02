@@ -251,3 +251,44 @@
     display: none;
   }
 }
+
+/* ---------- Reactions ---------- */
+
+.message__bubble-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+/* B0SS's reaction hangs off the bottom-left corner of your bubble */
+.message__reaction--start {
+  position: absolute;
+  left: -10px;
+  bottom: -12px;
+}
+
+.message--user .message__bubble-wrap:has(.message__reaction) {
+  margin-bottom: 10px;
+}
+
+.message__content {
+  position: relative;
+}
+
+/* Long-press feedback on phones */
+.message__content--pressed {
+  transform: scale(0.99);
+  transition: transform 0.2s ease;
+}
+
+.message__reaction {
+  display: flex;
+  margin-top: 4px;
+}
+
+@media (hover: none) {
+  .message__content {
+    -webkit-touch-callout: none;
+  }
+}

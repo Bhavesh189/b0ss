@@ -124,6 +124,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
   callAutoHangup: true,
 });
 
+// Message reactions (same set the server accepts)
+export const REACTIONS = Object.freeze(['👍', '❤️', '😂', '😮', '🙏', '🔥', '👀', '✅']);
+
 export const SIDEBAR = Object.freeze({ minWidth: 220, maxWidth: 380, defaultWidth: 256 });
 
 // What B0SS may do on its own (GET/PATCH /permissions). Safe defaults: ask first, passive only.

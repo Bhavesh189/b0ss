@@ -44,6 +44,8 @@ techniques inside scope — the agent plans its own hunt.
 | Errors | Safe messages only — no stack traces, no DB internals, no hint whether an email exists (signup/login behave identically for unknown accounts) |
 | Audit | Every tool call is written to the per-user audit log (tool, args, duration, outcome); auth events and approvals are logged too |
 | Admin analytics | `/admin/stats`, `/admin/users`, `/admin/activity`, `/admin/export.csv` check `ADMIN_EMAILS` on every request (403 for non-admins and guests; the list is env-only, never in source). The activity log (`ActivityEvent`) stores **metadata only**: event type, time, sign-in method, a coarse device label ("Chrome on Android"), and tiny allow-listed meta (`chatId`, `via`, hunt `outcome`, changed setting *names*). Never message/chat contents, secrets or IP addresses (tested). Mongo TTL deletes entries after `ACTIVITY_RETENTION_DAYS` (365). Search is regex-escaped; CSV cells starting with `= + - @` are neutralised (formula injection) |
+| Support inbox | `/admin/inbox` and `PATCH /admin/inbox/:type/:id` use the same `ADMIN_EMAILS` guard (401 / 403). Admins see the submitter's id, name, email and avatar with each feedback/issue; diagnostics are present only when the user ticked "include diagnostics" (user agent, page URL, app version). Status is an enum (`open/read/resolved`), validated |
+| Reactions | Only the eight allowed emoji are accepted (strict zod); the user can react only to assistant messages, B0SS only to the user message that started its turn, once. A reaction never triggers an LLM call; the note for the next turn is a fixed sentence with at most 80 characters of B0SS's own reply |
 | Profile photos | The Google `picture` claim is stored only from a verified ID token and only exposed if it is an `https` URL on a Google photo host (no `javascript:`/`data:`/foreign hosts). Shown with `referrerpolicy="no-referrer"` |
 | Status labels | The live avatar label is built from tool names + arguments, then redacted (URL query/fragment/userinfo, secret-looking `key=value`, `Bearer`, JWT, `ghp_`/`sk-`/`AKIA`/`AIza` keys, long random strings) and capped at ~60 chars (`services/statusLabel.js`, tested) |
 | Schedules & reminders | Per-user caps (`SCHEDULE_MAX_ACTIVE_PER_USER` 20, `SCHEDULE_MIN_INTERVAL_MINUTES` 5, `REMINDER_MAX_PENDING_PER_USER` 50); runs are claimed with a Mongo lease so a run fires once; a scheduled run does not bypass the Google message gate |
@@ -81,11 +83,19 @@ the platform, or is it limiting the hunt? Only the former belongs here.
   files manifest) as a signed download; `GET /v1/data/export/:exportId`
   fetches it.
 - `POST /v1/data/import` restores an export (validated, per-user).
-- `POST /v1/data/reset` wipes the account's hunts, memory, files and activity.
+- `POST /v1/data/reset` wipes everything under `data/users/<id>/` (hunts,
+  messages, event logs, memory, files, workspace, approvals, notifications,
+  call transcripts, the per-user tool audit log), plus in Mongo: Armory
+  credentials/programs/reports, Secure Vault secrets, platform submissions,
+  connector tokens, permission grants, jobs, schedules, live-sync events, the
+  user's admin activity-log entries and the agent's learned profile. It keeps
+  the account, settings, sessions, wallet/usage history and support tickets.
   It requires the exact confirmation string `"RESET B0SS"` and is
   irreversible — there is no undo and no soft delete.
-- Deleting an account's data does not delete the audit log's integrity: audit
-  entries are append-only per user.
+- There is **no account-deletion endpoint yet**. Until there is, deleting an
+  account is a manual admin job: run Reset, then delete the user's `User`,
+  `Session`, `Settings`, `Permission`, `Feedback`, `Issue`, `WalletTransaction`,
+  `Topup`, `UsageEvent`, `UsageCounter` documents.
 
 ## Known limits / things to check before go-live
 

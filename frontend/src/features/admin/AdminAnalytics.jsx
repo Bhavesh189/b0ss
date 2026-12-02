@@ -62,7 +62,7 @@ function describeEvent(e) {
   return [base, ...bits].join(' ');
 }
 
-function useAdminFetch(load, deps) {
+export function useAdminFetch(load, deps) {
   const [state, setState] = useState({ data: null, error: null, loading: true });
   const reload = useCallback(() => {
     let alive = true;
@@ -79,7 +79,7 @@ function useAdminFetch(load, deps) {
   return { ...state, reload };
 }
 
-function ErrorLine({ error }) {
+export function ErrorLine({ error }) {
   return (
     <p className="admin-card__error">
       <Icon name="alert" size={15} /> {error.code === 'network' ? 'B0SS API is not reachable right now.' : error.message}
@@ -102,6 +102,7 @@ export function OverviewTab() {
         <StatCard label="Active today" value={data?.active.last24h} hint={data && `${fmt(data.active.last7d)} in 7 days · ${fmt(data.active.last30d)} in 30`} />
         <StatCard label="Google users" value={data?.totals.google} hint={data && `${fmt(data.totals.emailOnly)} email-only`} />
       </div>
+      {data?.inboxOpen > 0 && <p className="aa-inbox-note">{fmt(data.inboxOpen)} open {data.inboxOpen === 1 ? 'message' : 'messages'} in the Inbox.</p>}
 
       <section className="admin-card aa-chart-card" aria-labelledby="aa-daily">
         <div className="aa-card-head">

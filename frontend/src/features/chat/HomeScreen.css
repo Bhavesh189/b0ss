@@ -140,6 +140,9 @@
 
 .home__recent {
   display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .home__recent li + li {
@@ -238,5 +241,13 @@
 @media (prefers-reduced-motion: reduce) {
   .home > * {
     animation: none;
+  }
+}
+
+/* Phones: the home screen is just the avatar, the greeting and the input.
+   The starter cards and their note stay on tablets and laptops. */
+@media (max-width: 760px) {
+  .home__section--starters {
+    display: none;
   }
 }

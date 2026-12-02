@@ -7,6 +7,7 @@
  *  - "login"/"vault" turns: request a vault secret, then fetch with it
  *  - "sub-agent" turns: spawn a sub-agent, then summarise its result
  *  - "remember" turns: echo the memories the agent injected into the prompt
+ *  - "thanks b0ss" turns: react 🙏 with react_to_message, then reply
  *  - anything else: a short generic reply
  *
  * Also serves a canned web-search endpoint at GET /search?q= (used when
@@ -83,6 +84,12 @@ function decide(messages) {
       return { content: 'Grandchild summary: ports 80 and 443 open.', toolCalls: [] };
     }
     return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
+  }
+  if (/thanks b0ss/i.test(user)) {
+    if (!hasToolCall(messages, 'react_to_message')) {
+      return { content: '', toolCalls: [{ id: 'call_react1', name: 'react_to_message', arguments: JSON.stringify({ emoji: '🙏' }) }] };
+    }
+    return { content: 'Glad it worked!', toolCalls: [] };
   }
   if (/^Reminder you set:/.test(user)) {
     if (!hasToolCall(messages, 'task_list')) {

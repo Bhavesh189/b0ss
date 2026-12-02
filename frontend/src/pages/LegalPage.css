@@ -90,3 +90,17 @@
 .legal__others a {
   color: var(--accent);
 }
+
+.legal ul.legal__list {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0;
+  padding-left: 1.2em;
+  list-style: disc;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+.legal__list li::marker {
+  color: var(--text-faint);
+}

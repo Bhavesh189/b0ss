@@ -57,6 +57,7 @@ export function createStandbyApi() {
       sendMessage: notLive,
       regenerate: notLive,
       setFeedback: notLive,
+      setReaction: notLive,
       getSuggestions: emptyList,
     },
     call: { connect: notLive },

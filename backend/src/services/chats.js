@@ -15,8 +15,20 @@ export function toChat(c) {
   return { id: c.id, title: c.title ?? '', preview: c.preview ?? '', createdAt: c.createdAt, updatedAt: c.updatedAt };
 }
 
+/**
+ * Emoji reactions. One per side per message: the user reacts to B0SS's
+ * replies, B0SS (rarely) reacts to the user's messages. Anything outside this
+ * set is rejected, so the UI only ever has to render these.
+ */
+export const REACTION_EMOJI = Object.freeze(['👍', '❤️', '😂', '😮', '🙏', '🔥', '👀', '✅']);
+
+/** Reaction notes queued for the next agent turn are capped (the newest win). */
+const MAX_REACTION_NOTES = 3;
+
+const reactionsOf = (m) => ({ user: m.reactions?.user ?? null, agent: m.reactions?.agent ?? null });
+
 export function toMessage(userId, m) {
-  const out = { id: m.id, role: m.role, content: m.content, feedback: m.feedback ?? null, createdAt: m.createdAt };
+  const out = { id: m.id, role: m.role, content: m.content, feedback: m.feedback ?? null, reactions: reactionsOf(m), createdAt: m.createdAt };
   if (m.attachments?.length) out.attachments = m.attachments.map((a) => attachmentWithUrl(userId, a));
   else if (m.role === 'user') out.attachments = [];
   return out;
@@ -86,7 +98,7 @@ export async function allMessages(userId, chatId) {
 }
 
 export async function addMessage(userId, chatId, { role, content, attachments, meta }) {
-  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, createdAt: new Date().toISOString(), ...(meta ? { meta } : {}) };
+  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(meta ? { meta } : {}) };
   await userData(userId).messages(chatId).insert(msg);
   await publishUserEvent(userId, 'message_added', { chatId, message: toMessage(userId, msg) });
   return msg;
@@ -112,6 +124,73 @@ export async function setFeedback(userId, chatId, messageId, value) {
   const updated = await userData(userId).messages(chatId).patch(messageId, { feedback: value });
   if (!updated) throw errors.notFound('Message');
   if (updated.role !== 'assistant') throw errors.validation('Feedback only applies to replies', { field: 'messageId' });
+}
+
+/**
+ * Sets (or clears, with `null`) one side's reaction on a message.
+ * side 'user'  → only on assistant messages (the user reacting to a reply);
+ * side 'agent' → only on user messages (B0SS reacting to what the user said).
+ * The role is checked before anything is written. Other devices are told via
+ * the `message_reaction` live-sync event. Returns { reactions, message }.
+ */
+async function setReaction(userId, chatId, messageId, side, emoji) {
+  if (emoji !== null && !REACTION_EMOJI.includes(emoji)) throw errors.validation('That reaction is not supported', { field: 'emoji' });
+  await getChatRecord(userId, chatId);
+  const wantedRole = side === 'user' ? 'assistant' : 'user';
+  const message = await userData(userId)
+    .messages(chatId)
+    .update((items) => {
+      const m = items.find((x) => x.id === messageId);
+      if (!m) throw errors.notFound('Message');
+      if (m.role !== wantedRole) {
+        throw errors.validation(side === 'user' ? 'You can only react to B0SS replies' : 'B0SS can only react to your messages', { field: 'messageId' });
+      }
+      m.reactions = { ...reactionsOf(m), [side]: emoji };
+      return structuredClone(m);
+    });
+  const reactions = reactionsOf(message);
+  await publishUserEvent(userId, 'message_reaction', { chatId, messageId, reactions });
+  return { reactions, message };
+}
+
+/**
+ * The user reacts to a B0SS reply. Setting a reaction also queues a one-line
+ * note for the NEXT agent turn in this hunt (see takeReactionNotes), so B0SS
+ * can acknowledge it if that is natural. No extra LLM call is made for it.
+ */
+export async function setUserReaction(userId, chatId, messageId, emoji) {
+  const { reactions, message } = await setReaction(userId, chatId, messageId, 'user', emoji);
+  await userData(userId).chats.update((items) => {
+    const chat = items.find((c) => c.id === chatId);
+    if (!chat) return;
+    const notes = (chat.pendingReactionNotes ?? []).filter((n) => n.messageId !== messageId);
+    if (emoji) notes.push({ messageId, emoji, excerpt: String(message.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) });
+    chat.pendingReactionNotes = notes.slice(-MAX_REACTION_NOTES);
+  });
+  return reactions;
+}
+
+/** B0SS reacts to the user's message (react_to_message tool). */
+export async function setAgentReaction(userId, chatId, messageId, emoji) {
+  return (await setReaction(userId, chatId, messageId, 'agent', emoji)).reactions;
+}
+
+/**
+ * Takes (and clears) the reaction notes queued for this hunt, atomically, so
+ * each note reaches the agent exactly once. Returns ready-to-use sentences.
+ */
+export async function takeReactionNotes(userId, chatId) {
+  // Cheap read first: most turns have no notes, so don't rewrite the chat index for nothing.
+  const current = await userData(userId).chats.get(chatId);
+  if (!current?.pendingReactionNotes?.length) return [];
+  const notes = await userData(userId).chats.update((items) => {
+    const chat = items.find((c) => c.id === chatId);
+    if (!chat?.pendingReactionNotes?.length) return [];
+    const taken = chat.pendingReactionNotes;
+    delete chat.pendingReactionNotes;
+    return taken;
+  });
+  return (notes ?? []).map((n) => `The user reacted ${n.emoji} to your earlier message: "${n.excerpt}".`);
 }
 
 /** Keyword search across all hunts — backs the agent's read_past_messages tool. */

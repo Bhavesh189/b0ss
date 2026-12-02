@@ -790,14 +790,11 @@
 /* ===================== Voice ===================== */
 
 .avatar-preview {
-  display: grid;
-  place-items: center;
-  min-height: 220px;
-  border-radius: var(--radius-md);
-  background:
-    radial-gradient(circle at 50% 40%, var(--accent-soft), transparent 65%),
-    var(--surface-muted);
-  overflow: hidden;
+  width: 100%;
+}
+
+.avatar-preview .b0ss-avatar__visual {
+  max-width: min(220px, 70vw);
 }
 
 .voice-picker {

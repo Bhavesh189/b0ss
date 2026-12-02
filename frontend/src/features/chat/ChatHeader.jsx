@@ -12,6 +12,12 @@ import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
 import { AvatarDock } from '../avatar';
+import { setAvatarSheetOpen } from '../avatarPanel/avatarPanelStore';
+
+const openAvatarSheet = () => {
+  // Desktop shows the avatar in the side panel; the dock only opens the sheet on smaller screens
+  if (!window.matchMedia?.('(min-width: 1100px)').matches) setAvatarSheetOpen(true);
+};
 import './ChatHeader.css';
 
 // Top of a hunt: the live avatar dock, the hunt title and its actions.
@@ -55,7 +61,7 @@ export default function ChatHeader({ chatId, title, canManage = false }) {
     <header className="chat-header">
       {chatId ? (
         <div className="chat-header__lead">
-          <AvatarDock name={settings.assistantName} className="chat-header__dock" />
+          <AvatarDock name={settings.assistantName} className="chat-header__dock" onClick={openAvatarSheet} />
           <h1 className="chat-header__title">{title}</h1>
         </div>
       ) : (

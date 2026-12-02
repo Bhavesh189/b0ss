@@ -1,0 +1,91 @@
+.avatar-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-drawer);
+  pointer-events: none;
+}
+
+.avatar-sheet__backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--overlay);
+  opacity: 0;
+  transition: opacity var(--duration-base) ease;
+}
+
+.avatar-sheet__panel {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: grid;
+  gap: var(--space-3);
+  max-height: 86dvh;
+  padding: var(--space-2) var(--space-4) calc(var(--space-4) + env(safe-area-inset-bottom));
+  border-radius: 20px 20px 0 0;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+  overflow-y: auto;
+  transform: translateY(102%);
+  transition: transform var(--duration-slow) cubic-bezier(0.32, 0.72, 0, 1);
+  box-sizing: border-box;
+  outline: none;
+}
+
+.avatar-sheet--open {
+  pointer-events: auto;
+}
+
+.avatar-sheet--open .avatar-sheet__backdrop {
+  opacity: 1;
+}
+
+.avatar-sheet--open .avatar-sheet__panel {
+  transform: none;
+}
+
+.avatar-sheet__grabber {
+  justify-self: center;
+  width: 40px;
+  height: 4px;
+  margin: 4px 0 2px;
+  border-radius: 4px;
+  background: var(--border-strong);
+}
+
+.avatar-sheet__panel .avatar-stage .b0ss-avatar__visual {
+  max-width: min(240px, 60vw, 42dvh);
+}
+
+.avatar-sheet__done {
+  justify-self: center;
+  min-height: 44px;
+  padding: 0 var(--space-5);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+@media (min-width: 600px) {
+  .avatar-sheet__panel {
+    left: 50%;
+    right: auto;
+    width: min(480px, 100%);
+    transform: translate(-50%, 102%);
+  }
+
+  .avatar-sheet--open .avatar-sheet__panel {
+    transform: translate(-50%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar-sheet__panel,
+  .avatar-sheet__backdrop {
+    transition: none;
+  }
+}

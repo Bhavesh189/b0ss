@@ -13,6 +13,7 @@ import { formatTime } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
 import { formatBytes } from '../../utils/format';
 import TypingIndicator from './TypingIndicator';
+import { ReactionBadge, ReactionPicker, useLongPress } from './Reactions';
 import './MessageBubble.css';
 
 const COPIED_RESET_MS = 1500;
@@ -79,7 +80,14 @@ function UserMessage({ message, groupClass, canEdit, onEdit }) {
       <Avatar className="message__user-avatar" name={user?.name} src={user?.avatarUrl} size={26} />
       <div className="message__stack">
         {message.attachments?.length > 0 && <Attachments files={message.attachments} />}
-        <div className="message__bubble">{message.content}</div>
+        <div className="message__bubble-wrap">
+          <div className="message__bubble">{message.content}</div>
+          {message.reactions?.agent && (
+            <span className="message__reaction message__reaction--start">
+              <ReactionBadge emoji={message.reactions.agent} by="agent" />
+            </span>
+          )}
+        </div>
         <div className="message__actions message__actions--end">
           <span className="message__time">{formatTime(message.createdAt)}</span>
           <CopyButton text={message.content} />
@@ -100,9 +108,13 @@ function UserMessage({ message, groupClass, canEdit, onEdit }) {
   );
 }
 
-function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, speech }) {
+function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, onReact, speech }) {
   const isWaiting = message.isStreaming && !message.content;
   const isSpeaking = speech.speakingId === message.id;
+  const [isPicking, setIsPicking] = useState(false);
+  const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp');
+  const longPress = useLongPress(() => canReact && setIsPicking(true));
+  const myReaction = message.reactions?.user ?? null;
 
   return (
     <div className={`message message--assistant ${groupClass}`}>
@@ -114,8 +126,18 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
         {isWaiting ? (
           <TypingIndicator label={t('chat.typing', { name: assistantName })} />
         ) : (
-          <div className={message.isStreaming ? 'message__content message__content--streaming' : 'message__content'}>
+          <div
+            className={`${message.isStreaming ? 'message__content message__content--streaming' : 'message__content'} ${longPress.pressed ? 'message__content--pressed' : ''}`}
+            {...(canReact ? longPress.handlers : {})}
+          >
             <Markdown text={message.content} />
+            {isPicking && <ReactionPicker current={myReaction} onPick={(emoji) => onReact(message.id, emoji)} onClose={() => setIsPicking(false)} />}
+          </div>
+        )}
+
+        {myReaction && (
+          <div className="message__reaction">
+            <ReactionBadge emoji={myReaction} by="user" onClick={() => onReact(message.id, null)} />
           </div>
         )}
 
@@ -150,6 +172,9 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
         {!message.isStreaming && !message.error && (
           <div className="message__actions">
             <CopyButton text={message.content} />
+            {canReact && (
+              <IconButton icon="smile" size={15} label={t('reactions.add')} isActive={isPicking} onClick={() => setIsPicking((open) => !open)} />
+            )}
             {FEATURES.readAloud && speech.isSupported && (
               <IconButton
                 icon={isSpeaking ? 'stop' : 'speaker'}

@@ -1,0 +1,85 @@
+.reaction-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  font-size: 14px;
+  line-height: 1;
+  animation: reaction-pop 0.32s var(--ease-out);
+}
+
+button.reaction-badge {
+  cursor: pointer;
+}
+
+button.reaction-badge:hover {
+  border-color: var(--border-strong);
+}
+
+.reaction-picker {
+  position: absolute;
+  z-index: var(--z-dropdown, 30);
+  bottom: calc(100% + 6px);
+  left: 0;
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  animation: reaction-picker-in 0.18s var(--ease-out);
+  max-width: calc(100vw - 32px);
+  overflow-x: auto;
+}
+
+.reaction-picker__item {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  font-size: 19px;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+.reaction-picker__item:hover,
+.reaction-picker__item:focus-visible {
+  background: var(--surface-hover);
+  transform: scale(1.15);
+  outline: none;
+}
+
+.reaction-picker__item--on {
+  background: var(--accent-soft);
+}
+
+@keyframes reaction-pop {
+  0% {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  70% {
+    transform: scale(1.12);
+  }
+}
+
+@keyframes reaction-picker-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reaction-badge,
+  .reaction-picker {
+    animation: none;
+  }
+}

@@ -17,7 +17,8 @@ import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { assertInScope, hostOf, safeFetch } from './scope.js';
-import { searchMessages } from './chats.js';
+import { searchMessages, setAgentReaction, allMessages, REACTION_EMOJI } from './chats.js';
+import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
 import { listJobs } from './jobs.js';
 import { readFile, writeFile, listDir, deletePath } from '../storage/workspace.js';
@@ -443,6 +444,23 @@ export function buildTools(ctx) {
         const { cancelSchedule } = await import('./scheduler.js');
         const ok = await cancelSchedule(userId, sid);
         return ok ? { ok: true } : { ok: false, error: 'No active schedule or reminder with that id' };
+      },
+    ),
+
+    tool(
+      'react_to_message',
+      `React with one emoji to the user's message that started this turn. Use it RARELY: only when it genuinely fits (they thank you, share a win, make a clear joke). Never on routine requests, at most once per turn. Allowed: ${REACTION_EMOJI.join(' ')}`,
+      obj({ emoji: { type: 'string', enum: [...REACTION_EMOJI], description: 'One of the allowed emoji' } }, ['emoji']),
+      async ({ emoji }) => {
+        const messageId = job?.payload?.userMessageId;
+        if (!messageId || job?.kind !== 'turn') return { ok: false, error: 'Nothing to react to here' };
+        if (!REACTION_EMOJI.includes(emoji)) return { ok: false, error: `Use one of: ${REACTION_EMOJI.join(' ')}` };
+        const message = (await allMessages(userId, chatId)).find((m) => m.id === messageId);
+        if (message?.reactions?.agent) return { ok: false, error: 'You already reacted to this message. Just reply.' };
+        await setAgentReaction(userId, chatId, messageId, emoji);
+        // Hunt stream: the open chat shows the reaction at once.
+        await appendEvent(userId, chatId, 'reaction', { messageId, side: 'agent', emoji });
+        return { ok: true, note: 'Reaction added. Now reply normally (no need to mention it).' };
       },
     ),
 

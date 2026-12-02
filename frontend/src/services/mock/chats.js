@@ -132,6 +132,14 @@ export const mockChatsApi = {
     return { ok: true };
   },
 
+  async setReaction(chatId, messageId, emoji) {
+    await delay(80);
+    const message = messagesOf(chatId).find((item) => item.id === messageId);
+    if (!message) return { ok: true, reactions: { user: null, agent: null } };
+    message.reactions = { user: null, agent: null, ...message.reactions, user: emoji };
+    return { ok: true, reactions: message.reactions };
+  },
+
   async getSuggestions() {
     await delay(100);
     return env.mockSeed ? [...suggestions] : [];

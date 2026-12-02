@@ -1,0 +1,66 @@
+/*
+  AvatarStage.css — the theme-matched card behind the avatar.
+  Every colour comes from theme tokens, so it follows light/dark and the
+  colour themes automatically.
+*/
+
+.avatar-stage {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  padding: var(--space-5) var(--space-4) var(--space-4);
+  border-radius: var(--radius-xl, 16px);
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(120% 80% at 50% 0%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 60%),
+    var(--surface);
+  box-shadow:
+    0 1px 0 color-mix(in srgb, var(--text) 4%, transparent) inset,
+    0 10px 30px -18px color-mix(in srgb, var(--text) 30%, transparent);
+  overflow: hidden;
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
+/* Faint grid that fades out towards the edges: depth without decoration */
+.avatar-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--text) 5%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--text) 5%, transparent) 1px, transparent 1px);
+  background-size: 22px 22px;
+  mask-image: radial-gradient(70% 60% at 50% 45%, #000, transparent);
+  -webkit-mask-image: radial-gradient(70% 60% at 50% 45%, #000, transparent);
+  pointer-events: none;
+}
+
+/* A soft elliptical floor under the figure */
+.avatar-stage__floor {
+  position: absolute;
+  left: 50%;
+  bottom: 22%;
+  z-index: -1;
+  width: 60%;
+  height: 14%;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--text) 9%, transparent), transparent);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.avatar-stage .b0ss-avatar {
+  width: 100%;
+}
+
+.avatar-stage .b0ss-avatar__visual {
+  max-width: 100%;
+}
+
+.avatar-stage--compact {
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+}

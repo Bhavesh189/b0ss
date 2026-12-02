@@ -37,14 +37,25 @@ const topupSchema = new Schema(
 topupSchema.index({ provider: 1, providerOrderId: 1 }, { unique: true });
 export const Topup = mongoose.models.Topup || mongoose.model('Topup', topupSchema);
 
+/**
+ * Support inbox (Help & Support feedback, Report an issue). Admins work
+ * through them in the Admin panel: open → read → resolved. `timestamps`
+ * gives createdAt/updatedAt (updatedAt moves when the status changes).
+ */
+export const SUPPORT_STATUSES = ['open', 'read', 'resolved'];
+
 const feedbackSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, required: true },
     message: { type: String, required: true, maxlength: 5000 },
     rating: { type: Number, min: 1, max: 5, default: null },
+    status: { type: String, enum: SUPPORT_STATUSES, default: 'open' },
   },
   { timestamps: true },
 );
+feedbackSchema.index({ status: 1, createdAt: -1 });
+feedbackSchema.index({ createdAt: -1 });
+feedbackSchema.index({ userId: 1 });
 export const Feedback = mongoose.models.Feedback || mongoose.model('Feedback', feedbackSchema);
 
 const issueSchema = new Schema(
@@ -53,9 +64,13 @@ const issueSchema = new Schema(
     title: { type: String, required: true, maxlength: 200 },
     description: { type: String, required: true, maxlength: 10000 },
     diagnostics: { type: Schema.Types.Mixed, default: null },
+    status: { type: String, enum: SUPPORT_STATUSES, default: 'open' },
   },
   { timestamps: true },
 );
+issueSchema.index({ status: 1, createdAt: -1 });
+issueSchema.index({ createdAt: -1 });
+issueSchema.index({ userId: 1 });
 export const Issue = mongoose.models.Issue || mongoose.model('Issue', issueSchema);
 
 /**

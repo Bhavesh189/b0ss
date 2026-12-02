@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
@@ -119,6 +119,8 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
         <span className="call-screen__voice">{t('call.voice', { voice: voice?.name ?? t('call.defaultVoice') })}</span>
       </header>
 
+      <div className="call-screen__body">
+      <div className="call-screen__left">
       <div className="call-screen__stage">
         {/* The one place the avatar is shown large */}
         <Avatar
@@ -171,7 +173,39 @@ function ActiveCall({ voiceId, assistantName, navigate }) {
           onClick={call.toggleSpeaker}
         />
       </footer>
+      </div>
+
+      {/* Wide screens: the conversation sits on the right, the avatar on the left */}
+      <CallTranscript lines={call.transcript} partial={call.partial} assistantName={assistantName} />
+      </div>
     </div>
+  );
+}
+
+function CallTranscript({ lines, partial, assistantName }) {
+  const endRef = useRef(null);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  }, [lines.length, partial?.text]);
+
+  const all = partial ? [...lines, { id: 'partial', ...partial, isPartial: true }] : lines;
+  return (
+    <section className="call-transcript" aria-label={t('call.transcript')}>
+      <h2 className="call-transcript__title">{t('call.transcript')}</h2>
+      {all.length === 0 ? (
+        <p className="call-transcript__empty">{t('call.transcriptEmpty')}</p>
+      ) : (
+        <ol className="call-transcript__list">
+          {all.map((line) => (
+            <li key={line.id} className={`call-line call-line--${line.role === 'user' ? 'user' : 'assistant'} ${line.isPartial ? 'call-line--partial' : ''}`}>
+              <span className="call-line__who">{line.role === 'user' ? t('call.you') : assistantName}</span>
+              <p className="call-line__text">{line.text}</p>
+            </li>
+          ))}
+        </ol>
+      )}
+      <span ref={endRef} />
+    </section>
   );
 }
 

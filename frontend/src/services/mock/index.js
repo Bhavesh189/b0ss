@@ -50,6 +50,14 @@ export function createMockApi() {
         },
       ]),
     ),
+    adminInbox: {
+      list: async () => {
+        throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
+      },
+      update: async () => {
+        throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
+      },
+    },
     platform: { list: async () => ({ items: [] }), get: async () => null, refresh: async () => null, update: async () => null },
     ...mockAgentApis,
   };

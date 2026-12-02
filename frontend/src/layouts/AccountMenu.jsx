@@ -44,7 +44,7 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
   return (
     <Menu.Root>
       <Menu.Trigger className={`account-trigger ${collapsed ? 'account-trigger--rail' : ''}`} aria-label={t('account.menu')}>
-        <Avatar name={displayName} src={user?.avatarUrl} size={30} />
+        <Avatar name={displayName} src={user?.avatarUrl} size={collapsed ? 40 : 34} />
         {!collapsed && (
           <>
             <span className="account-trigger__text">

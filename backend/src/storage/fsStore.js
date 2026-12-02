@@ -137,7 +137,9 @@ export class FsStore {
     for (const entry of await this.list(dir)) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) total += await this.sizeOf(full);
-      else if (entry.isFile()) total += (await fsp.stat(full)).size;
+      // Temp files and locks come and go while we walk (atomic writes rename
+      // `*.tmp` into place): a file that vanished just doesn't count.
+      else if (entry.isFile()) total += (await fsp.stat(full).catch((err) => (err.code === 'ENOENT' ? { size: 0 } : Promise.reject(err)))).size;
     }
     return total;
   }

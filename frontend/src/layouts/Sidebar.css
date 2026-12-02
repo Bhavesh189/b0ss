@@ -5,7 +5,7 @@
 */
 
 .sidebar {
-  --rail-width: 64px;
+  --rail-width: 80px;
   position: relative;
   width: var(--sidebar-live-width, var(--sidebar-saved-width, var(--sidebar-width)));
   flex-shrink: 0;
@@ -448,6 +448,47 @@
   outline: none;
 }
 
+/* ---------- Edge tab (open / close) ----------
+   A small box sitting just inside the sidebar's right edge. On the closed
+   rail it is always visible, so there is always an obvious way back. */
+
+.sidebar__edge-tab {
+  display: none;
+}
+
+@media (min-width: 761px) {
+  .sidebar__edge-tab {
+    position: absolute;
+    top: 50%;
+    right: 5px;
+    z-index: 3;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 52px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-faint);
+    box-shadow: var(--shadow-sm);
+    transform: translateY(-50%);
+    opacity: 0;
+    transition: opacity var(--duration-fast) ease, color var(--duration-fast) ease, border-color var(--duration-fast) ease, transform var(--duration-fast) var(--ease-out);
+  }
+
+  .sidebar:hover .sidebar__edge-tab,
+  .sidebar__edge-tab:focus-visible,
+  .sidebar--rail .sidebar__edge-tab {
+    opacity: 1;
+  }
+
+  .sidebar__edge-tab:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+    transform: translateY(-50%) scale(1.06);
+  }
+}
+
 /* ---------- Desktop rail ---------- */
 
 @media (min-width: 761px) {
@@ -488,11 +529,43 @@
   .sidebar--rail .sidebar__new-hunt {
     justify-content: center;
     padding: 0;
+    width: 48px;
+    height: 46px;
+    margin-inline: auto 0;
+    margin-left: 6px;
+  }
+
+  /* Bigger, easier icons on the closed rail */
+  .sidebar--rail .sidebar__item svg,
+  .sidebar--rail .sidebar__expand svg {
+    width: 22px;
+    height: 22px;
+  }
+
+  .sidebar--rail .sidebar__new-hunt svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .sidebar--rail .sidebar__expand {
+    width: 48px;
+    height: 46px;
+    margin-left: 6px;
+  }
+
+  .sidebar--rail .sidebar__brand {
+    width: 60px;
+    height: 46px;
+  }
+
+  .sidebar--rail .sidebar__nav {
+    gap: 4px;
   }
 
   .sidebar--rail .sidebar__footer {
     margin-top: auto;
     justify-content: center;
+    padding-left: 0;
   }
 
   /* Tooltips: the label floats to the right of the icon */

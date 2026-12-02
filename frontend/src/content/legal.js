@@ -1,39 +1,206 @@
 /*
-  Template legal text. NOT legal advice: every page must be reviewed and
-  adapted by a qualified lawyer before B0SS launches. The UI shows a notice
-  saying so on each page. Keep wording plain; edit here, not in components.
+  B0SS legal pages, written for what the product actually does and stores
+  (checked against the backend models on 2026-12-02), in line with India's
+  Digital Personal Data Protection Act, 2023 (DPDP Act).
+
+  When the backend starts storing something new, or a new service provider
+  is added, update the matching section here and bump LEGAL_UPDATED.
+  Keep the wording plain: short sentences, no legal filler.
+
+  Each section is { heading, body?, list? }: list is an array of short lines
+  shown as bullets under the body.
 */
 export const LEGAL_UPDATED = '2026-12-02';
 
+export const CONTACT_EMAIL = 'bhaveshyt.infinity@gmail.com';
+
 export const LEGAL_CONTENT = {
   privacy: [
-    { heading: 'What we collect', body: 'Your account details: name and email, a hashed password if you set one, and, when you sign in with or link Google, your Google account ID and Google profile photo (its web address, as Google provides it). We also keep the settings you choose and what you create in B0SS: your hunts and chats, the files you upload or B0SS writes for you, and their results. If you link a bug bounty platform, we store the API token you provide, encrypted. Guest accounts are tied to one browser by a hashed device ID.' },
-    { heading: 'How we use it', body: 'To sign you in, to show your profile (your name and photo, or the first letter of your name if there is no photo), to run the hunts you ask for and remember the context you want remembered, and to keep your account secure. We do not sell your personal data.' },
-    { heading: 'Activity log', body: 'B0SS records account activity: when you sign up, sign in or out (and how: email, Google or guest), link Google, send a message, start or finish a hunt and change settings, with the time and a rough device label such as "Chrome on Android". The log holds no message or chat contents, no passwords or tokens and no IP addresses. The B0SS admin can see this log and your account details (name, email, sign-in type, photo, counts of messages and hunts) to run and support the service. Entries are deleted automatically after 365 days.' },
-    { heading: 'Model improvement', body: 'Your content is used to improve AI models only if you turn on "Help improve AI models" in Settings → Data controls. It is off by default and you can change it at any time.' },
-    { heading: 'Platform tokens', body: 'API tokens for HackerOne, Bugcrowd and similar platforms are encrypted at rest, never shown again after you save them, and used only for the work you asked B0SS to do, such as reading your programs and, after you approve it, filing a report. Unlinking deletes the stored token.' },
-    { heading: 'Retention and deletion', body: 'You can export your data or delete everything with Reset B0SS in Settings → Data controls. Deleting your account removes your data from active systems; backups expire on a fixed schedule.' },
-    { heading: 'Contact', body: 'Questions about privacy can be sent through Settings → Help & Support.' },
+    {
+      heading: 'Who we are',
+      body: `B0SS (hackwithai.xyz) is an AI assistant for bug bounty hunting and security research, run by Bhavesh Sharma in India. Under the DPDP Act we are the "Data Fiduciary" for your personal data. For anything in this policy, write to ${CONTACT_EMAIL}.`,
+    },
+    {
+      heading: 'What we store about you',
+      body: 'Only what B0SS needs to work:',
+      list: [
+        'Account: your name, email address, and a password hash if you set a password. We never store the password itself.',
+        'Google sign-in: if you sign in with or link Google, your Google account ID, the name and email Google shares, and the web address of your Google profile photo. We do not ask Google for your contacts, phone number or location.',
+        'Guest accounts: a one-way hash of a random ID kept in your browser, so the same browser gets the same guest account back, and a one-way hash of your IP address at sign-up, used only to limit how many guest accounts can be created per day.',
+        'Settings: theme, language, voice and the other choices you make in Settings.',
+        'Your work: hunts and chats, reactions, voice-call transcripts (text only, never audio), the files you upload or B0SS creates for you, reports and platform submissions, schedules, and the memory B0SS keeps about you and your preferences so it can remember context.',
+        'Linked platforms and keys: API tokens for HackerOne, Bugcrowd and other services you connect, and secrets you save in the secure vault. They are encrypted (AES-256) before they are stored and are never shown back to you.',
+        'Usage and payments: tokens used per hunt, your balance, and records of token packs you buy (pack, amount, time, payment status). Card and UPI details go straight to the payment provider; B0SS never sees or stores them.',
+        'Support: what you send through Help & Support or Report an issue, plus the optional technical details (browser, page, app version) you choose to attach.',
+        'Activity log: what happened and when (sign up, sign in or out and how, a message sent, a hunt started or finished, a setting changed), with a rough device label such as "Chrome on Android". It never holds message contents, passwords, tokens or IP addresses.',
+        'Sign-in sessions: which devices are signed in, so you can sign them out from Settings.',
+      ],
+    },
+    {
+      heading: 'Why we use it',
+      body: 'To create and secure your account, sign you in, run the hunts and tasks you ask for, show your profile (your Google photo, or the first letter of your name), keep your chats in sync across your devices, count usage and take payments, answer support requests, and protect B0SS from abuse. We do not sell your personal data and do not use it for advertising.',
+    },
+    {
+      heading: 'Your consent',
+      body: 'By creating an account or continuing as a guest you agree to this processing for the purposes above. You can withdraw consent at any time: delete your data with Settings → Data controls → Reset B0SS, or ask us to delete your account. Withdrawing does not undo processing already done, and some features need the data to work.',
+    },
+    {
+      heading: 'Who else processes your data',
+      body: 'B0SS uses a few service providers ("Data Processors"). Each receives only what its job needs:',
+      list: [
+        'Google (Gemini API): the messages, files, call transcripts, relevant memories and tool results of a hunt are sent to Google\'s Gemini models to generate B0SS\'s replies. When the operator\'s own AI server is running, the same request may be handled there instead.',
+        'Google Sign-In: checks your Google login.',
+        'MongoDB Atlas: the database for account data (account, Google sign-in, settings, encrypted keys, usage, payments, support, activity log, sessions).',
+        'Render: hosts the B0SS server, where hunts, chats, files and memory are kept.',
+        'GitHub Pages and Cloudflare: serve the website and its domain. Like any web host, they see normal web traffic such as your IP address.',
+        'Stripe or Razorpay: process payments for token packs. They receive an order reference, not your hunts or chats.',
+        'HackerOne, Bugcrowd and other services you link: receive what you approve B0SS to send them, such as reports.',
+        'Web search and email providers, when enabled: the agent\'s search queries, and the email address and text of notifications we send you.',
+        'Hunt targets: the systems you ask B0SS to test see its requests, like any security test.',
+      ],
+    },
+    {
+      heading: 'Model improvement',
+      body: 'Your content is used to help improve AI models only if you turn on "Help improve AI models" in Settings → Data controls. It is off by default.',
+    },
+    {
+      heading: 'How long we keep it',
+      list: [
+        'Account, settings and your work: until you delete them or your account.',
+        'Activity log entries: deleted automatically after 365 days, or straight away with Reset B0SS.',
+        'Token usage records: deleted after 400 days.',
+        'Sign-in sessions: removed when they expire or you sign out.',
+        'Payment records: as long as tax and accounting law requires.',
+        'Support messages: until the request is resolved and no longer needed.',
+      ],
+    },
+    {
+      heading: 'Your rights',
+      body: 'Under the DPDP Act you can:',
+      list: [
+        'Access: get a summary of the personal data we hold and who we shared it with. Settings → Data controls → Export gives you a copy.',
+        'Correct and update: change your name, email and settings in Settings, or ask us to correct anything else.',
+        'Erase: Reset B0SS deletes your hunts, chats, files, memory, saved secrets, platform submissions and activity log. To delete the account itself, write to us and we will do it within 30 days.',
+        'Nominate: name someone who can use these rights for you if you die or become unable to.',
+        'Grievance redressal: complain to us (see below). If you are not satisfied with our answer, you can approach the Data Protection Board of India.',
+      ],
+    },
+    {
+      heading: 'Children',
+      body: 'B0SS is for adults. If you are under 18, please do not use it. If we learn that an account belongs to a child, we will delete it.',
+    },
+    {
+      heading: 'Security',
+      body: 'Passwords are hashed with Argon2, tokens and secrets are encrypted, all traffic uses HTTPS, and sign-in sessions can be revoked from Settings. If a breach affects your personal data, we will tell you and the Data Protection Board as the law requires.',
+    },
+    {
+      heading: 'Grievance officer and contact',
+      body: `Bhavesh Sharma, ${CONTACT_EMAIL}, or Settings → Help & Support. We aim to reply within 7 days and to resolve complaints within 30 days.`,
+    },
+    {
+      heading: 'Changes',
+      body: 'If we change what we collect or why, we will update this page and its date, and tell you in the app before the change applies to you.',
+    },
   ],
+
   terms: [
-    { heading: 'Using B0SS', body: 'B0SS is an AI assistant for security research. You must be old enough to form a binding contract and use B0SS in line with these terms and the Acceptable Use Policy.' },
-    { heading: 'Your account', body: 'Keep your credentials safe and tell us about any unauthorised use. You are responsible for activity under your account.' },
-    { heading: 'Your content', body: 'You keep ownership of what you put into B0SS and what it produces for you. You give us the permissions needed to operate the service for you.' },
-    { heading: 'AI output', body: 'Responses are generated by AI and may be inaccurate or inappropriate. Verify findings before acting on them or submitting them to a program.' },
-    { heading: 'Credits and payments', body: 'Credits are bought in advance and used by hunts and long-running work. Prices are shown before you pay. Refunds follow applicable law and the Supplemental Terms.' },
-    { heading: 'Ending the service', body: 'You can stop using B0SS at any time. We may suspend accounts that break these terms or put others at risk.' },
-    { heading: 'Liability', body: 'B0SS is provided as is, to the extent the law allows. Our liability is limited as described in the final version of these terms.' },
+    {
+      heading: 'Agreement',
+      body: 'These terms are between you and B0SS, run by Bhavesh Sharma in India. By using B0SS you agree to them, to the Acceptable Use Policy and to the Privacy Policy. You must be 18 or older.',
+    },
+    {
+      heading: 'What B0SS does',
+      body: 'B0SS is an AI agent for security research. It plans and runs reconnaissance and tests against targets you are authorised to test, keeps notes, writes reports and, with your approval, files them on platforms you have linked. It runs on our servers, so a hunt keeps going after you close the tab.',
+    },
+    {
+      heading: 'Your account',
+      body: 'Keep your login safe and tell us at once if someone else uses it. You are responsible for what happens under your account, including the targets you point B0SS at. A guest account lives in one browser; clearing that browser\'s data loses access to it.',
+    },
+    {
+      heading: 'Authorisation is your responsibility',
+      body: 'Only test systems you own or are explicitly allowed to test, such as in-scope assets of a program you have joined. B0SS checks scope where it can, but staying within the law and each program\'s rules is up to you.',
+    },
+    {
+      heading: 'AI output',
+      body: 'B0SS\'s replies and findings are generated by AI and can be wrong. Verify a finding yourself before you rely on it or submit it. Nothing is submitted to a bug bounty platform without your approval.',
+    },
+    {
+      heading: 'Your content',
+      body: 'You own what you put into B0SS and what it produces for you, including reports. You let us store and process it only to run the service for you.',
+    },
+    {
+      heading: 'Tokens and payments',
+      body: 'Each account gets a free monthly allowance of AI tokens. Beyond that you can buy token packs; the price and number of tokens are shown before you pay. Tokens are used up by the work B0SS does for you; they are not money and cannot be transferred. Payments are processed by Stripe or Razorpay. If a payment goes through but tokens are not added, contact us and we will add them or refund you. Unused tokens are otherwise refunded only where Indian consumer law requires it.',
+    },
+    {
+      heading: 'Bounties',
+      body: 'Any bounty a platform pays for a report is between you and that platform. B0SS takes no share and does not promise any payout.',
+    },
+    {
+      heading: 'Availability',
+      body: 'We work to keep B0SS running but cannot promise it is always available or error-free. A hunt may pause if a server restarts; B0SS tries to resume it.',
+    },
+    {
+      heading: 'Suspension and closing your account',
+      body: 'You can stop using B0SS and delete your data at any time. We may suspend or close an account that breaks these terms or the Acceptable Use Policy, or puts others at risk, and we will tell you why unless the law prevents it.',
+    },
+    {
+      heading: 'Liability',
+      body: 'As far as Indian law allows, B0SS is provided as is, and we are not liable for indirect losses or for what you do with B0SS\'s output. Our total liability to you is limited to what you paid us in the 12 months before the claim.',
+    },
+    {
+      heading: 'Law and disputes',
+      body: `These terms are governed by the laws of India, and Indian courts have jurisdiction. Please contact us first at ${CONTACT_EMAIL}; most problems are solved that way.`,
+    },
+    {
+      heading: 'Changes to these terms',
+      body: 'If we change these terms in a way that matters, we will tell you in the app before the change applies. Using B0SS after that means you accept the new terms.',
+    },
   ],
+
   supplemental: [
-    { heading: 'Bug bounty platforms', body: 'When you link a platform, its own terms and each program’s policy also apply. B0SS does not change what you are allowed to test.' },
-    { heading: 'Voice features', body: 'Calls and read-aloud may use open-source voice models on our servers or voices built into your device. Audio is processed to provide the feature.' },
-    { heading: 'Scheduled and background hunts', body: 'Hunts you start or schedule keep running on our servers after you close the app, until they finish or you stop them. They use credits while they run.' },
-    { heading: 'Approvals', body: 'With "Ask before consequential actions" on, B0SS waits for your approval before sending, submitting, posting or spending on your behalf.' },
+    {
+      heading: 'Bug bounty platforms',
+      body: 'When you link HackerOne, Bugcrowd or another platform, its own terms and each program\'s policy also apply. Linking uses the platform\'s official API token, never your platform password. B0SS can read your programs and reports, and submits only after you approve. These platforms\' APIs do not let B0SS reply to triage, so B0SS drafts replies for you to send.',
+    },
+    {
+      heading: 'Voice calls',
+      body: 'On a call, your speech is turned into text and B0SS\'s replies are spoken with free open-source voices or your device\'s built-in voices. We do not keep call audio. What was said is kept as part of the conversation, like a chat.',
+    },
+    {
+      heading: 'Background and scheduled work',
+      body: 'Hunts, reminders and schedules you set keep running on our servers until they finish or you stop them, and use tokens while they run.',
+    },
+    {
+      heading: 'Approvals',
+      body: 'With "Ask before consequential actions" on (the default), B0SS waits for your approval before submitting, sending, posting or spending on your behalf.',
+    },
   ],
+
   'acceptable-use': [
-    { heading: 'Authorised testing only', body: 'Only test assets you own or are explicitly authorised to test, such as in-scope assets of a bug bounty program you have joined. Respect every program’s scope, rules and safe-harbour terms.' },
-    { heading: 'Not allowed', body: 'Attacking systems without permission, denial-of-service, accessing or keeping other people’s data beyond what proof requires, social engineering of real people, malware distribution, or using B0SS to harass anyone.' },
-    { heading: 'Responsible disclosure', body: 'Report vulnerabilities to the affected organisation or program, not publicly, and give them reasonable time to fix them.' },
-    { heading: 'Enforcement', body: 'We may stop hunts, suspend accounts and cooperate with platforms or authorities when this policy is broken.' },
+    {
+      heading: 'Authorised testing only',
+      body: 'Only test assets you own or are explicitly authorised to test, such as in-scope assets of a bug bounty program you have joined. Respect every program\'s scope, rules, rate limits and safe-harbour terms.',
+    },
+    {
+      heading: 'Not allowed',
+      list: [
+        'Testing or attacking systems without permission.',
+        'Denial-of-service, or anything that degrades a service for its real users.',
+        'Accessing, keeping or sharing other people\'s data beyond the minimum needed to prove a finding.',
+        'Social engineering or phishing of real people.',
+        'Creating or spreading malware.',
+        'Using B0SS to harass anyone or to break Indian law, including the Information Technology Act, 2000.',
+        'Trying to break into B0SS itself, other users\' accounts or its servers. Found a bug in B0SS? Tell us through Report an issue.',
+      ],
+    },
+    {
+      heading: 'Responsible disclosure',
+      body: 'Report vulnerabilities to the affected organisation or program, not publicly, and give them reasonable time to fix them.',
+    },
+    {
+      heading: 'Enforcement',
+      body: 'We may stop hunts, suspend accounts and cooperate with platforms or authorities when this policy is broken.',
+    },
   ],
 };

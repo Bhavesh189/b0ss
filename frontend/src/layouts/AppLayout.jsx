@@ -15,16 +15,23 @@ const CommandPalette = lazyWithReload(() => import('./CommandPalette'));
 import ErrorBoundary from '../components/ErrorBoundary';
 import { lazyWithReload } from '../utils/lazyWithReload';
 import Sidebar from './Sidebar';
+import AvatarPanel from '../features/avatarPanel/AvatarPanel';
+import AvatarSheet from '../features/avatarPanel/AvatarSheet';
+import { useAvatarPanel } from '../features/avatarPanel/avatarPanelStore';
 import StandbyBanner from './StandbyBanner';
 import './AppLayout.css';
 
 const MOBILE_QUERY = '(max-width: 760px)';
+// The avatar gets its own right-hand panel only when there is room for it
+const PANEL_QUERY = '(min-width: 1100px)';
 
 export default function AppLayout() {
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const { settings, updateSetting } = useSettings();
   const isMobile = useMediaQuery(MOBILE_QUERY);
+  const isWide = useMediaQuery(PANEL_QUERY);
+  const { panelOpen } = useAvatarPanel();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   // Stays true after the first open so the palette keeps its close animation
@@ -33,6 +40,8 @@ export default function AppLayout() {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const isChatScreen = pathname === ROUTES.home || pathname.startsWith('/chat/');
   const isSidebarClosed = Boolean(settings.sidebarCollapsed);
+  const showPanel = isWide && isChatScreen;
+  const panelVisible = showPanel && panelOpen;
 
   const closeDrawer = useCallback(() => setIsDrawerOpen(false), []);
   const openPalette = useCallback(() => setIsPaletteOpen(true), []);
@@ -55,7 +64,7 @@ export default function AppLayout() {
   useEffect(() => closeDrawer(), [pathname, closeDrawer]);
 
   return (
-    <div className="app-layout">
+    <div className={`app-layout ${panelVisible ? 'app-layout--avatar-panel' : ''} ${isWide ? 'app-layout--wide' : ''}`}>
       <a className="skip-link" href="#main-content">
         {t('nav.skipToContent')}
       </a>
@@ -77,6 +86,9 @@ export default function AppLayout() {
         </main>
         {!isChatScreen && <BottomNav />}
       </div>
+
+      {showPanel && <AvatarPanel />}
+      {!isWide && <AvatarSheet />}
 
       {FEATURES.commandPalette && hasOpenedPalette && (
         // If the palette ever fails it just closes; it can never take the app down

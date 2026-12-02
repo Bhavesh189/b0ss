@@ -9,6 +9,8 @@ import { takeFirstMessage } from './outbox';
 import { onLiveEvent } from '../../services/liveSync';
 import { announceUsageChanged } from '../usage/useTokenUsage';
 
+const emptyReactions = { user: null, agent: null };
+
 const HISTORY_PAGE_SIZE = 50;
 
 /*
@@ -87,6 +89,10 @@ export function useChat(chatId) {
               const isVault = event.approval.kind === 'vault' || event.approval.kind === 'connect';
               setAvatarActivity({ state: 'thinking', action: isVault ? 'request_vault_secret' : 'request_approval', label: isVault ? 'Needs a key from you' : 'Waiting for your approval' });
             }
+            break;
+          case 'reaction':
+            // B0SS reacted to a message (rarely, only when it fits)
+            patchMessage(event.messageId, (message) => ({ reactions: { ...emptyReactions, ...message.reactions, [event.side ?? 'agent']: event.emoji ?? null } }));
             break;
           case 'delta':
             setAvatarActivity({ state: 'writing', action: 'reply', label: 'Writing the reply…', streaming: true });
@@ -259,6 +265,9 @@ export function useChat(chatId) {
           if (isLocalStream || !event.message) return;
           setMessages((current) => (current.some((message) => message.id === event.message.id) ? current : [...current, event.message]));
           break;
+        case 'message_reaction':
+          if (event.messageId && event.reactions) patchMessage(event.messageId, () => ({ reactions: event.reactions }));
+          break;
         case 'chat_status':
           if (event.running && !isLocalStream) resume();
           break;
@@ -275,7 +284,7 @@ export function useChat(chatId) {
           break;
       }
     });
-  }, [chatId, status, resume, reloadQuietly]);
+  }, [chatId, status, resume, reloadQuietly, patchMessage]);
 
   const send = useCallback((payload) => sendInternal(payload), [sendInternal]);
 
@@ -341,6 +350,15 @@ export function useChat(chatId) {
     [chatId, patchMessage],
   );
 
+  // The user's own reaction to a B0SS message; the server tells B0SS on its next turn
+  const setReaction = useCallback(
+    (messageId, emoji) => {
+      patchMessage(messageId, (message) => ({ reactions: { ...emptyReactions, ...message.reactions, user: emoji } }));
+      api.chats.setReaction(chatId, messageId, emoji).catch(() => {});
+    },
+    [chatId, patchMessage],
+  );
+
   const loadEarlier = useCallback(async () => {
     if (!historyCursor) return;
     const page = await api.chats.listMessages(chatId, { cursor: historyCursor, limit: HISTORY_PAGE_SIZE });
@@ -364,6 +382,7 @@ export function useChat(chatId) {
     editAndResend,
     regenerate,
     setFeedback,
+    setReaction,
     loadEarlier,
     reload: () => setReloadKey((key) => key + 1),
   };

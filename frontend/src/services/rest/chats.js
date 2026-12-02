@@ -31,6 +31,10 @@ export function createChatsApi(http) {
     setFeedback: (chatId, messageId, value) =>
       http.put(`/chats/${chatId}/messages/${messageId}/feedback`, { value }),
 
+    // One reaction per side; emoji from REACTIONS in config/app.js, or null to clear
+    setReaction: (chatId, messageId, emoji) =>
+      http.put(`/chats/${chatId}/messages/${messageId}/reaction`, { emoji }),
+
     getSuggestions: async () => (await http.get('/suggestions')).items,
   };
 }

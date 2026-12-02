@@ -28,14 +28,17 @@ export default function LegalPage() {
       <article className="legal__article">
         <h1>{t(`legal.pages.${page}.title`)}</h1>
         <p className="legal__meta">{t('legal.updated', { date: formatShortDate(LEGAL_UPDATED) })}</p>
-        <p className="legal__draft">
-          <Icon name="alert" size={15} />
-          {t('legal.draftNotice')}
-        </p>
         {LEGAL_CONTENT[page].map((section) => (
           <section key={section.heading}>
             <h2>{section.heading}</h2>
-            <p>{section.body}</p>
+            {section.body && <p>{section.body}</p>}
+            {section.list && (
+              <ul className="legal__list">
+                {section.list.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            )}
           </section>
         ))}
 
