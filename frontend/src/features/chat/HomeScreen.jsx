@@ -25,7 +25,9 @@ export default function HomeScreen({ children, onStarter }) {
   return (
     <div className="home">
       <div className="home__hero">
-        <Avatar size={88} showStatus={false} className="home__avatar" />
+        <div className="home__avatar-wrap">
+          <Avatar size={116} showStatus={false} className="home__avatar" />
+        </div>
         <h1 className="home__title">
           {getGreeting()}
           {firstName && <span className="home__name">, {firstName}</span>}
@@ -44,6 +46,7 @@ export default function HomeScreen({ children, onStarter }) {
             <button key={starter.id} type="button" className="starter" onClick={() => onStarter(t(starter.promptKey))}>
               <Icon name={starter.icon} size={16} />
               <span>{t(starter.titleKey)}</span>
+              <Icon name="arrowRight" size={14} className="starter__go" />
             </button>
           ))}
         </div>

@@ -1,24 +1,27 @@
 /*
   AvatarScene3D.jsx
   ---------------------------------------------------------------------------
-  The 3D B0SS avatar: a hooded figure with a black visor helmet, a glowing
-  eye band and a light-bar mouth. Built only from three.js primitives and
-  the shaders in avatarShaders.js.
+  The 3D B0SS avatar: a hooded operator in a glossy black mask with a
+  chevron visor, headset rings and a voice grille, lit like a studio bust
+  (key light + two coloured rim lights + visor bounce light).
 
-  This file is lazy-loaded by Avatar.jsx so three.js + r3f land in their own
-  chunk and never slow down the first paint of the app.
+  Everything is procedural (three.js primitives sculpted in code), so there
+  are no model files to download. This file is lazy-loaded by Avatar.jsx,
+  which keeps three.js out of the main bundle.
 
   Behaviour per state
-    idle      breathing, head micro-movement, blinking, glow pulse, particles,
-              a rare tiny glitch
-    listening head tilts, visor brightens
+    idle       breathing, saccade-style glances, blinking, slow motes,
+               a rare one-frame glitch
+    listening  head tilts toward you, visor and headset brighten
     thinking / searching / scanning / recon / writing
-              a holographic terminal rises in front, code scrolls and types,
-              the figure leans in and looks down at it
-    speaking  the mouth bar follows the audio level (lip-sync)
+               a laptop rises and opens in front of the figure, the head
+               looks down at it, a hologram of scrolling output floats above
+               the lid, the visor runs a scan sweep, hands type
+    speaking   the voice grille bars follow the real audio level per band
+               (lip-sync), with small head nods on stressed syllables
 
   Performance
-    - dpr capped at 1.75, a few thousand triangles in total
+    - dpr capped by the caller, ~10k triangles in total, no post-processing
     - the render loop stops when the canvas is off-screen or the tab hidden
 */
 
@@ -29,54 +32,229 @@ import { WORKING_STATES } from './avatarStore';
 import useAudioLevel from './useAudioLevel';
 import useThemeColors from './useThemeColors';
 import { createTerminalPainter } from './terminalCanvas';
-import {
-  glowFragment,
-  haloFragment,
-  mouthFragment,
-  pointsFragment,
-  pointsVertex,
-  shellFragment,
-  surfaceVertex,
-  uvVertex,
-  visorFragment,
-} from './avatarShaders';
+import { glowFragment, pointsFragment, pointsVertex, uvVertex, visorFragment } from './avatarShaders';
 
 /* ------------------------------------------------------------------------ */
-/* Small helpers                                                            */
+/* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
 
-const damp = THREE.MathUtils.damp; // frame-rate independent lerp
+const damp = THREE.MathUtils.damp; // frame-rate independent easing
+const smooth = THREE.MathUtils.smoothstep;
 const TAU = Math.PI * 2;
 
-/** Gap (radians) left open at the front of the hood so the face shows. */
-const HOOD_GAP = 1.75;
+/** Move every vertex of a geometry through `fn`, then rebuild normals. */
+function sculpt(geometry, fn) {
+  const pos = geometry.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i += 1) {
+    v.fromBufferAttribute(pos, i);
+    fn(v);
+    pos.setXYZ(i, v.x, v.y, v.z);
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
 
-function makeShellMaterial({ base, rim, rimStrength = 0.9, rimPower = 2.4, spec = 0, shininess = 24, side }) {
-  return new THREE.ShaderMaterial({
-    vertexShader: surfaceVertex,
-    fragmentShader: shellFragment,
-    side: side ?? THREE.FrontSide,
+/** Scale a vertex's horizontal distance from the Y axis. */
+function scaleRadial(v, k) {
+  v.x *= k;
+  v.z *= k;
+}
+
+/** An emissive-looking material that ignores lights and tone mapping. */
+const glowBasic = (opacity = 1) =>
+  new THREE.MeshBasicMaterial({ transparent: true, opacity, toneMapped: false, depthWrite: false });
+
+const glowSprite = () =>
+  new THREE.ShaderMaterial({
+    vertexShader: uvVertex,
+    fragmentShader: glowFragment,
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false,
+    uniforms: { uColor: { value: new THREE.Color() }, uOpacity: { value: 0.3 } },
+  });
+
+/* ------------------------------------------------------------------------ */
+/* Geometry (built once per mount)                                          */
+/* ------------------------------------------------------------------------ */
+
+const HOOD_GAP = 1.25; // radians left open at the front of the hood
+const GRILLE_BARS = 9;
+
+function buildGeometry() {
+  // Shoulders and chest: a lathe profile, flattened front-to-back, with soft
+  // vertical folds that get deeper towards the bottom.
+  const torsoProfile = [
+    [0.0, -1.6],
+    [1.06, -1.6],
+    [1.05, -1.25],
+    [0.99, -0.94],
+    [0.88, -0.7],
+    [0.64, -0.52],
+    [0.42, -0.4],
+    [0.26, -0.27],
+    [0.16, -0.1],
+    [0.0, -0.08],
+  ].map(([x, y]) => new THREE.Vector2(x, y));
+
+  const torso = sculpt(new THREE.LatheGeometry(torsoProfile, 72), (v) => {
+    const a = Math.atan2(v.x, v.z);
+    const folds = 1 + 0.022 * Math.sin(a * 7 + v.y * 1.6) * smooth(-v.y, 0.5, 1.5);
+    scaleRadial(v, folds);
+    v.z *= 0.6;
+  });
+
+  // Hood: a closed sphere whose front is pressed inwards inside an oval,
+  // which leaves a deep face opening with a soft rolled edge. The top is
+  // pulled into a slight point and the hem drops and widens into a cape.
+  const R = 0.6;
+  const hood = sculpt(new THREE.SphereGeometry(R, 80, 56, 0, TAU, 0, Math.PI * 0.9), (v) => {
+    const ny = v.y / R;
+    const a = Math.atan2(v.x, v.z);
+    if (ny > 0.45) {
+      v.y += (ny - 0.45) * 0.18;
+      v.z -= (ny - 0.45) * 0.16;
+    }
+    v.x *= 0.9;
+    let k = 1 + 0.014 * Math.sin(a * 6 + ny * 4);
+    if (ny < -0.35) {
+      k += (-0.35 - ny) * 0.8;
+      v.y -= (-0.35 - ny) * 0.55;
+    }
+    scaleRadial(v, k);
+    // Face opening: an oval on the front, pushed back into a cavity.
+    if (v.z > 0) {
+      const ex = v.x / 0.33;
+      const ey = (v.y + 0.05) / 0.47;
+      const e = ex * ex + ey * ey;
+      if (e < 1.25) {
+        const depth = smooth(1.25 - e, 0, 0.6);
+        v.z = THREE.MathUtils.lerp(v.z, -0.1, depth * 0.95);
+      } else {
+        v.z += 0.03 * Math.exp(-((e - 1.3) ** 2) * 18);
+      }
+    }
+  });
+
+  // Mask: an elongated egg with a tapered jaw.
+  const mask = sculpt(new THREE.SphereGeometry(0.37, 64, 40), (v) => {
+    v.x *= 0.84;
+    v.z *= 0.93;
+    v.y *= 1.1;
+    if (v.y < 0) v.x *= 1 - (-v.y / 0.4) * 0.3;
+    // A faint brow ridge just above the visor.
+    v.z += 0.012 * Math.exp(-(((v.y - 0.15) / 0.04) ** 2)) * Math.max(v.z, 0) * 3;
+  });
+
+  return {
+    torso,
+    hood,
+    mask,
+    visor: new THREE.CylinderGeometry(0.356, 0.356, 0.17, 64, 1, true, -1.15, 2.3),
+    grilleBar: new THREE.BoxGeometry(0.014, 0.05, 0.012),
+    earCup: new THREE.CylinderGeometry(0.07, 0.07, 0.04, 32),
+    earRing: new THREE.TorusGeometry(0.058, 0.007, 8, 40),
+    cord: new THREE.CylinderGeometry(0.007, 0.007, 1, 8),
+    aglet: new THREE.CylinderGeometry(0.011, 0.011, 0.045, 10),
+    glow: new THREE.PlaneGeometry(1, 1),
+    motes: buildMotes(),
+  };
+}
+
+const MOTE_COUNT = 42;
+
+function buildMotes() {
+  const positions = new Float32Array(MOTE_COUNT * 3);
+  const seeds = new Float32Array(MOTE_COUNT);
+  for (let i = 0; i < MOTE_COUNT; i += 1) {
+    // A loose shell around the figure, never in front of the face.
+    const angle = Math.random() * TAU;
+    const radius = 0.9 + Math.random() * 0.55;
+    positions[i * 3] = Math.cos(angle) * radius;
+    positions[i * 3 + 1] = Math.random() * 2.8 - 1.4;
+    positions[i * 3 + 2] = Math.sin(angle) * radius * 0.5 - 0.35;
+    seeds[i] = Math.random();
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+  return g;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Materials                                                                */
+/* ------------------------------------------------------------------------ */
+
+function buildMaterials() {
+  // Cloth: physical material with sheen, which gives fabric its soft
+  // coloured edge highlight (we tint the sheen with the theme glow).
+  const cloth = new THREE.MeshPhysicalMaterial({
+    color: '#16181d',
+    roughness: 0.86,
+    metalness: 0,
+    sheen: 1,
+    sheenRoughness: 0.45,
+    sheenColor: new THREE.Color('#3a3f48'),
+    side: THREE.DoubleSide,
+  });
+
+  // Mask: glossy black lacquer with a clear coat for sharp reflections.
+  const mask = new THREE.MeshPhysicalMaterial({
+    color: '#050608',
+    roughness: 0.28,
+    metalness: 0.35,
+    clearcoat: 1,
+    clearcoatRoughness: 0.12,
+  });
+
+  const metal = new THREE.MeshStandardMaterial({ color: '#23262d', roughness: 0.38, metalness: 0.75 });
+
+  const visor = new THREE.ShaderMaterial({
+    vertexShader: uvVertex,
+    fragmentShader: visorFragment,
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false,
     uniforms: {
-      uBase: { value: new THREE.Color(base) },
-      uRim: { value: new THREE.Color(rim) },
-      uRimStrength: { value: rimStrength },
-      uRimPower: { value: rimPower },
-      uSpec: { value: spec },
-      uShininess: { value: shininess },
-      uScan: { value: 1 },
+      uColor: { value: new THREE.Color() },
+      uIntensity: { value: 1 },
+      uBlink: { value: 1 },
+      uLook: { value: 0 },
+      uScan: { value: 0 },
+      uGlitch: { value: 0 },
       uTime: { value: 0 },
     },
   });
-}
 
-function makeGlowMaterial(fragmentShader, vertexShader, uniforms) {
-  return new THREE.ShaderMaterial({
-    vertexShader,
-    fragmentShader,
-    uniforms,
+  const motes = new THREE.ShaderMaterial({
+    vertexShader: pointsVertex,
+    fragmentShader: pointsFragment,
     transparent: true,
     depthWrite: false,
+    toneMapped: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uSize: { value: 15 },
+      uPixelRatio: { value: 1 },
+      uSpeed: { value: 1 },
+      uColor: { value: new THREE.Color() },
+      uOpacity: { value: 0.7 },
+    },
   });
+
+  return {
+    cloth,
+    cord: new THREE.MeshStandardMaterial({ color: '#c9ccd3', roughness: 0.7 }),
+    mask,
+    metal,
+    visor,
+    grille: glowBasic(0.9),
+    ear: glowBasic(0.9),
+    visorGlow: glowSprite(),
+    backGlow: glowSprite(),
+    motes,
+  };
 }
 
 /* ------------------------------------------------------------------------ */
@@ -85,92 +263,29 @@ function makeGlowMaterial(fragmentShader, vertexShader, uniforms) {
 
 function HackerFigure({ state, audioRef, colors }) {
   const invalidate = useThree((s) => s.invalidate);
-
-  /* --- geometry (built once) ------------------------------------------- */
-  const geometry = useMemo(() => {
-    // Shoulders / cloak: a lathe profile, flattened front-to-back later.
-    const profile = [
-      [0.0, -1.5],
-      [1.02, -1.5],
-      [1.0, -1.05],
-      [0.9, -0.72],
-      [0.66, -0.48],
-      [0.36, -0.32],
-      [0.2, -0.18],
-      [0.0, -0.12],
-    ].map(([x, y]) => new THREE.Vector2(x, y));
-
-    return {
-      cloak: new THREE.LatheGeometry(profile, 40),
-      // Hood: a sphere with the front cut away (phi gap centred on +Z).
-      hood: new THREE.SphereGeometry(0.6, 40, 24, Math.PI / 2 + HOOD_GAP / 2, TAU - HOOD_GAP, 0, Math.PI * 0.72),
-      // Drape from the hood down to the shoulders, also open at the front.
-      drape: new THREE.CylinderGeometry(0.5, 0.78, 0.62, 40, 1, true, HOOD_GAP / 2 - 0.25, TAU - HOOD_GAP + 0.5),
-      helmet: new THREE.SphereGeometry(0.4, 40, 28),
-      // Visor + mouth: curved strips hugging the front of the helmet.
-      visor: new THREE.CylinderGeometry(0.405, 0.405, 0.16, 40, 1, true, -1.0, 2.0),
-      mouth: new THREE.CylinderGeometry(0.392, 0.392, 0.09, 32, 1, true, -0.55, 1.1),
-      glow: new THREE.PlaneGeometry(0.72, 0.3),
-      halo: new THREE.RingGeometry(0.78, 0.8, 96, 1),
-      haloInner: new THREE.RingGeometry(0.7, 0.705, 96, 1),
-      seam: new THREE.BoxGeometry(0.012, 0.36, 0.012),
-    };
-  }, []);
-
-  /* --- materials -------------------------------------------------------- */
-  const materials = useMemo(() => {
-    const blend = THREE.NormalBlending;
-    return {
-      cloak: makeShellMaterial({ base: '#1a1c22', rim: colors.glow, rimStrength: 0.55, rimPower: 3.2 }),
-      hood: makeShellMaterial({ base: '#1d1f26', rim: colors.glow, rimStrength: 0.75, rimPower: 3, side: THREE.DoubleSide }),
-      helmet: makeShellMaterial({ base: '#07080b', rim: colors.glow, rimStrength: 0.45, rimPower: 3, spec: 0.35, shininess: 40 }),
-      visor: makeGlowMaterial(visorFragment, surfaceVertex, {
-        uColor: { value: new THREE.Color(colors.glow) },
-        uIntensity: { value: 1 },
-        uBlink: { value: 1 },
-        uGlitch: { value: 0 },
-        uTime: { value: 0 },
-        uLook: { value: 0 },
-      }),
-      mouth: makeGlowMaterial(mouthFragment, surfaceVertex, {
-        uColor: { value: new THREE.Color(colors.glow) },
-        uLevel: { value: 0 },
-        uBands: { value: new THREE.Vector3() },
-        uIntensity: { value: 1 },
-        uTime: { value: 0 },
-      }),
-      glow: makeGlowMaterial(glowFragment, uvVertex, {
-        uColor: { value: new THREE.Color(colors.glow) },
-        uOpacity: { value: 0.35 },
-      }),
-      halo: makeGlowMaterial(haloFragment, uvVertex, {
-        uColor: { value: new THREE.Color(colors.accent) },
-        uTime: { value: 0 },
-        uSpeed: { value: 0.02 },
-        uOpacity: { value: 0.45 },
-      }),
-      seam: new THREE.MeshBasicMaterial({ color: colors.glow, transparent: true, opacity: 0.8, blending: blend }),
-    };
-    // Built once; colours are pushed in by the effect below.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const dpr = useThree((s) => s.viewport.dpr);
+  const geometry = useMemo(buildGeometry, []);
+  const materials = useMemo(buildMaterials, []);
 
   // Push theme colours into the existing materials (no shader recompiles).
   useEffect(() => {
     const glow = new THREE.Color(colors.glow);
-    const accent = new THREE.Color(colors.isDark ? colors.glow : colors.accent);
-    ['cloak', 'hood', 'helmet'].forEach((k) => materials[k].uniforms.uRim.value.copy(glow));
-    ['visor', 'mouth', 'glow'].forEach((k) => materials[k].uniforms.uColor.value.copy(glow));
-    materials.halo.uniforms.uColor.value.copy(accent);
-    materials.seam.color.copy(glow);
-    // On a light page the cloth reads better a touch lighter, like graphite.
-    materials.cloak.uniforms.uBase.value.set(colors.isDark ? '#1a1c22' : '#2a2d35');
-    materials.hood.uniforms.uBase.value.set(colors.isDark ? '#1d1f26' : '#2d3038');
-    const additive = colors.isDark ? THREE.AdditiveBlending : THREE.NormalBlending;
-    materials.glow.blending = additive;
-    materials.halo.blending = additive;
-    materials.glow.needsUpdate = true;
-    materials.halo.needsUpdate = true;
+    const light = !colors.isDark;
+    materials.cloth.color.set(light ? '#2c3038' : '#1c1f26');
+    // a neutral sheen; the coloured edge comes from the rim lights
+    materials.cloth.sheenColor.set(light ? '#4a4f5a' : '#3b404a');
+    materials.visor.uniforms.uColor.value.copy(glow);
+    materials.grille.color.copy(glow);
+    materials.ear.color.copy(glow);
+    materials.visorGlow.uniforms.uColor.value.copy(glow);
+    materials.backGlow.uniforms.uColor.value.copy(light ? new THREE.Color(colors.accent) : glow);
+    materials.motes.uniforms.uColor.value.copy(light ? new THREE.Color(colors.accent) : glow);
+    // Additive glow looks great on dark pages but washes out on light ones.
+    const blending = light ? THREE.NormalBlending : THREE.AdditiveBlending;
+    ['visorGlow', 'backGlow', 'motes'].forEach((key) => {
+      materials[key].blending = blending;
+      materials[key].needsUpdate = true;
+    });
     invalidate();
   }, [colors, materials, invalidate]);
 
@@ -183,21 +298,38 @@ function HackerFigure({ state, audioRef, colors }) {
     [geometry, materials],
   );
 
-  /* --- animation -------------------------------------------------------- */
-  const rootRef = useRef(null);
-  const bodyRef = useRef(null);
-  const headRef = useRef(null);
-  const mouthRef = useRef(null);
-  const haloRef = useRef(null);
+  // Grille bar layout: an arc hugging the lower mask.
+  const grille = useMemo(
+    () =>
+      Array.from({ length: GRILLE_BARS }, (_, i) => {
+        const u = i / (GRILLE_BARS - 1) - 0.5; // -0.5..0.5
+        const angle = u * 1.05;
+        return { angle, u, position: [Math.sin(angle) * 0.258, -0.172, Math.cos(angle) * 0.318] };
+      }),
+    [],
+  );
 
-  // Mutable animation state that never triggers React renders.
+  const refs = {
+    root: useRef(null),
+    torso: useRef(null),
+    hood: useRef(null),
+    head: useRef(null),
+    visorLight: useRef(null),
+    bars: useRef([]),
+  };
+
+  // Mutable animation state; never causes React renders.
   const anim = useRef({
     work: 0,
     listen: 0,
     speak: 0,
-    nextBlink: 2.5,
+    look: 0,
+    lookTarget: 0,
+    pitchTarget: 0,
+    nextLook: 1.5,
+    nextBlink: 2.2,
     blinkStart: -1,
-    nextGlitch: 5,
+    nextGlitch: 6,
     glitchStart: -1,
   });
 
@@ -207,153 +339,230 @@ function HackerFigure({ state, audioRef, colors }) {
     const a = anim.current;
     const working = WORKING_STATES.includes(state);
 
-    // Smoothly blend between states.
-    a.work = damp(a.work, working ? 1 : 0, 4, dt);
+    a.work = damp(a.work, working ? 1 : 0, 3.5, dt);
     a.listen = damp(a.listen, state === 'listening' ? 1 : 0, 5, dt);
     a.speak = damp(a.speak, state === 'speaking' ? 1 : 0, 6, dt);
 
-    // Blink every 2.5–6 s (eyes stay closed ~140 ms).
+    // Saccades: every few seconds pick a new place to glance at.
+    if (t > a.nextLook) {
+      a.lookTarget = (Math.random() - 0.5) * (working ? 0.5 : 1.2);
+      a.pitchTarget = (Math.random() - 0.5) * 0.08;
+      a.nextLook = t + 1.6 + Math.random() * 3.2;
+    }
+    a.look = damp(a.look, a.lookTarget, 7, dt);
+
+    // Blink every 2–6 s, ~150 ms long, occasionally a double blink.
     if (t > a.nextBlink) {
       a.blinkStart = t;
-      a.nextBlink = t + 2.5 + Math.random() * 3.5;
+      a.nextBlink = t + (Math.random() < 0.15 ? 0.3 : 2 + Math.random() * 4);
     }
     const sinceBlink = t - a.blinkStart;
-    const blink = a.blinkStart > 0 && sinceBlink < 0.14 ? Math.abs(Math.cos((sinceBlink / 0.14) * Math.PI)) : 1;
+    const blink = a.blinkStart > 0 && sinceBlink < 0.15 ? Math.abs(Math.cos((sinceBlink / 0.15) * Math.PI)) : 1;
 
-    // A rare, tiny glitch (more frequent while working).
+    // A rare one-frame glitch (a little more often while working).
     if (t > a.nextGlitch) {
       a.glitchStart = t;
-      a.nextGlitch = t + (working ? 2.5 : 6) + Math.random() * 5;
+      a.nextGlitch = t + (working ? 3 : 7) + Math.random() * 6;
     }
-    const glitch = a.glitchStart > 0 && t - a.glitchStart < 0.13 ? 1 : 0;
+    const glitch = a.glitchStart > 0 && t - a.glitchStart < 0.12 ? 1 : 0;
 
     const audio = audioRef.current;
-    const level = audio.level * Math.max(a.speak, state === 'speaking' ? 1 : 0.6);
+    const level = audio.level * (0.4 + a.speak * 0.6);
+    const breath = Math.sin(t * 1.35);
 
-    // Body: breathing + leaning toward the terminal.
-    if (rootRef.current) {
-      rootRef.current.position.x = glitch ? (Math.random() - 0.5) * 0.015 : 0;
-      rootRef.current.rotation.x = a.work * 0.1;
-      rootRef.current.position.z = a.work * 0.06;
+    const { root, torso, hood, head, visorLight, bars } = refs;
+    if (root.current) {
+      root.current.position.x = glitch ? (Math.random() - 0.5) * 0.02 : 0;
+      root.current.rotation.x = a.work * 0.06;
     }
-    if (bodyRef.current) {
-      const breath = Math.sin(t * 1.5);
-      bodyRef.current.scale.set(1 + breath * 0.006, 1 + breath * 0.012, 0.62);
-      bodyRef.current.position.y = breath * 0.006;
+    if (torso.current) {
+      torso.current.scale.set(1 + breath * 0.007, 1 + breath * 0.013, 1);
+      torso.current.position.y = breath * 0.006;
     }
 
-    // Head: micro-movement, listening tilt, looking down while working.
-    if (headRef.current) {
-      const h = headRef.current;
-      const microY = Math.sin(t * 0.45) * 0.07 + Math.sin(t * 1.3) * 0.015;
-      const microX = Math.sin(t * 0.7 + 1) * 0.025;
-      h.rotation.y = damp(h.rotation.y, microY * (1 - a.work * 0.6) + Math.sin(t * 2.2) * 0.04 * a.work, 6, dt);
-      h.rotation.x = damp(h.rotation.x, microX + a.work * 0.22 - a.listen * 0.04 + level * 0.03, 6, dt);
-      h.rotation.z = damp(h.rotation.z, a.listen * 0.16 + Math.sin(t * 0.5) * 0.01, 5, dt);
-      h.position.y = 0.32 + Math.sin(t * 1.5 - 0.4) * 0.008;
+    if (head.current) {
+      const h = head.current;
+      const yaw = a.look * 0.35 * (1 - a.work * 0.7) + Math.sin(t * 2.1) * 0.03 * a.work;
+      const pitch = a.pitchTarget + a.work * 0.26 - a.listen * 0.05 + level * 0.06 + Math.sin(t * 0.8) * 0.012;
+      h.rotation.y = damp(h.rotation.y, yaw, 5, dt);
+      h.rotation.x = damp(h.rotation.x, pitch, 6, dt);
+      h.rotation.z = damp(h.rotation.z, a.listen * 0.12 - a.look * 0.04, 4, dt);
+      h.position.y = 0.33 + breath * 0.008;
+      // The hood follows the head loosely, like fabric would.
+      if (hood.current) {
+        hood.current.rotation.y = damp(hood.current.rotation.y, h.rotation.y * 0.55, 4, dt);
+        hood.current.rotation.x = damp(hood.current.rotation.x, h.rotation.x * 0.45, 4, dt);
+        hood.current.rotation.z = damp(hood.current.rotation.z, h.rotation.z * 0.5, 4, dt);
+        hood.current.position.y = h.position.y;
+      }
     }
 
     // Visor.
-    const pulse = 0.88 + 0.12 * Math.sin(t * 1.8);
-    const visor = materials.visor.uniforms;
-    visor.uTime.value = t;
-    visor.uBlink.value = blink;
-    visor.uGlitch.value = glitch;
-    visor.uLook.value = Math.sin(t * 0.45) * 0.5 * (1 - a.work);
-    visor.uIntensity.value = pulse * (1 + a.listen * 0.55 + a.work * 0.15 + a.speak * 0.15 + level * 0.35);
-    materials.glow.uniforms.uOpacity.value = (colors.isDark ? 0.32 : 0.18) * visor.uIntensity.value;
+    const pulse = 0.9 + 0.1 * Math.sin(t * 1.7);
+    const intensity = pulse * (1 + a.listen * 0.5 + a.work * 0.2 + level * 0.6);
+    const vu = materials.visor.uniforms;
+    vu.uTime.value = t;
+    vu.uBlink.value = blink;
+    vu.uGlitch.value = glitch;
+    vu.uLook.value = a.look * (1 - a.work) - a.work * 0.1;
+    vu.uScan.value = a.work;
+    vu.uIntensity.value = intensity;
+    materials.visorGlow.uniforms.uOpacity.value = (colors.isDark ? 0.3 : 0.16) * intensity;
+    materials.backGlow.uniforms.uOpacity.value = (colors.isDark ? 0.16 : 0.12) * (1 + a.listen * 0.6 + a.work * 0.3);
+    if (visorLight.current) visorLight.current.intensity = 0.5 * intensity;
 
-    // Mouth: light bar driven by the audio level and its bands.
-    const mouth = materials.mouth.uniforms;
-    mouth.uTime.value = t;
-    mouth.uLevel.value = level;
-    mouth.uBands.value.set(audio.low * a.speak, audio.mid * a.speak, audio.high * a.speak);
-    mouth.uIntensity.value = 0.55 + a.speak * 0.6 + a.listen * 0.2;
-    if (mouthRef.current) mouthRef.current.scale.y = 1 + level * 0.9;
-
-    // Shell scanlines and the HUD halo.
-    ['cloak', 'hood', 'helmet'].forEach((k) => {
-      materials[k].uniforms.uTime.value = t;
-      materials[k].uniforms.uScan.value = 0.6 + a.work * 0.8;
+    // Voice grille: each bar follows a band, the middle ones the loudest.
+    const bands = [audio.low, audio.mid, audio.high];
+    bars.current.forEach((bar, i) => {
+      if (!bar) return;
+      const { u } = grille[i];
+      const centre = 1 - Math.abs(u) * 1.4;
+      const band = bands[Math.min(2, Math.floor(Math.abs(u) * 6))] ?? 0;
+      const target = 0.3 + a.speak * (band * 2.4 + level * 2) * Math.max(centre, 0.3) + Math.sin(t * 3 + i) * 0.04;
+      bar.scale.y = damp(bar.scale.y, target, 18, dt);
     });
-    materials.halo.uniforms.uTime.value = t;
-    materials.halo.uniforms.uSpeed.value = 0.02 + a.work * 0.08;
-    materials.halo.uniforms.uOpacity.value = (colors.isDark ? 0.4 : 0.55) + a.listen * 0.3;
-    if (haloRef.current) haloRef.current.rotation.z = t * 0.05;
+    materials.grille.opacity = 0.35 + a.speak * 0.55 + a.listen * 0.15;
+    materials.ear.opacity = 0.45 + a.listen * 0.5 + a.work * 0.25 + 0.1 * Math.sin(t * 2.4);
+
+    // Motes drift faster while working or listening.
+    const mu = materials.motes.uniforms;
+    mu.uTime.value = t;
+    mu.uPixelRatio.value = dpr;
+    mu.uSpeed.value = 1 + a.work * 1.8 + a.listen * 0.8;
   });
 
   return (
-    <group ref={rootRef}>
-      {/* HUD rings behind the head */}
-      <group ref={haloRef} position={[0, 0.3, -0.45]}>
-        <mesh geometry={geometry.halo} material={materials.halo} />
-        <mesh geometry={geometry.haloInner} material={materials.halo} rotation={[0, 0, 0.4]} />
+    <group ref={refs.root}>
+      {/* soft halo of the theme colour behind the head */}
+      <mesh geometry={geometry.glow} material={materials.backGlow} position={[0, 0.25, -0.9]} scale={[2.6, 2.6, 1]} />
+      <points geometry={geometry.motes} material={materials.motes} />
+
+      <mesh ref={refs.torso} geometry={geometry.torso} material={materials.cloth} />
+
+      <group ref={refs.hood} position={[0, 0.33, 0]}>
+        <mesh geometry={geometry.hood} material={materials.cloth} position={[0, 0.02, -0.02]} rotation={[-0.08, 0, 0]} />
+        {/* hoodie drawstrings with glowing tips */}
+        {[-1, 1].map((side) => (
+          <group key={side} position={[side * 0.13, -0.5, 0.5]} rotation={[0.18, 0, side * -0.04]}>
+            <mesh geometry={geometry.cord} material={materials.cord} position={[0, -0.17, 0]} scale={[1, 0.34, 1]} />
+            <mesh geometry={geometry.aglet} material={materials.ear} position={[0, -0.36, 0]} />
+          </group>
+        ))}
       </group>
 
-      {/* Shoulders / cloak */}
-      <mesh ref={bodyRef} geometry={geometry.cloak} material={materials.cloak} scale={[1, 1, 0.62]} />
-
-      {/* Chest seam lights where the cloak closes */}
-      <mesh geometry={geometry.seam} material={materials.seam} position={[-0.06, -0.62, 0.34]} rotation={[0.5, 0, 0.18]} />
-      <mesh geometry={geometry.seam} material={materials.seam} position={[0.06, -0.62, 0.34]} rotation={[0.5, 0, -0.18]} />
-
-      {/* Hood drape over the shoulders */}
-      <mesh geometry={geometry.drape} material={materials.hood} position={[0, -0.2, -0.02]} scale={[1, 1, 0.82]} />
-
-      {/* Head: hood shell + helmet + visor + mouth */}
-      <group ref={headRef} position={[0, 0.32, 0]}>
-        <mesh geometry={geometry.hood} material={materials.hood} position={[0, 0.02, -0.04]} scale={[1, 1.12, 1.02]} rotation={[-0.12, 0, 0]} />
-        <group scale={[0.9, 1.06, 0.96]}>
-          <mesh geometry={geometry.helmet} material={materials.helmet} />
-          <mesh geometry={geometry.visor} material={materials.visor} position={[0, 0.03, 0]} />
-          <mesh ref={mouthRef} geometry={geometry.mouth} material={materials.mouth} position={[0, -0.17, 0]} />
+      <group ref={refs.head} position={[0, 0.33, 0]}>
+        <mesh geometry={geometry.mask} material={materials.mask} position={[0, 0, 0.03]} />
+        <group position={[0, 0, 0.03]}>
+          <mesh geometry={geometry.visor} material={materials.visor} position={[0, 0.05, 0]} scale={[0.9, 1, 1]} />
+          {grille.map((bar, i) => (
+            <mesh
+              key={i}
+              ref={(el) => {
+                refs.bars.current[i] = el;
+              }}
+              geometry={geometry.grilleBar}
+              material={materials.grille}
+              position={bar.position}
+              rotation={[0.25, bar.angle, 0]}
+            />
+          ))}
+          {/* headset: dark cups with a glowing ring */}
+          {[-1, 1].map((side) => (
+            <group key={side} position={[side * 0.3, 0.02, -0.02]} rotation={[0, 0, Math.PI / 2]}>
+              <mesh geometry={geometry.earCup} material={materials.metal} />
+              <mesh geometry={geometry.earRing} material={materials.ear} position={[0, side * 0.021, 0]} rotation={[Math.PI / 2, 0, 0]} />
+            </group>
+          ))}
         </group>
-        {/* soft bloom in front of the visor */}
-        <mesh geometry={geometry.glow} material={materials.glow} position={[0, 0.04, 0.46]} />
+        <mesh geometry={geometry.glow} material={materials.visorGlow} position={[0, 0.06, 0.42]} scale={[0.95, 0.42, 1]} />
+        {/* the visor lights the inside of the hood */}
+        <pointLight ref={refs.visorLight} color={colors.glow} position={[0, 0.05, 0.5]} distance={0.9} decay={2} intensity={0.5} />
       </group>
     </group>
   );
 }
 
 /* ------------------------------------------------------------------------ */
-/* Holographic terminal                                                     */
+/* Laptop + hologram (appears while working)                               */
 /* ------------------------------------------------------------------------ */
 
-function HoloTerminal({ state, colors }) {
+function Workstation({ state, colors }) {
   const groupRef = useRef(null);
+  const lidRef = useRef(null);
+  const holoRef = useRef(null);
+  const screenLightRef = useRef(null);
+  const handsRef = useRef([]);
   const visible = WORKING_STATES.includes(state);
   const lastState = useRef(visible ? state : 'thinking');
-  if (visible) lastState.current = state; // keep the header while fading out
+  if (visible) lastState.current = state; // keep the header while closing
 
-  const { texture, paint, screenMat, keysMat, geo } = useMemo(() => {
+  const parts = useMemo(() => {
     const canvas = document.createElement('canvas');
     canvas.width = 512;
     canvas.height = 300;
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.minFilter = THREE.LinearFilter;
-    tex.generateMipmaps = false;
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.generateMipmaps = false;
     return {
-      texture: tex,
+      canvas,
+      texture,
       paint: createTerminalPainter(canvas),
-      screenMat: new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide }),
-      keysMat: new THREE.MeshBasicMaterial({ wireframe: true, transparent: true, depthWrite: false }),
       geo: {
-        screen: new THREE.PlaneGeometry(1.18, 0.69),
-        keys: new THREE.PlaneGeometry(1.1, 0.42, 12, 5),
+        base: new THREE.BoxGeometry(1.0, 0.04, 0.62),
+        lid: new THREE.BoxGeometry(1.0, 0.62, 0.028),
+        keys: new THREE.PlaneGeometry(0.86, 0.34, 14, 5),
+        holo: new THREE.PlaneGeometry(0.84, 0.29),
+        logoRing: new THREE.TorusGeometry(0.05, 0.008, 8, 40),
+        logoCursor: new THREE.BoxGeometry(0.024, 0.04, 0.004),
+        edge: new THREE.BoxGeometry(0.98, 0.006, 0.03),
+        sleeve: new THREE.CylinderGeometry(0.07, 0.1, 1, 20, 1, true),
+        hand: new THREE.SphereGeometry(1, 20, 14),
+      },
+      mat: {
+        shell: new THREE.MeshStandardMaterial({ color: '#3a3e47', roughness: 0.32, metalness: 0.45 }),
+        keys: new THREE.MeshBasicMaterial({ wireframe: true, transparent: true, toneMapped: false, depthWrite: false }),
+        holo: new THREE.MeshBasicMaterial({ map: texture, transparent: true, toneMapped: false, depthWrite: false, side: THREE.DoubleSide }),
+        logo: glowBasic(1),
+        sleeve: new THREE.MeshPhysicalMaterial({ color: '#16181d', roughness: 0.85, sheen: 1, sheenRoughness: 0.5, sheenColor: new THREE.Color('#333842'), side: THREE.DoubleSide }),
+        glove: new THREE.MeshStandardMaterial({ color: '#0d0e11', roughness: 0.55, metalness: 0.2 }),
       },
     };
   }, []);
 
   useEffect(
     () => () => {
-      texture.dispose();
-      screenMat.dispose();
-      keysMat.dispose();
-      geo.screen.dispose();
-      geo.keys.dispose();
+      parts.texture.dispose();
+      Object.values(parts.geo).forEach((g) => g.dispose());
+      Object.values(parts.mat).forEach((m) => m.dispose());
     },
-    [texture, screenMat, keysMat, geo],
+    [parts],
+  );
+
+  useEffect(() => {
+    const glow = new THREE.Color(colors.glow);
+    parts.mat.keys.color.copy(glow);
+    parts.mat.logo.color.copy(glow);
+    parts.mat.sleeve.sheenColor.copy(glow).multiplyScalar(0.4);
+    if (screenLightRef.current) screenLightRef.current.color.copy(glow);
+  }, [colors, parts]);
+
+  // Arms: from each shoulder to a hand resting on the keyboard.
+  const arms = useMemo(
+    () =>
+      [-1, 1].map((side) => {
+        const from = new THREE.Vector3(side * 0.6, -0.78, 0.05);
+        const to = new THREE.Vector3(side * 0.24, -0.97, 0.6);
+        const dir = to.clone().sub(from);
+        return {
+          side,
+          hand: to,
+          mid: from.clone().add(to).multiplyScalar(0.5),
+          length: dir.length(),
+          quat: new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize()),
+        };
+      }),
+    [],
   );
 
   const shown = useRef(0);
@@ -361,102 +570,102 @@ function HoloTerminal({ state, colors }) {
 
   useFrame(({ clock }, delta) => {
     const t = clock.elapsedTime;
-    shown.current = damp(shown.current, visible ? 1 : 0, visible ? 5 : 7, Math.min(delta, 0.1));
+    shown.current = damp(shown.current, visible ? 1 : 0, visible ? 3.2 : 5, Math.min(delta, 0.1));
     const s = shown.current;
     const g = groupRef.current;
     if (!g) return;
     g.visible = s > 0.01;
     if (!g.visible) return;
 
-    // Rise + unfold with a small hologram flicker.
-    const flicker = s < 0.98 ? 0.75 + Math.random() * 0.25 : 0.94 + 0.06 * Math.sin(t * 40);
-    g.position.y = -0.78 + s * 0.12;
-    g.scale.set(0.9 + s * 0.1, s, 1);
-    screenMat.opacity = s * flicker;
-    keysMat.color.set(colors.glow);
-    keysMat.opacity = s * 0.35;
+    const rise = smooth(s, 0, 0.6);
+    const open = smooth(s, 0.35, 1);
+    g.position.y = -0.45 * (1 - rise);
 
-    // Repaint ~24 fps; plenty for text and much cheaper than every frame.
-    if (t - lastPaint.current > 1 / 24) {
+    // Lid opens from flat (-90deg) to slightly past upright.
+    if (lidRef.current) lidRef.current.rotation.x = THREE.MathUtils.lerp(-Math.PI / 2, 0.2, open);
+
+    // Hologram unfolds once the lid is up, with a little flicker.
+    if (holoRef.current) {
+      const h = smooth(s, 0.7, 1);
+      holoRef.current.scale.set(0.85 + h * 0.15, Math.max(h, 0.001), 1);
+      parts.mat.holo.opacity = h * (h < 0.98 ? 0.6 + Math.random() * 0.3 : 0.86 + 0.06 * Math.sin(t * 37));
+    }
+    parts.mat.keys.opacity = open * 0.35;
+    if (screenLightRef.current) screenLightRef.current.intensity = open * (1.4 + 0.25 * Math.sin(t * 9));
+
+    // Typing: each hand taps on its own rhythm.
+    handsRef.current.forEach((hand, i) => {
+      if (!hand) return;
+      const tap = Math.max(0, Math.sin(t * (13 + i * 3) + i * 1.7)) ** 3;
+      hand.position.y = arms[i].hand.y + 0.02 - tap * 0.018 * open;
+    });
+
+    // Repaint the terminal ~20 fps; plenty for text and far cheaper.
+    if (t - lastPaint.current > 1 / 20) {
       lastPaint.current = t;
-      paint({ time: t, state: lastState.current, glow: colors.glow, text: '#e8eaee' });
-      texture.needsUpdate = true;
+      parts.paint({ time: t, state: lastState.current, glow: colors.glow, text: '#e8eaee' });
+      parts.texture.needsUpdate = true;
     }
   });
 
   return (
-    <group ref={groupRef} position={[0, -0.7, 0.72]} visible={false}>
-      {/* screen, tilted back toward the figure */}
-      <mesh geometry={geo.screen} material={screenMat} rotation={[-0.16, 0, 0]} />
-      {/* holographic keyboard grid */}
-      <mesh geometry={geo.keys} material={keysMat} position={[0, -0.42, 0.16]} rotation={[-1.25, 0, 0]} />
+    <group ref={groupRef} visible={false}>
+      {arms.map((arm, i) => (
+        <group key={arm.side}>
+          <mesh geometry={parts.geo.sleeve} material={parts.mat.sleeve} position={arm.mid} quaternion={arm.quat} scale={[1, arm.length, 1]} />
+          <mesh
+            ref={(el) => {
+              handsRef.current[i] = el;
+            }}
+            geometry={parts.geo.hand}
+            material={parts.mat.glove}
+            position={arm.hand}
+            scale={[0.075, 0.04, 0.095]}
+          />
+        </group>
+      ))}
+
+      <group position={[0, -1.02, 0.62]}>
+        <mesh geometry={parts.geo.base} material={parts.mat.shell} />
+        <mesh geometry={parts.geo.keys} material={parts.mat.keys} position={[0, 0.022, -0.04]} rotation={[-Math.PI / 2, 0, 0]} />
+        {/* lid hinges on the edge nearest the camera; we see its back */}
+        <group ref={lidRef} position={[0, 0.02, 0.31]}>
+          <mesh geometry={parts.geo.lid} material={parts.mat.shell} position={[0, 0.31, 0]} />
+          {/* B0SS mark on the back of the lid: a "0" and a cursor block */}
+          <mesh geometry={parts.geo.logoRing} material={parts.mat.logo} position={[-0.012, 0.33, 0.016]} scale={[0.8, 1, 1]} />
+          <mesh geometry={parts.geo.logoCursor} material={parts.mat.logo} position={[0.05, 0.31, 0.016]} />
+          {/* screen glow leaking over the top edge of the lid */}
+          <mesh geometry={parts.geo.edge} material={parts.mat.logo} position={[0, 0.62, -0.004]} />
+          {/* screen light falling back onto the mask and hands */}
+          <pointLight ref={screenLightRef} position={[0, 0.35, -0.3]} distance={2.2} decay={2} intensity={0} />
+        </group>
+        <mesh ref={holoRef} geometry={parts.geo.holo} material={parts.mat.holo} position={[0, 0.84, 0.36]} />
+      </group>
     </group>
   );
 }
 
 /* ------------------------------------------------------------------------ */
-/* Particles                                                                */
+/* Lights                                                                   */
 /* ------------------------------------------------------------------------ */
 
-const PARTICLE_COUNT = 36;
-
-function Particles({ colors }) {
-  const dpr = useThree((s) => s.viewport.dpr);
-  const { geo, mat } = useMemo(() => {
-    const positions = new Float32Array(PARTICLE_COUNT * 3);
-    const seeds = new Float32Array(PARTICLE_COUNT);
-    for (let i = 0; i < PARTICLE_COUNT; i += 1) {
-      // Keep them in a shell around the figure, not in front of the face.
-      const angle = Math.random() * TAU;
-      const radius = 0.85 + Math.random() * 0.6;
-      positions[i * 3] = Math.cos(angle) * radius;
-      positions[i * 3 + 1] = Math.random() * 2.8 - 1.4;
-      positions[i * 3 + 2] = Math.sin(angle) * radius * 0.6 - 0.25;
-      seeds[i] = Math.random();
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    g.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
-    const m = new THREE.ShaderMaterial({
-      vertexShader: pointsVertex,
-      fragmentShader: pointsFragment,
-      transparent: true,
-      depthWrite: false,
-      uniforms: {
-        uTime: { value: 0 },
-        uSize: { value: 16 },
-        uPixelRatio: { value: 1 },
-        uColor: { value: new THREE.Color() },
-        uOpacity: { value: 0.8 },
-      },
-    });
-    return { geo: g, mat: m };
-  }, []);
-
-  useEffect(() => {
-    mat.uniforms.uColor.value.set(colors.isDark ? colors.glow : colors.accent);
-    mat.blending = colors.isDark ? THREE.AdditiveBlending : THREE.NormalBlending;
-    mat.needsUpdate = true;
-  }, [colors, mat]);
-
-  useEffect(
-    () => () => {
-      geo.dispose();
-      mat.dispose();
-    },
-    [geo, mat],
+function StudioLights({ colors }) {
+  const rim = colors.isDark ? colors.glow : colors.accent;
+  return (
+    <>
+      <ambientLight intensity={0.12} />
+      <hemisphereLight args={['#c9d0de', '#08090b', 0.45]} />
+      {/* key: soft, cool white from upper left */}
+      <directionalLight position={[-2.6, 3, 4]} intensity={3} color="#e8ecf6" />
+      {/* two rim lights from behind carve the silhouette in the theme colour */}
+      <directionalLight position={[2.8, 1.6, -3]} intensity={1.8} color={rim} />
+      <directionalLight position={[-2.8, 0.4, -3]} intensity={1.2} color={rim} />
+    </>
   );
-
-  useFrame(({ clock }) => {
-    mat.uniforms.uTime.value = clock.elapsedTime;
-    mat.uniforms.uPixelRatio.value = dpr;
-  });
-
-  return <points geometry={geo} material={mat} />;
 }
 
 /* ------------------------------------------------------------------------ */
-/* Visibility: stop rendering when nobody can see the avatar                */
+/* Visibility: stop rendering when nobody can see the avatar               */
 /* ------------------------------------------------------------------------ */
 
 function useIsVisible(ref) {
@@ -495,8 +704,8 @@ export default function AvatarScene3D({ state = 'idle', streaming = false, pause
   const colors = useThemeColors();
   const audioRef = useAudioLevel({ state, streaming, enabled: active });
 
-  // r3f deliberately forces a context loss when the canvas unmounts, so we
-  // only report losses that happen while we are still mounted.
+  // r3f forces a context loss when the canvas unmounts, so only losses that
+  // happen while we are still mounted are real.
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -505,8 +714,7 @@ export default function AvatarScene3D({ state = 'idle', streaming = false, pause
     };
   }, []);
 
-  // If the GPU drops the context for real (driver reset, too many contexts),
-  // tell the parent so it can fall back to the 2D avatar.
+  // If the GPU drops the context for real, let the parent fall back to 2D.
   const handleCreated = ({ gl }) => {
     gl.domElement.addEventListener(
       'webglcontextlost',
@@ -522,14 +730,14 @@ export default function AvatarScene3D({ state = 'idle', streaming = false, pause
       <Canvas
         dpr={[1, 1.75]}
         frameloop={active ? 'always' : 'never'}
-        camera={{ position: [0, -0.02, 4.1], fov: 32, near: 0.1, far: 20 }}
+        camera={{ position: [0, -0.12, 4.3], fov: 32, near: 0.1, far: 20 }}
         gl={{ alpha: true, antialias: true, powerPreference: 'low-power', preserveDrawingBuffer: false }}
         onCreated={handleCreated}
         style={{ background: 'transparent' }}
       >
+        <StudioLights colors={colors} />
         <HackerFigure state={state} audioRef={audioRef} colors={colors} />
-        <HoloTerminal state={state} colors={colors} />
-        <Particles colors={colors} />
+        <Workstation state={state} colors={colors} />
       </Canvas>
     </div>
   );

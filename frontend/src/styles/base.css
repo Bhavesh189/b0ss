@@ -370,3 +370,62 @@ html[data-font-size='large'] {
 .route-loading {
   min-height: 60vh;
 }
+
+/*
+  Touch targets on phones and small tablets.
+  Desktop keeps the compact 30–36px controls; on phones (below 760px) and on
+  any touch-first device (coarse pointer, e.g. tablets) every tappable
+  control grows to at least 40px so it is comfortable under a thumb.
+  Kept in one place so individual components stay simple.
+*/
+@media (max-width: 760px), (pointer: coarse) {
+  :root {
+    --control-height: 40px;
+    --control-height-sm: 40px;
+  }
+
+  /* `html` prefix: wins over component sheets that load after this file. */
+  html body .icon-button,
+  html .composer__tools .icon-button,
+  html .composer__send,
+  html .scroll-bottom {
+    width: 40px;
+    height: 40px;
+  }
+
+  html .segmented__item {
+    height: 40px;
+  }
+
+  html .settings-section__back,
+  html .mobile-top-bar__brand {
+    min-height: 44px;
+  }
+
+  html .sidebar__item,
+  html .sidebar__hunt,
+  html .sidebar__logo,
+  html .chat-header__call,
+  html .not-found__link,
+  html .legal__back {
+    min-height: 40px;
+  }
+
+  html .not-found__link,
+  html .legal__back {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  html .rating__star {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  /* Switches stay visually small; an invisible pad makes them 44px to tap. */
+  html .toggle::after {
+    content: '';
+    position: absolute;
+    inset: -12px -4px;
+  }
+}

@@ -23,7 +23,7 @@ import './Avatar.css';
 const AvatarScene3D = lazy(() => import('./AvatarScene3D.jsx'));
 
 /** Named sizes in px. */
-const SIZES = { sm: 96, md: 180, lg: 320 };
+const SIZES = { sm: 96, md: 180, lg: 400 };
 
 /** Below this size the 3D detail is invisible, so the SVG is used instead. */
 const MIN_3D_SIZE = 64;

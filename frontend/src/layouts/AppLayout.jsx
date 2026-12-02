@@ -1,6 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
-import IconButton from '../components/IconButton';
 import { FEATURES, ROUTES, SHORTCUTS } from '../config/app';
 import { env } from '../config/env';
 import { useSettings } from '../context/SettingsContext';
@@ -37,7 +36,7 @@ export default function AppLayout() {
   const openPalette = useCallback(() => setIsPaletteOpen(true), []);
   const openShortcuts = useCallback(() => setIsShortcutsOpen(true), []);
 
-  // One toggle for both layouts: the drawer on phones, the saved column state on desktop
+  // One toggle for both layouts: the drawer on phones, column <-> icon rail on desktop
   const toggleSidebar = useCallback(() => {
     if (isMobile) setIsDrawerOpen((open) => !open);
     else updateSetting('sidebarCollapsed', !isSidebarClosed);
@@ -71,9 +70,6 @@ export default function AppLayout() {
       <div className="app-layout__main">
         <MobileTopBar onMenuClick={() => setIsDrawerOpen(true)} onSearchClick={openPalette} />
         {env.isStandby && <StandbyBanner />}
-        {isSidebarClosed && !isMobile && (
-          <IconButton icon="panelOpen" label={t('nav.openSidebar')} className="app-layout__open-sidebar" size={17} onClick={toggleSidebar} />
-        )}
         <main id="main-content" className={`app-layout__content ${isChatScreen ? 'app-layout__content--chat' : ''}`}>
           <Outlet />
         </main>

@@ -15,8 +15,19 @@
   text-align: center;
 }
 
-.home__avatar {
-  margin-bottom: var(--space-3);
+.home__avatar-wrap {
+  position: relative;
+  margin-bottom: var(--space-2);
+}
+
+/* A faint pool of the theme colour behind the avatar */
+.home__avatar-wrap::before {
+  content: '';
+  position: absolute;
+  inset: -30%;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, var(--accent-soft), transparent);
+  pointer-events: none;
 }
 
 .home__title {
@@ -84,9 +95,26 @@
   transition: color var(--duration-fast) ease;
 }
 
+.starter span {
+  flex: 1;
+}
+
+.starter__go {
+  opacity: 0;
+  transform: translateX(-4px);
+  transition: opacity var(--duration-fast) ease, transform var(--duration-base) var(--ease-out);
+}
+
 .starter:hover {
   border-color: var(--border-strong);
   background: var(--surface-hover);
+  transform: translateY(-1px);
+}
+
+.starter:hover .starter__go,
+.starter:focus-visible .starter__go {
+  opacity: 1;
+  transform: none;
 }
 
 .starter:hover svg {
@@ -175,5 +203,35 @@
 
   .home__starters {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Entrance: hero, composer and sections rise in one after another */
+.home > * {
+  animation: home-rise var(--duration-slow) var(--ease-out) both;
+}
+
+.home > :nth-child(2) {
+  animation-delay: 60ms;
+}
+
+.home > :nth-child(3) {
+  animation-delay: 120ms;
+}
+
+.home > :nth-child(4) {
+  animation-delay: 180ms;
+}
+
+@keyframes home-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home > * {
+    animation: none;
   }
 }

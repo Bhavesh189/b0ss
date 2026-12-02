@@ -21,7 +21,7 @@ const en = {
   },
   nav: {
     main: 'Main',
-    chat: 'Chat',
+    chat: 'Home',
     goals: 'Goals',
     feed: 'Feed',
     armory: 'Armory',

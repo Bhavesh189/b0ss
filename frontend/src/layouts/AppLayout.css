@@ -65,22 +65,7 @@
   }
 }
 
-/* Reopen button when the desktop sidebar is closed */
+/* Positioning context for overlays inside the main column */
 .app-layout__main {
   position: relative;
-}
-
-.app-layout__open-sidebar {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  z-index: 5;
-  background: var(--surface);
-  border: 1px solid var(--border);
-}
-
-/* Leave room for the button on the chat header and page headers */
-.app-layout__open-sidebar ~ .app-layout__content .chat-header,
-.app-layout__open-sidebar ~ .app-layout__content .page {
-  padding-left: 56px;
 }

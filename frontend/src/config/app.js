@@ -34,7 +34,7 @@ export const ROUTES = Object.freeze({
 
 // labelKey points into the i18n dictionary (src/i18n/en.js)
 export const NAV_ITEMS = Object.freeze([
-  { to: ROUTES.home, labelKey: 'nav.chat', icon: 'chat', end: true },
+  { to: ROUTES.home, labelKey: 'nav.chat', icon: 'home', end: true },
   { to: ROUTES.goals, labelKey: 'nav.goals', icon: 'goal' },
   { to: ROUTES.feed, labelKey: 'nav.feed', icon: 'feed' },
   { to: ROUTES.armory, labelKey: 'nav.armory', icon: 'armory' },
