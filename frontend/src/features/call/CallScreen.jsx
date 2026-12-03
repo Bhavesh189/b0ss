@@ -30,6 +30,7 @@ import { useChat } from '../chat/useChat';
 import { useCallSession } from './useCallSession';
 import { setCallNotice } from './callNotice';
 import Waveform from './Waveform';
+import CallVoicePicker from './CallVoicePicker';
 import './CallScreen.css';
 
 // Call phases the avatar can show directly; anything else (connecting, ended) is idle
@@ -206,7 +207,7 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
           <span className="call-screen__name">{assistantName}</span>
           <span className="call-screen__timer">{call.phase === 'connecting' ? t('call.connecting') : formatDuration(call.seconds)}</span>
         </div>
-        <span className="call-screen__voice">{t('call.voice', { voice: voice?.name ?? t('call.defaultVoice') })}</span>
+        <CallVoicePicker items={voices.items} liveVoice={voice} language={language} onHoldListening={call.holdListening} />
       </header>
 
       <div className="call-screen__body">
@@ -295,6 +296,7 @@ function HuntOnCall({ chatId, call, assistantName }) {
           onLoadEarlier={chat.loadEarlier}
           onEdit={chat.editAndResend}
           onRegenerate={chat.regenerate}
+          onDelete={chat.deleteMessage}
           onFeedback={chat.setFeedback}
           onReact={chat.setReaction}
         />

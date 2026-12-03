@@ -58,9 +58,18 @@ export function createLatencyGuard({ slowMs = 2000, hardMs = 6000, maxSlow = 2 }
   let slow = 0;
   let tripped = false;
   return {
-    record(ms) {
-      if (ms > hardMs) tripped = true;
-      else if (ms > slowMs) slow += 1;
+    /**
+     * @param {number} ms how long it took
+     * @param {{ audioMs?: number }} [opts] for speech-to-text: how long the
+     *   utterance was. A long sentence naturally takes longer to write down,
+     *   so the limit grows with it (half its length, and its full length on
+     *   the hard limit); otherwise two long turns in a row switched a call
+     *   that was working fine over to the weaker fallback.
+     */
+    record(ms, { audioMs = 0 } = {}) {
+      const extra = Math.max(0, Number(audioMs) || 0);
+      if (ms > hardMs + extra) tripped = true;
+      else if (ms > slowMs + extra * 0.5) slow += 1;
       if (slow >= maxSlow) tripped = true;
       return tripped;
     },

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { pickDeviceVoice } from '../features/call/voiceChoice';
 import { pulseSpeech, setAudioSource, setAvatarActivity } from '../features/avatar/avatarStore';
 import { api } from '../services';
+import * as engine from '../features/voiceEngine/voiceEngine';
 
 const DEVICE_PREFIX = 'device:';
 const PREVIEW_TEXT = {
@@ -98,8 +99,18 @@ export function useVoicePlayer() {
   const [playingId, setPlayingId] = useState(null);
   const audioRef = useRef(null);
   const urlRef = useRef(null);
+  const ctxRef = useRef(null); // on-device Kokoro samples play through Web Audio
+  const srcRef = useRef(null);
+  const tokenRef = useRef(0);
 
   const stop = useCallback(() => {
+    tokenRef.current += 1; // a sample still being made is dropped
+    try {
+      srcRef.current?.stop();
+    } catch {
+      /* already ended */
+    }
+    srcRef.current = null;
     audioRef.current?.pause();
     if (urlRef.current) URL.revokeObjectURL(urlRef.current);
     urlRef.current = null;
@@ -109,7 +120,13 @@ export function useVoicePlayer() {
     setPlayingId(null);
   }, []);
 
-  useEffect(() => stop, [stop]);
+  useEffect(
+    () => () => {
+      stop();
+      ctxRef.current?.close?.();
+    },
+    [stop],
+  );
 
   const play = useCallback(
     async (voice, { text, language = 'en' } = {}) => {
@@ -118,6 +135,30 @@ export function useVoicePlayer() {
       const sample = text || PREVIEW_TEXT[voice.language] || PREVIEW_TEXT[language] || PREVIEW_TEXT.en;
       setPlayingId(voice.id);
       setAvatarActivity({ state: 'speaking' });
+
+      if (voice.onDevice) {
+        // Kokoro running in this browser (call screen picker)
+        const token = tokenRef.current;
+        try {
+          const out = await engine.synthesizeOnDevice(sample, { voice: voice.kokoroName });
+          if (token !== tokenRef.current) return;
+          const ctx = ctxRef.current ?? new (window.AudioContext || window.webkitAudioContext)();
+          ctxRef.current = ctx;
+          const buffer = ctx.createBuffer(1, out.audio.length, out.sampleRate);
+          buffer.copyToChannel(out.audio, 0);
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(ctx.destination);
+          src.onended = () => srcRef.current === src && stop();
+          srcRef.current = src;
+          pulseSpeech(1);
+          src.start();
+        } catch (error) {
+          if (token === tokenRef.current) stop();
+          throw error;
+        }
+        return;
+      }
 
       if (voice.isDevice) {
         const utterance = new SpeechSynthesisUtterance(sample);

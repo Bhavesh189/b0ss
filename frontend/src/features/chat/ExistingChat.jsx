@@ -7,12 +7,12 @@ import { ROUTES } from '../../config/app';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { t } from '../../i18n';
 import ChatHeader from './ChatHeader';
+import DockedCards from './DockedCards';
 import Composer from './Composer';
 import HuntActivity from './HuntActivity';
 import MessageList from './MessageList';
 import ScrollToBottomButton from './ScrollToBottomButton';
 import { useChat } from './useChat';
-import SecureCard from '../cards/SecureCard';
 import { splitCards, threadCards } from './threadCards';
 import { forgetChat, markSessionStarted, rememberChat } from './lastChat';
 import { quoteOf } from './replyTo';
@@ -83,6 +83,7 @@ export default function ExistingChat({ chatId }) {
             onLoadEarlier={chat.loadEarlier}
             onEdit={chat.editAndResend}
             onRegenerate={chat.regenerate}
+            onDelete={chat.deleteMessage}
             onFeedback={chat.setFeedback}
             onReact={chat.setReaction}
             onReply={startReply}
@@ -93,13 +94,7 @@ export default function ExistingChat({ chatId }) {
       <div className="chat-page__footer">
         <ScrollToBottomButton isVisible={!isAtBottom && chat.status === 'ready'} onClick={() => scrollToBottom()} />
         <HuntActivity jobs={chat.jobs} approvals={chat.approvals} onDecide={chat.decideApproval} onLeaveQueue={chat.stop} />
-        {chat.status === 'ready' && docked.length > 0 && (
-          <div className="chat-page__dock" aria-label={t('secureCards.waiting')}>
-            {docked.map((card) => (
-              <SecureCard key={card.id} card={{ ...card, approvalId: card.id }} compact onResolved={(update) => chat.updateApproval?.(card.id, update)} />
-            ))}
-          </div>
-        )}
+        {chat.status === 'ready' && <DockedCards cards={docked} onResolved={(id, update) => chat.updateApproval?.(id, update)} />}
         <Composer
           onSend={send}
           onStop={chat.stop}

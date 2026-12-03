@@ -23,6 +23,9 @@ const api = {
   dismiss: (id) => sonner.dismiss(id),
 };
 
+/** The same toasts for code that may render outside the provider (and tests). */
+export const toast = api;
+
 export function ToastProvider({ children }) {
   const value = useMemo(() => api, []);
   return <ToastContext.Provider value={value}>{children}</ToastContext.Provider>;

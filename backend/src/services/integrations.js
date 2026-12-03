@@ -38,11 +38,19 @@ const CONNECTOR_DEFS = [
   { id: 'hackerone', name: 'HackerOne', category: 'Bug bounty', kind: 'armory', availability: 'available', description: 'Read your programs, scope and reports.' },
   { id: 'bugcrowd', name: 'Bugcrowd', category: 'Bug bounty', kind: 'armory', availability: 'available', description: 'Read your engagements, scope and submissions.' },
   { id: 'github', name: 'GitHub', category: 'Developer', kind: 'oauth', availability: config.GITHUB_CLIENT_ID ? 'available' : 'coming_soon', description: 'Read repositories and open issues from hunts.' },
-  { id: 'gmail', name: 'Gmail', category: 'Productivity', kind: 'oauth', availability: config.GOOGLE_CLIENT_ID ? 'available' : 'coming_soon', description: 'Read and draft email from hunts.' },
+  // Gmail needs Google's restricted-scope review before real users can link it,
+  // so it stays "Coming soon" even though Google sign-in is configured.
+  { id: 'gmail', name: 'Gmail', category: 'Productivity', kind: 'oauth', availability: 'coming_soon', description: 'Read and draft email from hunts.' },
   { id: 'google_calendar', name: 'Google Calendar', category: 'Productivity', kind: 'oauth', availability: config.GOOGLE_CLIENT_ID ? 'available' : 'coming_soon', description: 'Check your calendar and schedule hunts.' },
   { id: 'google_drive', name: 'Google Drive', category: 'Productivity', kind: 'oauth', availability: config.GOOGLE_CLIENT_ID ? 'available' : 'coming_soon', description: 'Read files from Drive in hunts.' },
   { id: 'slack', name: 'Slack', category: 'Communication', kind: 'oauth', availability: config.SLACK_CLIENT_ID ? 'available' : 'coming_soon', description: 'Send hunt summaries to Slack.' },
   { id: 'notion', name: 'Notion', category: 'Productivity', kind: 'oauth', availability: config.NOTION_CLIENT_ID ? 'available' : 'coming_soon', description: 'Read and write pages from hunts.' },
+  // Shown as "Coming soon" only: each needs the company's app review first, so
+  // there is no connect flow for them yet.
+  { id: 'whatsapp', name: 'WhatsApp', category: 'Communication', kind: 'oauth', availability: 'coming_soon', description: 'Get hunt updates and alerts on WhatsApp.' },
+  { id: 'linkedin', name: 'LinkedIn', category: 'Social', kind: 'oauth', availability: 'coming_soon', description: 'Share disclosed findings from your profile.' },
+  { id: 'instagram', name: 'Instagram', category: 'Social', kind: 'oauth', availability: 'coming_soon', description: 'Post disclosed findings to your account.' },
+  { id: 'facebook', name: 'Facebook', category: 'Social', kind: 'oauth', availability: 'coming_soon', description: 'Post disclosed findings to your Page.' },
 ];
 
 const OAUTH = {

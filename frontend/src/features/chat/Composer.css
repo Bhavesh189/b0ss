@@ -243,3 +243,100 @@
     transform: scale(1);
   }
 }
+
+/* ===========================================================================
+   Desktop / PC (≥1024px, incl. tablet landscape): one premium pill.
+   attach | text (grows 1 → ~8 lines, then scrolls inside) | mic · Send
+   The placeholder now sits in the same row as the buttons, so nothing reads
+   like a "Message B0SS" label above the box. Phones keep their layout
+   exactly as before (nothing below applies under 1024px).
+   =========================================================================== */
+@media (min-width: 1024px) {
+  :root .composer__box {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'top top top'
+      'chips chips chips'
+      'attach input send';
+    align-items: end;
+    column-gap: 6px;
+    row-gap: 0;
+    padding: 7px 8px;
+    border-radius: 26px;
+    border-color: color-mix(in srgb, var(--border-strong) 80%, transparent);
+    background: color-mix(in srgb, var(--surface) 86%, transparent);
+    -webkit-backdrop-filter: saturate(1.4) blur(14px);
+    backdrop-filter: saturate(1.4) blur(14px);
+    box-shadow: var(--edge-hi), 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 30px -12px rgba(0, 0, 0, 0.22);
+  }
+
+  :root .composer__box:focus-within {
+    border-color: color-mix(in srgb, var(--focus) 60%, var(--border-strong));
+    box-shadow:
+      var(--edge-hi),
+      0 0 0 4px color-mix(in srgb, var(--focus) 16%, transparent),
+      0 10px 34px -12px color-mix(in srgb, var(--focus) 30%, rgba(0, 0, 0, 0.25));
+  }
+
+  :root .composer__box--dictating {
+    border-color: var(--focus);
+  }
+
+  .composer__box > .reply-preview {
+    grid-area: top;
+    margin: 2px 2px 6px;
+  }
+
+  .composer__box > .composer__attachments {
+    grid-area: chips;
+    padding: 4px 4px 6px;
+  }
+
+  /* The toolbar's two halves become the pill's left and right ends */
+  .composer__toolbar {
+    display: contents;
+  }
+
+  .composer__tools {
+    grid-area: attach;
+    align-self: end;
+    padding-bottom: 2px;
+  }
+
+  .composer__tools .composer__attach {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+  }
+
+  .composer__input {
+    grid-area: input;
+    min-height: 40px;
+    /* ~8 lines (15px × 1.55), then it scrolls inside */
+    max-height: calc(8 * 1.55em + 16px);
+    overflow-y: auto;
+    padding: 9px 4px;
+    line-height: 1.55;
+    scrollbar-width: thin;
+  }
+
+  .composer__send-area {
+    grid-area: send;
+    align-self: end;
+    padding-bottom: 2px;
+    gap: 4px;
+  }
+
+  .composer__send-area .composer__mic {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+  }
+
+  .composer__send {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+  }
+}

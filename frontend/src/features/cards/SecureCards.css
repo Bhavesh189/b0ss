@@ -133,3 +133,119 @@
 .secure-card--muted {
   opacity: 0.75;
 }
+
+/* ---------- Docked above the input box: one slim row ---------- */
+
+/* :root so it wins over polish.css's card radius/shadow */
+:root .secure-card--docked {
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 52px;
+  max-height: 72px;
+  padding: 8px 8px 8px 10px;
+  border-color: var(--glass-border, var(--border-strong));
+  border-radius: 14px;
+  background: var(--glass-bg, var(--surface));
+  -webkit-backdrop-filter: var(--glass-blur, none);
+  backdrop-filter: var(--glass-blur, none);
+  box-shadow: var(--edge-hi, none), var(--shadow-sm);
+}
+
+.secure-card--docked .platform-logo {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: var(--logo-size);
+  height: var(--logo-size);
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  font-family: var(--font-mono);
+  font-size: calc(var(--logo-size) * 0.38);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+
+.secure-card--docked .secure-card__title {
+  font-size: var(--text-md);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.secure-card--docked .secure-card__text {
+  margin-top: 1px;
+  font-size: var(--text-xs);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+}
+
+.secure-card--docked .secure-card__actions {
+  align-items: center;
+  gap: 6px;
+}
+
+/* Enter: slide up + fade; leave: fade + shrink (DockedCards keeps it 180 ms) */
+.chat-page__dock-item {
+  animation: dock-card-in 240ms var(--ease-out);
+}
+
+.chat-page__dock-item--leaving {
+  animation: dock-card-out 180ms ease forwards;
+  pointer-events: none;
+}
+
+@keyframes dock-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.99);
+  }
+}
+
+@keyframes dock-card-out {
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-page__dock-item,
+  .chat-page__dock-item--leaving {
+    animation: none;
+  }
+}
+
+/* Phones: text on top (reason may take two lines), buttons full width below */
+@media (max-width: 560px) {
+  :root .secure-card--docked {
+    max-height: 120px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding: 10px;
+  }
+
+  .secure-card--docked .secure-card__body {
+    flex-basis: calc(100% - 42px);
+  }
+
+  .secure-card--docked .secure-card__text {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .secure-card--docked .secure-card__actions {
+    width: 100%;
+  }
+
+  .secure-card--docked .secure-card__actions > * {
+    flex: 1;
+  }
+}

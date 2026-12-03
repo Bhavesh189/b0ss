@@ -93,8 +93,17 @@ export function chatRoutes() {
     body: z.object({}).strict(),
   }), asyncHandler(async (req, res) => {
     const before = await lastSeq(req.userId, req.params.chatId);
-    await startTurn(req.userId, req.params.chatId, { content: '', regenerateOf: req.params.messageId });
+    await startTurn(req.userId, req.params.chatId, { content: '', regenerateOf: req.params.messageId }, { deviceHash: deviceHashFromReq(req) });
     streamHuntEvents(req.userId, req.params.chatId, before, res);
+  }));
+
+  // Delete one of your own messages (not while the hunt is replying).
+  r.delete('/chats/:chatId/messages/:messageId', validate({
+    params: z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/), messageId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/) }),
+  }), asyncHandler(async (req, res) => {
+    if (await chatBusy(req.userId, req.params.chatId)) throw errors.conflict('Wait until the reply finishes', 'already_running');
+    await chats.deleteUserMessage(req.userId, req.params.chatId, req.params.messageId);
+    res.status(204).end();
   }));
 
   r.put('/chats/:chatId/messages/:messageId/feedback', validate({

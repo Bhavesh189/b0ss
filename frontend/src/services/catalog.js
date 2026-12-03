@@ -44,4 +44,9 @@ export const CONNECTOR_CATALOG = [
   { id: 'google_drive', name: 'Google Drive', category: 'Files', kind: 'oauth', availability: 'coming_soon', description: 'Pull notes and evidence from your Drive.' },
   { id: 'slack', name: 'Slack', category: 'Messaging', kind: 'oauth', availability: 'coming_soon', description: 'Get alerts for new scope and report updates.' },
   { id: 'notion', name: 'Notion', category: 'Notes', kind: 'oauth', availability: 'coming_soon', description: 'Keep hunt notes and write-ups in sync.' },
+  // Need the platform's own app review before they can work: tiles only for now
+  { id: 'whatsapp', name: 'WhatsApp', category: 'Communication', kind: 'oauth', availability: 'coming_soon', description: 'Get hunt updates and alerts on WhatsApp.' },
+  { id: 'linkedin', name: 'LinkedIn', category: 'Social', kind: 'oauth', availability: 'coming_soon', description: 'Share disclosed findings from your profile.' },
+  { id: 'instagram', name: 'Instagram', category: 'Social', kind: 'oauth', availability: 'coming_soon', description: 'Post disclosed findings to your account.' },
+  { id: 'facebook', name: 'Facebook', category: 'Social', kind: 'oauth', availability: 'coming_soon', description: 'Post disclosed findings to your Page.' },
 ];

@@ -166,6 +166,24 @@ export async function truncateFrom(userId, chatId, messageId) {
   return result;
 }
 
+/**
+ * Deletes ONE of the user's own messages (message menu → Delete). B0SS's
+ * replies stay; only user-written messages can be removed this way. Other
+ * devices drop it via the `message_deleted` live-sync event.
+ */
+export async function deleteUserMessage(userId, chatId, messageId) {
+  await getChatRecord(userId, chatId);
+  await userData(userId)
+    .messages(chatId)
+    .update((items) => {
+      const i = items.findIndex((m) => m.id === messageId);
+      if (i === -1) throw errors.notFound('Message');
+      if (items[i].role !== 'user') throw errors.validation('Only your own messages can be deleted', { field: 'messageId' });
+      items.splice(i, 1);
+    });
+  await publishUserEvent(userId, 'message_deleted', { chatId, messageId });
+}
+
 export async function setFeedback(userId, chatId, messageId, value) {
   await getChatRecord(userId, chatId);
   const updated = await userData(userId).messages(chatId).patch(messageId, { feedback: value });

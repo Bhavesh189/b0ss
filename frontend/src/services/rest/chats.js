@@ -43,6 +43,9 @@ export function createChatsApi(http) {
     setReaction: (chatId, messageId, emoji) =>
       http.put(`/chats/${chatId}/messages/${messageId}/reaction`, { emoji }),
 
+    // Message menu -> Delete (only your own messages; 409 while B0SS is replying)
+    deleteMessage: (chatId, messageId) => http.delete(`/chats/${chatId}/messages/${messageId}`),
+
     getSuggestions: async () => (await http.get('/suggestions')).items,
   };
 }

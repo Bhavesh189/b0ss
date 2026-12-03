@@ -1,0 +1,258 @@
+/* Call screen voice picker: chip -> popover (desktop) / bottom sheet (phone) */
+
+.call-voice {
+  position: relative;
+  justify-self: end;
+  min-width: 0;
+}
+
+.call-voice__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(260px, 42vw);
+  cursor: pointer;
+  transition: border-color var(--duration-fast) ease, color var(--duration-fast) ease, background-color var(--duration-fast) ease;
+}
+
+.call-voice__chip:hover,
+.call-voice__chip[aria-expanded='true'] {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.call-voice__chip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.call-voice__chip-text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.call-voice__chip .b0ss-icon {
+  flex: none;
+  transition: transform var(--duration-fast) ease;
+}
+
+.call-voice__chip[aria-expanded='true'] .b0ss-icon {
+  transform: rotate(180deg);
+}
+
+/* Phone: the chip must stay clear of the centred name + timer */
+@media (max-width: 640px) {
+  .call-voice__chip {
+    max-width: calc(50vw - 66px);
+  }
+}
+
+/* --- the list ------------------------------------------------------------ */
+
+.call-voice__panel {
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  padding: 10px 6px 6px;
+  border: 1px solid var(--glass-border, var(--border-strong));
+  background: var(--glass-bg, var(--bg-elevated));
+  -webkit-backdrop-filter: var(--glass-blur, none);
+  backdrop-filter: var(--glass-blur, none);
+  box-shadow: var(--edge-hi, none), var(--shadow-lg);
+  color: var(--text);
+  text-align: left;
+  text-transform: none;
+  letter-spacing: normal;
+  font-family: var(--font-sans, inherit);
+}
+
+.call-voice__panel--popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 340px;
+  max-width: calc(100vw - 24px);
+  max-height: min(460px, calc(100vh - 120px));
+  border-radius: 14px;
+  animation: call-voice-in 150ms var(--ease-out);
+  transform-origin: top right;
+}
+
+.call-voice__title {
+  margin: 0 8px;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.call-voice__hint {
+  margin: 2px 8px 8px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.call-voice__empty {
+  margin: 8px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.call-voice__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.call-voice__row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+  transition: background-color var(--duration-fast) ease;
+}
+
+.call-voice__row:hover {
+  background: var(--surface-hover, color-mix(in srgb, var(--text) 6%, transparent));
+}
+
+.call-voice__row--on {
+  background: var(--accent-soft);
+}
+
+.call-voice__pick {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+  padding: 8px 30px 8px 10px;
+  border-radius: 10px;
+  text-align: left;
+  color: var(--text);
+}
+
+.call-voice__pick:focus-visible,
+.call-voice__play:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.call-voice__name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.call-voice__meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.call-voice__check {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--accent);
+}
+
+.call-voice__play {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin-right: 4px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  transition: color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+.call-voice__play:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* --- phone: bottom sheet --------------------------------------------------- */
+
+.call-voice__sheet {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.call-voice__backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.36);
+  animation: call-voice-fade 160ms ease;
+}
+
+.call-voice__panel--sheet {
+  position: relative;
+  width: 100%;
+  max-width: 520px;
+  max-height: 75vh;
+  padding: 8px 8px calc(12px + env(safe-area-inset-bottom));
+  border-radius: 18px 18px 0 0;
+  border-bottom: 0;
+  animation: call-voice-up 220ms var(--ease-out);
+}
+
+.call-voice__grabber {
+  display: block;
+  width: 36px;
+  height: 4px;
+  margin: 2px auto 10px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+
+.call-voice__panel--sheet .call-voice__pick {
+  min-height: 52px;
+}
+
+.call-voice__panel--sheet .call-voice__play {
+  width: 40px;
+  height: 40px;
+}
+
+@keyframes call-voice-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
+@keyframes call-voice-up {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes call-voice-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .call-voice__panel--popover,
+  .call-voice__panel--sheet,
+  .call-voice__backdrop {
+    animation: none;
+  }
+}

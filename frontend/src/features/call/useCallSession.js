@@ -35,6 +35,11 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
   const sessionRef = useRef(null);
+  const voiceIdRef = useRef(voiceId);
+  const isMutedRef = useRef(false);
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
 
   useEffect(() => {
     let isActive = true;
@@ -94,7 +99,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
     };
 
     api.call
-      .connect({ voiceId, chatId, language, onEvent })
+      .connect({ voiceId: voiceIdRef.current, chatId, language, onEvent })
       .then((connected) => {
         session = connected;
         if (isActive) sessionRef.current = connected;
@@ -112,8 +117,21 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
       session?.end();
       sessionRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one connection per call; language is read once
-  }, [voiceId, chatId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one connection per call; language and voice are read once
+  }, [chatId]);
+
+  // Voice picked on the call screen: the SAME call carries on, the next
+  // spoken reply uses the new voice (changing it never reconnects the call).
+  useEffect(() => {
+    if (voiceIdRef.current === voiceId) return;
+    voiceIdRef.current = voiceId;
+    sessionRef.current?.setVoice?.(voiceId);
+  }, [voiceId]);
+
+  /** Hold the mic while a voice sample plays, so B0SS doesn't hear it as you. */
+  const holdListening = useCallback((hold) => {
+    sessionRef.current?.setMuted(Boolean(hold) || isMutedRef.current);
+  }, []);
 
   // Call timer, running only while connected
   const isLive = !['connecting', 'ended', 'failed'].includes(phase);
@@ -146,5 +164,5 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId };
+  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening };
 }

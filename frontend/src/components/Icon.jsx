@@ -5,6 +5,9 @@
 */
 import {
   AlertCircle,
+  TextSelect,
+  FileCode2,
+  BookmarkPlus,
   ChevronDown,
   ChevronsRight,
   ArrowDown,
@@ -178,6 +181,9 @@ const ICONS = {
   command: Command,
   connectors: Plug,
   copy: Copy,
+  copyMarkdown: FileCode2,
+  selectText: TextSelect,
+  saveToLibrary: BookmarkPlus,
   chart: BarChart3,
   card: CreditCard,
   data: Database,

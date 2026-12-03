@@ -1,4 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
+import { useToast } from '../../context/ToastContext';
+import { api } from '../../services';
+import { errorMessage } from '../../utils/errors';
+import { libraryFileName } from './menuOptions';
 import Button from '../../components/Button';
 import { useSettings } from '../../context/SettingsContext';
 import { useSpeechSynthesis } from '../../hooks/useSpeechSynthesis';
@@ -10,10 +14,37 @@ import SecureCard from '../cards/SecureCard';
 import { placeCards } from './threadCards';
 import './MessageList.css';
 
-export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onReply, onCardResolved }) {
+export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onReply, onDelete, onCardResolved }) {
   const { settings } = useSettings();
   const speech = useSpeechSynthesis();
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
+  const toast = useToast();
+
+  // Message menu -> Save to Library: the reply goes to your Library as a .md file
+  const saveToLibrary = useCallback(
+    async (message) => {
+      try {
+        const file = new File([message.content], libraryFileName(message.content), { type: 'text/markdown' });
+        await api.library.upload(file);
+        toast.success(t('messageMenu.saved'));
+      } catch (error) {
+        toast.error(errorMessage(error) || t('messageMenu.saveFailed'));
+      }
+    },
+    [toast],
+  );
+
+  const deleteMessage = useCallback(
+    async (messageId) => {
+      try {
+        await onDelete(messageId);
+        toast.show(t('messageMenu.deleted'));
+      } catch (error) {
+        toast.error(errorMessage(error) || t('messageMenu.deleteFailed'));
+      }
+    },
+    [onDelete, toast],
+  );
   // Connect / Secure Vault cards are part of the conversation, placed by time.
   const rows = useMemo(() => placeCards(groupMessages(messages), cards), [messages, cards]);
 
@@ -57,7 +88,10 @@ export default function MessageList({ messages, cards = [], isReplying, hasEarli
             isLastInGroup={row.isLastInGroup}
             canEdit={!isReplying && row.message.id === lastUserId}
             canRegenerate={!isReplying && row.message.id === lastAssistantId}
+            canChange={!isReplying}
             onEdit={onEdit}
+            onDelete={onDelete ? deleteMessage : undefined}
+            onSaveToLibrary={saveToLibrary}
             onRegenerate={onRegenerate}
             onFeedback={onFeedback}
             onReact={onReact}

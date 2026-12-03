@@ -20,7 +20,7 @@ export function groupMessages(messages) {
 
     rows.push({
       type: 'message',
-      key: message.id,
+      key: message.clientKey ?? message.id,
       message,
       isFirstInGroup: !belongTogether(previous, message),
       isLastInGroup: !belongTogether(message, next),

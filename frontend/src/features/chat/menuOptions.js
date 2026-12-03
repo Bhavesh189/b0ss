@@ -1,0 +1,96 @@
+/*
+  menuOptions.js
+  ---------------------------------------------------------------------------
+  Pure helpers for the message menu (right-click on desktop, long-press on a
+  phone). Unit-tested in test/messageMenu.test.mjs; no React or DOM here.
+
+  - menuItems(): which options a message gets. Both sides: Reply, Copy text,
+    Copy as Markdown, Select text. B0SS's replies also: React, Regenerate
+    (latest reply only), Save to Library. Your own messages also: Edit and
+    resend, Delete. There is deliberately NO share option.
+  - clampMenu(): keeps the menu fully inside the viewport near the cursor.
+  - keepNativeMenu(): right-clicking a link, an input, or text the user has
+    selected keeps the browser's own menu (copy link, paste, …).
+  - markdownToText(): "Copy text" gives clean text without Markdown marks.
+*/
+
+/**
+ * @param {object} message
+ * @param {{ canReply?: boolean, canReact?: boolean, canRegenerate?: boolean, canEdit?: boolean, canDelete?: boolean, canSave?: boolean }} can
+ * @returns {{ id: string, icon: string, tone?: 'danger', divider?: boolean }[]}
+ */
+export function menuItems(message, can = {}) {
+  if (!message || message.isStreaming) return [];
+  const mine = message.role === 'user';
+  const hasText = Boolean(String(message.content ?? '').trim());
+  const items = [];
+  if (can.canReply) items.push({ id: 'reply', icon: 'reply' });
+  if (!mine && can.canReact) items.push({ id: 'react', icon: 'smile' });
+  if (hasText) {
+    items.push({ id: 'copy', icon: 'copy', divider: items.length > 0 });
+    items.push({ id: 'copyMarkdown', icon: 'copyMarkdown' });
+    items.push({ id: 'select', icon: 'selectText' });
+  }
+  if (mine) {
+    if (can.canEdit && hasText) items.push({ id: 'edit', icon: 'edit', divider: true });
+    if (can.canDelete) items.push({ id: 'delete', icon: 'trash', tone: 'danger', divider: !(can.canEdit && hasText) });
+  } else {
+    if (can.canRegenerate) items.push({ id: 'regenerate', icon: 'refresh', divider: true });
+    if (can.canSave && hasText) items.push({ id: 'save', icon: 'saveToLibrary', divider: !can.canRegenerate });
+  }
+  return items;
+}
+
+/**
+ * Places a menu of `size` at the cursor `point`, flipped / shifted so it never
+ * leaves the `viewport` (with `margin` px of breathing room).
+ */
+export function clampMenu(point, size, viewport, margin = 8) {
+  const w = Math.max(0, size.width);
+  const h = Math.max(0, size.height);
+  let left = point.x;
+  let top = point.y;
+  if (left + w + margin > viewport.width) left = Math.max(margin, point.x - w); // open to the left of the cursor
+  if (top + h + margin > viewport.height) top = Math.max(margin, point.y - h); // open above the cursor
+  left = Math.min(Math.max(margin, left), Math.max(margin, viewport.width - w - margin));
+  top = Math.min(Math.max(margin, top), Math.max(margin, viewport.height - h - margin));
+  return { left: Math.round(left), top: Math.round(top) };
+}
+
+/**
+ * Should this right-click keep the browser's normal menu?
+ * @param {{ tag?: string, isLink?: boolean, isEditable?: boolean, hasSelection?: boolean }} target
+ */
+export function keepNativeMenu({ isLink = false, isEditable = false, hasSelection = false } = {}) {
+  return Boolean(isLink || isEditable || hasSelection);
+}
+
+/** Markdown -> plain readable text (for "Copy text"). */
+export function markdownToText(md) {
+  let s = String(md ?? '').replace(/\r\n/g, '\n');
+  // Fenced code: keep the code, drop the fences / language tag
+  s = s.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => code.replace(/\n$/, ''));
+  s = s.replace(/`([^`\n]+)`/g, '$1');
+  s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)');
+  s = s.replace(/^#{1,6}[ \t]+/gm, '');
+  s = s.replace(/^[ \t]{0,3}>[ \t]?/gm, '');
+  s = s.replace(/^([ \t]*)[-*+][ \t]+\[( |x|X)\][ \t]+/gm, '$1');
+  s = s.replace(/^([ \t]*)[-*+][ \t]+/gm, '$1• ');
+  s = s.replace(/(\*\*|__)(.+?)\1/g, '$2');
+  s = s.replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)\*(?!\w)/g, '$1$2');
+  s = s.replace(/(^|[^_\w])_(?!\s)([^_\n]+?)_(?!\w)/g, '$1$2');
+  s = s.replace(/~~(.+?)~~/g, '$1');
+  // Table separators |---|---| go; pipes become gaps
+  s = s.replace(/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/gm, '');
+  s = s.replace(/^\s*\|(.*)\|\s*$/gm, (_, row) => row.split('|').map((c) => c.trim()).join('\t'));
+  s = s.replace(/^\s*([-*_])\1{2,}\s*$/gm, '');
+  return s.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** File name for "Save to Library": first words of the reply, safe for any OS. */
+export function libraryFileName(text, now = new Date()) {
+  const words = markdownToText(text).replace(/[^\p{L}\p{N}\s-]+/gu, ' ').trim().split(/\s+/).slice(0, 6).join('-').toLowerCase();
+  const stamp = now.toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  return `${(words || 'b0ss-reply').slice(0, 60).replace(/-+$/, '')}-${stamp}.md`;
+}

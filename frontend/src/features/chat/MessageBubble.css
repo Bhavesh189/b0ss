@@ -347,3 +347,14 @@
 .message__notice[dir='rtl'] {
   text-align: right;
 }
+
+/* While a reply types itself out its buttons keep their space (no jump at the end) but stay hidden */
+:root .message .message__actions--typing {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* The focusable bubble (for Shift+F10) shows no ring on mouse focus */
+.message [data-menu-anchor]:focus:not(:focus-visible) {
+  outline: none;
+}

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
 import ConnectPlatformModal from '../armory/ConnectPlatformModal';
+import PlatformLogo from '../armory/PlatformLogo';
 import GoogleGateCard from '../googleGate/GoogleGateCard';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -23,13 +24,13 @@ import './SecureCards.css';
   screen. A card keeps its place in the history: once linked it reads
   "Connected", once ignored "Ignored" (it can still be connected later).
 */
-export default function SecureCard({ card, onResolved, compact = false }) {
-  if (card.kind === 'connect') return <ConnectCard card={card} onResolved={onResolved} compact={compact} />;
+export default function SecureCard({ card, onResolved, compact = false, docked = false }) {
+  if (card.kind === 'connect') return <ConnectCard card={card} onResolved={onResolved} compact={compact} docked={docked} />;
   if (card.kind === 'vault') return <VaultCard card={card} onResolved={onResolved} compact={compact} />;
   return null;
 }
 
-function ConnectCard({ card, onResolved, compact }) {
+function ConnectCard({ card, onResolved, compact, docked }) {
   const { user } = useAuth();
   const toast = useToast();
   const [platform, setPlatform] = useState(null); // platform definition while the dialog is open
@@ -82,6 +83,33 @@ function ConnectCard({ card, onResolved, compact }) {
   };
 
   const ignored = status === 'denied';
+
+  // Docked above the input box: one slim row (logo, name + one-line reason,
+  // Ignore / Connect). On a phone the buttons wrap under the text, full width.
+  if (docked && status === 'pending') {
+    const reason = card.description || t('secureCards.connectBody', { platform: name });
+    return (
+      <div className="secure-card secure-card--docked" role="group" aria-label={t('secureCards.connectTitle', { platform: name })}>
+        <PlatformLogo platform={{ id: card.platform, name }} size={30} />
+        <div className="secure-card__body">
+          <p className="secure-card__title">{t('secureCards.connectTitle', { platform: name })}</p>
+          <p className="secure-card__text" title={reason}>
+            {reason}
+          </p>
+        </div>
+        <div className="secure-card__actions">
+          <Button size="sm" variant="ghost" onClick={ignore} isLoading={isIgnoring} disabled={isOpening}>
+            {t('secureCards.ignore')}
+          </Button>
+          <Button size="sm" variant="primary" onClick={open} isLoading={isOpening} disabled={isIgnoring} aria-label={t('secureCards.connect', { platform: name })}>
+            {t('secureCards.connectShort')}
+          </Button>
+        </div>
+        <ConnectPlatformModal platform={platform} onClose={() => setPlatform(null)} onConnected={() => onResolved?.({ status: 'approved' })} />
+      </div>
+    );
+  }
+
   return (
     <div className={`secure-card ${ignored ? 'secure-card--muted' : ''} ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title}>
       <Icon name="link" size={16} className="secure-card__icon" />

@@ -17,6 +17,11 @@ import RechargeCard from '../recharge/RechargeCard';
 import { ReactionBadge, ReactionPicker, useLongPress } from './Reactions';
 import { QuotedMessage, mergeHandlers, useSwipeToReply } from './ReplyQuote';
 import { canQuote } from './replyTo';
+import MessageMenu from './MessageMenu';
+import { menuItems } from './menuOptions';
+import { useMessageMenu } from './useMessageMenu';
+import { useTypewriter } from './typewriter';
+import Modal from '../../components/Modal';
 import './MessageBubble.css';
 
 const COPIED_RESET_MS = 1500;
@@ -31,14 +36,33 @@ export default memo(function MessageBubble({ message, isFirstInGroup, isLastInGr
   );
 });
 
-function UserMessage({ message, groupClass, canEdit, onEdit, onReply, assistantName }) {
+function UserMessage({ message, groupClass, canEdit, canChange, onEdit, onDelete, onReply, assistantName }) {
   const { user } = useAuth();
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
-  // Reply: hover button (desktop), swipe right or long-press menu (phone)
+  const [confirm, setConfirm] = useState(null); // 'delete' | 'edit' (an earlier message)
+  // Reply: hover button (desktop), swipe right or the long-press menu (phone)
   const canReply = Boolean(onReply) && canQuote(message);
-  const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const longPress = useLongPress(() => canReply && setIsMenuOpen(true));
+  const isSaved = !message.isPending && !String(message.id).startsWith('tmp') && !String(message.id).startsWith('user_');
+  const items = menuItems(message, {
+    canReply,
+    canEdit: Boolean(onEdit) && canChange && isSaved,
+    canDelete: Boolean(onDelete) && canChange && isSaved,
+  });
+  const startEdit = () => {
+    setDraft(message.content);
+    setIsEditing(true);
+  };
+  const menu = useMessageMenu({
+    items,
+    text: message.content,
+    onAction: (id) => {
+      if (id === 'reply') onReply(message);
+      else if (id === 'edit') (canEdit ? startEdit() : setConfirm('edit'));
+      else if (id === 'delete') setConfirm('delete');
+    },
+  });
+  const longPress = useLongPress(() => items.length && menu.openSheet());
   const swipe = useSwipeToReply(() => onReply(message), canReply);
 
   const save = () => {
@@ -84,7 +108,7 @@ function UserMessage({ message, groupClass, canEdit, onEdit, onReply, assistantN
   }
 
   return (
-    <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''}`} data-message-id={message.id}>
+    <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''} ${menu.isOpen ? 'message--menu-open' : ''}`} data-message-id={message.id}>
       <Avatar className="message__user-avatar" name={user?.name} src={user?.avatarUrl} size={26} />
       <div className="message__stack">
         {message.replyTo && <QuotedMessage replyTo={message.replyTo} assistantName={assistantName} align="end" />}
@@ -92,10 +116,11 @@ function UserMessage({ message, groupClass, canEdit, onEdit, onReply, assistantN
         <div
           className={`message__bubble-wrap message__swipe ${swipe.offset ? 'message__swipe--dragging' : ''} ${longPress.pressed ? 'message__content--pressed' : ''}`}
           style={swipe.offset ? { transform: `translateX(${swipe.offset}px)` } : undefined}
-          {...(canReply ? mergeHandlers(longPress.handlers, swipe.handlers) : {})}
+          {...mergeHandlers(items.length ? longPress.handlers : {}, canReply ? swipe.handlers : {}, menu.contextMenuProps)}
         >
-          <div className="message__bubble">{message.content}</div>
-          {isMenuOpen && <ReactionPicker onReply={() => onReply(message)} onClose={() => setIsMenuOpen(false)} />}
+          <div className="message__bubble" ref={menu.contentRef}>
+            {message.content}
+          </div>
           {message.reactions?.agent && (
             <span className="message__reaction message__reaction--start">
               <ReactionBadge emoji={message.reactions.agent} by="agent" />
@@ -111,32 +136,82 @@ function UserMessage({ message, groupClass, canEdit, onEdit, onReply, assistantN
               icon="edit"
               size={15}
               label={t('chat.edit')}
-              onClick={() => {
-                setDraft(message.content);
-                setIsEditing(true);
-              }}
+              onClick={startEdit}
             />
           )}
         </div>
       </div>
+      {menu.menu && <MessageMenu {...menu.menu} />}
+      <ConfirmModal
+        kind={confirm}
+        onCancel={() => setConfirm(null)}
+        onConfirm={() => {
+          const kind = confirm;
+          setConfirm(null);
+          if (kind === 'delete') onDelete(message.id);
+          else if (kind === 'edit') startEdit();
+        }}
+      />
     </div>
   );
 }
 
-function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, onReact, onReply, speech }) {
+/** "Delete this message?" / "Edit an earlier message?" — one small confirm dialog. */
+function ConfirmModal({ kind, onCancel, onConfirm }) {
+  const isDelete = kind === 'delete';
+  return (
+    <Modal
+      isOpen={Boolean(kind)}
+      onClose={onCancel}
+      size="sm"
+      title={isDelete ? t('messageMenu.deleteTitle') : t('messageMenu.editLaterTitle')}
+      description={isDelete ? t('messageMenu.deleteBody') : t('messageMenu.editLaterBody')}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onCancel}>
+            {t('common.cancel')}
+          </Button>
+          <Button variant={isDelete ? 'danger' : 'primary'} onClick={onConfirm}>
+            {isDelete ? t('messageMenu.deleteConfirm') : t('messageMenu.editLaterConfirm')}
+          </Button>
+        </>
+      }
+    />
+  );
+}
+
+function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, onReact, onReply, onSaveToLibrary, speech }) {
+  // Live replies type themselves out; history shows at once (see typewriter.js)
+  const typed = useTypewriter(message.content, message.animate);
   const isWaiting = message.isStreaming && !message.content;
   const isSpeaking = speech.speakingId === message.id;
-  // false | 'react' (smiley button: emoji only) | 'menu' (long-press: emoji + Reply)
+  // Smiley button (desktop) or "React" in the right-click menu: the emoji row
   const [isPicking, setIsPicking] = useState(false);
-  const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp');
+  const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp') && !String(message.id).startsWith('reply_');
   const canReply = Boolean(onReply) && canQuote(message) && !message.notice;
-  const longPress = useLongPress(() => (canReact || canReply) && setIsPicking('menu'));
-  const swipe = useSwipeToReply(() => onReply(message), canReply);
   const myReaction = message.reactions?.user ?? null;
-  const touchHandlers = canReact || canReply ? mergeHandlers(longPress.handlers, swipe.handlers) : {};
+  const items = menuItems(message, {
+    canReply,
+    canReact,
+    canRegenerate: canRegenerate && !message.error,
+    canSave: Boolean(onSaveToLibrary) && !message.notice && !message.error,
+  });
+  const menu = useMessageMenu({
+    items,
+    text: message.content,
+    onAction: (id) => {
+      if (id === 'reply') onReply(message);
+      else if (id === 'react') setIsPicking(true);
+      else if (id === 'regenerate') onRegenerate(message.id);
+      else if (id === 'save') onSaveToLibrary(message);
+    },
+  });
+  const longPress = useLongPress(() => items.length && menu.openSheet());
+  const swipe = useSwipeToReply(() => onReply(message), canReply);
+  const touchHandlers = mergeHandlers(items.length ? longPress.handlers : {}, canReply ? swipe.handlers : {}, menu.contextMenuProps);
 
   return (
-    <div className={`message message--assistant ${groupClass}`} data-message-id={message.id}>
+    <div className={`message message--assistant ${groupClass} ${menu.isOpen ? 'message--menu-open' : ''}`} data-message-id={message.id}>
       <div className="message__avatar">{showOrb && <BrandMark size={24} state={message.isStreaming ? 'thinking' : 'idle'} />}</div>
 
       <div className="message__body">
@@ -146,7 +221,8 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
           <TypingIndicator label={t('chat.typing', { name: assistantName })} />
         ) : (
           <div
-            className={`${message.isStreaming ? 'message__content message__content--streaming' : 'message__content'} message__swipe ${swipe.offset ? 'message__swipe--dragging' : ''} ${longPress.pressed ? 'message__content--pressed' : ''}`}
+            ref={menu.contentRef}
+            className={`${message.isStreaming || typed.isTyping ? 'message__content message__content--streaming' : 'message__content'} message__swipe ${swipe.offset ? 'message__swipe--dragging' : ''} ${longPress.pressed ? 'message__content--pressed' : ''}`}
             style={swipe.offset ? { transform: `translateX(${swipe.offset}px)` } : undefined}
             {...touchHandlers}
           >
@@ -156,16 +232,9 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
                 {message.content}
               </p>
             ) : (
-              <Markdown text={message.content} />
+              <Markdown text={typed.text} />
             )}
-            {isPicking && (
-              <ReactionPicker
-                current={myReaction}
-                onPick={canReact ? (emoji) => onReact(message.id, emoji) : undefined}
-                onReply={isPicking === 'menu' && canReply ? () => onReply(message) : undefined}
-                onClose={() => setIsPicking(false)}
-              />
-            )}
+            {isPicking && canReact && <ReactionPicker current={myReaction} onPick={(emoji) => onReact(message.id, emoji)} onClose={() => setIsPicking(false)} />}
           </div>
         )}
 
@@ -205,11 +274,20 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
           </div>
         )}
 
+        {menu.menu && (
+          <MessageMenu
+            {...menu.menu}
+            // On the phone sheet the emoji row sits on top, so "React" isn't listed twice
+            items={menu.menu.variant === 'sheet' ? menu.menu.items.filter((item) => item.id !== 'react') : menu.menu.items}
+            reactions={menu.menu.variant === 'sheet' && canReact ? { current: myReaction, onPick: (emoji) => onReact(message.id, emoji) } : null}
+          />
+        )}
+
         {!message.isStreaming && !message.error && (
-          <div className="message__actions">
+          <div className={`message__actions ${typed.isTyping ? 'message__actions--typing' : ''}`}>
             <CopyButton text={message.content} />
             {canReact && (
-              <IconButton icon="smile" size={15} label={t('reactions.add')} isActive={Boolean(isPicking)} onClick={() => setIsPicking((open) => (open ? false : 'react'))} />
+              <IconButton icon="smile" size={15} label={t('reactions.add')} isActive={isPicking} onClick={() => setIsPicking((open) => !open)} />
             )}
             {canReply && <IconButton icon="reply" size={15} label={t('reply.action')} onClick={() => onReply(message)} />}
             {FEATURES.readAloud && speech.isSupported && (

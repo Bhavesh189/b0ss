@@ -1,7 +1,7 @@
 import { openSocket } from '../http/socket';
 import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
-import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho, recognitionLang, scriptLanguage } from '../../features/call/turnTaking';
+import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, echoTrimSamples, estimateSpeechMs, isLikelyEcho, MIN_UTTERANCE_MS, recognitionLang, scriptLanguage, stripEcho } from '../../features/call/turnTaking';
 import { pickDeviceVoice } from '../../features/call/voiceChoice';
 import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
 import { createLatencyGuard, preferHindiOverUrdu } from '../../features/voiceEngine/deviceGate';
@@ -65,8 +65,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
       const voice = createDeviceVoice(voiceId);
       // On-device models (voiceEngine.js): start loading now, never wait for them
       engine.prepareForCall();
-      const modelVoice = createModelVoice();
-      const userPickedVoice = String(voiceId ?? '').startsWith('device:');
+      const modelVoice = createModelVoice(kokoroName(voiceId));
+      // A device voice the user picked always speaks; otherwise Kokoro (its pick, or the default) for English
+      let userPickedVoice = String(voiceId ?? '').startsWith('device:');
       const sttGuard = createLatencyGuard({ slowMs: 2000 });
       const ttsGuard = createLatencyGuard({ slowMs: 2000 });
       let listenMode = null; // 'model' | 'server' | 'device'
@@ -82,6 +83,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let speaking = null; // { text, startedAt, kind: 'audio' | 'device' }
       let awaitingAudio = null; // caption that a server audio frame will voice
       const spoken = []; // recent B0SS lines (echo check)
+      let lastSpokeEndedAt = -Infinity; // when B0SS last stopped talking (echo trim)
+      let segmentStartAt = null; // VAD: when the current utterance started
+      let discardRecording = false; // server STT: dropping a recording that held B0SS's voice
       const detector = createBargeInDetector();
       const endOfTurn = createEndOfTurnDetector();
 
@@ -162,8 +166,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (line) line.endsAt = Date.now();
         const { text } = speaking;
         speaking = null;
+        lastSpokeEndedAt = Date.now();
         onEvent({ type: 'speech', state: 'end', text, interrupted });
         socket.send({ type: 'playback', state: 'end' });
+        // Second-turn fix: the next turn must start clean, not continue the
+        // recording / phrase that holds B0SS's own voice (see turnTaking.js).
+        if (listenMode === 'device' && !interrupted) recognizer?.restart();
+        if (listenMode === 'server') restartServerRecording();
       }
 
       /** The user talks over B0SS: silence it at once and listen. */
@@ -179,7 +188,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       function onHeard(text, isFinal) {
         if (muted || ended) return;
-        const clean = String(text ?? '').trim();
+        // B0SS's own last words at the front of the phrase are cut off, the rest is the user
+        const clean = stripEcho(String(text ?? '').trim(), spoken, Date.now());
         if (!clean) return;
         if (isLikelyEcho(clean, spoken, Date.now())) return; // B0SS hearing itself
         if (speaking) {
@@ -212,7 +222,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
         try {
           const started = await engine.startVad(micStream, {
             silenceMs: 1600,
-            onSpeechStart: () => !speaking && !muted && socket.send({ type: 'user_speaking' }),
+            onSpeechStart: () => {
+              segmentStartAt = Date.now();
+              if (!speaking && !muted) socket.send({ type: 'user_speaking' });
+            },
             onSpeechEnd: (audio) => onModelUtterance(audio),
           });
           if (ended) return started.destroy();
@@ -233,21 +246,28 @@ export function createCallApi(http, { voiceSocketUrl }) {
         }
       }
 
-      async function onModelUtterance(audio) {
+      async function onModelUtterance(rawAudio) {
+        const startedAt = segmentStartAt;
+        segmentStartAt = null;
         if (muted || ended || speaking) return; // B0SS talking: barge-in is the level detector's job
+        // The utterance may have started while B0SS was still talking (its
+        // echo, then the user's reply in one piece): keep only the user's part.
+        const cut = echoTrimSamples({ length: rawAudio.length, speechStartAt: startedAt ?? NaN, assistantEndedAt: lastSpokeEndedAt });
+        const audio = cut ? rawAudio.subarray(cut) : rawAudio;
+        if (audio.length < (MIN_UTTERANCE_MS / 1000) * 16000) return;
         onEvent({ type: 'caption', role: 'user', text: '…', final: false });
         const t0 = performance.now();
         try {
           const out = await engine.transcribeOnDevice(audio, { userLanguage: language });
           const ms = performance.now() - t0;
-          const text = String(out.text ?? '').trim();
+          const text = stripEcho(String(out.text ?? '').trim(), spoken, Date.now());
           if (text && !isLikelyEcho(text, spoken, Date.now())) {
             onEvent({ type: 'caption', role: 'user', text, final: false });
             socket.send({ type: 'text', text });
             const lang = preferHindiOverUrdu(out.language, language);
             if (lang && lang !== heardLang) heardLang = lang;
           } else onEvent({ type: 'caption', role: 'user', text: '', final: false });
-          if (sttGuard.record(ms) || engine.lowMemory()) fallBackFromModel();
+          if (sttGuard.record(ms, { audioMs: (audio.length / 16000) * 1000 }) || engine.lowMemory()) fallBackFromModel();
         } catch {
           fallBackFromModel();
         }
@@ -267,7 +287,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
           listenMode = 'server';
           recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
           // The server drops audio while B0SS speaks; don't even send it
-          recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && socket.sendBinary(event.data);
+          recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && !discardRecording && socket.sendBinary(event.data);
           recorder.start(AUDIO_CHUNK_MS);
         } else if (Recognition) {
           listenMode = 'device';
@@ -286,6 +306,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
         recorder.onstop = () => {
           recorder.onstop = null;
           socket.send({ type: 'eot' });
+          if (!ended) recorder.start(AUDIO_CHUNK_MS);
+        };
+        recorder.stop();
+      }
+
+      // Server STT: when B0SS stops talking, start a brand-new recording. The
+      // server drops everything buffered when B0SS starts a line, which also
+      // dropped the recording's header, so turn 2 onwards could not be decoded.
+      function restartServerRecording() {
+        endOfTurn.reset();
+        if (!recorder || recorder.state === 'inactive' || ended) return;
+        discardRecording = true;
+        recorder.onstop = () => {
+          recorder.onstop = null;
+          discardRecording = false;
           if (!ended) recorder.start(AUDIO_CHUNK_MS);
         };
         recorder.stop();
@@ -340,6 +375,12 @@ export function createCallApi(http, { voiceSocketUrl }) {
           }
           socket.send({ type: 'mute', muted });
         },
+        /** Voice picked on the call screen: used from the next spoken reply on. */
+        setVoice(nextId) {
+          userPickedVoice = String(nextId ?? '').startsWith('device:');
+          voice.setVoiceId(nextId);
+          modelVoice.setVoice(kokoroName(nextId));
+        },
         setSpeaker(on) {
           player.setMuted(!on);
           voice.setMuted(!on);
@@ -384,12 +425,14 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
     r.interimResults = true;
     r.maxAlternatives = 1;
     r.onresult = (event) => {
+      if (r !== recognition) return;
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         const result = event.results[i];
         onHeard(result[0]?.transcript ?? '', result.isFinal);
       }
     };
     r.onend = () => {
+      if (r !== recognition) return; // an old session ending after restart()/setLanguage(): ignore
       running = false;
       onRestart?.();
       // Browsers stop after a silence; keep listening for the whole call
@@ -415,6 +458,18 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
 
   return {
     start,
+    /** A fresh session (same language): the next phrase never continues the last one. */
+    restart() {
+      if (!wanted) return;
+      try {
+        recognition?.abort();
+      } catch {
+        /* not started */
+      }
+      recognition = null;
+      running = false;
+      setTimeout(() => wanted && isActive() && start(), 120);
+    },
     setLanguage(code) {
       const next = recognitionLang(code);
       if (next === lang) return;
@@ -499,8 +554,11 @@ function loadVoices(timeoutMs = VOICES_WAIT_MS) {
   per word/sentence when the voice reports them, onEnd (finished, failed or
   stuck: a watchdog ends a line that never reports `end`).
 */
+/** 'kokoro:am_michael' -> 'am_michael' (null for any other voice id). */
+const kokoroName = (voiceId) => (String(voiceId ?? '').startsWith('kokoro:') ? String(voiceId).slice(7) : null);
+
 function createDeviceVoice(voiceId) {
-  const preferredUri = String(voiceId ?? '').startsWith('device:') ? String(voiceId).slice(7) : null;
+  let preferredUri = String(voiceId ?? '').startsWith('device:') ? String(voiceId).slice(7) : null;
   let muted = false;
   let current = null;
   let fallbackTimer = null;
@@ -588,6 +646,9 @@ function createDeviceVoice(voiceId) {
     setMuted(value) {
       muted = value;
     },
+    setVoiceId(nextId) {
+      preferredUri = String(nextId ?? '').startsWith('device:') ? String(nextId).slice(7) : null;
+    },
     stop() {
       const was = current;
       current = null;
@@ -606,7 +667,8 @@ function createDeviceVoice(voiceId) {
   reply is handed to the browser voice instead (onSlow), so B0SS never sits
   silent waiting for the model.
 */
-function createModelVoice() {
+function createModelVoice(initialVoice = null) {
+  let kokoroVoice = initialVoice; // null = the engine's default (am_michael)
   let ctx = null;
   let muted = false;
   let current = null; // { text, sources: [] }
@@ -645,7 +707,8 @@ function createModelVoice() {
         notifyIdle();
       };
       (async () => {
-        let next = chunks.length ? engine.synthesizeOnDevice(chunks[0]) : null;
+        const voiceName = kokoroVoice ?? undefined;
+        let next = chunks.length ? engine.synthesizeOnDevice(chunks[0], { voice: voiceName }) : null;
         let offset = 0;
         for (let i = 0; i < chunks.length; i += 1) {
           let out;
@@ -659,7 +722,7 @@ function createModelVoice() {
             return;
           }
           if (current !== line) return;
-          next = i + 1 < chunks.length ? engine.synthesizeOnDevice(chunks[i + 1]) : null;
+          next = i + 1 < chunks.length ? engine.synthesizeOnDevice(chunks[i + 1], { voice: voiceName }) : null;
           if (i === 0) cbs.onStart?.();
           cbs.onBoundary?.({ charIndex: offset, charLength: chunks[i].length, name: 'sentence' });
           pulseSpeech(0.9);
@@ -677,6 +740,9 @@ function createModelVoice() {
         idleWaiters.push(resolve);
         setTimeout(resolve, timeoutMs);
       });
+    },
+    setVoice(name) {
+      kokoroVoice = name ?? null;
     },
     setMuted(value) {
       muted = value;

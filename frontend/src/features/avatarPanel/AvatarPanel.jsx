@@ -7,13 +7,14 @@
              it is doing; a ring turns around it while it works
     name     B0SS under the avatar, with a live state line: "Free right
              now", "Working…", or "Hunting · <current step>"
+    actions  Call (full-width accent), then Schedule message + Hide (Hide
+             tucks the panel away; the tab on the right edge brings it back)
+    scheduled the user's scheduled messages (text, time, Cancel), or a
+             quiet "Nothing scheduled" line
     steps    every step of this hunt as its own card, oldest at the top:
              a spinner while it runs, a green tick when done, the next
              step added underneath. Saved with the hunt (the server
              rebuilds them from the hunt's log), so they survive reloads.
-    actions  Call (full-width accent), then Schedule message + Hide (Hide
-             tucks the panel away; the tab
-             on the right edge brings it back)
   When closed, a small tab on the right edge brings it back. Below 1100px
   the panel is not rendered; the header DP opens <AvatarSheet> instead.
 */
@@ -28,6 +29,7 @@ import { StatusLabel, useAvatarActivity, useAvatarSteps } from '../avatar';
 import { DEFAULT_LABELS } from '../avatar/avatarStore';
 import AvatarStage from './AvatarStage';
 import ScheduleMessageDialog from './ScheduleMessage';
+import ScheduledList from './ScheduledList';
 import { useCallPath } from '../call/callLink';
 import { setAvatarPanelOpen, useAvatarPanel } from './avatarPanelStore';
 import './AvatarPanel.css';
@@ -66,6 +68,7 @@ export default function AvatarPanel() {
           <span>{t('avatarPanel.closeShort')}</span>
         </button>
       </div>
+      <ScheduledList />
       <StepLog />
       <ScheduleMessageDialog isOpen={scheduleOpen} onClose={() => setScheduleOpen(false)} />
     </aside>

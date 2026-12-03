@@ -63,6 +63,80 @@ export function isLikelyEcho(heard, spoken, now) {
   return false;
 }
 
+/*
+  Second-turn fix (Bhavesh, 2026-12-03: "first turn is heard, later turns
+  are cut off / not heard"). Root cause: the mic keeps listening while B0SS
+  talks, so the tail of B0SS's own voice and the user's reply ended up in ONE
+  utterance (the VAD only closes a turn after 1.6 s of quiet, and the browser
+  recogniser keeps one running phrase). The echo check then threw the whole
+  thing away (mostly B0SS's words) or sent B0SS's words + a clipped reply.
+  The first turn worked because nothing was spoken right before it.
+  Fix: cut B0SS's part off the front instead of judging the whole utterance:
+    - echoTrimSamples(): on-device Whisper path, drop the audio recorded
+      before B0SS stopped talking (+ a short tail), keep the user's part;
+    - stripEcho(): on the transcript (both paths), remove a leading run of
+      words that is B0SS's own recent line;
+    - the browser recogniser starts a fresh session when B0SS finishes, so
+      the next turn never continues B0SS's phrase (call.js).
+*/
+
+const STRIP_WINDOW_MS = 15000;
+
+/** Words of a transcript with their normalised form (original text is kept). */
+function tokens(text) {
+  return String(text ?? '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((raw) => ({ raw, norm: normalizeSpeech(raw) }))
+    .filter((token) => token.norm);
+}
+
+/**
+ * Removes B0SS's own words from the START of what the mic heard (echo of the
+ * line it just finished) and returns the user's part, in their own words and
+ * script. Needs a run of >= 2 words that appears, in order, in a line B0SS
+ * spoke within the echo window, so a user who happens to start with the same
+ * single word is never cut.
+ * @returns {string} the user's words ('' when it was all echo)
+ */
+export function stripEcho(heard, spoken, now) {
+  const words = tokens(heard);
+  if (!words.length) return '';
+  let best = 0;
+  for (const line of spoken ?? []) {
+    if (!line?.text) continue;
+    // Wide window: the check runs when the turn ends, which can be many seconds
+    // after its first (echo) words; the 2-word run keeps it safe
+    if (now < (line.startedAt ?? 0) - 250 || now > (line.endsAt ?? 0) + STRIP_WINDOW_MS) continue;
+    const ref = normalizeSpeech(line.text).split(' ').filter(Boolean);
+    // Longest prefix of `words` that is a contiguous run somewhere in `ref`
+    for (let start = 0; start < ref.length; start += 1) {
+      let k = 0;
+      while (k < words.length && start + k < ref.length && ref[start + k] === words[k].norm) k += 1;
+      if (k > best) best = k;
+    }
+  }
+  if (best < 2) return String(heard).trim();
+  return words.slice(best).map((token) => token.raw).join(' ');
+}
+
+/**
+ * On-device listening: how many samples at the start of a VAD utterance were
+ * recorded while B0SS was still talking (plus `tailMs` of its echo dying out).
+ * The utterance is assumed to start `prePadMs` before onSpeechStart fired.
+ * @returns {number} samples to drop from the front (0..length)
+ */
+export function echoTrimSamples({ length, sampleRate = 16000, speechStartAt, assistantEndedAt, prePadMs = 300, tailMs = 250 }) {
+  if (!Number.isFinite(speechStartAt) || !Number.isFinite(assistantEndedAt) || !(length > 0)) return 0;
+  const audioStartAt = speechStartAt - prePadMs;
+  const cutAt = assistantEndedAt + tailMs;
+  if (cutAt <= audioStartAt) return 0;
+  return Math.min(length, Math.round(((cutAt - audioStartAt) / 1000) * sampleRate));
+}
+
+/** Shortest piece of audio worth transcribing (shorter = a cough, a click, echo). */
+export const MIN_UTTERANCE_MS = 300;
+
 /**
  * Mic-level barge-in. Feed it the mic RMS (0..1) every ~50 ms.
  *   detector.update(level, now, { assistantSpeaking }) -> true once per barge-in

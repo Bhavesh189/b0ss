@@ -29,7 +29,7 @@ import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, search
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
-import { consumeMessage, assertCanReply, rememberLanguage, refundFreeMessage } from './messageGate.js';
+import { consumeMessage, rememberLanguage, refundFreeMessage } from './messageGate.js';
 import { detectUserLanguage } from './rechargeText.js';
 import { redactSecrets } from '../lib/redact.js';
 import { isAdminUser } from '../lib/controlToken.js';
@@ -105,7 +105,9 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
 
   // Message gate: one free message per account (and device/network), then a
   // recharged balance. Throws 402 recharge_required with the localized text.
-  const gate = regenerateOf ? await assertCanReply(userId, { language }) : await consumeMessage(userId, { language, deviceHash });
+  // A regenerated reply costs the same as a new message (Bhavesh's rule), so it
+  // goes through the same gate: free messages / test-mode limit / balance.
+  const gate = await consumeMessage(userId, { language, deviceHash });
   // Out of tokens / platform budget? Answer 402 now, before the stream starts.
   await assertWithinBudget(userId, { free: Boolean(gate.free) });
 

@@ -19,6 +19,7 @@ import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
+import { announceScheduledChanged, formatWhen, SCHEDULED_CHANGED } from './ScheduledList';
 import './ScheduleMessage.css';
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -40,8 +41,6 @@ const timeZone = () => {
   }
 };
 
-const formatWhen = (iso) =>
-  new Date(iso).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 
 export default function ScheduleMessageDialog({ isOpen, onClose }) {
   const toast = useToast();
@@ -72,6 +71,13 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
     load();
   }, [isOpen, currentChatId, load]);
 
+  // Changed elsewhere (scheduled here, cancelled in the panel): reload while open
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    window.addEventListener(SCHEDULED_CHANGED, load);
+    return () => window.removeEventListener(SCHEDULED_CHANGED, load);
+  }, [isOpen, load]);
+
   const submit = async () => {
     const text = content.trim();
     if (!text) return setError(t('scheduleMessage.empty'));
@@ -88,7 +94,7 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
       });
       setContent('');
       toast.success(t('scheduleMessage.scheduled', { when: formatWhen(item.nextRunAt ?? at.toISOString()) }));
-      load();
+      announceScheduledChanged(); // the desktop panel's list updates too
     } catch (err) {
       setError(err?.code === 'recharge_required' ? t('scheduleMessage.rechargeNeeded') : errorMessage(err));
     } finally {
@@ -101,6 +107,7 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
       await api.scheduledMessages.cancel(id);
       setList((prev) => ({ ...prev, items: prev.items.filter((item) => item.id !== id) }));
       toast.success(t('scheduleMessage.cancelled'));
+      announceScheduledChanged();
     } catch (err) {
       toast.error(errorMessage(err));
     }

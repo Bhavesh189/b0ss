@@ -77,7 +77,9 @@ export function useChat(chatId) {
         setMessages((current) => {
           const exists = message && current.some((item) => item.id === message.id && item.id !== currentReplyId);
           if (!message || exists || !message.content) return current.filter((item) => item.id !== currentReplyId);
-          return current.map((item) => (item.id === currentReplyId ? message : item));
+          // Keep the bubble's React key (clientKey) so it isn't remounted: a
+          // reply still typing itself out carries on instead of jumping to the end.
+          return current.map((item) => (item.id === currentReplyId ? { ...message, clientKey: item.clientKey ?? item.id, animate: true } : item));
         });
 
       const onEvent = (event) => {
@@ -141,7 +143,7 @@ export function useChat(chatId) {
             break;
           case 'done':
             if (event.message && messagesRef.current.some((message) => message.id === event.message.id && message.id !== currentReplyId)) finishBubble(null);
-            else if (event.message) setMessages((current) => current.map((message) => (message.id === currentReplyId ? event.message : message)));
+            else if (event.message) setMessages((current) => current.map((message) => (message.id === currentReplyId ? { ...event.message, clientKey: message.clientKey ?? message.id, animate: true } : message)));
             else finishBubble(null);
             if (event.chat) {
               upsert(event.chat);
@@ -196,6 +198,7 @@ export function useChat(chatId) {
     content: '',
     createdAt: new Date().toISOString(),
     isStreaming: true,
+    animate: true, // written right now -> types itself out (history never does)
   });
 
   const sendInternal = useCallback(
@@ -315,7 +318,11 @@ export function useChat(chatId) {
       switch (event.type) {
         case 'message_added':
           if (isLocalStream || !event.message) return;
-          setMessages((current) => (current.some((message) => message.id === event.message.id) ? current : [...current, event.message]));
+          // Arrived live (another device / a scheduled run): types itself out once
+          setMessages((current) => (current.some((message) => message.id === event.message.id) ? current : [...current, { ...event.message, animate: event.message.role === 'assistant' }]));
+          break;
+        case 'message_deleted':
+          if (event.messageId) setMessages((current) => current.filter((message) => message.id !== event.messageId));
           break;
         case 'message_reaction':
           if (event.messageId && event.reactions) patchMessage(event.messageId, () => ({ reactions: event.reactions }));
@@ -437,6 +444,22 @@ export function useChat(chatId) {
     [chatId, sendInternal, streamReply],
   );
 
+  // Message menu -> Delete (your own messages only). Removed at once; put back if the server refuses.
+  const deleteMessage = useCallback(
+    async (messageId) => {
+      const before = messagesRef.current;
+      setMessages((current) => current.filter((message) => message.id !== messageId));
+      try {
+        await api.chats.deleteMessage(chatId, messageId);
+        return true;
+      } catch (error) {
+        setMessages(before);
+        throw error;
+      }
+    },
+    [chatId],
+  );
+
   const setFeedback = useCallback(
     (messageId, value) => {
       patchMessage(messageId, () => ({ feedback: value }));
@@ -477,6 +500,7 @@ export function useChat(chatId) {
     stop,
     editAndResend,
     regenerate,
+    deleteMessage,
     setFeedback,
     setReaction,
     loadEarlier,

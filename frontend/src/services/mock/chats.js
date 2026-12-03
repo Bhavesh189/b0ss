@@ -165,6 +165,13 @@ export const mockChatsApi = {
     return { ok: true, reactions: message.reactions };
   },
 
+  async deleteMessage(chatId, messageId) {
+    await delay(80);
+    const list = messagesOf(chatId);
+    const at = list.findIndex((item) => item.id === messageId && item.role === 'user');
+    if (at !== -1) list.splice(at, 1);
+  },
+
   async getSuggestions() {
     await delay(100);
     return env.mockSeed ? [...suggestions] : [];
