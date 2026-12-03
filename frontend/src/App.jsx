@@ -1,6 +1,7 @@
 import { Suspense } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import RequireAuth from './components/RequireAuth';
+import RouteMeta from './components/RouteMeta';
 import ChatPage from './features/chat/ChatPage';
 import AppLayout from './layouts/AppLayout';
 import NotFoundPage from './pages/NotFoundPage';
@@ -32,33 +33,37 @@ const page = (element) => <Suspense fallback={<div className="route-loading" ari
 // Paths here match ROUTES in src/config/app.js
 export default function App() {
   return (
-    <Routes>
-      <Route path="login" element={page(<LoginPage />)} />
-      <Route path="signup" element={page(<SignupPage />)} />
-      {/* Legal pages are public: they must be readable before signing up */}
-      <Route path="legal/:page" element={page(<LegalPage />)} />
-      <Route path="admin" element={page(<AdminPage />)} />
+    <>
+      {/* Title, description, canonical and robots for the current route (src/config/seo.js) */}
+      <RouteMeta />
+      <Routes>
+        <Route path="login" element={page(<LoginPage />)} />
+        <Route path="signup" element={page(<SignupPage />)} />
+        {/* Legal pages are public: they must be readable before signing up */}
+        <Route path="legal/:page" element={page(<LegalPage />)} />
+        <Route path="admin" element={page(<AdminPage />)} />
 
-      <Route element={<RequireAuth />}>
-        <Route element={<AppLayout />}>
-          <Route index element={<ChatPage />} />
-          <Route path="chat/:chatId" element={<ChatPage />} />
-          <Route path="goals" element={page(<GoalsPage />)} />
-          <Route path="feed" element={page(<FeedPage />)} />
-          <Route path="armory" element={page(<ArmoryPage />)} />
-          <Route path="library" element={page(<LibraryPage />)} />
-          <Route path="war-room" element={page(<WarRoomPage />)} />
-          {/* Old name of the War Room */}
-          <Route path="spaces" element={<Navigate to="/war-room" replace />} />
-          <Route path="usage" element={page(<UsagePage />)} />
-          <Route path="settings" element={page(<SettingsPage />)} />
-          <Route path="settings/:section" element={page(<SettingsPage />)} />
-          <Route path="*" element={<NotFoundPage />} />
+        <Route element={<RequireAuth />}>
+          <Route element={<AppLayout />}>
+            <Route index element={<ChatPage />} />
+            <Route path="chat/:chatId" element={<ChatPage />} />
+            <Route path="goals" element={page(<GoalsPage />)} />
+            <Route path="feed" element={page(<FeedPage />)} />
+            <Route path="armory" element={page(<ArmoryPage />)} />
+            <Route path="library" element={page(<LibraryPage />)} />
+            <Route path="war-room" element={page(<WarRoomPage />)} />
+            {/* Old name of the War Room */}
+            <Route path="spaces" element={<Navigate to="/war-room" replace />} />
+            <Route path="usage" element={page(<UsagePage />)} />
+            <Route path="settings" element={page(<SettingsPage />)} />
+            <Route path="settings/:section" element={page(<SettingsPage />)} />
+            <Route path="*" element={<NotFoundPage />} />
+          </Route>
+
+          {/* The call screen is full-screen, so it sits outside the main layout */}
+          <Route path="call" element={page(<CallScreen />)} />
         </Route>
-
-        {/* The call screen is full-screen, so it sits outside the main layout */}
-        <Route path="call" element={page(<CallScreen />)} />
-      </Route>
-    </Routes>
+      </Routes>
+    </>
   );
 }

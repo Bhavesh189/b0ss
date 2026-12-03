@@ -83,3 +83,27 @@ button.reaction-badge:hover {
     animation: none;
   }
 }
+
+/* "Reply" in the long-press menu: first, so it is never scrolled off a narrow phone */
+.reaction-picker__item--action {
+  order: -1;
+  display: inline-flex;
+  gap: 6px;
+  width: auto;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+
+.reaction-picker__item--action:hover,
+.reaction-picker__item--action:focus-visible {
+  transform: none;
+}
+
+/* Your own message: the menu opens from the right edge of the bubble */
+.message--user .reaction-picker {
+  left: auto;
+  right: 0;
+}

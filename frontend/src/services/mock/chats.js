@@ -1,3 +1,4 @@
+import { quoteOf } from '../../features/chat/replyTo';
 import { ApiError } from '../http/errors';
 import { pickReply } from './fixtures/replies';
 import { suggestions } from './fixtures/suggestions';
@@ -91,13 +92,13 @@ export const mockChatsApi = {
   },
 
   // Mock: no running turn to fold into; just store the message.
-  async queueMessage(chatId, { content }) {
-    const message = { id: `msg_${Math.random().toString(36).slice(2, 10)}`, role: 'user', content, attachments: [], createdAt: new Date().toISOString() };
+  async queueMessage(chatId, { content, replyToId }) {
+    const message = { id: `msg_${Math.random().toString(36).slice(2, 10)}`, role: 'user', content, attachments: [], createdAt: new Date().toISOString(), ...mockReplyTo(chatId, replyToId) };
     findChat(chatId).messages?.push?.(message);
     return clone({ message, folded: true });
   },
 
-  async sendMessage(chatId, { content, attachmentIds = [], editOf }, { onEvent, signal }) {
+  async sendMessage(chatId, { content, attachmentIds = [], editOf, replyToId }, { onEvent, signal }) {
     const chat = findChat(chatId);
     // Dev-only: preview the recharge card (VITE_MOCK_RECHARGE=ar|hi|en...).
     if (import.meta.env.DEV && import.meta.env.VITE_MOCK_RECHARGE) {
@@ -121,6 +122,7 @@ export const mockChatsApi = {
       content,
       attachments: attachmentsFor(attachmentIds),
       createdAt: new Date().toISOString(),
+      ...mockReplyTo(chatId, replyToId),
     };
     messages.push(userMessage);
     if (!chat.title) chat.title = content.slice(0, TITLE_LENGTH);
@@ -168,3 +170,9 @@ export const mockChatsApi = {
     return env.mockSeed ? [...suggestions] : [];
   },
 };
+
+/** Like the server: the quote comes from the stored message (unknown id → no quote in the mock). */
+function mockReplyTo(chatId, replyToId) {
+  const quoted = replyToId && messagesOf(chatId).find((message) => message.id === replyToId);
+  return quoted ? { replyTo: quoteOf(quoted) } : {};
+}

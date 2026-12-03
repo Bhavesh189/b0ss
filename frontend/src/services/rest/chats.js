@@ -11,16 +11,17 @@ export function createChatsApi(http) {
 
     // Streams events: user_message, status, tool, approval, delta, done, error (see docs/API_CONTRACT.md).
     // Hunts run on the server: aborting this stream only detaches; use cancel() to stop the work.
-    sendMessage: (chatId, { content, attachmentIds = [], editOf }, { onEvent, signal }) =>
+    // `replyToId`: the message this one replies to (the server builds the quote itself).
+    sendMessage: (chatId, { content, attachmentIds = [], editOf, replyToId }, { onEvent, signal }) =>
       http.stream(`/chats/${chatId}/messages`, {
-        body: { content, attachmentIds, editOf },
+        body: { content, attachmentIds, editOf, replyToId },
         onEvent,
         signal,
       }),
 
     // A message typed while B0SS is still replying: folded into the running turn
     // (the open stream keeps showing the reply). Answers { message, folded }.
-    queueMessage: (chatId, { content, attachmentIds = [] }) => http.post(`/chats/${chatId}/inputs`, { content, attachmentIds }),
+    queueMessage: (chatId, { content, attachmentIds = [], replyToId }) => http.post(`/chats/${chatId}/inputs`, { content, attachmentIds, replyToId }),
 
     regenerate: (chatId, messageId, { onEvent, signal }) =>
       http.stream(`/chats/${chatId}/messages/${messageId}/regenerate`, { body: {}, onEvent, signal }),

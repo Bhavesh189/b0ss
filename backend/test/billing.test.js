@@ -116,13 +116,14 @@ test('manual UPI: India-only order, UTR -> pending, duplicate refused, admin app
   assert.equal(res.body.provider, 'manual_upi');
   assert.equal(res.body.status, 'awaiting_payment');
   assert.equal(res.body.upiId, 'boss-test@ibl');
-  assert.match(res.body.orderRef, /^B0SS-[A-Z2-9]{8}$/);
+  assert.match(res.body.paymentId, /^PAY-[A-Z2-9]{6}$/);
+  assert.equal(res.body.orderRef, res.body.paymentId);
   const link = new URL(res.body.upiLink.replace('upi://pay?', 'https://x/?'));
   assert.ok(res.body.upiLink.startsWith('upi://pay?pa=boss-test@ibl&'), res.body.upiLink);
   assert.equal(link.searchParams.get('am'), (pack.price.amount / 100).toFixed(2));
   assert.equal(link.searchParams.get('cu'), 'INR');
   assert.equal(link.searchParams.get('pn'), 'B0SS');
-  assert.ok(link.searchParams.get('tn').includes(res.body.orderRef));
+  assert.equal(link.searchParams.get('tn'), `B0SS ${res.body.paymentId}`);
   // Buy tapped twice -> same open order.
   const again = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id, region: 'IN' });
   assert.equal(again.body.topupId, res.body.topupId);
@@ -160,7 +161,21 @@ test('manual UPI: India-only order, UTR -> pending, duplicate refused, admin app
   assert.equal(row.utr, '432109876543');
   assert.equal(row.amount.amount, pack.price.amount);
   assert.equal(row.user.id, alice.user.id);
+  assert.equal(row.paymentId, res.body.paymentId);
+  assert.equal(row.tokens, pack.tokens);
+  assert.ok(row.packName && row.submittedAt && row.user.email && row.user.name);
   assert.ok(list.body.counts.pending >= 1);
+  // Search by Payment ID, UTR, email: finds the row in any status; nonsense finds nothing.
+  for (const q of [res.body.paymentId, res.body.paymentId.toLowerCase(), '432109876543', alice.user.email, alice.user.id]) {
+    const found = await request.get(`/v1/admin/payments?q=${encodeURIComponent(q)}`).set(auth(admin.token));
+    assert.equal(found.status, 200);
+    assert.ok(found.body.items.some((i) => i.id === res.body.topupId), `search ${q}`);
+  }
+  const none = await request.get('/v1/admin/payments?q=PAY-ZZZZZZ.*').set(auth(admin.token));
+  assert.equal(none.body.items.length, 0, 'regex characters are literal');
+  // The user's wallet history shows the Payment ID while it waits.
+  const pendingTx = await request.get('/v1/wallet/transactions').set(auth(alice.token));
+  assert.equal(pendingTx.body.items[0].paymentId, res.body.paymentId);
 
   const [a1, a2] = await Promise.all([
     request.post(`/v1/admin/payments/${res.body.topupId}/approve`).set(auth(admin.token)),
@@ -173,6 +188,10 @@ test('manual UPI: India-only order, UTR -> pending, duplicate refused, admin app
   const tx = await request.get('/v1/wallet/transactions').set(auth(alice.token));
   assert.equal(tx.body.items[0].tokens, pack.tokens);
   assert.equal(tx.body.items[0].status, 'succeeded');
+  assert.equal(tx.body.items[0].paymentId, res.body.paymentId);
+  // Approved rows still show up when searched by Payment ID.
+  const after = await request.get(`/v1/admin/payments?q=${res.body.paymentId}`).set(auth(admin.token));
+  assert.equal(after.body.items[0].status, 'succeeded');
   const notes = await request.get('/v1/notifications').set(auth(alice.token));
   assert.ok(notes.body.items.some((n) => /tokens have been added/.test(n.title)), JSON.stringify(notes.body.items.map((n) => n.title)));
 
@@ -226,6 +245,54 @@ test('admin usage: admins only, with spend, budget, revenue and top users', asyn
   assert.ok(res.body.models.some((m) => m.model === 'mock-model'));
   const platform = await UsageCounter.findOne({ userId: null, period: monthKey() }).lean();
   assert.ok(platform.tokens > 0);
+  // Profit in rupees: approved top-ups minus AI cost, overall and per user.
+  assert.ok(res.body.profit.month.revenueInr > 0, JSON.stringify(res.body.profit));
+  assert.ok(res.body.profit.inrPerUsd > 50);
+  const p = res.body.profit.month;
+  assert.ok(Math.abs(p.profitInr - (p.revenueInr - p.costInr)) < 0.01);
+  const aliceRow = res.body.users.find((u) => u.userId === alice.user.id);
+  assert.ok(aliceRow.revenueMinor > 0 && typeof aliceRow.costInr === 'number' && typeof aliceRow.profitInr === 'number');
+});
+
+test('packs always sell tokens above the worst-case AI cost', async () => {
+  const { tokenPacks, costUsd } = await import('../src/config/pricing.js');
+  const packs = tokenPacks();
+  assert.deepEqual(packs.map((p) => [p.id, p.price.amount, p.tokens]), [
+    ['starter', 9900, 200_000], ['hunter', 49900, 1_000_000], ['pro', 149900, 3_000_000], ['elite', 399900, 9_000_000],
+  ]);
+  const worstUsdPerM = costUsd('muse-spark-1.3', 0, 1_000_000, 0); // all output
+  assert.ok(worstUsdPerM >= 4 && worstUsdPerM <= 5, String(worstUsdPerM));
+  for (const p of packs) {
+    const inrPerM = p.price.amount / 100 / (p.tokens / 1_000_000);
+    assert.ok(inrPerM > worstUsdPerM * 90, `${p.id} sells 1M tokens for ₹${inrPerM}`); // ₹90/USD safety margin
+  }
+});
+
+test('every billed token is deducted: hunt turn + after-hunt memory call, reasoning included', async () => {
+  const payer = await signup('Payer');
+  await User.updateOne({ _id: payer.user.id }, { $set: { credits: 1_000_000 } });
+  // Use up the free allowance first so everything after comes off the balance.
+  await recordUsage({ userId: payer.user.id, model: 'mock-model', promptTokens: 1000, completionTokens: 0 });
+  const start = (await User.findById(payer.user.id).lean()).credits;
+  // A provider that reports reasoning outside completion_tokens is still billed for it.
+  await recordUsage({ userId: payer.user.id, model: 'mock-model', ...(await import('../src/config/pricing.js')).readUsage({ prompt_tokens: 100, completion_tokens: 50, completion_tokens_details: { reasoning_tokens: 30 }, total_tokens: 180 }) });
+  assert.equal((await User.findById(payer.user.id).lean()).credits, start - 180);
+
+  const chat = await request.post('/v1/chats').set(auth(payer.token)).send({ title: 'billing check' });
+  await t.readStream(`/v1/chats/${chat.body.id}/messages`, payer.token, { body: { content: 'remember that I hunt on example.com' } });
+  let events = [];
+  for (let i = 0; i < 40; i += 1) {
+    events = await UsageEvent.find({ userId: payer.user.id, chatId: chat.body.id }).lean();
+    if (events.some((e) => e.kind === 'memory')) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(events.some((e) => e.kind === 'memory'), `memory call metered: ${events.map((e) => e.kind)}`);
+  const billed = events.reduce((n, e) => n + e.paidTokens + e.freeTokens, 0);
+  // Reported calls bill their real tokens; a call without usage bills the estimate.
+  const total = events.reduce((n, e) => n + (e.usageReported ? e.tokens : e.estimatedTokens), 0);
+  assert.equal(billed, total, 'every billable token lands on the user');
+  const end = (await User.findById(payer.user.id).lean()).credits;
+  assert.equal(start - 180 - end, events.reduce((n, e) => n + e.paidTokens, 0));
 });
 
 test('admin usage: exact per-user cost from provider usage, cached rate, unreported calls, CSV', async () => {

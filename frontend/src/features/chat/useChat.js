@@ -199,13 +199,14 @@ export function useChat(chatId) {
   });
 
   const sendInternal = useCallback(
-    ({ content, attachments = [], editOf }) => {
-      const userMessage = { id: clientId('user'), role: 'user', content, attachments, createdAt: new Date().toISOString(), isPending: true };
+    ({ content, attachments = [], editOf, replyTo = null }) => {
+      // `replyTo` is only shown locally until the server's copy (with its own quote) arrives
+      const userMessage = { id: clientId('user'), role: 'user', content, attachments, createdAt: new Date().toISOString(), isPending: true, ...(replyTo ? { replyTo } : {}) };
       const reply = placeholderReply();
       setMessages((current) => [...current, userMessage, reply]);
 
       return streamReply(
-        (options) => api.chats.sendMessage(chatId, { content, attachmentIds: attachments.map((file) => file.id), editOf }, options),
+        (options) => api.chats.sendMessage(chatId, { content, attachmentIds: attachments.map((file) => file.id), editOf, replyToId: replyTo?.messageId }, options),
         { replyId: reply.id, userTempId: userMessage.id },
       );
     },
@@ -345,11 +346,11 @@ export function useChat(chatId) {
   // message is shown at once and folded into the running turn on the server,
   // which answers everything together. The gate still counts every message.
   const queueWhileReplying = useCallback(
-    async ({ content, attachments = [] }) => {
-      const temp = { id: clientId('user'), role: 'user', content, attachments, createdAt: new Date().toISOString(), isPending: true, isQueued: true };
+    async ({ content, attachments = [], replyTo = null }) => {
+      const temp = { id: clientId('user'), role: 'user', content, attachments, createdAt: new Date().toISOString(), isPending: true, isQueued: true, ...(replyTo ? { replyTo } : {}) };
       setMessages((current) => [...current, temp]);
       try {
-        const { message, folded } = await api.chats.queueMessage(chatId, { content, attachmentIds: attachments.map((file) => file.id) });
+        const { message, folded } = await api.chats.queueMessage(chatId, { content, attachmentIds: attachments.map((file) => file.id), replyToId: replyTo?.messageId });
         setMessages((current) => {
           if (current.some((item) => item.id === message.id)) return current.filter((item) => item.id !== temp.id);
           return current.map((item) => (item.id === temp.id ? message : item));
@@ -402,7 +403,8 @@ export function useChat(chatId) {
       if (index === -1) return;
       const original = messages[index];
       setMessages((current) => current.slice(0, index));
-      sendInternal({ content, attachments: original.attachments, editOf: original.isPending ? undefined : messageId });
+      // An edited reply stays a reply to the same message
+      sendInternal({ content, attachments: original.attachments, editOf: original.isPending ? undefined : messageId, replyTo: original.replyTo ?? null });
     },
     [sendInternal],
   );
@@ -423,6 +425,7 @@ export function useChat(chatId) {
           content: userMessage.content,
           attachments: userMessage.attachments,
           editOf: userMessage.isPending ? undefined : userMessage.id,
+          replyTo: userMessage.replyTo ?? null,
         });
         return;
       }

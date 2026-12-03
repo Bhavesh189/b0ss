@@ -188,25 +188,6 @@ export function PlatformTab() {
           ))}
         </ul>
       </section>
-      {data && (
-        <section className="admin-card" aria-labelledby="ap-errors-title">
-          <h2 id="ap-errors-title" className="ap__title">Last errors</h2>
-          {data.recentErrors?.length ? (
-            <ul className="ap-list">
-              {data.recentErrors.map((e) => (
-                <li key={`${e.at}-${e.message}`} className="ap-row">
-                  <span className="ap-row__who">
-                    <span className="ap-row__email ap-row__mono">{e.message}</span>
-                    <span className="ap-row__meta">{new Date(e.at).toLocaleString('en-IN')}</span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="ap__sub">No errors since the last start.</p>
-          )}
-        </section>
-      )}
     </div>
   );
 }
@@ -281,7 +262,7 @@ export function HealthTab() {
   const host = data?.host;
   const swapUsed = host?.swapTotalBytes != null ? host.swapTotalBytes - host.swapFreeBytes : null;
   const AI_TEXT = { reachable: 'Reachable', error: 'Answering with errors', unreachable: 'Not reachable', not_configured: 'Not configured', unknown: 'Unknown' };
-  const rows = data
+  const rows = data && host
     ? [
         ['API', data.api.ok ? 'Running' : 'Down', `up ${duration(data.api.uptimeSec)} · Node ${data.api.node}`, data.api.ok ? 'ok' : 'bad'],
         ['Database', data.db === 'up' ? 'Connected' : 'Not connected', 'MongoDB Atlas', data.db === 'up' ? 'ok' : 'bad'],

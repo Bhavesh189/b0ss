@@ -25,7 +25,7 @@ import { memoryContextBlock, extractMemories } from './memory.js';
 import { resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
-import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction } from './chats.js';
+import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent } from './chats.js';
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
@@ -87,8 +87,11 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
 // Turn entry point (called from the chats route)
 // ---------------------------------------------------------------------------
 
-export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null }, { deviceHash = null } = {}) {
+export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null, replyToId = null }, { deviceHash = null } = {}) {
   const chat = await getChatRecord(userId, chatId);
+  // Reply to a message: checked (400) before anything is used or written; the
+  // quote is taken from the stored message, never from the client.
+  const replyTo = replyToId && !regenerateOf ? await resolveReplyTo(userId, chatId, replyToId, { beforeId: editOf }) : null;
   // A turn already active in this hunt (thinking, or waiting on a card): a new
   // message is folded INTO it instead of being refused, like a person who keeps
   // typing while you think. Edit / regenerate still need the hunt to be idle.
@@ -112,7 +115,7 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     // Every folded message still went through the gate above, so typing fast
     // can never get around the free-message / test-mode limits.
     const attachments = await resolveAttachments(userId, attachmentIds);
-    userMessage = await addMessage(userId, chatId, { role: 'user', content, attachments });
+    userMessage = await addMessage(userId, chatId, { role: 'user', content, attachments, replyTo });
     await appendEvent(userId, chatId, 'user_message', { message: userMessage, folded: true });
     await touchChat(userId, chatId, { preview: content.slice(0, 120) });
     await recordActivity(userId, 'message_sent', { meta: { chatId, via: 'chat' } });
@@ -137,7 +140,7 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
   } else {
     if (editOf) await truncateFrom(userId, chatId, editOf);
     const attachments = await resolveAttachments(userId, attachmentIds);
-    userMessage = await addMessage(userId, chatId, { role: 'user', content, attachments });
+    userMessage = await addMessage(userId, chatId, { role: 'user', content, attachments, replyTo });
     await appendEvent(userId, chatId, 'user_message', { message: userMessage });
     await touchChat(userId, chatId, { preview: content.slice(0, 120) });
     // Admin analytics: metadata only, never the message text.
@@ -436,7 +439,7 @@ export async function runTurn(job) {
     }
     // Always close the bubble (even an empty one): the reply continues BELOW the new messages.
     await closeSegment('segment', { before: inputs[0].id });
-    for (const m of inputs) transcript.push({ role: 'user', content: m.content });
+    for (const m of inputs) transcript.push({ role: 'user', content: userTurnContent(m) });
     transcript.push({ role: 'system', content: 'The user sent the message(s) above while you were working. Take them into account together with the task and answer everything in one reply (do not answer each separately, do not repeat what you already said).' });
     await save();
     return true;
@@ -466,7 +469,8 @@ export async function runTurn(job) {
         { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content }) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
         ...(reactionNotes.length ? [{ role: 'system', content: reactionNotes.join('\n') }] : []),
-        { role: 'user', content: userMessage.content },
+        // A reply carries the quoted message in front of the text (short, for tokens).
+        { role: 'user', content: userTurnContent(userMessage) },
       ];
       if (reactionNotes.length) await save(); // checkpoint now, so a resumed job keeps the (already taken) note
     }

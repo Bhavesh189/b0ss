@@ -10,7 +10,7 @@ import SecureCard from '../cards/SecureCard';
 import { placeCards } from './threadCards';
 import './MessageList.css';
 
-export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onCardResolved }) {
+export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onReply, onCardResolved }) {
   const { settings } = useSettings();
   const speech = useSpeechSynthesis();
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
@@ -61,6 +61,7 @@ export default function MessageList({ messages, cards = [], isReplying, hasEarli
             onRegenerate={onRegenerate}
             onFeedback={onFeedback}
             onReact={onReact}
+            onReply={onReply}
             speech={speech}
           />
         ),

@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import IconButton from '../../components/IconButton';
 import Kbd from '../../components/Kbd';
@@ -14,14 +13,15 @@ import { t } from '../../i18n';
 import { useAttachments } from './useAttachments';
 import './Composer.css';
 import { shouldTypeIntoComposer } from './typeAnywhere';
-import { useCallPath } from '../call/callLink';
+import { ReplyPreview } from './ReplyQuote';
 
 /*
   Message box. `draft` lets a parent drop text in (e.g. a home starter):
   pass a new object each time ({ text }) and the composer takes it and focuses.
+  `replyTo` ({ messageId, role, snippet }) shows the "Replying to …" strip;
+  × or Esc calls `onCancelReply`. The parent adds the quote to what it sends.
 */
-export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, placeholder: customPlaceholder, showHint = true, className = '' }) {
-  const callTo = useCallPath(); // a call from a hunt continues that hunt
+export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, placeholder: customPlaceholder, showHint = true, className = '', replyTo = null, onCancelReply }) {
   const { settings } = useSettings();
   const { needsRecharge, rechargeNotice } = useAuth();
   const callNotice = useCallNotice();
@@ -71,6 +71,23 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
     requestAnimationFrame(() => textarea?.setSelectionRange(draft.text.length, draft.text.length));
   }, [draft]);
 
+  // Starting a reply puts the caret in the box (not on touch screens: no surprise keyboard)
+  useEffect(() => {
+    if (replyTo && window.matchMedia('(hover: hover)').matches) textareaRef.current?.focus({ preventScroll: true });
+  }, [replyTo]);
+
+  // Esc cancels the reply, unless it is closing something else first (a menu, a dialog)
+  useEffect(() => {
+    if (!replyTo || !onCancelReply) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('.reaction-picker, [role="dialog"], [role="menu"]')) return;
+      onCancelReply();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [replyTo, onCancelReply]);
+
   // Grow with the content up to a max height, then scroll
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -119,6 +136,8 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
           attachments.add(event.dataTransfer.files);
         }}
       >
+        <ReplyPreview replyTo={replyTo} assistantName={settings.assistantName} onCancel={onCancelReply} />
+
         {attachments.items.length > 0 && (
           <ul className="composer__attachments">
             {attachments.items.map((item) => (
@@ -156,7 +175,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
 
         <div className="composer__toolbar">
           <div className="composer__tools">
-            <IconButton icon="paperclip" label={t('chat.attach')} onClick={() => fileInputRef.current?.click()} />
+            <IconButton icon="paperclip" size={16} className="composer__attach" label={t('chat.attach')} onClick={() => fileInputRef.current?.click()} />
             <input
               ref={fileInputRef}
               type="file"
@@ -167,15 +186,6 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
                 event.target.value = '';
               }}
             />
-            <IconButton
-              icon="mic"
-              label={dictation.isSupported ? t('chat.dictate') : t('chat.dictationUnsupported')}
-              isActive={dictation.isListening}
-              aria-pressed={dictation.isListening}
-              disabled={!FEATURES.dictation || !dictation.isSupported}
-              onClick={dictation.toggle}
-            />
-            {FEATURES.voiceCall && <IconButton as={Link} to={callTo} icon="phone" label={t('nav.startCall')} />}
           </div>
 
           <div className="composer__send-area">
@@ -185,8 +195,18 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
                 <Icon name="stop" size={14} strokeWidth={2.4} />
               </button>
             )}
-            {(!isReplying || text.trim()) && (
-              <button className="composer__send" onClick={submit} disabled={!canSend} aria-label={t('chat.send')} title={t('chat.send')}>
+            {/* Mic on the right for speaking a message; Send appears next to it only once there is text */}
+            <IconButton
+              className="composer__mic"
+              icon="mic"
+              label={dictation.isSupported ? t('chat.dictate') : t('chat.dictationUnsupported')}
+              isActive={dictation.isListening}
+              aria-pressed={dictation.isListening}
+              disabled={!FEATURES.dictation || !dictation.isSupported}
+              onClick={dictation.toggle}
+            />
+            {text.trim() && (
+              <button className="composer__send composer__send--in" onClick={submit} disabled={!canSend} aria-label={t('chat.send')} title={t('chat.send')}>
                 <Icon name="send" size={18} strokeWidth={2.2} />
               </button>
             )}

@@ -2,8 +2,10 @@
  * Token packs and payments ("pay ₹X, get Y tokens") — manual UPI, no gateway.
  *
  * Flow:
- *   1. createTopup     user picks a pack -> order with a reference (B0SS-XXXXXXXX)
- *                      and a UPI link: upi://pay?pa=<UPI_ID>&pn=B0SS&am=<amount>&cu=INR&tn=<ref>.
+ *   1. createTopup     user picks a pack -> order with a B0SS Payment ID (PAY-XXXXXX)
+ *                      and a UPI link: upi://pay?pa=<UPI_ID>&pn=B0SS&am=<amount>&cu=INR&tn=B0SS PAY-XXXXXX.
+ *                      The Payment ID rides in the UPI note, so most bank / UPI apps
+ *                      show it next to the credit; the admin matches on it.
  *                      The frontend shows it as a QR (and an "open UPI app" button on phones).
  *                      Only the UPI ID is ever sent; no bank details exist on the server.
  *   2. submitPayment   user types the 12-digit UPI transaction id (UTR) from their UPI app.
@@ -37,9 +39,19 @@ const REF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 const manualEnabled = () => String(config.PAYMENT_PROVIDER ?? '').toLowerCase() !== 'off' && Boolean(config.UPI_ID);
 export const gatewayConfigured = () => (manualEnabled() ? 'manual_upi' : null);
 
-function orderRef() {
-  const bytes = crypto.randomBytes(8);
-  return `B0SS-${[...bytes].map((b) => REF_ALPHABET[b % REF_ALPHABET.length]).join('')}`;
+/** Short, human-readable Payment ID, e.g. PAY-7KQ2MX (32^6 ~ 1 billion values). */
+export function newPaymentId() {
+  const bytes = crypto.randomBytes(6);
+  return `PAY-${[...bytes].map((b) => REF_ALPHABET[b % REF_ALPHABET.length]).join('')}`;
+}
+
+/** A Payment ID no other top-up uses (the unique index is the final guard). */
+async function uniquePaymentId() {
+  for (let i = 0; i < 5; i++) {
+    const id = newPaymentId();
+    if (!(await Topup.exists({ provider: 'manual_upi', providerOrderId: id }))) return id;
+  }
+  return `PAY-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
 }
 
 /** 49900 paise -> "499.00" (what UPI's am= wants). */
@@ -84,6 +96,7 @@ const toPurchase = (t) => ({
   id: String(t._id),
   topupId: String(t._id),
   orderRef: t.providerOrderId,
+  paymentId: t.providerOrderId,
   status: t.status,
   tokens: t.credits,
   amount: t.amount,
@@ -106,7 +119,7 @@ export async function createTopup(userId, { packId, region }) {
   // Reuse the user's open order for the same pack, so tapping Buy twice never makes two.
   let topup = await Topup.findOne({ userId, packId: pack.id, provider: 'manual_upi', status: 'awaiting_payment', 'amount.amount': pack.price.amount });
   if (!topup) {
-    topup = await Topup.create({ userId, packId: pack.id, amount: pack.price, credits: pack.tokens, provider: 'manual_upi', providerOrderId: orderRef(), status: 'awaiting_payment' });
+    topup = await Topup.create({ userId, packId: pack.id, amount: pack.price, credits: pack.tokens, provider: 'manual_upi', providerOrderId: await uniquePaymentId(), status: 'awaiting_payment' });
   }
   return {
     ...toPurchase(topup.toObject()),
@@ -169,8 +182,11 @@ function packName(packId) {
 export async function listTransactions(userId, { cursor, limit }) {
   const items = await WalletTransaction.find({ userId }).sort({ createdAt: -1 }).lean();
   const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (t) => `${t.createdAt.toISOString()}|${t._id}`, compare: newestFirst });
+  const topupIds = page.items.map((t) => t.topupId).filter(Boolean);
+  const refs = topupIds.length ? await Topup.find({ _id: { $in: topupIds } }, { providerOrderId: 1 }).lean() : [];
+  const refOf = new Map(refs.map((r) => [String(r._id), r.providerOrderId]));
   return {
-    items: page.items.map((t) => ({ id: String(t._id), type: t.type, description: t.description, amount: t.amount ?? null, credits: t.credits, tokens: t.credits, status: t.status, createdAt: t.createdAt.toISOString() })),
+    items: page.items.map((t) => ({ id: String(t._id), type: t.type, description: t.description, amount: t.amount ?? null, credits: t.credits, tokens: t.credits, status: t.status, paymentId: t.topupId ? refOf.get(String(t.topupId)) ?? null : null, createdAt: t.createdAt.toISOString() })),
     nextCursor: page.nextCursor,
   };
 }
@@ -186,8 +202,27 @@ const ADMIN_FILTERS = {
   all: { provider: 'manual_upi', status: { $in: ['pending_review', 'succeeded', 'rejected'] } },
 };
 
-export async function adminListPayments({ status = 'pending', cursor, limit } = {}) {
-  const filter = ADMIN_FILTERS[status] ?? ADMIN_FILTERS.pending;
+const escapeRe = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Search box: a Payment ID (PAY-…), a UTR (digits) or an email / name.
+ * Searching looks across every status, so a reviewed payment is still found.
+ */
+async function searchFilter(q) {
+  const term = String(q ?? '').trim().slice(0, 100);
+  if (!term) return null;
+  const re = new RegExp(escapeRe(term), 'i');
+  const users = await User.find({ $or: [{ email: re }, { googleEmail: re }, { name: re }] }, { _id: 1 }).limit(200).lean();
+  const or = [{ providerOrderId: re }, { utr: re }];
+  if (users.length) or.push({ userId: { $in: users.map((u) => u._id) } });
+  if (/^[a-f0-9]{24}$/i.test(term)) or.push({ userId: term });
+  return { $or: or };
+}
+
+export async function adminListPayments({ status = 'pending', cursor, limit, q } = {}) {
+  const search = await searchFilter(q);
+  const base = search ? ADMIN_FILTERS.all : ADMIN_FILTERS[status] ?? ADMIN_FILTERS.pending;
+  const filter = search ? { $and: [base, search] } : base;
   const rows = await Topup.find(filter).sort({ submittedAt: -1, createdAt: -1 }).limit(1000).lean();
   const page = pageArray(rows, { cursor, limit: parseLimit(limit), keyOf: (t) => `${(t.submittedAt ?? t.createdAt).toISOString()}|${t._id}`, compare: newestFirst });
   const users = await User.find({ _id: { $in: page.items.map((t) => t.userId) } }, { name: 1, email: 1, googleEmail: 1, avatarUrl: 1 }).lean();
@@ -208,6 +243,7 @@ export async function adminListPayments({ status = 'pending', cursor, limit } = 
     }),
     nextCursor: page.nextCursor,
     counts,
+    query: search ? String(q).trim() : null,
   };
 }
 

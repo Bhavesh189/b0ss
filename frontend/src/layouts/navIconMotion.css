@@ -14,17 +14,25 @@
     feed     the lines slide in
     library  the folder opens
     armory   two swords slash in from either side and cross with a clash
-    warRoom  the radar arm sweeps a full turn, the blips light up
+    warRoom  the attack chain draws itself link by link, the target locks on
 
   Selectors target the icon's own SVG parts by order, so Icon.jsx is
   untouched. If an icon is swapped, its animation falls back to a gentle
   lift (the [data-anim] rule at the end).
 */
 
-[data-anim] svg,
+/* The icon's own parts turn around the centre of the 24-unit viewBox. */
 [data-anim] svg > * {
   transform-box: view-box;
   transform-origin: 12px 12px;
+}
+
+/* The <svg> element itself is laid out like a CSS box (16-20 px, not 24), so a
+   fixed 12px origin sat off-centre and a whole-icon spin (plus, search) drifted
+   right and down. Turn it around its own centre instead. */
+[data-anim] svg {
+  transform-box: border-box;
+  transform-origin: 50% 50%;
 }
 
 /* Triggers: hover, keyboard focus (:focus-visible), tap ([data-play]) */
@@ -98,22 +106,29 @@
     animation: nav-clash 220ms 430ms ease-out;
   }
 
-  /* War Room: the radar arm sweeps a full turn, blips light up as it passes */
-  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__arm {
-    transform-box: view-box;
-    transform-origin: 12px 12px;
-    animation: nav-spin 900ms cubic-bezier(0.45, 0, 0.3, 1);
+  /* War Room: the chain builds itself, link by link, and the target locks on */
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .chain__link {
+    stroke-dasharray: 1;
+    animation: nav-chain-draw 260ms ease-out backwards;
   }
-  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__blip {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: nav-blip 360ms ease-out backwards;
-  }
-  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__blip--a {
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .chain__link--b {
     animation-delay: 300ms;
   }
-  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__blip--b {
-    animation-delay: 640ms;
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg :is(.chain__node, .chain__core) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: nav-blip 300ms cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
+  }
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .chain__node--b {
+    animation-delay: 220ms;
+  }
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .chain__core {
+    animation-delay: 560ms;
+  }
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .chain__target {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: nav-lock 420ms 480ms cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
   }
 
   /* Anything else with data-anim (a renamed icon): a gentle lift */
@@ -276,5 +291,29 @@
   55% {
     transform: scale(1.7);
     opacity: 1;
+  }
+}
+
+@keyframes nav-chain-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* the target ring closes in from wide, like a lock-on */
+@keyframes nav-lock {
+  0% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+  60% {
+    transform: scale(0.9);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
   }
 }

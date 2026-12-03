@@ -15,6 +15,8 @@ import { formatBytes } from '../../utils/format';
 import TypingIndicator from './TypingIndicator';
 import RechargeCard from '../recharge/RechargeCard';
 import { ReactionBadge, ReactionPicker, useLongPress } from './Reactions';
+import { QuotedMessage, mergeHandlers, useSwipeToReply } from './ReplyQuote';
+import { canQuote } from './replyTo';
 import './MessageBubble.css';
 
 const COPIED_RESET_MS = 1500;
@@ -29,10 +31,15 @@ export default memo(function MessageBubble({ message, isFirstInGroup, isLastInGr
   );
 });
 
-function UserMessage({ message, groupClass, canEdit, onEdit }) {
+function UserMessage({ message, groupClass, canEdit, onEdit, onReply, assistantName }) {
   const { user } = useAuth();
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
+  // Reply: hover button (desktop), swipe right or long-press menu (phone)
+  const canReply = Boolean(onReply) && canQuote(message);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const longPress = useLongPress(() => canReply && setIsMenuOpen(true));
+  const swipe = useSwipeToReply(() => onReply(message), canReply);
 
   const save = () => {
     const content = draft.trim();
@@ -77,12 +84,18 @@ function UserMessage({ message, groupClass, canEdit, onEdit }) {
   }
 
   return (
-    <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''}`}>
+    <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''}`} data-message-id={message.id}>
       <Avatar className="message__user-avatar" name={user?.name} src={user?.avatarUrl} size={26} />
       <div className="message__stack">
+        {message.replyTo && <QuotedMessage replyTo={message.replyTo} assistantName={assistantName} align="end" />}
         {message.attachments?.length > 0 && <Attachments files={message.attachments} />}
-        <div className="message__bubble-wrap">
+        <div
+          className={`message__bubble-wrap message__swipe ${swipe.offset ? 'message__swipe--dragging' : ''} ${longPress.pressed ? 'message__content--pressed' : ''}`}
+          style={swipe.offset ? { transform: `translateX(${swipe.offset}px)` } : undefined}
+          {...(canReply ? mergeHandlers(longPress.handlers, swipe.handlers) : {})}
+        >
           <div className="message__bubble">{message.content}</div>
+          {isMenuOpen && <ReactionPicker onReply={() => onReply(message)} onClose={() => setIsMenuOpen(false)} />}
           {message.reactions?.agent && (
             <span className="message__reaction message__reaction--start">
               <ReactionBadge emoji={message.reactions.agent} by="agent" />
@@ -92,6 +105,7 @@ function UserMessage({ message, groupClass, canEdit, onEdit }) {
         <div className="message__actions message__actions--end">
           <span className="message__time">{formatTime(message.createdAt)}</span>
           <CopyButton text={message.content} />
+          {canReply && <IconButton icon="reply" size={15} label={t('reply.action')} onClick={() => onReply(message)} />}
           {canEdit && (
             <IconButton
               icon="edit"
@@ -109,16 +123,20 @@ function UserMessage({ message, groupClass, canEdit, onEdit }) {
   );
 }
 
-function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, onReact, speech }) {
+function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, onReact, onReply, speech }) {
   const isWaiting = message.isStreaming && !message.content;
   const isSpeaking = speech.speakingId === message.id;
+  // false | 'react' (smiley button: emoji only) | 'menu' (long-press: emoji + Reply)
   const [isPicking, setIsPicking] = useState(false);
   const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp');
-  const longPress = useLongPress(() => canReact && setIsPicking(true));
+  const canReply = Boolean(onReply) && canQuote(message) && !message.notice;
+  const longPress = useLongPress(() => (canReact || canReply) && setIsPicking('menu'));
+  const swipe = useSwipeToReply(() => onReply(message), canReply);
   const myReaction = message.reactions?.user ?? null;
+  const touchHandlers = canReact || canReply ? mergeHandlers(longPress.handlers, swipe.handlers) : {};
 
   return (
-    <div className={`message message--assistant ${groupClass}`}>
+    <div className={`message message--assistant ${groupClass}`} data-message-id={message.id}>
       <div className="message__avatar">{showOrb && <BrandMark size={24} state={message.isStreaming ? 'thinking' : 'idle'} />}</div>
 
       <div className="message__body">
@@ -128,8 +146,9 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
           <TypingIndicator label={t('chat.typing', { name: assistantName })} />
         ) : (
           <div
-            className={`${message.isStreaming ? 'message__content message__content--streaming' : 'message__content'} ${longPress.pressed ? 'message__content--pressed' : ''}`}
-            {...(canReact ? longPress.handlers : {})}
+            className={`${message.isStreaming ? 'message__content message__content--streaming' : 'message__content'} message__swipe ${swipe.offset ? 'message__swipe--dragging' : ''} ${longPress.pressed ? 'message__content--pressed' : ''}`}
+            style={swipe.offset ? { transform: `translateX(${swipe.offset}px)` } : undefined}
+            {...touchHandlers}
           >
             {message.notice?.kind === 'recharge' ? (
               // Predefined text in the user's language (RTL where needed), never Markdown.
@@ -139,7 +158,14 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
             ) : (
               <Markdown text={message.content} />
             )}
-            {isPicking && <ReactionPicker current={myReaction} onPick={(emoji) => onReact(message.id, emoji)} onClose={() => setIsPicking(false)} />}
+            {isPicking && (
+              <ReactionPicker
+                current={myReaction}
+                onPick={canReact ? (emoji) => onReact(message.id, emoji) : undefined}
+                onReply={isPicking === 'menu' && canReply ? () => onReply(message) : undefined}
+                onClose={() => setIsPicking(false)}
+              />
+            )}
           </div>
         )}
 
@@ -183,8 +209,9 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
           <div className="message__actions">
             <CopyButton text={message.content} />
             {canReact && (
-              <IconButton icon="smile" size={15} label={t('reactions.add')} isActive={isPicking} onClick={() => setIsPicking((open) => !open)} />
+              <IconButton icon="smile" size={15} label={t('reactions.add')} isActive={Boolean(isPicking)} onClick={() => setIsPicking((open) => (open ? false : 'react'))} />
             )}
+            {canReply && <IconButton icon="reply" size={15} label={t('reply.action')} onClick={() => onReply(message)} />}
             {FEATURES.readAloud && speech.isSupported && (
               <IconButton
                 icon={isSpeaking ? 'stop' : 'speaker'}

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ROUTES } from '../../config/app';
 import { useChats } from '../../context/ChatsContext';
@@ -9,6 +9,8 @@ import ChatHeader from './ChatHeader';
 import Composer from './Composer';
 import HomeScreen from './HomeScreen';
 import { queueFirstMessage } from './outbox';
+import { resetAvatarSteps } from '../avatar';
+import { chatToRestore } from './lastChat';
 import './ChatPage.css';
 
 // "/" — a new hunt. The chat is only created on the first send.
@@ -19,6 +21,16 @@ export default function NewChat() {
   const toast = useToast();
   const [isCreating, setIsCreating] = useState(false);
   const [draft, setDraft] = useState(null);
+
+  // A new hunt starts with an empty side panel: no steps carried over from
+  // the hunt that was open before ("Finding bug bounty programs" etc.).
+  useEffect(() => {
+    resetAvatarSteps(null);
+    // Browser reopened: go back to the hunt that was open last time
+    const restore = location.pathname === ROUTES.home ? chatToRestore() : null;
+    if (restore) navigate(ROUTES.chat(restore), { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const start = async (payload) => {
     setIsCreating(true);

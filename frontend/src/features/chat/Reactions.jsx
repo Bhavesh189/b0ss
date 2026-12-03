@@ -9,6 +9,7 @@
   removes it.
 */
 import { useEffect, useRef, useState } from 'react';
+import Icon from '../../components/Icon';
 import { REACTIONS } from '../../config/app';
 import { t } from '../../i18n';
 import './Reactions.css';
@@ -25,8 +26,12 @@ export function ReactionBadge({ emoji, by, onClick }) {
   );
 }
 
-/** The row of emoji to pick from. */
-export function ReactionPicker({ current, onPick, onClose }) {
+/**
+ * The row of emoji to pick from. On a phone this is also the long-press menu:
+ * with `onReply` it ends with a Reply button; without `onPick` it shows only
+ * Reply (your own messages, which you can't react to).
+ */
+export function ReactionPicker({ current, onPick, onReply, onClose }) {
   const ref = useRef(null);
   useEffect(() => {
     ref.current?.querySelector('button')?.focus({ preventScroll: true });
@@ -42,7 +47,7 @@ export function ReactionPicker({ current, onPick, onClose }) {
 
   return (
     <div ref={ref} className="reaction-picker" role="menu" aria-label={t('reactions.pick')}>
-      {REACTIONS.map((emoji) => (
+      {onPick && REACTIONS.map((emoji) => (
         <button
           key={emoji}
           type="button"
@@ -57,6 +62,20 @@ export function ReactionPicker({ current, onPick, onClose }) {
           {emoji}
         </button>
       ))}
+      {onReply && (
+        <button
+          type="button"
+          role="menuitem"
+          className="reaction-picker__item reaction-picker__item--action"
+          onClick={() => {
+            onReply();
+            onClose();
+          }}
+        >
+          <Icon name="reply" size={15} />
+          <span>{t('reply.action')}</span>
+        </button>
+      )}
     </div>
   );
 }

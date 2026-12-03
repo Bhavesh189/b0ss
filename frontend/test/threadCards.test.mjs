@@ -1,7 +1,7 @@
 // Connect / Secure Vault cards live inside the chat thread, once per card.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { placeCards, threadCards } from '../src/features/chat/threadCards.js';
+import { placeCards, splitCards, threadCards } from '../src/features/chat/threadCards.js';
 
 const msg = (id, at) => ({ type: 'message', key: id, message: { id, createdAt: at } });
 
@@ -27,4 +27,16 @@ test('cards newer than every message go last; no cards = rows unchanged', () => 
   const rows = [msg('u1', '2026-12-03T06:00:00Z')];
   assert.equal(placeCards(rows, []), rows);
   assert.deepEqual(placeCards(rows, [{ id: 'k', createdAt: '2026-12-03T07:00:00Z' }]).map((r) => r.key), ['u1', 'card-k']);
+});
+
+test('open cards dock above the input, one per platform; answered ones stay in the thread', () => {
+  const { docked, inThread } = splitCards([
+    { id: 'h1', kind: 'connect', platform: 'hackerone', status: 'pending', createdAt: '1' },
+    { id: 'h2', kind: 'connect', platform: 'HackerOne', status: 'pending', createdAt: '2' },
+    { id: 'b1', kind: 'connect', platform: 'bugcrowd', status: 'pending', createdAt: '3' },
+    { id: 'g1', kind: 'connect', platform: 'github', status: 'approved', createdAt: '4' },
+    { id: 'v1', kind: 'vault', secretName: 'API_KEY', status: 'denied', createdAt: '5' },
+  ]);
+  assert.deepEqual(docked.map((c) => c.id), ['h2', 'b1']);
+  assert.deepEqual(inThread.map((c) => c.id), ['g1', 'v1']);
 });

@@ -108,12 +108,17 @@ export function isTrainingTierModel(model) {
   return /-contributor\b/.test(baseModel(model));
 }
 
-// Placeholder packs (INR, amounts in paise). Bhavesh sets the final prices via TOKEN_PACKS.
+// Token packs (INR, amounts in paise). Priced so every pack makes money even if
+// all traffic were output tokens: Meta Muse Spark is $1.25 / 1M input and
+// $4.25 / 1M output, so the worst case is about ₹375 per 1M tokens, while the
+// packs below sell 1M tokens for ₹444 (Elite) to ₹500 (Pro). Real hunts are
+// mostly input tokens, so the actual margin is much larger.
+// Override with TOKEN_PACKS on the server if prices change.
 const DEFAULT_PACKS = [
-  { id: 'starter', name: 'Starter', tokens: 250_000, price: 9900 },
-  { id: 'hunter', name: 'Hunter', tokens: 1_500_000, price: 49900, badge: 'Popular' },
-  { id: 'pro', name: 'Pro', tokens: 5_000_000, price: 149900 },
-  { id: 'elite', name: 'Elite', tokens: 15_000_000, price: 399900, badge: 'Best value' },
+  { id: 'starter', name: 'Starter', tokens: 200_000, price: 9900 },
+  { id: 'hunter', name: 'Hunter', tokens: 1_000_000, price: 49900, badge: 'Popular' },
+  { id: 'pro', name: 'Pro', tokens: 3_000_000, price: 149900 },
+  { id: 'elite', name: 'Elite', tokens: 9_000_000, price: 399900, badge: 'Best value' },
 ];
 
 /** Packs as the API returns them. TOKEN_PACKS = [{id,name,tokens,price,badge?}] with price in minor units. */

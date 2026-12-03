@@ -65,6 +65,7 @@ export function chatRoutes() {
       content: z.string().trim().min(1).max(LIMITS.messageChars),
       attachmentIds: z.array(z.string().regex(/^file_[A-Za-z0-9_-]+$/)).max(LIMITS.attachmentsPerMessage).optional(),
       editOf: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
+      replyToId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
     }).strict(),
   }), asyncHandler(async (req, res) => {
     // Stream only this turn's events (replay from just before the new user message).
@@ -80,6 +81,7 @@ export function chatRoutes() {
     body: z.object({
       content: z.string().trim().min(1).max(LIMITS.messageChars),
       attachmentIds: z.array(z.string().regex(/^file_[A-Za-z0-9_-]+$/)).max(LIMITS.attachmentsPerMessage).optional(),
+      replyToId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
     }).strict(),
   }), asyncHandler(async (req, res) => {
     const { userMessage, folded } = await startTurn(req.userId, req.params.chatId, req.body, { deviceHash: deviceHashFromReq(req) });

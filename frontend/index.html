@@ -3,27 +3,61 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
-    <title>B0SS — your AI hunting partner</title>
-    <meta name="description" content="B0SS is an AI assistant for bug bounty hunters: recon, scope, reports and your HackerOne and Bugcrowd programs in one place." />
+    <title>B0SS — Autonomous AI bug bounty agent | HackWithAI</title>
+    <meta name="description" content="B0SS is an autonomous AI bug bounty agent by HackWithAI: recon, in-scope testing, proof and a ready-to-submit report. Scope-only, authorised testing." />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://hackwithai.xyz/" />
     <meta name="theme-color" content="#09090b" />
+    <meta name="application-name" content="B0SS" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/site.webmanifest" />
 
+    <!-- Link previews (WhatsApp, LinkedIn, X, …). RouteMeta updates og:url/og:title per route. -->
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="B0SS" />
-    <meta property="og:title" content="B0SS — your AI hunting partner" />
-    <meta property="og:description" content="Recon, scope, reports and your bug bounty platforms in one place." />
+    <meta property="og:locale" content="en_IN" />
+    <meta property="og:title" content="B0SS — Autonomous AI bug bounty agent | HackWithAI" />
+    <meta property="og:description" content="Paste an in-scope target. B0SS runs recon, tests what is in scope, captures proof and writes the report. Authorised testing only." />
     <meta property="og:url" content="https://hackwithai.xyz/" />
     <meta property="og:image" content="https://hackwithai.xyz/og-image.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="B0SS — autonomous AI bug bounty agent" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="B0SS — your AI hunting partner" />
-    <meta name="twitter:description" content="Recon, scope, reports and your bug bounty platforms in one place." />
+    <meta name="twitter:title" content="B0SS — Autonomous AI bug bounty agent | HackWithAI" />
+    <meta name="twitter:description" content="Paste an in-scope target. B0SS runs recon, tests what is in scope, captures proof and writes the report. Authorised testing only." />
     <meta name="twitter:image" content="https://hackwithai.xyz/og-image.png" />
+
+    <!-- Structured data for search engines. Facts only: no ratings, reviews or prices. -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://hackwithai.xyz/#organization",
+            "name": "B0SS",
+            "alternateName": "HackWithAI",
+            "url": "https://hackwithai.xyz",
+            "logo": "https://hackwithai.xyz/icon-512.png"
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://hackwithai.xyz/#app",
+            "name": "B0SS",
+            "url": "https://hackwithai.xyz",
+            "image": "https://hackwithai.xyz/og-image.png",
+            "description": "Autonomous AI bug bounty agent: recon, in-scope testing, proof and report. Scope-only, authorised testing.",
+            "applicationCategory": "SecurityApplication",
+            "operatingSystem": "Web",
+            "publisher": { "@id": "https://hackwithai.xyz/#organization" }
+          }
+        ]
+      }
+    </script>
 
     <script src="/theme-init.js"></script>
   </head>

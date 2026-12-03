@@ -263,7 +263,13 @@ export async function getAdminUsage({ days = 30 } = {}) {
   await relayStatus().catch(() => {});
   const routeCalls = Object.fromEntries(perRoute.map((r) => [r._id, r]));
   const totalCalls = perRoute.reduce((n, r) => n + r.calls, 0);
-  const [perUser, totals] = await Promise.all([usagePerUser({ since }), usageTotals()]);
+  const [perUserRaw, totals, profit] = await Promise.all([usagePerUser({ since }), usageTotals(), profitSummary({ since })]);
+  // Per user: what they paid (approved packs, INR) against what their AI calls cost.
+  const perUser = perUserRaw.map((u) => {
+    const paidMinor = profit.paidByUser.get(u.userId) ?? 0;
+    const costInr = round(u.costUsd * profit.inrPerUsd);
+    return { ...u, revenueMinor: paidMinor, costInr, profitInr: round(paidMinor / 100 - costInr) };
+  });
   const users = await User.find({ _id: { $in: topUsers.map((u) => u._id) } }, { name: 1, email: 1, isGuest: 1, credits: 1 }).lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
   const spentUsd = platformMonth?.costUsd ?? 0;
@@ -293,6 +299,8 @@ export async function getAdminUsage({ days = 30 } = {}) {
     models: perModel.map((m) => ({ model: m._id || 'unknown', ...usageRow(m) })),
     // Exact per-user figures (provider-reported tokens only) and today / month / all-time totals.
     totals,
+    // Money in vs money out, in rupees: approved UPI top-ups vs provider cost.
+    profit: profit.summary,
     users: perUser,
     accuracy: {
       source: 'provider_usage',
@@ -357,6 +365,48 @@ export async function usagePerUser({ since = null, limit = 500 } = {}) {
       ...usageRow(r),
     };
   });
+}
+
+/**
+ * Revenue (approved top-ups, INR) against AI cost (provider USD converted at
+ * the current USD->INR rate) for this month, the selected window and all time.
+ * Admin and free usage still cost money, so they count on the cost side.
+ */
+async function profitSummary({ since }) {
+  const { Topup } = await import('../db/models/ops.js');
+  const { fxRates } = await import('./fx.js');
+  const usdPerInr = fxRates()?.rates?.USD || 0.0118;
+  const inrPerUsd = 1 / usdPerInr;
+  const monthStart = new Date(`${monthKey().slice(2)}-01T00:00:00.000Z`);
+  const paid = (from) => Topup.aggregate([
+    { $match: { status: 'succeeded', 'amount.currency': 'INR', ...(from ? { updatedAt: { $gte: from } } : {}) } },
+    { $group: { _id: null, amount: { $sum: '$amount.amount' } } },
+  ]);
+  const cost = (from) => UsageEvent.aggregate([
+    { $match: from ? { createdAt: { $gte: from } } : {} },
+    { $group: { _id: null, usd: { $sum: '$costUsd' } } },
+  ]);
+  const [pMonth, pWindow, pAll, cMonth, cWindow, byUser, allTime] = await Promise.all([
+    paid(monthStart), paid(since), paid(null), cost(monthStart), cost(since),
+    Topup.aggregate([{ $match: { status: 'succeeded', 'amount.currency': 'INR' } }, { $group: { _id: '$userId', amount: { $sum: '$amount.amount' } } }]),
+    counter(null, 'all'),
+  ]);
+  const row = (paidMinor, costUsd) => {
+    const revenueInr = round((paidMinor ?? 0) / 100);
+    const costInr = round((costUsd ?? 0) * inrPerUsd);
+    return { revenueInr, costInr, profitInr: round(revenueInr - costInr), marginPercent: revenueInr > 0 ? Math.round(((revenueInr - costInr) / revenueInr) * 1000) / 10 : null };
+  };
+  return {
+    inrPerUsd,
+    paidByUser: new Map(byUser.map((r) => [String(r._id), r.amount])),
+    summary: {
+      inrPerUsd: round(inrPerUsd),
+      month: row(pMonth[0]?.amount, cMonth[0]?.usd),
+      window: row(pWindow[0]?.amount, cWindow[0]?.usd),
+      allTime: row(pAll[0]?.amount, allTime?.costUsd ?? 0),
+      note: 'Cost converted from USD at the current rate. Revenue counts approved UPI top-ups only.',
+    },
+  };
 }
 
 /** Today / this month / all time, from the running counters (O(1), survive event expiry). */

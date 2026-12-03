@@ -24,6 +24,9 @@ const usd = (n) => {
 };
 const num = (n) => Number(n ?? 0).toLocaleString('en-IN');
 
+/** ₹1,234.50 (negative shows as −₹12.30). */
+const inr = (n) => `${n < 0 ? '−' : ''}₹${Math.abs(n ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2, minimumFractionDigits: Math.abs(n ?? 0) < 100 ? 2 : 0 })}`;
+
 export default function AdminUsage() {
   const { status } = useAuth();
   const [days, setDays] = useState(30);
@@ -112,6 +115,23 @@ export default function AdminUsage() {
             )}
           </dl>
 
+          {data.profit && (
+            <>
+              <h3 className="admin-usage__sub">Profit (₹)</h3>
+              <dl className="admin-usage__kpis">
+                {[['This month', data.profit.month], [`Last ${days} days`, data.profit.window], ['All time', data.profit.allTime]].map(([label, p]) => (
+                  <Kpi
+                    key={label}
+                    label={`Profit · ${label}`}
+                    value={inr(p.profitInr)}
+                    sub={`${inr(p.revenueInr)} paid − ${inr(p.costInr)} AI cost${p.marginPercent != null ? ` · ${p.marginPercent}% margin` : ''}`}
+                    tone={p.profitInr < 0 ? 'bad' : 'ok'}
+                  />
+                ))}
+              </dl>
+              <p className="admin-usage__note">{data.profit.note} 1 USD ≈ ₹{Math.round(data.profit.inrPerUsd * 100) / 100}.</p>
+            </>
+          )}
 
           {data.budget.usd && (
             <div className="admin-usage__bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={data.budget.percentUsed} aria-label="Budget used">
@@ -134,6 +154,8 @@ export default function AdminUsage() {
                   <th className="num">Completion</th>
                   <th className="num">of which reasoning</th>
                   <th className="num">Cost</th>
+                  <th className="num">Paid</th>
+                  <th className="num">Profit</th>
                 </tr>
               </thead>
               <tbody>
@@ -156,11 +178,13 @@ export default function AdminUsage() {
                       <td className="num">{num(u.completionTokens)}</td>
                       <td className="num">{num(u.reasoningTokens)}</td>
                       <td className="num">{usd(u.costUsd)}</td>
+                      <td className="num">{u.revenueMinor ? inr(u.revenueMinor / 100) : '—'}</td>
+                      <td className={`num ${u.profitInr < 0 ? 'is-loss' : ''}`}>{u.profitInr != null ? inr(u.profitInr) : '—'}</td>
                     </tr>
                   ))
                 ) : (
                   <tr>
-                    <td colSpan={7}>No AI calls yet.</td>
+                    <td colSpan={9}>No AI calls yet.</td>
                   </tr>
                 )}
               </tbody>

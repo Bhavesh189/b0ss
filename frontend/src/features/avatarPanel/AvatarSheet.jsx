@@ -74,8 +74,8 @@ export default function AvatarSheet() {
         {/* Only mounted while open, so the animation doesn't run off-screen */}
         {sheetOpen && (
           <>
+            <AvatarStage shape="circle" size={184} name={settings.assistantName} showStatus={false} followWork />
             <AgentTitle name={settings.assistantName} />
-            <AvatarStage shape="circle" size={168} name={settings.assistantName} showStatus={false} followWork />
             <StepLog />
           </>
         )}

@@ -3,9 +3,10 @@
   ---------------------------------------------------------------------------
   Desktop (>= 1100px) right-side panel on Home and hunt screens, like an
   assistant side panel:
-    header   the B0SS wordmark with the live step title right under it
     stage    the avatar (bust) in a round portrait, which reacts to what
              it is doing; a ring turns around it while it works
+    name     B0SS under the avatar, with a live state line: "Free right
+             now", "Working…", or "Hunting · <current step>"
     steps    every step of this hunt as its own card, oldest at the top:
              a spinner while it runs, a green tick when done, the next
              step added underneath. Saved with the hunt (the server
@@ -24,6 +25,7 @@ import { APP, FEATURES } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { StatusLabel, useAvatarActivity, useAvatarSteps } from '../avatar';
+import { DEFAULT_LABELS } from '../avatar/avatarStore';
 import AvatarStage from './AvatarStage';
 import ScheduleMessageDialog from './ScheduleMessage';
 import { useCallPath } from '../call/callLink';
@@ -46,10 +48,8 @@ export default function AvatarPanel() {
 
   return (
     <aside className="avatar-panel" aria-label={t('avatarPanel.label')}>
-      <header className="avatar-panel__head">
-        <AgentTitle name={settings.assistantName} />
-      </header>
-      <AvatarStage shape="circle" size={176} name={settings.assistantName} showStatus={false} className="avatar-panel__stage" followWork />
+      <AvatarStage shape="circle" size={196} name={settings.assistantName} showStatus={false} className="avatar-panel__stage" followWork />
+      <AgentTitle name={settings.assistantName} />
       <div className="avatar-panel__actions">
         {FEATURES.voiceCall && (
           <Link to={callTo} className="avatar-panel__action avatar-panel__action--primary">
@@ -72,15 +72,30 @@ export default function AvatarPanel() {
   );
 }
 
-/** Brand name in the logo's own lettering, live step title underneath. */
+const HUNT_STATES = ['searching', 'scanning', 'recon'];
+
+/**
+ * The live state line under the name: "Free right now" when idle, "Working…"
+ * / "Thinking…" while busy, and "Hunting · <what it is doing>" during recon
+ * and scans (the backend sends the real step, e.g. "Probing api.example.com").
+ */
+export function statusLine(state, label) {
+  const base = DEFAULT_LABELS[state] ?? DEFAULT_LABELS.writing;
+  const specific = label && label !== base && !Object.values(DEFAULT_LABELS).includes(label) ? label : null;
+  if (state === 'idle') return DEFAULT_LABELS.idle;
+  if (!specific) return base;
+  return HUNT_STATES.includes(state) ? `Hunting · ${specific}` : specific;
+}
+
+/** Name under the avatar (in the logo's own lettering), live state line under it. */
 export function AgentTitle({ name }) {
   const { state, label } = useAvatarActivity();
   return (
     <div className="agent-title">
       <span className="agent-title__name">
-        {name === APP.name ? <Wordmark height={17} label={APP.name} /> : name}
+        {name === APP.name ? <Wordmark height={18} label={APP.name} /> : name}
       </span>
-      <StatusLabel state={state} label={label} />
+      <StatusLabel state={state} label={statusLine(state, label)} />
     </div>
   );
 }

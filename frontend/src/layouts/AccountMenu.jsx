@@ -83,7 +83,7 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
 
   return (
     <Menu.Root>
-      <Menu.Trigger className={`account-trigger ${collapsed ? 'account-trigger--rail' : ''}`} aria-label={t('account.menu')}>
+      <Menu.Trigger className={`account-trigger ${collapsed ? 'account-trigger--rail' : ''}`} aria-label={t('account.menu')} onPointerDown={markPointer} onKeyDown={clearPointer}>
         <Avatar name={displayName} src={user?.avatarUrl} size={collapsed ? 40 : 34} />
         {!collapsed && (
           <>
@@ -192,6 +192,8 @@ function PhoneAccountSheet({ trigger, collapsed, header, groups }) {
         aria-label={t('account.menu')}
         aria-haspopup="dialog"
         aria-expanded={open}
+        onPointerDown={markPointer}
+        onKeyDown={clearPointer}
         onClick={(event) => {
           event.stopPropagation();
           setOpen(true);
@@ -231,4 +233,12 @@ function PhoneAccountSheet({ trigger, collapsed, header, groups }) {
         )}
     </>
   );
+}
+
+/** Remember that the last press on the trigger was a pointer (see AccountMenu.css). */
+function markPointer(event) {
+  event.currentTarget.setAttribute('data-pointer', '');
+}
+function clearPointer(event) {
+  event.currentTarget.removeAttribute('data-pointer');
 }

@@ -33,12 +33,12 @@ export const WORKING_STATES = ['thinking', 'searching', 'scanning', 'recon', 'wr
 
 /** Default status text for each state. */
 export const DEFAULT_LABELS = {
-  idle: 'Ready',
+  idle: 'Free right now',
   listening: 'Listening…',
   thinking: 'Thinking…',
-  searching: 'Working…',
-  scanning: 'Working…',
-  recon: 'Working…',
+  searching: 'Hunting…',
+  scanning: 'Hunting…',
+  recon: 'Hunting…',
   writing: 'Working…',
   speaking: 'Speaking…',
 };

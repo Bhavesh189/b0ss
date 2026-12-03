@@ -1266,3 +1266,69 @@ a.help-center:hover {
   color: var(--accent);
   overflow-wrap: anywhere;
 }
+
+/* Wallet history: the B0SS Payment ID under a top-up line */
+.wallet-tx__pid {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+}
+
+/* ===================== Laptop / desktop: a roomier Settings =====================
+   On wide screens Settings uses the whole content area: a bigger menu with
+   larger text and icons, and a wider content column. Phones (<= 760px) keep
+   their own list -> detail layout above, unchanged. */
+@media (min-width: 1100px) {
+  .settings-page {
+    grid-template-columns: 300px minmax(0, 1fr);
+    gap: var(--space-7);
+    max-width: min(1440px, 100%);
+    padding-inline: var(--space-2) var(--space-6);
+  }
+
+  .settings-nav__title {
+    margin-bottom: var(--space-5);
+    font-size: 2rem;
+  }
+
+  .settings-nav nav {
+    gap: 4px;
+  }
+
+  .settings-nav__link {
+    gap: 14px;
+    min-height: 50px;
+    padding: 10px 16px;
+    border-radius: var(--radius-lg);
+    font-size: 1.0625rem;
+  }
+
+  .settings-nav__link svg:first-child {
+    width: 21px;
+    height: 21px;
+  }
+
+  .settings-section {
+    gap: var(--space-6);
+  }
+
+  .settings-section__header h2 {
+    font-size: 2rem;
+  }
+
+  .settings-section__header p {
+    font-size: var(--text-md);
+  }
+
+  .settings-group {
+    font-size: var(--text-md);
+  }
+}
+
+@media (min-width: 1600px) {
+  .settings-page {
+    grid-template-columns: 340px minmax(0, 1fr);
+  }
+}

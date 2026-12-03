@@ -1,7 +1,12 @@
 /*
-  Cards that live INSIDE the chat thread (Connect <platform>, Secure Vault),
-  like Muse's cards: part of the conversation history, not pinned above the
-  composer. Pure helpers so they can be unit-tested without React.
+  Connect <platform> / Secure Vault cards.
+  - Waiting for the user (pending): docked ABOVE the input box, exactly one
+    per platform (or per vault secret), with Connect / Ignore. Never copies.
+  - Answered (connected / ignored / saved): stay in the thread as a small
+    line of history, where they happened.
+  The server keeps one open card per platform per hunt and tells the agent
+  which cards are on screen; splitCards is the client-side safety net.
+  Pure helpers so they can be unit-tested without React.
 */
 
 /** Kinds drawn in the thread; plain Approve/Deny cards stay above the composer. */
@@ -40,4 +45,22 @@ export function placeCards(rows, cards) {
     out.splice(insertAfter + 1, 0, { type: 'card', key: `card-${card.id}`, card });
   }
   return out;
+}
+
+/** One key per thing a card asks for: a platform to connect, or one vault secret. */
+const cardKey = (card) => `${card.kind}:${String(card.platform ?? card.secretName ?? card.name ?? card.id).toLowerCase()}`;
+
+/**
+ * Splits thread cards into { docked, inThread }: open cards above the input
+ * (newest one per platform wins, so a duplicate can never show twice) and
+ * answered ones in the history.
+ */
+export function splitCards(cards = []) {
+  const open = new Map();
+  const inThread = [];
+  for (const card of cards) {
+    if ((card.status ?? 'pending') === 'pending') open.set(cardKey(card), card); // later (newer) replaces older
+    else inThread.push(card);
+  }
+  return { docked: [...open.values()], inThread };
 }

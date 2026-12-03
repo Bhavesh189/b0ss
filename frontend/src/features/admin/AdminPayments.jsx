@@ -13,6 +13,10 @@ import Avatar from '../../components/Avatar';
 import Button from '../../components/Button';
 import { api } from '../../services';
 import { formatRelativeDate } from '../../utils/date';
+
+/** "3 Dec 2026, 3:58 pm" in India time, whatever the admin's device clock says. */
+const formatIst = (iso) =>
+  new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 import { formatMoney, formatTokens } from '../../utils/tokens';
 import { ErrorLine } from './AdminAnalytics';
 import './AdminInbox.css';
@@ -30,18 +34,25 @@ export function PaymentsTab() {
   const [status, setStatus] = useState('pending');
   const [state, setState] = useState({ items: [], nextCursor: null, counts: null, loading: true, error: null });
   const [busy, setBusy] = useState(null);
+  const [query, setQuery] = useState('');
+  const [q, setQ] = useState(''); // debounced search term sent to the server
+
+  useEffect(() => {
+    const id = setTimeout(() => setQ(query.trim()), 300);
+    return () => clearTimeout(id);
+  }, [query]);
 
   const load = useCallback(
     async (cursor) => {
       setState((s) => ({ ...s, loading: true, error: null }));
       try {
-        const page = await api.adminPayments.list({ status, cursor, limit: 30 });
+        const page = await api.adminPayments.list({ status, q, cursor, limit: 30 });
         setState((s) => ({ items: cursor ? [...s.items, ...page.items] : page.items, nextCursor: page.nextCursor ?? null, counts: page.counts ?? s.counts, loading: false, error: null }));
       } catch (error) {
         setState((s) => ({ ...s, loading: false, error }));
       }
     },
-    [status],
+    [status, q],
   );
 
   useEffect(() => {
@@ -49,7 +60,7 @@ export function PaymentsTab() {
   }, [load]);
 
   const decide = async (item, decision) => {
-    if (decision === 'reject' && !window.confirm(`Reject ${formatMoney(item.amount)} from ${item.user?.name || 'this user'}? No tokens will be added.`)) return;
+    if (decision === 'reject' && !window.confirm(`Reject ${item.paymentId || item.orderRef} (${formatMoney(item.amount)} from ${item.user?.name || 'this user'})? No tokens will be added.`)) return;
     setBusy(item.id);
     try {
       if (decision === 'approve') await api.adminPayments.approve(item.id);
@@ -65,7 +76,7 @@ export function PaymentsTab() {
 
   return (
     <section className="admin-card inbox payments" aria-label="Payments">
-      <p className="payments__hint">Check your bank or UPI app for a credit with the same UTR and amount before approving. Approving adds the tokens immediately.</p>
+      <p className="payments__hint">Check your bank or UPI app for a credit with the same Payment ID (in the UPI note), UTR and amount before approving. Approving adds the tokens immediately.</p>
       <div className="inbox__filters">
         <div className="admin-seg" role="tablist" aria-label="Status">
           {STATUSES.map((s) => (
@@ -75,11 +86,16 @@ export function PaymentsTab() {
             </button>
           ))}
         </div>
+        <label className="payments__search">
+          <span className="visually-hidden">Search payments</span>
+          <input type="search" placeholder="Search Payment ID, UTR, email or account ID" value={query} onChange={(e) => setQuery(e.target.value)} />
+        </label>
       </div>
+      {q && <p className="payments__hint">Showing every status matching “{q}”.</p>}
 
       {state.error && <ErrorLine error={state.error} />}
       {!state.loading && state.items.length === 0 && !state.error && (
-        <p className="inbox__empty">{status === 'pending' ? 'No payments waiting. New ones show up here after a user submits their UPI transaction ID.' : 'Nothing here yet.'}</p>
+        <p className="inbox__empty">{q ? 'No payment matches that search.' : status === 'pending' ? 'No payments waiting. New ones show up here after a user submits their UPI transaction ID.' : 'Nothing here yet.'}</p>
       )}
 
       <ul className="inbox__list">
@@ -93,11 +109,12 @@ export function PaymentsTab() {
                 <span className={`payment-tag payment-tag--${item.status}`}>{STATUS_LABEL[item.status] ?? item.status}</span>
               </div>
               <dl className="payment-row__facts">
+                <div><dt>Payment ID</dt><dd><code className="payment-row__pid">{item.paymentId || item.orderRef}</code></dd></div>
+                <div><dt>UTR</dt><dd><code>{item.utr || '—'}</code></dd></div>
                 <div><dt>Amount</dt><dd className="payment-row__amount">{formatMoney(item.amount)}</dd></div>
                 <div><dt>Pack</dt><dd>{item.packName} · {formatTokens(item.tokens)} tokens</dd></div>
-                <div><dt>UTR</dt><dd><code>{item.utr || '—'}</code></dd></div>
-                <div><dt>Order</dt><dd><code>{item.orderRef}</code></dd></div>
-                <div><dt>Submitted</dt><dd>{item.submittedAt ? formatRelativeDate(item.submittedAt) : '—'}</dd></div>
+                <div><dt>Submitted (IST)</dt><dd>{item.submittedAt ? formatIst(item.submittedAt) : '—'}</dd></div>
+                <div><dt>Account ID</dt><dd><code>{item.user?.id || '—'}</code></dd></div>
                 {item.reviewedBy && <div><dt>Reviewed</dt><dd>{item.reviewedBy}{item.reviewedAt ? `, ${formatRelativeDate(item.reviewedAt)}` : ''}</dd></div>}
               </dl>
             </div>

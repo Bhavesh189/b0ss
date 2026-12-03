@@ -101,6 +101,51 @@
   letter-spacing: -0.01em;
 }
 
+/*
+  Every B0SS message sits in its own box (several messages in a row stay
+  separate). Surface + 1px border + soft shadow, from the theme variables, so
+  it reads in every colour theme in light and dark — and stays clearly unlike
+  the user's filled bubble on the right.
+*/
+.message--assistant .message__content {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  /* a faint tint of the theme accent: visible on any background, never the user grey */
+  background: var(--bubble-assistant, color-mix(in srgb, var(--accent) 6%, var(--surface)));
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Tighter corners between B0SS messages in the same group (mirrors the user side) */
+.message--assistant:not(.message--last) .message__content {
+  border-bottom-left-radius: 4px;
+}
+
+.message--assistant:not(.message--first) .message__content {
+  border-top-left-radius: 4px;
+}
+
+/* Code blocks inside a bubble keep their own box; let them use the bubble's full width */
+.message--assistant .message__content .code-block {
+  max-width: 100%;
+}
+
+@media (max-width: 480px) {
+  .message--assistant .message__content {
+    padding: 9px 12px;
+  }
+}
+
+/* A swipe-to-reply drag never makes the chat scroll sideways (only while dragging,
+   so the reaction menu is never clipped) */
+.message:has(.message__swipe--dragging) {
+  overflow-x: clip;
+}
+
 .message__content--streaming .markdown > :last-child::after {
   content: '';
   display: inline-block;

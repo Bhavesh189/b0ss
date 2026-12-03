@@ -102,7 +102,7 @@ export default function UpiPayDialog({ order, onClose, onSubmitted }) {
       {done ? (
         <div className="upi-pay upi-pay--done">
           <p className="upi-pay__thanks">{t('wallet.upi.thanks')}</p>
-          <p className="upi-pay__muted">{t('wallet.upi.ref', { ref: order.orderRef })}</p>
+          <p className="upi-pay__muted">{t('wallet.upi.ref', { ref: order.paymentId || order.orderRef })}</p>
         </div>
       ) : (
         <div className="upi-pay">
@@ -135,8 +135,9 @@ export default function UpiPayDialog({ order, onClose, onSubmitted }) {
             <div>
               <dt>{t('wallet.upi.reference')}</dt>
               <dd>
-                <code>{order.orderRef}</code>
+                <code>{order.paymentId || order.orderRef}</code>
               </dd>
+              <dd className="upi-pay__muted">{t('wallet.upi.referenceHint')}</dd>
             </div>
           </dl>
           <TextField

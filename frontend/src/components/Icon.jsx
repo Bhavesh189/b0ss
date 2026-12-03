@@ -6,7 +6,7 @@
 import {
   AlertCircle,
   ChevronDown,
-  PanelRightClose,
+  ChevronsRight,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -63,6 +63,7 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  Reply,
   Scale,
   Search,
   Send,
@@ -94,9 +95,10 @@ import {
 
   CrossedSwords  Armory: two blades crossed in an X. On hover each sword
                  slashes in from its own side and they meet in the middle.
-  WarRoomRadar   War Room: a radar scope (the hunt's map of targets) with a
-                 sweep arm and two blips; on hover the arm sweeps a full turn
-                 and the blips light up as it passes.
+  WarRoomRadar   War Room: an attack chain, two findings linked into the
+                 target they reach (what the War Room graph shows). On hover
+                 the links draw in one after the other, each finding pops and
+                 the target locks on.
 */
 function makeSvg(children, name) {
   function DrawnIcon({ className = '', size = 24, strokeWidth = 2, ...rest }) {
@@ -144,17 +146,15 @@ const CrossedSwords = makeSvg(
 
 const WarRoomRadar = makeSvg(
   <>
-    <circle className="radar__ring" cx="12" cy="12" r="9" />
-    <g className="radar__arm">
-      {/* the sweep: a faint wedge trailing the arm */}
-      <path d="M12 12 18.36 5.64A9 9 0 0 1 21 12Z" fill="currentColor" fillOpacity="0.28" stroke="none" />
-      <path d="M12 12 18.4 5.6" />
-    </g>
-    <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
-    <circle className="radar__blip radar__blip--a" cx="15.6" cy="15" r="1.1" fill="currentColor" stroke="none" />
-    <circle className="radar__blip radar__blip--b" cx="7.6" cy="9" r="1.1" fill="currentColor" stroke="none" />
+    {/* An attack chain: two findings linked into the target they reach */}
+    <path className="chain__link chain__link--a" d="M6.2 16.6 9.9 10.4" pathLength="1" />
+    <path className="chain__link chain__link--b" d="M13.8 8.9 15.6 13" pathLength="1" />
+    <circle className="chain__node chain__node--a" cx="5" cy="18.6" r="2.1" />
+    <circle className="chain__node chain__node--b" cx="11.9" cy="7.4" r="2.1" />
+    <circle className="chain__target" cx="17.2" cy="16.4" r="3.6" />
+    <circle className="chain__core" cx="17.2" cy="16.4" r="1" fill="currentColor" stroke="none" />
   </>,
-  'radar',
+  'warroom',
 );
 
 const ICONS = {
@@ -174,7 +174,7 @@ const ICONS = {
   clock: Clock,
   close: X,
   chevronDown: ChevronDown,
-  hidePanel: PanelRightClose,
+  hidePanel: ChevronsRight, // plain "tuck it away to the right", not the sidebar-close glyph
   command: Command,
   connectors: Plug,
   copy: Copy,
@@ -219,6 +219,7 @@ const ICONS = {
   radar: Radar,
   readme: BookOpen,
   refresh: RefreshCw,
+  reply: Reply,
   scope: Crosshair,
   search: Search,
   send: ArrowUp,

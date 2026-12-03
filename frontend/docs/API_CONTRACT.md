@@ -389,6 +389,11 @@ user message, or with a short LLM-generated title, and return it in the `done` e
   to a **user** message. Allowed emoji (server constant `REACTION_EMOJI`):
   `👍 ❤️ 😂 😮 🙏 🔥 👀 ✅`.
 - `attachments` is optional, and is usually only present on user messages.
+- `replyTo` is present only on a message that replies to another one:
+  `{ "messageId": "msg_123", "role": "assistant"|"user", "snippet": "…" }`. The server builds
+  it from the stored message (one line, at most 160 characters, `…` when cut); the client
+  never sends a snippet. It is returned by the messages list, the `user_message` hunt event and
+  the `message_added` live-sync event, so every device shows the same quote.
 
 ### `GET /chats?cursor=&limit=`
 
@@ -433,11 +438,18 @@ Sends a user message and streams the assistant's reply.
 {
   "content": "Start recon on example.com",
   "attachmentIds": ["file_9"],
-  "editOf": "msg_456"
+  "editOf": "msg_456",
+  "replyToId": "msg_123"
 }
 ```
 
 - `attachmentIds` are IDs returned by `POST /files`. Resolve them into `attachments` on the saved message.
+- `replyToId` (optional) replies to that message (B0SS's or the user's own). It must be a
+  message in **this** hunt (and, with `editOf`, one before the edited message), else `400
+  validation` and nothing is saved. The saved message gets `replyTo` (see Message object), and
+  B0SS gets one short line in front of the user's text for that turn:
+  `[The user is replying to your earlier message: "<snippet>"]`. Also accepted by
+  `POST /chats/:chatId/inputs` (a message typed while B0SS is replying).
 - `editOf` (optional) means "the user edited this earlier message": delete that
   message **and everything after it**, then continue as a normal send.
 

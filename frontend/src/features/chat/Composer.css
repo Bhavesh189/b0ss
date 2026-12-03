@@ -206,3 +206,40 @@
   color: var(--text-muted);
   text-align: center;
 }
+
+/* Toolbar: a small attach button on the left; on the right the mic, and Send
+   only once something is typed (it pops in and the mic slides over). */
+.composer__tools .composer__attach {
+  width: 30px;
+  height: 30px;
+}
+
+.composer__send-area {
+  gap: 6px;
+}
+
+.composer__send-area .composer__mic {
+  color: var(--text-muted);
+  transition: transform var(--duration-base, 180ms) var(--ease-out, ease-out), color var(--duration-fast, 120ms) ease;
+}
+
+.composer__send-area .composer__mic:not(:disabled):hover {
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .composer__send--in {
+    animation: composer-send-in 180ms var(--ease-out, ease-out);
+  }
+}
+
+@keyframes composer-send-in {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}

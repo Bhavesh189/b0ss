@@ -105,7 +105,10 @@ export default function WalletSection() {
                 {transactions.data.items.map((item) => (
                   <tr key={item.id}>
                     <td>{formatShortDate(item.createdAt)}</td>
-                    <td>{item.description}</td>
+                    <td>
+                      {item.description}
+                      {item.paymentId && <span className="wallet-tx__pid">{t('wallet.upi.ref', { ref: item.paymentId })}</span>}
+                    </td>
                     <td className={`data-table__num ${item.credits > 0 ? 'is-positive' : ''}`}>
                       {item.credits > 0 ? '+' : ''}
                       {formatTokens(Math.abs(item.credits))}

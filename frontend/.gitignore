@@ -16,3 +16,6 @@ coverage
 
 # QA output lives outside the repo
 screenshots
+
+# render smoke-test bundles
+.render-test

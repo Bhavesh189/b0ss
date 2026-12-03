@@ -17,6 +17,7 @@ import { errors } from '../lib/errors.js';
 import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { chatCompletions, pickModel, llmConfigured } from './llm.js';
+import { currentMeter } from './metering.js';
 import { logger } from '../lib/logger.js';
 
 export const EMBED_DIM = 256;
@@ -113,6 +114,9 @@ export async function extractMemories(userId, chatId, messages) {
       ],
       temperature: 0,
       useCache: true,
+      // Billed to the same user/hunt as the turn it follows, labelled "memory"
+      // so the admin usage view shows what the after-hunt call costs.
+      meter: { ...(currentMeter() ?? {}), userId: currentMeter()?.userId ?? String(userId), chatId: currentMeter()?.chatId ?? chatId ?? null, kind: 'memory' },
     });
     const parsed = JSON.parse(res.content.replace(/```json|```/g, '').trim());
     if (Array.isArray(parsed)) facts = parsed.filter((f) => typeof f === 'string' && f.trim().length > 3).slice(0, 6);

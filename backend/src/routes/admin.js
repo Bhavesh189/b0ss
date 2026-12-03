@@ -7,7 +7,8 @@
  *   GET    /admin/health                   read-only server health (Oracle VM)
  *   POST   /admin/platform/admins          { email }  grant admin
  *   DELETE /admin/platform/admins/:email   revoke a granted admin
- *   GET    /admin/payments?status=pending|approved|rejected|all   manual UPI payments
+ *   GET    /admin/payments?status=pending|approved|rejected|all&q=   manual UPI payments
+ *                                   (q = Payment ID, UTR, email, name or account id; searches all statuses)
  *   POST   /admin/payments/:id/approve     credit the pack's tokens (exactly once)
  *   POST   /admin/payments/:id/reject      { note? } payment not found in the bank
  *
@@ -109,7 +110,7 @@ export function adminRoutes() {
 
   // ---- Payments (manual UPI): check the bank app, then approve or reject ----
   r.get('/admin/payments', adminOnly, validate({
-    query: z.object({ status: z.enum(['pending', 'approved', 'rejected', 'all']).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }),
+    query: z.object({ status: z.enum(['pending', 'approved', 'rejected', 'all']).optional(), q: z.string().max(100).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }),
   }), asyncHandler(async (req, res) => {
     res.json(await adminListPayments(req.query));
   }));

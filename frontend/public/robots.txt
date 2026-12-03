@@ -1,0 +1,19 @@
+# B0SS — https://hackwithai.xyz
+# Public: the home page and the legal pages. The app itself (behind login) is private.
+# Keep in step with PRIVATE_PREFIXES in src/config/seo.js (test/seo.test.mjs checks it).
+User-agent: *
+Allow: /
+Allow: /legal/
+Disallow: /chat
+Disallow: /call
+Disallow: /goals
+Disallow: /feed
+Disallow: /armory
+Disallow: /library
+Disallow: /war-room
+Disallow: /spaces
+Disallow: /usage
+Disallow: /admin
+Disallow: /settings
+
+Sitemap: https://hackwithai.xyz/sitemap.xml

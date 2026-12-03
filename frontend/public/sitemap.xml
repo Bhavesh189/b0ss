@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Public pages only. Keep in step with PUBLIC_PATHS in src/config/seo.js (test/seo.test.mjs checks it). -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://hackwithai.xyz/</loc><lastmod>2026-12-03</lastmod></url>
+  <url><loc>https://hackwithai.xyz/legal/privacy</loc><lastmod>2026-12-03</lastmod></url>
+  <url><loc>https://hackwithai.xyz/legal/terms</loc><lastmod>2026-12-03</lastmod></url>
+  <url><loc>https://hackwithai.xyz/legal/supplemental</loc><lastmod>2026-12-03</lastmod></url>
+  <url><loc>https://hackwithai.xyz/legal/acceptable-use</loc><lastmod>2026-12-03</lastmod></url>
+</urlset>

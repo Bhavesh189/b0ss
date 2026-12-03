@@ -16,8 +16,22 @@
 }
 
 .account-trigger--rail {
-  flex: 0;
+  /* "flex: 0" let the button shrink to its 12px of padding: the avatar spilled
+     out and the focus ring became a thin green vertical line after two clicks. */
+  flex: 0 0 auto;
   justify-content: center;
+  border-radius: 999px;
+}
+
+/* Keyboard users get a clean ring around the whole button; after a mouse or
+   touch press (Radix hands focus back to the trigger) no ring is left behind. */
+.account-trigger:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 2px;
+}
+
+.account-trigger[data-pointer]:focus-visible {
+  outline: none;
 }
 
 .account-trigger__text {

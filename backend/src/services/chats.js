@@ -31,7 +31,43 @@ export function toMessage(userId, m) {
   const out = { id: m.id, role: m.role, content: m.content, feedback: m.feedback ?? null, reactions: reactionsOf(m), createdAt: m.createdAt };
   if (m.attachments?.length) out.attachments = m.attachments.map((a) => attachmentWithUrl(userId, a));
   else if (m.role === 'user') out.attachments = [];
+  if (m.replyTo) out.replyTo = { messageId: m.replyTo.messageId, role: m.replyTo.role, snippet: m.replyTo.snippet };
   return out;
+}
+
+/** Longest quoted snippet stored on a reply (characters, ellipsis included). */
+export const REPLY_SNIPPET_CHARS = 160;
+
+/** One line of a message for a quote: whitespace collapsed, cut to `max` chars with an ellipsis. */
+export function replySnippet(text, max = REPLY_SNIPPET_CHARS) {
+  const line = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
+}
+
+/**
+ * The quote for a reply, built from the REAL stored message (a client
+ * snippet is never trusted). The quoted message must be in this hunt — and,
+ * for an edit, before the edited message (everything from it is removed).
+ * Throws 400 otherwise. Returns { messageId, role, snippet }.
+ */
+export async function resolveReplyTo(userId, chatId, messageId, { beforeId = null } = {}) {
+  const all = await userData(userId).messages(chatId).all();
+  const at = all.findIndex((m) => m.id === messageId);
+  const limit = beforeId ? all.findIndex((m) => m.id === beforeId) : -1;
+  if (at === -1 || (limit !== -1 && at >= limit)) throw errors.validation('That message is not in this hunt', { field: 'replyToId' });
+  const quoted = all[at];
+  return { messageId: quoted.id, role: quoted.role, snippet: replySnippet(quoted.content) };
+}
+
+/** The short line put before a reply in the agent's context (kept short to save tokens). */
+export function replyContextNote(replyTo) {
+  const who = replyTo.role === 'assistant' ? 'your' : 'their own';
+  return `[The user is replying to ${who} earlier message: "${replyTo.snippet}"]`;
+}
+
+/** A user message as the agent sees it: with the quoted message in front when it is a reply. */
+export function userTurnContent(m) {
+  return m.replyTo ? `${replyContextNote(m.replyTo)}\n${m.content}` : m.content;
 }
 
 export async function listChats(userId, { cursor, limit }) {
@@ -97,8 +133,8 @@ export async function allMessages(userId, chatId) {
   return userData(userId).messages(chatId).all();
 }
 
-export async function addMessage(userId, chatId, { role, content, attachments, meta }, { before = null } = {}) {
-  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(meta ? { meta } : {}) };
+export async function addMessage(userId, chatId, { role, content, attachments, meta, replyTo }, { before = null } = {}) {
+  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(replyTo ? { replyTo } : {}), ...(meta ? { meta } : {}) };
   if (before) {
     // A reply bubble that was on screen BEFORE messages the user typed while
     // it streamed: it goes above them, so a reload shows the same order.
