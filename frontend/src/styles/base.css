@@ -18,9 +18,22 @@ body {
 #root {
   position: fixed;
   inset: 0;
+  height: 100vh; /* older browsers */
   height: 100dvh;
   overflow-x: hidden;
   overflow-y: auto;
+  /* Chrome on Windows/Mac rubber-bands a scroll box past its end; on #root
+     that drags the whole app (composer and avatar panel too) and leaves
+     blank space under it. */
+  overscroll-behavior: none;
+}
+
+/* Inside the app shell #root is clipped, not scrollable: `clip` (unlike
+   `hidden`) can't be scrolled from code either, so focus, scrollIntoView or
+   scroll chaining can't slide the whole app up. See usePageScrollLock. */
+html.is-app-shell #root {
+  overflow: hidden;
+  overflow: clip;
 }
 
 body {

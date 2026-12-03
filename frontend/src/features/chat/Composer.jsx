@@ -40,10 +40,10 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
   // is folded into the running turn (useChat), so the user can keep typing.
   const canSend = text.trim().length > 0 && !isBusy && !attachments.isUploading && !isTooLong;
 
-  useHotkeys([[SHORTCUTS.focusComposer, () => textareaRef.current?.focus()]]);
+  useHotkeys([[SHORTCUTS.focusComposer, () => textareaRef.current?.focus({ preventScroll: true })]]);
 
   useEffect(() => {
-    if (autoFocus && window.matchMedia('(hover: hover)').matches) textareaRef.current?.focus();
+    if (autoFocus && window.matchMedia('(hover: hover)').matches) textareaRef.current?.focus({ preventScroll: true });
   }, [autoFocus]);
 
   // Type anywhere: a printable key pressed outside any field lands in the
@@ -53,7 +53,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
       const textarea = textareaRef.current;
       if (!shouldTypeIntoComposer(event, { composer: textarea })) return;
       event.preventDefault();
-      textarea.focus();
+      textarea.focus({ preventScroll: true });
       const at = textarea.value.length;
       setText((current) => current + event.key);
       requestAnimationFrame(() => textarea.setSelectionRange(at + event.key.length, at + event.key.length));
@@ -66,7 +66,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
     if (!draft) return;
     setText(draft.text);
     const textarea = textareaRef.current;
-    textarea?.focus();
+    textarea?.focus({ preventScroll: true });
     // Caret at the end so the user can finish the sentence
     requestAnimationFrame(() => textarea?.setSelectionRange(draft.text.length, draft.text.length));
   }, [draft]);

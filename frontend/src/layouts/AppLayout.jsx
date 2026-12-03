@@ -4,6 +4,7 @@ import { FEATURES, ROUTES, SHORTCUTS } from '../config/app';
 import { env } from '../config/env';
 import { useHotkeys } from '../hooks/useHotkeys';
 import { useMediaQuery } from '../hooks/useMediaQuery';
+import { usePageScrollLock } from '../hooks/usePageScrollLock';
 import { useReportDeviceVoices } from '../hooks/useReportDeviceVoices';
 import { t } from '../i18n';
 import BottomNav from './BottomNav';
@@ -48,6 +49,8 @@ export default function AppLayout() {
   const isMobile = useMediaQuery(MOBILE_QUERY);
   const isWide = useMediaQuery(PANEL_QUERY);
   const { panelOpen } = useAvatarPanel();
+  // The page itself never scrolls inside the app; only the chat / lists do
+  usePageScrollLock();
   // So B0SS can suggest voices this device really has ("change your voice")
   useReportDeviceVoices();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);

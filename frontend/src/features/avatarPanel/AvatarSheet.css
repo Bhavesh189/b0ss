@@ -28,6 +28,7 @@
   background: var(--bg-elevated);
   box-shadow: var(--shadow-lg);
   overflow-y: auto;
+  overscroll-behavior: contain;
   transform: translateY(102%);
   transition: transform var(--duration-slow) cubic-bezier(0.32, 0.72, 0, 1);
   box-sizing: border-box;

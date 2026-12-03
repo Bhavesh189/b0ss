@@ -4,6 +4,8 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  overflow: clip;
 }
 
 .chat-page__body {
@@ -21,5 +23,24 @@
 
 .chat-page__footer {
   position: relative;
+  flex-shrink: 0;
+  /* Cards above the input (approvals, connect cards, queue notice, jobs) can
+     pile up. Without a cap the footer grew past the screen, the chat list was
+     squeezed to nothing and the whole app slid up with the input box. Now the
+     footer never takes more than ~60% of the chat; the cards scroll inside it
+     and the input box always stays in view. */
+  max-height: 60%;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-page__footer > .hunt-activity {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.chat-page__footer > .composer {
   flex-shrink: 0;
 }

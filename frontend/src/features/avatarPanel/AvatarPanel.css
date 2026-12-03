@@ -80,6 +80,8 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  /* reaching the end of the list must not hand the scroll to the page */
+  overscroll-behavior: contain;
   scrollbar-width: thin;
 }
 

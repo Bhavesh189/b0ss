@@ -3,6 +3,7 @@
   height: 100%;
   min-height: 0;
   overflow: hidden;
+  overflow: clip;
 }
 
 .app-layout__main {
@@ -11,6 +12,8 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  overflow: clip;
 }
 
 .app-layout__content {
@@ -26,6 +29,7 @@
 /* The chat screen manages its own scrolling so the composer stays pinned */
 .app-layout__content--chat {
   overflow: hidden;
+  overflow: clip;
   display: flex;
   flex-direction: column;
 }

@@ -794,3 +794,29 @@
     animation: none;
   }
 }
+
+/* Short laptop windows (or zoomed-in browsers): squeeze the closed rail a
+   little so every icon and the account button fit without being cut off. */
+@media (min-width: 761px) and (max-height: 640px) {
+  .sidebar--rail {
+    gap: var(--space-2);
+  }
+
+  .sidebar--rail .sidebar__nav {
+    gap: 0;
+  }
+
+  .sidebar--rail .sidebar__item,
+  .sidebar--rail .sidebar__new-hunt,
+  .sidebar--rail .sidebar__expand {
+    height: 38px;
+  }
+}
+
+@media (min-width: 761px) and (max-height: 520px) {
+  .sidebar--rail .sidebar__item,
+  .sidebar--rail .sidebar__new-hunt,
+  .sidebar--rail .sidebar__expand {
+    height: 32px;
+  }
+}

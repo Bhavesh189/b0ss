@@ -29,7 +29,7 @@ export function ReactionBadge({ emoji, by, onClick }) {
 export function ReactionPicker({ current, onPick, onClose }) {
   const ref = useRef(null);
   useEffect(() => {
-    ref.current?.querySelector('button')?.focus();
+    ref.current?.querySelector('button')?.focus({ preventScroll: true });
     const onDown = (event) => !ref.current?.contains(event.target) && onClose();
     const onKey = (event) => event.key === 'Escape' && onClose();
     document.addEventListener('pointerdown', onDown);
