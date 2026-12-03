@@ -7,19 +7,26 @@
  * (createdAt, _id) so a cursor page is stable while new items arrive.
  */
 import { mongoose } from '../db/mongo.js';
-import { Feedback, Issue, SUPPORT_STATUSES } from '../db/models/ops.js';
+import { Feedback, Issue, AbuseRequest, SUPPORT_STATUSES } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
 import { errors } from '../lib/errors.js';
 import { encodeCursor, decodeCursor, parseLimit } from '../lib/pagination.js';
 import { safePictureUrl } from '../lib/pictureUrl.js';
 import { publicAvatarUrl } from './files.js';
 
-export const INBOX_TYPES = ['feedback', 'issue'];
-const MODELS = { feedback: Feedback, issue: Issue };
+export const INBOX_TYPES = ['feedback', 'issue', 'abuse'];
+const MODELS = { feedback: Feedback, issue: Issue, abuse: AbuseRequest };
+
+/** Files a restore-access request for a blocked account (dedupe: one open per user). */
+export async function createAbuseRequest(userId, { reason, deviceHash = null, accountsOnDevice = 1 } = {}) {
+  const existing = await AbuseRequest.findOne({ userId, status: { $in: ['open', 'read'] } }).lean();
+  if (existing) return existing;
+  return AbuseRequest.create({ userId, reason, deviceHash, accountsOnDevice });
+}
 
 function toItem(type, doc, users) {
   const u = users.get(String(doc.userId));
-  return {
+  const item = {
     id: String(doc._id),
     type,
     status: doc.status ?? 'open',
@@ -33,11 +40,21 @@ function toItem(type, doc, users) {
           avatarUrl: u.avatarKey ? publicAvatarUrl(u) : safePictureUrl(u.googlePictureUrl),
         }
       : null, // account deleted since
-    title: type === 'issue' ? doc.title : null,
-    message: type === 'issue' ? doc.description : doc.message,
+    title: type === 'issue' ? doc.title : type === 'abuse' ? 'Restore access request' : null,
+    message:
+      type === 'issue' ? doc.description
+      : type === 'abuse'
+        ? doc.reason === 'device_abuse'
+          ? `Account blocked automatically: ${doc.accountsOnDevice ?? '?'} accounts were created from the same device. The user asked for access to be restored.`
+          : 'Account blocked by an admin. The user asked for access to be restored.'
+        : doc.message,
     rating: type === 'feedback' ? doc.rating ?? null : null,
     diagnostics: type === 'issue' ? doc.diagnostics ?? null : null,
+    // Restore requests only: how the block happened, for the admin's decision.
+    reason: type === 'abuse' ? doc.reason : undefined,
+    accountsOnDevice: type === 'abuse' ? doc.accountsOnDevice ?? null : undefined,
   };
+  return item;
 }
 
 async function usersFor(docs) {

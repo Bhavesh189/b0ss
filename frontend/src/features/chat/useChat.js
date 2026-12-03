@@ -174,23 +174,26 @@ export function useChat(chatId) {
               .filter((message) => !(message.id === currentReplyId && !message.content))
               .map((message) => (message.id === currentReplyId ? { ...message, isStreaming: false } : message)),
           );
-        } else if (error?.code === 'recharge_required') {
-          // Not a failure: B0SS answers with the predefined recharge message (in the
-          // user's language, zero AI tokens) and the composer becomes the recharge card.
+        } else if (error?.code === 'recharge_required' || error?.code === 'account_blocked') {
+          // Not a failure: B0SS answers with the predefined message (in the
+          // user's language, zero AI tokens). For recharge the composer becomes
+          // the recharge card; for a blocked account the notice is the whole
+          // reply (the restore request is already in the Admin Inbox).
           // The server saved both (savedUserMessageId / savedReplyId): take its ids so
           // the live copy of the same messages never shows twice.
           const details = error.details ?? {};
           const { savedUserMessageId, savedReplyId, ...notice } = details;
+          const kind = error.code === 'account_blocked' ? 'blocked' : 'recharge';
           setMessages((current) =>
             current
               .filter((message) => message.id !== savedReplyId && message.id !== savedUserMessageId)
               .map((message) => {
-                if (message.id === currentReplyId) return { ...message, id: savedReplyId ?? message.id, clientKey: message.clientKey ?? message.id, isStreaming: false, content: notice.text || error.message || '', notice: { kind: 'recharge', ...notice } };
+                if (message.id === currentReplyId) return { ...message, id: savedReplyId ?? message.id, clientKey: message.clientKey ?? message.id, isStreaming: false, content: notice.text || error.message || '', notice: { kind, ...notice } };
                 if (userTempId && message.id === userTempId) return { ...message, id: savedUserMessageId ?? message.id, clientKey: message.clientKey ?? message.id, isPending: false };
                 return message;
               }),
           );
-          markNeedsRecharge(notice);
+          if (kind === 'recharge') markNeedsRecharge(notice);
         } else {
           failed = true;
           patchMessage(currentReplyId, () => ({ isStreaming: false, error }));
@@ -385,15 +388,16 @@ export function useChat(chatId) {
         // The reply ended in between: this message started a new turn; follow it
         if (!folded && streamRef.current?.chatId !== chatId) resume();
       } catch (error) {
-        if (error?.code === 'recharge_required') {
+        if (error?.code === 'recharge_required' || error?.code === 'account_blocked') {
           const { savedUserMessageId, savedReplyId, ...notice } = error.details ?? {};
+          const kind = error.code === 'account_blocked' ? 'blocked' : 'recharge';
           setMessages((current) => [
             ...current
               .filter((item) => item.id !== savedReplyId && item.id !== savedUserMessageId)
               .map((item) => (item.id === temp.id ? { ...item, id: savedUserMessageId ?? item.id, clientKey: item.id, isPending: false, isQueued: false } : item)),
-            { id: savedReplyId ?? clientId('reply'), role: 'assistant', content: notice.text || error.message || '', createdAt: new Date().toISOString(), notice: { kind: 'recharge', ...notice } },
+            { id: savedReplyId ?? clientId('reply'), role: 'assistant', content: notice.text || error.message || '', createdAt: new Date().toISOString(), notice: { kind, ...notice } },
           ]);
-          markNeedsRecharge(notice);
+          if (kind === 'recharge') markNeedsRecharge(notice);
         } else {
           setMessages((current) => current.map((item) => (item.id === temp.id ? { ...item, isPending: false, error } : item)));
         }

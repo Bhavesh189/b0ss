@@ -268,6 +268,8 @@ const en = {
     balanceTitle: 'Your balance is used. Recharge to keep hunting.',
     body: 'Add a token pack in Wallet and carry on in this hunt.',
     guestBody: 'Sign in with Google first, then recharge your wallet. Your hunts stay right here.',
+    googleTitle: 'Sign up with Google to continue',
+    googleBody: 'Your free tokens are used. Sign in with Google to keep hunting — your hunts stay right here.',
     cta: 'Recharge',
     testingTitle: 'B0SS is in testing right now',
     testingBody: 'Your test messages have been used. More messages will open at launch. Thank you for trying B0SS.',
@@ -276,6 +278,8 @@ const en = {
     title: 'Continue with Google',
     body: 'Sign in with Google to keep chatting. Your hunts and this chat stay right here.',
     callBody: 'Sign in with Google to keep talking to B0SS.',
+    blockedTitle: 'Your account is paused',
+    blockedBody: 'Your account is paused for a security check. Your restore request is already with Support. You can add details from Settings → Help & Support.',
     loadFailed: 'Google sign-in could not load. Check your connection and reload the page.',
   },
   call: {

@@ -34,6 +34,9 @@ export const ACTIVITY_TYPES = [
   'settings_changed',
   'admin_granted',
   'admin_revoked',
+  'account_blocked',
+  'account_unblocked',
+  'account_deleted',
   'mode_changed',
   'payment_submitted',
   'payment_approved',
@@ -206,15 +209,23 @@ function adminUserRow(user) {
     loginCount: user.loginCount ?? 0,
     messageCount: user.messageCount ?? 0,
     huntCount: user.huntCount ?? 0,
+    // Abuse round: is the account blocked, and how many accounts share its device.
+    blocked: Boolean(user.blockedAt),
+    blockedReason: user.blockedReason ?? null,
+    blockedAt: user.blockedAt?.toISOString?.() ?? null,
+    blockedBy: user.blockedBy ?? null,
+    createdDeviceHash: user.createdDeviceHash ?? null,
   };
 }
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const USER_FIELDS = 'name email googleEmail googlePictureUrl isGuest googleSub createdAt lastLoginAt lastActiveAt loginCount messageCount huntCount';
+const USER_FIELDS = 'name email googleEmail googlePictureUrl isGuest googleSub createdAt lastLoginAt lastActiveAt loginCount messageCount huntCount blockedAt blockedReason blockedBy createdDeviceHash';
 
 /** Paginated, searchable user list. */
-export async function adminUsers({ page = 1, limit = 25, q = '', type = '' } = {}) {
+export async function adminUsers({ page = 1, limit = 25, q = '', type = '', deviceHash = '', blocked = '' } = {}) {
   const filter = { ...typeFilter(type) };
+  if (blocked === 'true') filter.blockedAt = { $ne: null };
+  else if (blocked === 'false') filter.blockedAt = null;
   const query = String(q ?? '').trim().slice(0, 80);
   if (query) {
     const re = new RegExp(escapeRegex(query), 'i');
@@ -224,13 +235,28 @@ export async function adminUsers({ page = 1, limit = 25, q = '', type = '' } = {
       delete filter.$or;
     } else Object.assign(filter, search);
   }
+  // Same-device view: every account created from one browser device id.
+  if (deviceHash && /^[a-f0-9]{64}$/i.test(deviceHash)) filter.createdDeviceHash = deviceHash.toLowerCase();
   const size = Math.min(100, Math.max(1, Number(limit) || 25));
   const current = Math.max(1, Number(page) || 1);
   const [total, rows] = await Promise.all([
     User.countDocuments(filter),
     User.find(filter, USER_FIELDS).sort({ createdAt: -1 }).skip((current - 1) * size).limit(size).lean(),
   ]);
-  return { items: rows.map(adminUserRow), page: current, limit: size, total, pages: Math.max(1, Math.ceil(total / size)) };
+  // How many accounts share each listed device (1 = only this account).
+  const hashes = [...new Set(rows.map((u) => u.createdDeviceHash).filter(Boolean))];
+  const counts = new Map();
+  if (hashes.length) {
+    const grouped = await User.aggregate([
+      { $match: { createdDeviceHash: { $in: hashes } } },
+      { $group: { _id: '$createdDeviceHash', n: { $sum: 1 } } },
+    ]);
+    for (const g of grouped) counts.set(g._id, g.n);
+  }
+  return {
+    items: rows.map((u) => ({ ...adminUserRow(u), accountsOnDevice: u.createdDeviceHash ? (counts.get(u.createdDeviceHash) ?? 1) : null })),
+    page: current, limit: size, total, pages: Math.max(1, Math.ceil(total / size)),
+  };
 }
 
 function eventRow(e, users) {
@@ -253,7 +279,16 @@ export async function adminUserDetail(id, { limit = 100 } = {}) {
   const user = await User.findById(id, USER_FIELDS).lean();
   if (!user) return null;
   const events = await ActivityEvent.find({ userId: user._id }).sort({ at: -1 }).limit(Math.min(500, limit)).lean();
-  return { user: adminUserRow(user), activity: events.map((e) => eventRow(e)) };
+  // Other accounts created from the same device (for the bulk-remove decision).
+  let deviceAccounts = [];
+  if (user.createdDeviceHash) {
+    const { accountsOnDevice } = await import('./abuse.js');
+    deviceAccounts = (await accountsOnDevice(user.createdDeviceHash)).map((u) => ({
+      id: String(u._id), name: u.name, email: u.email ?? u.googleEmail ?? null,
+      createdAt: u.createdAt?.toISOString?.() ?? null, blocked: Boolean(u.blockedAt),
+    }));
+  }
+  return { user: adminUserRow(user), activity: events.map((e) => eventRow(e)), deviceAccounts };
 }
 
 /** Global activity feed, filterable by type / date / user. */

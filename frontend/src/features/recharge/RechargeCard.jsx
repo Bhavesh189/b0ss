@@ -68,6 +68,37 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
     );
   }
 
+  // Guest token cap (Bhavesh, 2026-12-03): free tokens used up. Google only —
+  // no packs, no email signup: signing in with Google is what unlocks more.
+  if (notice?.variant === 'google_required') {
+    return (
+      <section className={`recharge-card recharge-card--${variant} recharge-card--google ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
+        <div className="recharge-card__text">
+          <h2 id={`recharge-title-${variant}`} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>{t('recharge.googleTitle')}</h2>
+          {hideBody ? null : localized ? (
+            <p className="recharge-card__body" dir={localized.dir} lang={localized.language === 'hinglish' ? 'hi-Latn' : localized.language}>
+              {localized.text}
+            </p>
+          ) : (
+            <p className="recharge-card__body">{t('recharge.googleBody')}</p>
+          )}
+        </div>
+        <div className="recharge-card__action">
+          {isGoogleSignInAvailable() ? (
+            <GoogleButton onCredential={onCredential} text="continue_with" disabled={isSaving} fallback={<p className="recharge-card__note">{t('gate.loadFailed')}</p>} />
+          ) : (
+            <p className="recharge-card__note">{t('errors.googleNotConfigured')}</p>
+          )}
+          {error && (
+            <p className="recharge-card__error" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className={`recharge-card recharge-card--${variant} ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
       <div className="recharge-card__text">

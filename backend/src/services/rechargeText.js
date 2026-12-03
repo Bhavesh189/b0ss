@@ -108,6 +108,13 @@ export function detectUserLanguage(text) {
 export function rechargeMessage(language, variant = 'free') {
   const key = RECHARGE_MESSAGES[language] ? language : 'en';
   const row = RECHARGE_MESSAGES[key];
+  if (variant === 'google') {
+    // Only English, Hindi and Hinglish carry a Google variant; the rest fall
+    // back to the English one (still a predefined, zero-token message).
+    if (row.google) return { language: key, dir: row.dir, text: row.google };
+    const en = RECHARGE_MESSAGES.en;
+    return { language: 'en', dir: en.dir, text: en.google };
+  }
   return { language: key, dir: row.dir, text: variant === 'balance' ? row.balance : row.free };
 }
 

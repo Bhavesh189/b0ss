@@ -49,7 +49,7 @@ export default function CallScreen() {
   const chatId = params.get('chat') || null;
   const ringId = params.get('ring') || null; // answered B0SS's incoming call: it speaks first
   const { settings, isLoaded } = useSettings();
-  const { needsRecharge, rechargeNotice } = useAuth();
+  const { user, needsRecharge, rechargeNotice } = useAuth();
 
   // Wait for settings so we connect with the user's chosen voice
   if (!isLoaded) {
@@ -59,6 +59,33 @@ export default function CallScreen() {
           <Avatar size="lg" variant="full" state="thinking" label={t('call.connecting')} showStatus={false} />
           <p className="call-screen__status">{t('call.connecting')}</p>
         </div>
+      </div>
+    );
+  }
+
+  // Blocked account: no call until an admin restores it. The restore request
+  // is already with Support; the notice in chat says the same.
+  if (user?.blocked) {
+    return (
+      <div className="call-screen call-screen--gate">
+        <header className="call-screen__header">
+          <button className="call-screen__minimize" onClick={() => leaveCall(navigate, chatId)} aria-label={t('call.back')}>
+            <Icon name="close" />
+          </button>
+          <div className="call-screen__meta">
+            <span className="call-screen__name">{settings.assistantName}</span>
+          </div>
+          <span />
+        </header>
+        <div className="call-screen__stage">
+          <Avatar size="lg" variant="full" name={settings.assistantName} state="idle" label={t('gate.blockedTitle')} />
+          <p className="call-screen__status">{t('gate.blockedBody')}</p>
+        </div>
+        <footer className="call-screen__controls">
+          <button className="call-screen__end" onClick={() => leaveCall(navigate, chatId)} aria-label={t('call.end')}>
+            <Icon name="phone" size={26} strokeWidth={2} />
+          </button>
+        </footer>
       </div>
     );
   }

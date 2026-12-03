@@ -80,6 +80,12 @@ async function freeRemaining(userId) {
   return Math.max(0, config.FREE_MONTHLY_TOKENS - (m?.freeTokens ?? 0));
 }
 
+/** Lifetime FREE tokens this user has spent (provider-reported). Paid tokens never count. */
+export async function freeTokensUsedAllTime(userId) {
+  const m = await counter(userId, 'all');
+  return m?.freeTokens ?? 0;
+}
+
 /**
  * Throws budget_exceeded (HTTP 402, never logs the user out) when the user or
  * the platform may not spend more right now.
@@ -89,10 +95,16 @@ const dbReady = () => mongoose.connection.readyState === 1;
 export async function assertWithinBudget(userId, { free = currentMeter()?.free ?? false } = {}) {
   if (!dbReady()) return; // no database (unit tests / boot): nothing to check against
   const user = userId
-    ? await User.findById(userId, { email: 1, credits: 1, isGuest: 1, googleSub: 1, googleEmail: 1, rechargedAt: 1, balanceMinor: 1, language: 1, freeMessagesUsed: 1 }).lean()
+    ? await User.findById(userId, { email: 1, credits: 1, isGuest: 1, googleSub: 1, googleEmail: 1, rechargedAt: 1, balanceMinor: 1, language: 1, freeMessagesUsed: 1, blockedAt: 1, blockedReason: 1 }).lean()
     : null;
   // Admins are never limited (not even by the platform budget).
   if (user && isAdminUser(user)) return;
+  // A blocked account spends nothing (the gate normally stops it first; this
+  // covers voice turns and scheduled runs that don't go through the gate).
+  if (user?.blockedAt) {
+    const { blockedError } = await import('./abuse.js');
+    throw blockedError(user);
+  }
   if (config.PLATFORM_MONTHLY_BUDGET_USD > 0) {
     const platform = await counter(null, monthKey());
     if ((platform?.costUsd ?? 0) >= config.PLATFORM_MONTHLY_BUDGET_USD) throw budgetErrors.platform();
@@ -106,6 +118,13 @@ export async function assertWithinBudget(userId, { free = currentMeter()?.free ?
   if (free) return;
   // Test mode: the test messages are all a non-admin gets; a balance opens nothing.
   if (isTestMode()) throw rechargeRequiredError(user);
+  // Lifetime free-token cap for unpaid users (production only — in test mode
+  // the message count is the limit, or one ~16K hunt message would end a
+  // guest's whole test allowance). Paid users (credits > 0) are not capped.
+  if ((user.credits ?? 0) <= 0) {
+    const { assertTokenCap } = await import('./abuse.js');
+    await assertTokenCap(user);
+  }
   const available = (await freeRemaining(userId)) + Math.max(0, user.credits ?? 0);
   if (available <= 0) throw rechargeRequiredError(user);
 }

@@ -36,6 +36,8 @@ export function adminAnalyticsRoutes() {
       limit: num,
       q: z.string().max(80).optional(),
       type: z.enum(['guest', 'google', 'email', '']).optional(),
+      deviceHash: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+      blocked: z.enum(['true', 'false', '']).optional(),
     }).strict(),
   }), asyncHandler(async (req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -63,10 +65,10 @@ export function adminAnalyticsRoutes() {
     res.json(await adminActivity(req.query));
   }));
 
-  // Support inbox: feedback + reported issues, newest first, cursor-paged.
+  // Support inbox: feedback + reported issues + restore-access requests, newest first, cursor-paged.
   r.get('/admin/inbox', adminOnly, validate({
     query: z.object({
-      type: z.enum(['all', 'feedback', 'issue']).optional(),
+      type: z.enum(['all', 'feedback', 'issue', 'abuse']).optional(),
       status: z.enum(['all', ...SUPPORT_STATUSES]).optional(),
       cursor: z.string().max(500).optional(),
       limit: z.string().max(4).optional(),
@@ -77,7 +79,7 @@ export function adminAnalyticsRoutes() {
   }));
 
   r.patch('/admin/inbox/:type/:id', adminOnly, validate({
-    params: z.object({ type: z.enum(['feedback', 'issue']), id: z.string().regex(/^[a-f0-9]{24}$/i) }),
+    params: z.object({ type: z.enum(['feedback', 'issue', 'abuse']), id: z.string().regex(/^[a-f0-9]{24}$/i) }),
     body: z.object({ status: z.enum(SUPPORT_STATUSES) }).strict(),
   }), asyncHandler(async (req, res) => {
     res.json(await setInboxStatus(req.params.type, req.params.id, req.body.status));

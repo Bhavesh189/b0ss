@@ -40,6 +40,7 @@ import { publishUserEvent } from './userEvents.js';
 import { detectLanguage } from './language.js';
 import { appendHuntLog, machineSnapshot } from './huntLog.js';
 import { huntSpendForJob } from './metering.js';
+import { perMessageTokenCap } from './platformState.js';
 import { userData } from '../storage/userData.js';
 
 const WAITING = Symbol('waiting-for-user');
@@ -92,10 +93,24 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
 
 /** The blocked message + B0SS's predefined recharge reply, both saved in the hunt. */
 async function saveRechargeExchange(userId, chatId, { content, replyTo, details }) {
+  const kind = details?.variant === 'blocked' ? 'blocked' : 'recharge';
   const userMessage = await addMessage(userId, chatId, { role: 'user', content, replyTo });
-  const reply = await addMessage(userId, chatId, { role: 'assistant', content: details.text || 'Your recharge has finished.', notice: { kind: 'recharge', ...details } });
+  const reply = await addMessage(userId, chatId, { role: 'assistant', content: details.text || 'Your recharge has finished.', notice: { kind, ...details } });
   await touchChat(userId, chatId, { preview: String(content).slice(0, 120) });
   return { savedUserMessageId: userMessage.id, savedReplyId: reply.id };
+}
+
+/**
+ * Most tokens one turn may spend. The one free message gets the smaller of its
+ * budget and the per-message cap; unpaid users (no purchased balance) get the
+ * per-message cap on every turn; paid turns keep the full hunt budget; admins
+ * are unlimited. Exported for tests.
+ */
+export function turnTokenBudget({ freeTurn = false, isAdmin = false, credits = 0 } = {}) {
+  if (isAdmin) return Infinity;
+  const cap = perMessageTokenCap();
+  if (freeTurn) return Math.min(config.FREE_MESSAGE_TOKEN_BUDGET, cap);
+  return (credits ?? 0) > 0 ? config.AGENT_TOKEN_BUDGET_PER_HUNT : cap;
 }
 
 /** Who the user is, from their account (B0SS never has to guess or ask). */
@@ -158,7 +173,9 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     // chat, and B0SS itself answers with the predefined text in the user's
     // language plus the inline Wallet card. Zero AI tokens; saved, so a reload
     // or another device shows the same exchange. Still a 402 for the client.
-    if (err?.code === RECHARGE_REQUIRED_CODE && !regenerateOf && !editOf && String(content ?? '').trim()) {
+    // A blocked account gets the same treatment with the predefined blocked
+    // notice instead (still a 403 for the client).
+    if ((err?.code === RECHARGE_REQUIRED_CODE || err?.code === 'account_blocked') && !regenerateOf && !editOf && String(content ?? '').trim()) {
       err.details = { ...(err.details ?? {}), ...(await saveRechargeExchange(userId, chatId, { content, replyTo, details: err.details ?? {} }).catch(() => ({}))) };
     }
     throw err;
@@ -536,8 +553,12 @@ export async function runTurn(job) {
   // Workspace files written / shared this turn: attached to the final reply as file chips
   let turnFiles = checkpoint.turnFiles ?? [];
   // Per-turn token cap: small for the one free message, none for admins.
-  const owner = await User.findById(userId, { isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
-  const budget = job.payload?.freeTurn ? config.FREE_MESSAGE_TOKEN_BUDGET : isAdminUser(owner) ? Infinity : config.AGENT_TOKEN_BUDGET_PER_HUNT;
+  const owner = await User.findById(userId, { isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1 }).lean();
+  // Unpaid users (no purchased balance) may spend at most the per-message cap
+  // in one turn (Bhavesh, 2026-12-03: 25,000 tokens); paid turns keep the
+  // full hunt budget. A non-stop hunt for an unpaid user therefore ends its
+  // phase at the cap with a summary, like running out of balance.
+  const budget = turnTokenBudget({ freeTurn: Boolean(job.payload?.freeTurn), isAdmin: isAdminUser(owner), credits: owner?.credits ?? 0 });
 
   // Non-stop hunts (Bhavesh, 2026-12-03): the turn keeps going in phases
   // until the user stops it, the balance runs out, or the scope is exhausted.

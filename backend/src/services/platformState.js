@@ -46,6 +46,17 @@ const stateSchema = new Schema(
     mode: { type: String, enum: MODES, default: null },
     testMessageLimit: { type: Number, default: null },
     freeMessageLimit: { type: Number, default: null },
+    // Token caps for unpaid users (Bhavesh, 2026-12-03): lifetime FREE tokens,
+    // counted from the provider's own usage numbers. Guests get very little;
+    // a free Google-signed user gets more; each single message (turn) is
+    // capped too. Paid tokens never count towards these caps. Admins exempt.
+    guestTokenCap: { type: Number, default: null },
+    freeTokenCap: { type: Number, default: null },
+    perMessageTokenCap: { type: Number, default: null },
+    // Abuse guard: most non-guest accounts one device (browser id) may create.
+    // Admin accounts never count towards it. A new account past it is created
+    // blocked (services/abuse.js).
+    maxAccountsPerDevice: { type: Number, default: null },
     modeChangedAt: { type: Date, default: null },
     modeChangedBy: { type: String, default: null },
     admins: { type: [grantSchema], default: [] },
@@ -57,18 +68,39 @@ export const PlatformState = mongoose.models.PlatformState || mongoose.model('Pl
 
 export const DEFAULT_TEST_LIMIT = 10;
 export const MAX_TEST_LIMIT = 1000;
+// Token caps (Bhavesh, 2026-12-03, approved 13:14 IST). A small hunt message
+// measured ~16.6K tokens, so a guest gets about one short hunt and a free
+// Google user about three before they must sign up / recharge.
+export const DEFAULT_GUEST_TOKEN_CAP = 15_000;
+export const DEFAULT_FREE_TOKEN_CAP = 50_000;
+export const DEFAULT_PER_MESSAGE_TOKEN_CAP = 25_000;
+export const DEFAULT_MAX_ACCOUNTS_PER_DEVICE = 3;
+export const MAX_TOKEN_CAP = 100_000_000;
+export const MAX_ACCOUNTS_PER_DEVICE = 100;
 const defaultMode = () => (MODES.includes(config.PLATFORM_MODE_DEFAULT) ? config.PLATFORM_MODE_DEFAULT : 'test');
 
 // In-memory copy. Starts at the default so nothing is ever more open than intended.
-let cache = { mode: defaultMode(), testMessageLimit: DEFAULT_TEST_LIMIT, freeMessageLimit: null, admins: [], modeChangedAt: null, modeChangedBy: null };
+let cache = {
+  mode: defaultMode(), testMessageLimit: DEFAULT_TEST_LIMIT, freeMessageLimit: null,
+  guestTokenCap: DEFAULT_GUEST_TOKEN_CAP, freeTokenCap: DEFAULT_FREE_TOKEN_CAP,
+  perMessageTokenCap: DEFAULT_PER_MESSAGE_TOKEN_CAP, maxAccountsPerDevice: DEFAULT_MAX_ACCOUNTS_PER_DEVICE,
+  admins: [], modeChangedAt: null, modeChangedBy: null,
+};
 let loadedAt = 0;
 let loading = null;
+
+const capOr = (v, fallback, max) => (Number.isInteger(v) && v >= 0 && v <= max ? v : fallback);
 
 function apply(doc) {
   cache = {
     mode: MODES.includes(doc?.mode) ? doc.mode : defaultMode(),
     testMessageLimit: Number.isInteger(doc?.testMessageLimit) && doc.testMessageLimit >= 1 ? doc.testMessageLimit : DEFAULT_TEST_LIMIT,
     freeMessageLimit: Number.isInteger(doc?.freeMessageLimit) && doc.freeMessageLimit >= 0 ? doc.freeMessageLimit : null,
+    guestTokenCap: capOr(doc?.guestTokenCap, DEFAULT_GUEST_TOKEN_CAP, MAX_TOKEN_CAP),
+    freeTokenCap: capOr(doc?.freeTokenCap, DEFAULT_FREE_TOKEN_CAP, MAX_TOKEN_CAP),
+    perMessageTokenCap: capOr(doc?.perMessageTokenCap, DEFAULT_PER_MESSAGE_TOKEN_CAP, MAX_TOKEN_CAP),
+    maxAccountsPerDevice: Number.isInteger(doc?.maxAccountsPerDevice) && doc.maxAccountsPerDevice >= 1 && doc.maxAccountsPerDevice <= MAX_ACCOUNTS_PER_DEVICE
+      ? doc.maxAccountsPerDevice : DEFAULT_MAX_ACCOUNTS_PER_DEVICE,
     admins: (doc?.admins ?? []).map((a) => ({ email: a.email, grantedBy: a.grantedBy ?? null, grantedAt: a.grantedAt ?? null })),
     modeChangedAt: doc?.modeChangedAt ?? null,
     modeChangedBy: doc?.modeChangedBy ?? null,
@@ -109,6 +141,14 @@ export const isTestMode = () => cache.mode === 'test';
 export const testMessageLimit = () => cache.testMessageLimit;
 /** Free messages per account in production: the panel's value, else GUEST_MESSAGE_LIMIT. */
 export const freeMessageLimit = () => cache.freeMessageLimit ?? Math.max(0, Number(config.GUEST_MESSAGE_LIMIT ?? 5));
+/** Lifetime free-token cap for guests (15,000 by default). */
+export const guestTokenCap = () => cache.guestTokenCap;
+/** Lifetime free-token cap for free (never recharged) Google/email users (50,000 by default). */
+export const freeTokenCap = () => cache.freeTokenCap;
+/** Most tokens one message (turn) from an unpaid user may spend (25,000 by default). */
+export const perMessageTokenCap = () => cache.perMessageTokenCap;
+/** Most non-guest accounts one device may create before new ones are auto-blocked (3 by default). */
+export const maxAccountsPerDevice = () => cache.maxAccountsPerDevice;
 export const ownerEmails = () => config.adminEmails;
 export const grantedAdminEmails = () => cache.admins.map((a) => a.email);
 
@@ -124,6 +164,10 @@ export function publicState() {
     mode: cache.mode,
     testMessageLimit: cache.testMessageLimit,
     freeMessageLimit: freeMessageLimit(),
+    guestTokenCap: cache.guestTokenCap,
+    freeTokenCap: cache.freeTokenCap,
+    perMessageTokenCap: cache.perMessageTokenCap,
+    maxAccountsPerDevice: cache.maxAccountsPerDevice,
     modeChangedAt: cache.modeChangedAt,
     modeChangedBy: cache.modeChangedBy,
     owners: [...config.adminEmails],
@@ -142,8 +186,8 @@ export async function setMode(mode, byEmail) {
   return publicState();
 }
 
-/** Saves either limit: { testMessageLimit: 1..1000, freeMessageLimit: 0..1000 }. */
-export async function setLimits({ testMessageLimit: test, freeMessageLimit: free } = {}) {
+/** Saves any limits: { testMessageLimit: 1..1000, freeMessageLimit: 0..1000, guestTokenCap/freeTokenCap/perMessageTokenCap: 0..100M, maxAccountsPerDevice: 1..100 }. */
+export async function setLimits({ testMessageLimit: test, freeMessageLimit: free, guestTokenCap: guest, freeTokenCap: freeCap, perMessageTokenCap: perMsg, maxAccountsPerDevice: perDevice } = {}) {
   const set = {};
   if (test !== undefined) {
     const n = Math.trunc(Number(test));
@@ -154,6 +198,18 @@ export async function setLimits({ testMessageLimit: test, freeMessageLimit: free
     const n = Math.trunc(Number(free));
     if (!(n >= 0 && n <= MAX_TEST_LIMIT)) throw new Error('bad free limit');
     set.freeMessageLimit = n;
+  }
+  for (const [key, value] of [['guestTokenCap', guest], ['freeTokenCap', freeCap], ['perMessageTokenCap', perMsg]]) {
+    if (value !== undefined) {
+      const n = Math.trunc(Number(value));
+      if (!(n >= 0 && n <= MAX_TOKEN_CAP)) throw new Error(`bad ${key}`);
+      set[key] = n;
+    }
+  }
+  if (perDevice !== undefined) {
+    const n = Math.trunc(Number(perDevice));
+    if (!(n >= 1 && n <= MAX_ACCOUNTS_PER_DEVICE)) throw new Error('bad max accounts per device');
+    set.maxAccountsPerDevice = n;
   }
   if (!Object.keys(set).length) return publicState();
   const doc = await PlatformState.findOneAndUpdate(
@@ -204,6 +260,11 @@ export async function revokeAdmin(email) {
 
 /** Tests only: forget the cache so the next load starts clean. */
 export function _resetPlatformCacheForTests() {
-  cache = { mode: defaultMode(), testMessageLimit: DEFAULT_TEST_LIMIT, freeMessageLimit: null, admins: [], modeChangedAt: null, modeChangedBy: null };
+  cache = {
+    mode: defaultMode(), testMessageLimit: DEFAULT_TEST_LIMIT, freeMessageLimit: null,
+    guestTokenCap: DEFAULT_GUEST_TOKEN_CAP, freeTokenCap: DEFAULT_FREE_TOKEN_CAP,
+    perMessageTokenCap: DEFAULT_PER_MESSAGE_TOKEN_CAP, maxAccountsPerDevice: DEFAULT_MAX_ACCOUNTS_PER_DEVICE,
+    admins: [], modeChangedAt: null, modeChangedBy: null,
+  };
   loadedAt = 0;
 }

@@ -30,6 +30,16 @@ const userSchema = new Schema(
     // SHA-256 of the IP that created the account (every kind). Caps signups per IP and
     // backs the one-free-message-per-network rule. Never shown, never the raw IP.
     signupIpHash: { type: String, default: undefined },
+    // SHA-256 of the browser device id (x-b0ss-device header) the account was
+    // created from; for guests this is the guestDeviceHash. Backs the
+    // many-accounts-from-one-device rule (services/abuse.js). Never shown.
+    createdDeviceHash: { type: String, default: undefined },
+    // Account blocked: auto (too many accounts from one device) or by an admin.
+    // A blocked account can still sign in, so it sees the notice and can reach
+    // Support — but it cannot send messages until an admin unblocks it.
+    blockedAt: { type: Date, default: null },
+    blockedReason: { type: String, enum: ['device_abuse', 'admin', null], default: null },
+    blockedBy: { type: String, default: null }, // 'auto' or the admin's email
     // Last language detected locally from the user's own messages (no AI). Used for
     // the predefined recharge message; see config/rechargeMessages.js.
     language: { type: String, default: null, maxlength: 16 },
@@ -53,6 +63,8 @@ userSchema.index({ guestDeviceHash: 1 }, { unique: true, sparse: true });
 userSchema.index({ googleSub: 1 }, { unique: true, sparse: true });
 userSchema.index({ guestIpHash: 1, createdAt: -1 }, { sparse: true });
 userSchema.index({ signupIpHash: 1, createdAt: -1 }, { sparse: true });
+userSchema.index({ createdDeviceHash: 1, createdAt: -1 }, { sparse: true });
+userSchema.index({ blockedAt: 1 }, { sparse: true });
 export const GUEST_EMAIL_DOMAIN = 'guest.b0ss.invalid';
 export const User = mongoose.models.User || mongoose.model('User', userSchema);
 

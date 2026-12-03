@@ -92,6 +92,28 @@ issueSchema.index({ userId: 1 });
 export const Issue = mongoose.models.Issue || mongoose.model('Issue', issueSchema);
 
 /**
+ * Restore-access request: created automatically when an account is blocked
+ * (too many accounts from one device, or by an admin), so the request is in
+ * the Admin Inbox even if the user never writes to Support. One open request
+ * per user; resolving it does not unblock the account — the admin does that
+ * from the Users tab. Shown in the inbox as type 'abuse'.
+ */
+const abuseRequestSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, required: true },
+    reason: { type: String, enum: ['device_abuse', 'admin'], required: true },
+    deviceHash: { type: String, default: null },
+    accountsOnDevice: { type: Number, default: 1 },
+    status: { type: String, enum: SUPPORT_STATUSES, default: 'open' },
+  },
+  { timestamps: true },
+);
+abuseRequestSchema.index({ status: 1, createdAt: -1 });
+abuseRequestSchema.index({ createdAt: -1 });
+abuseRequestSchema.index({ userId: 1, status: 1 });
+export const AbuseRequest = mongoose.models.AbuseRequest || mongoose.model('AbuseRequest', abuseRequestSchema);
+
+/**
  * The durable job queue. A job is one unit of agent work (a hunt turn, a
  * sub-agent, a scheduled check, an export). Workers claim jobs by taking a
  * lease; a crashed worker's lease expires and another worker resumes the job

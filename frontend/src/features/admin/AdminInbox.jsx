@@ -2,8 +2,9 @@
   Admin -> Inbox
   ---------------------------------------------------------------------------
   Everything users send from Settings -> Help & Support ("Send feedback")
-  and from "Report an issue" lands here. Each item can be marked read or
-  resolved. Admin-only on the server (GET/PATCH /admin/inbox).
+  and from "Report an issue" lands here, along with restore-access requests
+  filed automatically when an account is blocked. Each item can be marked
+  read or resolved. Admin-only on the server (GET/PATCH /admin/inbox).
 */
 import { useCallback, useEffect, useState } from 'react';
 import Avatar from '../../components/Avatar';
@@ -17,6 +18,7 @@ const TYPES = [
   { id: 'all', label: 'All' },
   { id: 'issue', label: 'Issues' },
   { id: 'feedback', label: 'Feedback' },
+  { id: 'abuse', label: 'Restore requests' },
 ];
 const STATUSES = [
   { id: 'open', label: 'Open' },
@@ -102,7 +104,7 @@ export function InboxTab() {
               <Avatar name={item.user?.name || '?'} src={item.user?.avatarUrl} size={32} />
               <span className="inbox-item__main">
                 <span className="inbox-item__top">
-                  <span className={`inbox-tag inbox-tag--${item.type}`}>{item.type === 'issue' ? 'Issue' : 'Feedback'}</span>
+                  <span className={`inbox-tag inbox-tag--${item.type}`}>{item.type === 'issue' ? 'Issue' : item.type === 'abuse' ? 'Restore request' : 'Feedback'}</span>
                   <span className="inbox-item__who">{item.user?.name || 'Deleted account'}</span>
                   <span className="inbox-item__when">{formatRelativeDate(item.createdAt)}</span>
                 </span>
@@ -116,6 +118,12 @@ export function InboxTab() {
                 {item.user?.email && <p className="inbox-item__email">{item.user.email}</p>}
                 {item.title && <p className="inbox-item__text">{item.message}</p>}
                 {!item.title && <p className="inbox-item__text">{item.message}</p>}
+                {item.type === 'abuse' && (
+                  <p className="inbox-item__meta">
+                    {item.accountsOnDevice > 1 ? `${item.accountsOnDevice} accounts from the same device. ` : ''}
+                    Unblock or remove the account from Admin → Users. Resolving this request does not unblock it.
+                  </p>
+                )}
                 {item.rating != null && <p className="inbox-item__meta">Rating: {item.rating} / 5</p>}
                 {item.diagnostics && (
                   <dl className="inbox-item__diag">

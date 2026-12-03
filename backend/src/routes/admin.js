@@ -3,8 +3,14 @@
  *   GET    /admin/hunt-logs/:userId/:chatId  structured hunt log + spend for one hunt
  *   GET    /admin/platform                 mode + owners + granted admins
  *   PUT    /admin/platform/mode            { mode: 'test' | 'production' }
- *   PUT    /admin/platform/limits          { testMessageLimit?: 1..1000, freeMessageLimit?: 0..1000 }
- *                                           messages per account in test mode / free in production
+ *   PUT    /admin/platform/limits          { testMessageLimit?: 1..1000, freeMessageLimit?: 0..1000,
+ *                                           guestTokenCap?: 0..100M, freeTokenCap?: 0..100M,
+ *                                           perMessageTokenCap?: 0..100M, maxAccountsPerDevice?: 1..100 }
+ *                                           messages per account in test mode / free in production,
+ *                                           lifetime free-token caps and the per-device account limit
+ *   POST   /admin/users/:id/block          block any user (never an admin or yourself)
+ *   POST   /admin/users/:id/unblock        approve / restore a blocked user
+ *   POST   /admin/users/bulk-delete        { userIds: [...] } remove same-device accounts (never admins/self)
  *   GET    /admin/health                   read-only server health (Oracle VM)
  *   POST   /admin/platform/admins          { email }  grant admin
  *   DELETE /admin/platform/admins/:email   revoke a granted admin
@@ -28,7 +34,9 @@ import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { recordActivity } from '../services/activity.js';
-import { publicState, setMode, setLimits, grantAdmin, revokeAdmin, validAdminEmail, MODES, MAX_TEST_LIMIT } from '../services/platformState.js';
+import { publicState, setMode, setLimits, grantAdmin, revokeAdmin, validAdminEmail, MODES, MAX_TEST_LIMIT, MAX_TOKEN_CAP, MAX_ACCOUNTS_PER_DEVICE } from '../services/platformState.js';
+import { blockUser, unblockUser, deleteAbuseAccounts } from '../services/abuse.js';
+import { adminUserDetail } from '../services/activity.js';
 import { User } from '../db/models/account.js';
 import { queueHealth } from '../services/jobs.js';
 import { serverHealth } from '../services/serverHealth.js';
@@ -54,6 +62,10 @@ export function adminRoutes() {
       mode: state.mode,
       testMessageLimit: state.testMessageLimit,
       freeMessageLimit: state.freeMessageLimit,
+      guestTokenCap: state.guestTokenCap,
+      freeTokenCap: state.freeTokenCap,
+      perMessageTokenCap: state.perMessageTokenCap,
+      maxAccountsPerDevice: state.maxAccountsPerDevice,
       modeChangedAt: state.modeChangedAt,
       modeChangedBy: state.modeChangedBy,
       admins: [
@@ -102,12 +114,38 @@ export function adminRoutes() {
     body: z.object({
       testMessageLimit: z.number().int().min(1).max(MAX_TEST_LIMIT).optional(),
       freeMessageLimit: z.number().int().min(0).max(MAX_TEST_LIMIT).optional(),
+      guestTokenCap: z.number().int().min(0).max(MAX_TOKEN_CAP).optional(),
+      freeTokenCap: z.number().int().min(0).max(MAX_TOKEN_CAP).optional(),
+      perMessageTokenCap: z.number().int().min(0).max(MAX_TOKEN_CAP).optional(),
+      maxAccountsPerDevice: z.number().int().min(1).max(MAX_ACCOUNTS_PER_DEVICE).optional(),
     }).strict(),
   }), asyncHandler(async (req, res) => {
     await setLimits(req.body);
-    const keys = Object.entries(req.body).map(([k, v]) => `${k === 'testMessageLimit' ? 'test' : 'free'}:${v}`);
+    const label = { testMessageLimit: 'test', freeMessageLimit: 'free', guestTokenCap: 'guest cap', freeTokenCap: 'free cap', perMessageTokenCap: 'per-message cap', maxAccountsPerDevice: 'per-device' };
+    const keys = Object.entries(req.body).map(([k, v]) => `${label[k] ?? k}:${v}`);
     await recordActivity(req.user._id, 'mode_changed', { meta: { keys } });
     res.json(await stateWithAccounts());
+  }));
+
+  // ---- Users: block / approve / bulk-remove same-device accounts ----
+  const userIdParam = z.object({ id: z.string().regex(/^[a-f0-9]{24}$/) });
+  r.post('/admin/users/:id/block', adminOnly, limits.sensitive(), validate({
+    params: userIdParam,
+    body: z.object({ reason: z.string().max(200).optional() }).strict(),
+  }), asyncHandler(async (req, res) => {
+    const user = await blockUser(req.user, req.params.id, { reason: 'admin' });
+    if (!user) throw errors.notFound('User');
+    res.json(await adminUserDetail(req.params.id));
+  }));
+  r.post('/admin/users/:id/unblock', adminOnly, limits.sensitive(), validate({ params: userIdParam }), asyncHandler(async (req, res) => {
+    const user = await unblockUser(req.user, req.params.id);
+    if (!user) throw errors.notFound('User');
+    res.json(await adminUserDetail(req.params.id));
+  }));
+  r.post('/admin/users/bulk-delete', adminOnly, limits.sensitive(), validate({
+    body: z.object({ userIds: z.array(z.string().regex(/^[a-f0-9]{24}$/)).min(1).max(100) }).strict(),
+  }), asyncHandler(async (req, res) => {
+    res.json(await deleteAbuseAccounts(req.user, req.body.userIds));
   }));
 
   r.post('/admin/platform/admins', adminOnly, limits.sensitive(), validate({

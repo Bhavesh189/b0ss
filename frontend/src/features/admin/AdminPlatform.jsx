@@ -1,7 +1,10 @@
 /*
   Admin -> Platform
   ---------------------------------------------------------------------------
-  1. Mode: Test or Production, plus the two message limits.
+  1. Mode: Test or Production, plus the message limits, the lifetime
+     free-token caps (guest / free user / per message) and the most accounts
+     one device may create. Test mode keeps its message count; the token caps
+     apply in Production only.
        Test        every normal account gets N test messages in total, ever
                    (default 10). Google login or a payment doesn't open more;
                    top-ups are closed. Admins are unlimited.
@@ -29,6 +32,10 @@ export function normalizeState(raw) {
     mode: raw.mode === 'production' ? 'production' : 'test',
     testMessageLimit: num(raw.testMessageLimit, 10),
     freeMessageLimit: num(raw.freeMessageLimit, 5),
+    guestTokenCap: num(raw.guestTokenCap, 15000),
+    freeTokenCap: num(raw.freeTokenCap, 50000),
+    perMessageTokenCap: num(raw.perMessageTokenCap, 25000),
+    maxAccountsPerDevice: num(raw.maxAccountsPerDevice, 3),
     modeChangedAt: raw.modeChangedAt ?? null,
     modeChangedBy: raw.modeChangedBy ?? null,
     admins: (Array.isArray(raw.admins) ? raw.admins : [])
@@ -208,19 +215,39 @@ export function PlatformTab({ initialState = null } = {}) {
   );
 }
 
-/** Two number fields: messages per account in Test mode, free messages in Production. */
+/** Message limits + token caps + the per-device account limit. */
 function LimitsEditor({ state, busy, onSave }) {
   const [test, setTest] = useState(String(state.testMessageLimit));
   const [free, setFree] = useState(String(state.freeMessageLimit));
+  const [guestCap, setGuestCap] = useState(String(state.guestTokenCap));
+  const [freeCap, setFreeCap] = useState(String(state.freeTokenCap));
+  const [perMsg, setPerMsg] = useState(String(state.perMessageTokenCap));
+  const [perDevice, setPerDevice] = useState(String(state.maxAccountsPerDevice));
   useEffect(() => {
     setTest(String(state.testMessageLimit));
     setFree(String(state.freeMessageLimit));
-  }, [state.testMessageLimit, state.freeMessageLimit]);
+    setGuestCap(String(state.guestTokenCap));
+    setFreeCap(String(state.freeTokenCap));
+    setPerMsg(String(state.perMessageTokenCap));
+    setPerDevice(String(state.maxAccountsPerDevice));
+  }, [state.testMessageLimit, state.freeMessageLimit, state.guestTokenCap, state.freeTokenCap, state.perMessageTokenCap, state.maxAccountsPerDevice]);
 
   const testN = Number(test);
   const freeN = Number(free);
-  const valid = Number.isInteger(testN) && testN >= 1 && testN <= 1000 && Number.isInteger(freeN) && freeN >= 0 && freeN <= 1000;
-  const changed = testN !== state.testMessageLimit || freeN !== state.freeMessageLimit;
+  const guestN = Number(guestCap);
+  const freeCapN = Number(freeCap);
+  const perMsgN = Number(perMsg);
+  const perDeviceN = Number(perDevice);
+  const capOk = (n) => Number.isInteger(n) && n >= 0 && n <= 100_000_000;
+  const valid =
+    Number.isInteger(testN) && testN >= 1 && testN <= 1000 &&
+    Number.isInteger(freeN) && freeN >= 0 && freeN <= 1000 &&
+    capOk(guestN) && capOk(freeCapN) && capOk(perMsgN) &&
+    Number.isInteger(perDeviceN) && perDeviceN >= 1 && perDeviceN <= 100;
+  const changed =
+    testN !== state.testMessageLimit || freeN !== state.freeMessageLimit ||
+    guestN !== state.guestTokenCap || freeCapN !== state.freeTokenCap ||
+    perMsgN !== state.perMessageTokenCap || perDeviceN !== state.maxAccountsPerDevice;
 
   return (
     <div className="ap-limits">
@@ -234,7 +261,33 @@ function LimitsEditor({ state, busy, onSave }) {
         <input type="number" min="0" max="1000" inputMode="numeric" value={free} onChange={(e) => setFree(e.target.value)} />
         <span className="ap-limit__hint">per account, before recharge</span>
       </label>
-      <Button variant="secondary" size="md" isLoading={busy} disabled={!valid || !changed} onClick={() => onSave({ testMessageLimit: testN, freeMessageLimit: freeN })}>
+      <label className="ap-limit">
+        <span className="ap-limit__label">Guest token cap</span>
+        <input type="number" min="0" max="100000000" inputMode="numeric" value={guestCap} onChange={(e) => setGuestCap(e.target.value)} />
+        <span className="ap-limit__hint">free tokens in total (guest)</span>
+      </label>
+      <label className="ap-limit">
+        <span className="ap-limit__label">Free user token cap</span>
+        <input type="number" min="0" max="100000000" inputMode="numeric" value={freeCap} onChange={(e) => setFreeCap(e.target.value)} />
+        <span className="ap-limit__hint">free tokens in total (Google / email)</span>
+      </label>
+      <label className="ap-limit">
+        <span className="ap-limit__label">Per-message token cap</span>
+        <input type="number" min="0" max="100000000" inputMode="numeric" value={perMsg} onChange={(e) => setPerMsg(e.target.value)} />
+        <span className="ap-limit__hint">most tokens one unpaid message may spend</span>
+      </label>
+      <label className="ap-limit">
+        <span className="ap-limit__label">Accounts per device</span>
+        <input type="number" min="1" max="100" inputMode="numeric" value={perDevice} onChange={(e) => setPerDevice(e.target.value)} />
+        <span className="ap-limit__hint">most accounts one device may create</span>
+      </label>
+      <Button
+        variant="secondary"
+        size="md"
+        isLoading={busy}
+        disabled={!valid || !changed}
+        onClick={() => onSave({ testMessageLimit: testN, freeMessageLimit: freeN, guestTokenCap: guestN, freeTokenCap: freeCapN, perMessageTokenCap: perMsgN, maxAccountsPerDevice: perDeviceN })}
+      >
         Save limits
       </Button>
     </div>

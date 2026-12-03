@@ -216,7 +216,7 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
             style={swipe.offset ? { transform: `translateX(${swipe.offset}px)` } : undefined}
             {...touchHandlers}
           >
-            {message.notice?.kind === 'recharge' ? (
+            {message.notice?.kind === 'recharge' || message.notice?.kind === 'blocked' ? (
               // Predefined text in the user's language (RTL where needed), never Markdown.
               <p className="message__notice" dir={message.notice.dir || 'auto'} lang={message.notice.language === 'hinglish' ? 'hi-Latn' : message.notice.language || undefined}>
                 {message.content}
@@ -240,6 +240,14 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
         )}
 
         {message.notice?.kind === 'recharge' && <RechargeCard variant="inline" notice={message.notice} hideBody />}
+
+        {message.notice?.kind === 'blocked' && (
+          <div className="message__blocked-actions">
+            <Link to={ROUTES.settingsSection('help')} className="message__blocked-link">
+              Contact Support
+            </Link>
+          </div>
+        )}
 
         {/* B0SS's reply buttons, e.g. Start hunt / Not now after a verified program */}
         {onChoice && message.choices?.length > 0 && !message.isStreaming && (

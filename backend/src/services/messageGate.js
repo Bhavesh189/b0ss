@@ -27,12 +27,13 @@ import { User, FreeMessageClaim } from '../db/models/account.js';
 import { rechargeMessage } from './rechargeText.js';
 import { isTestMode, testMessageLimit, freeMessageLimit } from './platformState.js';
 import { testModeMessage } from '../config/testModeMessages.js';
+import { isBlocked, blockedError, assertTokenCap } from './abuse.js';
 
 export const RECHARGE_REQUIRED_CODE = 'recharge_required';
 // Old code, still understood by older frontends.
 export const GOOGLE_REQUIRED_CODE = 'google_login_required';
 
-const FIELDS = { email: 1, isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1, freeMessagesUsed: 1, rechargedAt: 1, balanceMinor: 1, language: 1, guestDeviceHash: 1, signupIpHash: 1 };
+const FIELDS = { email: 1, isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1, freeMessagesUsed: 1, rechargedAt: 1, balanceMinor: 1, language: 1, guestDeviceHash: 1, signupIpHash: 1, blockedAt: 1, blockedReason: 1 };
 // Test mode: the panel's test limit, whatever GUEST_MESSAGE_LIMIT says.
 const limit = () => (isTestMode() ? testMessageLimit() : freeMessageLimit());
 
@@ -74,6 +75,7 @@ export function rechargeRequiredError(user, { language = null } = {}) {
 /** What the account can do right now: 'admin' | 'paid' | 'free' | 'blocked'. */
 export function accessMode(user) {
   if (!user) return 'blocked';
+  if (isBlocked(user)) return 'blocked';
   if (isAdminUser(user)) return 'admin';
   // Test mode: a balance doesn't count, only the one test message.
   if (!isTestMode() && (user.credits ?? 0) > 0) return 'paid';
@@ -117,12 +119,17 @@ export function deviceHashFromReq(req) {
 export async function consumeMessage(userId, { language = null, deviceHash = null } = {}) {
   const user = await User.findById(userId, FIELDS).lean();
   if (!user) throw rechargeRequiredError(null, { language });
+  // Blocked accounts never consume a free message: the notice is the reply.
+  if (isBlocked(user)) throw blockedError(user, { language });
   const mode = accessMode(user);
   if (mode === 'admin' || mode === 'paid') return { mode, free: false };
   if (mode === 'blocked') {
     if (await hasMonthlyAllowance(userId)) return { mode: 'allowance', free: false };
     throw rechargeRequiredError(user, { language });
   }
+  // Lifetime free-token cap (production only): a guest past 15K / a free user
+  // past 50K free tokens gets the Google / recharge card, not another message.
+  await assertTokenCap(user);
 
   // Take the free message atomically (two tabs can't both get it).
   const taken = await User.findOneAndUpdate(
@@ -160,9 +167,11 @@ export async function consumeMessage(userId, { language = null, deviceHash = nul
  */
 export async function assertCanReply(userId, { language = null } = {}) {
   const user = await User.findById(userId, FIELDS).lean();
+  if (isBlocked(user)) throw blockedError(user, { language });
   const mode = accessMode(user);
   if (mode === 'admin' || mode === 'paid') return { mode };
   if (user && (await hasMonthlyAllowance(userId))) return { mode: 'allowance' };
+  await assertTokenCap(user);
   throw rechargeRequiredError(user, { language });
 }
 

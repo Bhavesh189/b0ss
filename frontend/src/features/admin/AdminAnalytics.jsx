@@ -29,6 +29,9 @@ export const EVENT_LABEL = {
   settings_changed: 'Settings changed',
   admin_granted: 'Made admin',
   admin_revoked: 'Removed admin',
+  account_blocked: 'Account blocked',
+  account_unblocked: 'Account unblocked',
+  account_deleted: 'Account deleted',
   mode_changed: 'Mode changed',
 };
 
@@ -276,6 +279,7 @@ export function UsersTab() {
   const [q, setQ] = useState('');
   const [query, setQuery] = useState('');
   const [type, setType] = useState('');
+  const [blockedOnly, setBlockedOnly] = useState(false);
   const [page, setPage] = useState(1);
   const [openId, setOpenId] = useState(null);
   const [exporting, setExporting] = useState(false);
@@ -290,7 +294,10 @@ export function UsersTab() {
     return () => clearTimeout(id);
   }, [q]);
 
-  const { data, error, loading } = useAdminFetch(() => api.adminAnalytics.users({ page, q: query, type, limit: 25 }), [page, query, type]);
+  const { data, error, loading } = useAdminFetch(
+    () => api.adminAnalytics.users({ page, q: query, type, blocked: blockedOnly ? 'true' : '', limit: 25 }),
+    [page, query, type, blockedOnly],
+  );
 
   async function exportCsv() {
     setExporting(true);
@@ -342,6 +349,17 @@ export function UsersTab() {
             </button>
           ))}
         </div>
+        <label className="aa-blocked-toggle">
+          <input
+            type="checkbox"
+            checked={blockedOnly}
+            onChange={(e) => {
+              setBlockedOnly(e.target.checked);
+              setPage(1);
+            }}
+          />
+          Blocked only
+        </label>
         <Button size="sm" icon={<Icon name="download" size={15} />} isLoading={exporting} onClick={exportCsv}>
           Export CSV
         </Button>
@@ -367,8 +385,14 @@ export function UsersTab() {
               <span className="aa-user" role="cell">
                 <Avatar name={u.name} src={u.avatarUrl} size={30} />
                 <span className="aa-user__text">
-                  <span className="aa-user__name">{u.name}</span>
-                  <span className="aa-user__email">{u.email ?? u.googleEmail ?? 'No email (guest)'}</span>
+                  <span className="aa-user__name">
+                    {u.name}
+                    {u.blocked && <span className="aa-pill aa-pill--blocked">Blocked</span>}
+                  </span>
+                  <span className="aa-user__email">
+                    {u.email ?? u.googleEmail ?? 'No email (guest)'}
+                    {u.accountsOnDevice > 1 ? ` · ${u.accountsOnDevice} on this device` : ''}
+                  </span>
                 </span>
               </span>
               <span role="cell" data-label="Type">
@@ -408,14 +432,52 @@ function Pager({ page, pages, total, onPage }) {
 }
 
 function UserDetail({ id, onBack }) {
-  const { data, error } = useAdminFetch(() => api.adminAnalytics.user(id), [id]);
+  const { data, error, reload } = useAdminFetch(() => api.adminAnalytics.user(id), [id]);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState(null);
+  const [selected, setSelected] = useState(new Set());
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const u = data?.user;
+  const deviceAccounts = data?.deviceAccounts ?? [];
+
+  const toggleBlock = async () => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      if (u.blocked) await api.adminAnalytics.unblockUser(id);
+      else await api.adminAnalytics.blockUser(id);
+      reload();
+    } catch (failure) {
+      setActionError(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeSelected = async () => {
+    const ids = [...selected];
+    setBusy(true);
+    setActionError(null);
+    try {
+      const out = await api.adminAnalytics.bulkDeleteUsers(ids);
+      setSelected(new Set());
+      setConfirmDelete(false);
+      if (out?.deleted) reload();
+      if (out?.skipped?.length) setActionError({ message: `${out.deleted} removed, ${out.skipped.length} skipped (admin or own account).` });
+    } catch (failure) {
+      setActionError(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section className="admin-card aa-detail" aria-label="User details">
       <button type="button" className="admin__back aa-detail__back" onClick={onBack}>
         <Icon name="chevronLeft" size={16} /> All users
       </button>
       {error && <ErrorLine error={error} />}
+      {actionError && <ErrorLine error={actionError} />}
       {u && (
         <>
           <div className="aa-detail__head">
@@ -425,6 +487,19 @@ function UserDetail({ id, onBack }) {
               <p className="aa-detail__email">{u.email ?? u.googleEmail ?? 'Guest (no email)'}</p>
             </div>
             <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type]}</span>
+            {u.blocked && <span className="aa-pill aa-pill--blocked">Blocked</span>}
+          </div>
+          {u.blocked && (
+            <p className="aa-detail__blocked" role="status">
+              Blocked {u.blockedReason === 'device_abuse' ? 'automatically — too many accounts from one device' : 'by an admin'}
+              {u.blockedBy ? ` (${u.blockedBy})` : ''} · {u.blockedAt ? formatDate(u.blockedAt) : ''}. The user sees a notice in chat and a
+              restore request is in the Inbox.
+            </p>
+          )}
+          <div className="aa-detail__actions">
+            <Button variant={u.blocked ? 'primary' : 'secondary'} size="sm" isLoading={busy} onClick={toggleBlock}>
+              {u.blocked ? 'Approve (unblock)' : 'Block user'}
+            </Button>
           </div>
           <dl className="admin-facts aa-detail__facts">
             <div>
@@ -448,6 +523,55 @@ function UserDetail({ id, onBack }) {
               <dd>{fmt(u.huntCount)}</dd>
             </div>
           </dl>
+          {deviceAccounts.length > 1 && (
+            <>
+              <h3 className="aa-card-title">Same device ({deviceAccounts.length} accounts)</h3>
+              <ul className="aa-device-list">
+                {deviceAccounts.map((d) => (
+                  <li key={d.id}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(d.id)}
+                        disabled={d.id === id}
+                        onChange={(e) => {
+                          setSelected((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) next.add(d.id);
+                            else next.delete(d.id);
+                            return next;
+                          });
+                        }}
+                      />
+                      <span>
+                        {d.name} · {d.email ?? 'Guest'}
+                        {d.blocked ? ' · Blocked' : ''}
+                        {d.id === id ? ' · this account' : ''}
+                      </span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+              {selected.size > 0 &&
+                (confirmDelete ? (
+                  <div className="aa-detail__actions">
+                    <span>Remove {selected.size} account{selected.size === 1 ? '' : 's'} for good? Their hunts, files and memories go too.</span>
+                    <Button variant="danger" size="sm" isLoading={busy} onClick={removeSelected}>
+                      Yes, remove
+                    </Button>
+                    <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(false)}>
+                      Cancel
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="aa-detail__actions">
+                    <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirmDelete(true)}>
+                      Remove selected ({selected.size})
+                    </Button>
+                  </div>
+                ))}
+            </>
+          )}
           <h3 className="aa-card-title">Activity</h3>
           <Timeline items={data.activity} empty="No activity recorded yet." />
         </>

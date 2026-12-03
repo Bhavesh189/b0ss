@@ -9,9 +9,10 @@ import { User, Session, Settings, Permission, GUEST_EMAIL_DOMAIN } from '../db/m
 import { verifyGoogleIdToken } from '../lib/googleIdToken.js';
 import { signAccessToken } from '../middleware/auth.js';
 import { publicAvatarUrl } from './files.js';
-import { freeMessagesLeft, accessMode } from './messageGate.js';
+import { freeMessagesLeft, accessMode, deviceHashFromReq } from './messageGate.js';
 import { isAdminUser } from '../lib/controlToken.js';
-import { platformMode } from './platformState.js';
+import { platformMode, isAdminEmail } from './platformState.js';
+import { autoBlockIfAbusive } from './abuse.js';
 import { recordActivity } from './activity.js';
 import { safePictureUrl } from '../lib/pictureUrl.js';
 
@@ -45,7 +46,10 @@ export function toUser(user) {
     // Message gate: the one free message, then a recharged wallet (null = unlimited/admin).
     freeMessagesLeft: freeMessagesLeft(user),
     access: accessMode(user), // admin | paid | free | blocked
-    needsRecharge: accessMode(user) === 'blocked',
+    needsRecharge: accessMode(user) === 'blocked' && !user.blockedAt,
+    // Blocked accounts (too many accounts from one device, or by an admin) see
+    // the notice in chat and can reach Support; they cannot send messages.
+    blocked: Boolean(user.blockedAt),
     // Language detected locally from the user's messages (for zero-token notices).
     language: user.language ?? null,
     // Owners (ADMIN_EMAILS) and admins granted in the panel, Google-verified only.
@@ -117,11 +121,26 @@ async function assertSignupAllowed(ipHash) {
 async function createAccount(fields, { method = null, req = null } = {}) {
   const signupIpHash = req?.ip ? sha256(`ip:${req.ip}`) : undefined;
   if (!fields.isGuest) await assertSignupAllowed(signupIpHash);
-  const user = await User.create({ ...fields, ...(signupIpHash && { signupIpHash }) });
+  // The browser device id (hashed): backs the many-accounts-from-one-device
+  // rule. Guests carry it as guestDeviceHash; everyone else stores it here.
+  const createdDeviceHash = deviceHashFromReq(req) ?? (fields.isGuest ? fields.guestDeviceHash : undefined);
+  const user = await User.create({ ...fields, ...(signupIpHash && { signupIpHash }), ...(createdDeviceHash && { createdDeviceHash }) });
   const device = req ? describeDevice(req.get('user-agent')) : null;
   await recordActivity(user._id, 'signup', { method, device });
   if (fields.isGuest) await recordActivity(user._id, 'guest_created', { method: 'guest', device });
   await Promise.all([Settings.create({ userId: user._id }), Permission.create({ userId: user._id })]);
+  // Too many accounts from this device? The new account is created blocked
+  // (admin accounts never count and are never blocked). The restore request
+  // is already in the Admin Inbox.
+  if (!fields.isGuest && createdDeviceHash && !isAdminEmail(fields.email)) {
+    if (await autoBlockIfAbusive(user, createdDeviceHash)) {
+      // The update above ran in the database; keep this object in step so the
+      // signup response already says blocked.
+      user.blockedAt = new Date();
+      user.blockedReason = 'device_abuse';
+      user.blockedBy = 'auto';
+    }
+  }
   return user;
 }
 

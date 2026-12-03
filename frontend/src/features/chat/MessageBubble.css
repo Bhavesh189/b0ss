@@ -393,6 +393,25 @@
   text-align: right;
 }
 
+.message__blocked-actions {
+  margin-top: var(--space-2);
+}
+
+.message__blocked-link {
+  display: inline-block;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+}
+
+.message__blocked-link:hover {
+  background: var(--surface-muted);
+}
+
 /* The focusable bubble (for Shift+F10) shows no ring on mouse focus */
 .message [data-menu-anchor]:focus:not(:focus-visible) {
   outline: none;

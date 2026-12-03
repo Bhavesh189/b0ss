@@ -26,13 +26,17 @@
 /**
  * Builds one language entry. Each message is: lead sentence + shared tail.
  * `sep` is the space between the lead and the tail (empty for CJK).
+ * `googleLead` is the optional third variant, for when a guest's free tokens
+ * are used up: only English, Hindi and Hinglish carry it; every other
+ * language falls back to the English Google text (see rechargeText.js).
  */
-function entry(name, dir, freeLead, balanceLead, tail, sep = ' ') {
+function entry(name, dir, freeLead, balanceLead, tail, sep = ' ', googleLead = null) {
   return {
     name,
     dir,
     free: `${freeLead}${sep}${tail}`,
     balance: `${balanceLead}${sep}${tail}`,
+    google: googleLead ? `${googleLead}${sep}${tail}` : null,
   };
 }
 
@@ -41,12 +45,16 @@ export const RECHARGE_MESSAGES = {
   en: entry('English', 'ltr',
     'Your free message has been used.',
     'Your wallet balance has been used.',
-    'To continue using B0SS, please recharge your wallet. Thank you for choosing B0SS.'),
+    'To continue using B0SS, please recharge your wallet. Thank you for choosing B0SS.',
+    ' ',
+    'Your free tokens have been used. To continue, please sign up with Google.'),
 
   hinglish: entry('Hinglish', 'ltr',
     'Aapka free message use ho chuka hai.',
     'Aapke wallet ka balance khatam ho chuka hai.',
-    'B0SS ka upyog jaari rakhne ke liye kripya apna wallet recharge karein. B0SS chunne ke liye dhanyavaad.'),
+    'B0SS ka upyog jaari rakhne ke liye kripya apna wallet recharge karein. B0SS chunne ke liye dhanyavaad.',
+    ' ',
+    'Aapke free tokens khatam ho chuke hain. Aage badhne ke liye kripya Google se sign up karein.'),
 
   // ── 22 scheduled languages of India ──────────────────────────────────
   as: entry('Assamese', 'ltr',
@@ -79,7 +87,9 @@ export const RECHARGE_MESSAGES = {
   hi: entry('Hindi', 'ltr',
     'आपका निःशुल्क संदेश उपयोग हो चुका है।',
     'आपके वॉलेट का बैलेंस समाप्त हो चुका है।',
-    'B0SS का उपयोग जारी रखने के लिए कृपया अपना वॉलेट रिचार्ज करें। B0SS चुनने के लिए धन्यवाद।'),
+    'B0SS का उपयोग जारी रखने के लिए कृपया अपना वॉलेट रिचार्ज करें। B0SS चुनने के लिए धन्यवाद।',
+    ' ',
+    'आपके निःशुल्क टोकन समाप्त हो चुके हैं। आगे बढ़ने के लिए कृपया Google से साइन अप करें।'),
 
   kn: entry('Kannada', 'ltr',
     'ನಿಮ್ಮ ಉಚಿತ ಸಂದೇಶವನ್ನು ಬಳಸಲಾಗಿದೆ.',
