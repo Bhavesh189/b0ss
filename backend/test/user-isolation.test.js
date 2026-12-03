@@ -96,7 +96,8 @@ test('memory recall in a real turn: the prompt sent to the model holds only the 
   assert.match(promptA, /Alice/);
   // ("Bugcrowd" alone is part of the fixed tool instructions, so check Bob's memory text)
   assert.doesNotMatch(promptA, /Bob|prefers Bugcrowd/);
-  const promptB = await askAndCapturePrompt(bob, "what's my name?");
+  // A different question for Bob: Alice's after-turn memory save also quotes "what's my name?" and could be picked up as Bob's turn.
+  const promptB = await askAndCapturePrompt(bob, 'what is my name, please?');
   assert.match(promptB, /Bob/);
   assert.doesNotMatch(promptB, /Alice|acme-secret|Ali\b/);
 });

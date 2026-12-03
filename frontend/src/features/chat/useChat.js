@@ -146,6 +146,7 @@ export function useChat(chatId) {
               finishBubble(null);
               // The reply was an earlier bubble: it may only now get the files B0SS wrote
               if (event.message.attachments?.length) patchMessage(event.message.id, () => ({ attachments: event.message.attachments }));
+              if (event.message.choices?.length) patchMessage(event.message.id, () => ({ choices: event.message.choices }));
             }
             else if (event.message) setMessages((current) => current.map((message) => (message.id === currentReplyId ? { ...event.message, clientKey: message.clientKey ?? message.id, animate: true } : message)));
             else finishBubble(null);

@@ -97,6 +97,7 @@ export default function ExistingChat({ chatId }) {
             onFeedback={chat.setFeedback}
             onReact={chat.setReaction}
             onReply={startReply}
+            onChoice={(choice) => send({ content: choice.reply, attachments: [] })}
           />
         )}
       </div>

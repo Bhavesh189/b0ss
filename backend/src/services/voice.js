@@ -9,7 +9,7 @@
  * Piper voices are enumerated from the sidecar when it is configured.
  * Piper voice models carry their own licences — see docs/VOICES.md.
  */
-import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech } from './stt.js';
+import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
 import { edgeConfigured, edgeSpeech, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
@@ -194,9 +194,18 @@ async function reportsBrief(userId) {
 const CALL_PROMPT = [
   'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational.',
   'Never ask the user to say, type or paste a password, API key or token. For a HackerOne/Bugcrowd token call request_platform_connect; for any other login or key call request_vault_secret. A secure card appears on their screen; then say so in one short line.',
+  'When the user gives a bug bounty / VDP program link (or names a public program) and wants it hunted, call start_hunt({ url }). It checks the public program and its scope and starts the hunt in the background; no Armory connect is needed for a public program. Only ask for a platform connect when their account is really needed (a private program, submitting or reading their own reports).',
 ].join(' ');
 
 const CALL_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'start_hunt',
+      description: 'Check a public bug bounty / VDP program from its link (HackerOne, Bugcrowd, YesWeHack, Intigriti or a company security page) and, if it is real, public and open, start hunting it inside its scope. No connector needed.',
+      parameters: { type: 'object', properties: { url: { type: 'string', description: 'The program link, e.g. https://hackerone.com/<handle>' } }, required: ['url'] },
+    },
+  },
   {
     type: 'function',
     function: {
@@ -214,6 +223,28 @@ const CALL_TOOLS = [
     },
   },
 ];
+
+/** start_hunt on a call: verify the public program, save it as this hunt's scope, queue the hunt. */
+async function startHuntOnCall({ userId, chatId, url, language }) {
+  const hi = language?.code === 'hi';
+  const hinglish = language?.code === 'hinglish';
+  if (!chatId) return hi ? 'माफ़ कीजिए, अभी हंट शुरू नहीं हो पाया। एक बार फिर बोलिए।' : hinglish ? 'Sorry, hunt abhi start nahi ho paaya. Ek baar phir boliye.' : 'Sorry, I could not start the hunt just now. Please say it once more.';
+  const { verifyProgram, saveHuntScope } = await import('./publicPrograms.js');
+  const out = await verifyProgram(url).catch((err) => ({ ok: false, reason: err.message }));
+  if (!out.ok) {
+    const why = String(out.reason ?? '').slice(0, 200);
+    return hi ? `मैं इस प्रोग्राम को वेरिफ़ाई नहीं कर पाया, इसलिए हंट नहीं करूँगा। ${why}` : hinglish ? `Ye program verify nahi ho paaya, isliye hunt nahi karunga. ${why}` : `I couldn't verify that program, so I won't hunt it. ${why}`;
+  }
+  await saveHuntScope(userId, chatId, out.program);
+  const { startHuntFromCall } = await import('./agent.js');
+  const started = await startHuntFromCall(userId, chatId, `Hunt this program now, strictly in its scope: ${out.program.url}`).catch(() => ({ queued: false }));
+  const name = out.program.name;
+  const n = out.program.inScope.length;
+  if (!started.queued) return hinglish ? `${name} verify ho gaya, lekin ye hunt abhi kuch aur kar raha hai. Wo khatam hote hi bolo, main shuru kar dunga.` : `${name} is verified, but this hunt is busy right now. Ask me again when it finishes.`;
+  if (hi) return `${name} वेरिफ़ाई हो गया, स्कोप में ${n} एसेट हैं। हंट शुरू कर रहा हूँ, प्रोग्रेस चैट में दिखेगी।`;
+  if (hinglish) return `${name} verify ho gaya, scope mein ${n} assets hain. Hunt shuru kar raha hoon, progress chat mein dikhegi.`;
+  return `${name} is verified, with ${n} in-scope assets. Starting the hunt now; you'll see progress in the chat.`;
+}
 
 async function callCard(userId, callId, toolCall) {
   let args = {};
@@ -317,7 +348,7 @@ const HANGUP_FALLBACK = /^(ok(ay)?[, ]*)?(bye|bye bye|goodbye|hang ?up|end (the 
  * plus an optional action: 'end_call' (user asked to hang up) or 'mute'.
  * Only voice-call turns get these tools.
  */
-export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, free = false, userName = '' }) {
+export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, chatId = null, free = false, userName = '' }) {
   const language = lang ?? detectLanguage(text) ?? { code: 'en', name: 'English' };
   try {
     const brief = userId ? await reportsBrief(userId) : '';
@@ -342,6 +373,15 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       }
       if (call.name === 'end_call') return { reply: String(args.goodbye || res.content || callLine('bye', language.code)).slice(0, 300), action: 'end_call' };
       return { reply: String(args.reply || res.content || 'Okay, muting your mic.').slice(0, 300), action: 'mute' };
+    }
+    if (call && userId && call.name === 'start_hunt') {
+      let args = {};
+      try {
+        args = JSON.parse(call.arguments || '{}');
+      } catch {
+        /* keep defaults */
+      }
+      return { reply: await startHuntOnCall({ userId, chatId, url: String(args.url ?? ''), language }), action: null };
     }
     if (call && userId && (call.name === 'request_platform_connect' || call.name === 'request_vault_secret')) {
       const out = await callCard(userId, callId, call).catch((err) => ({ error: err.message }));
@@ -642,7 +682,11 @@ export function attachVoiceServer(httpServer) {
         const chunk = Buffer.concat(audioBuf);
         audioBuf = [];
         audioBytes = 0;
-        const text = await transcribe(chunk).catch(() => null);
+        const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
+        const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
+        const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang) }).catch(() => null);
+        // Whisper's text in another language than the live bubble showed: keep the live words
+        const text = heard || live ? pickFinalText({ final: heard, live }) : null;
         if (text) await onUserText(text, { uid });
         else send({ type: 'caption', role: 'user', text: '', final: true, uid });
         return;
@@ -671,8 +715,8 @@ export function attachVoiceServer(httpServer) {
     });
 
     /** Whole-utterance STT: exactly what was said, in the language and script spoken. */
-    async function transcribe(chunk) {
-      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: userLanguage ?? lang.code, userName });
+    async function transcribe(chunk, { language = null } = {}) {
+      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: userLanguage ?? lang.code, userName, language });
       if (out?.error) {
         // Groq down or both free models used up: after two misses in a row the
         // client listens with the browser's recogniser for the rest of the call.
@@ -820,7 +864,7 @@ export function attachVoiceServer(httpServer) {
       await saveToChat('user', text);
       busy = true;
       send({ type: 'state', state: 'thinking' });
-      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang, userId: authed.userId, callId, free: Boolean(gate?.free), userName });
+      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang, userId: authed.userId, callId, chatId, free: Boolean(gate?.free), userName });
       // The user said more while B0SS was thinking: that newer turn answers both.
       if (myTurn !== turnSeq || ws.readyState !== 1) return;
       // Card tools: put the secure card on screen (call view + approvals).

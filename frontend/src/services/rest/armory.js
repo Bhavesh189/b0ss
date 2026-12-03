@@ -12,6 +12,9 @@ export function createArmoryApi(http) {
     // Re-checks the stored token against the platform -> Platform
     test: (platformId) => http.post(`/armory/platforms/${platformId}/test`),
     disconnect: (platformId) => http.delete(`/armory/platforms/${platformId}`),
+    // Optional username + password: write-only, never read back
+    saveLogin: (platformId, { username, password }) => http.put(`/armory/platforms/${platformId}/login`, { username, password }),
+    deleteLogin: (platformId) => http.delete(`/armory/platforms/${platformId}/login`),
     listPrograms: ({ platform, cursor, limit } = {}) => http.get('/armory/programs', { query: { platform, cursor, limit } }),
     getProgram: (programId) => http.get(`/armory/programs/${programId}`),
     listReports: ({ platform, cursor, limit } = {}) => http.get('/armory/reports', { query: { platform, cursor, limit } }),

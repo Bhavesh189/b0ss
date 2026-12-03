@@ -33,6 +33,7 @@ export function toMessage(userId, m) {
   // Library uploads (id + signed url) or files B0SS wrote in its workspace (path only, see messageFiles.js)
   if (m.attachments?.length) out.attachments = m.attachments.map((a) => (isPathAttachment(a) ? toPathAttachment(a) : attachmentWithUrl(userId, a)));
   else if (m.role === 'user') out.attachments = [];
+  if (m.choices?.length) out.choices = m.choices.map((c) => ({ id: c.id, label: c.label, reply: c.reply }));
   if (m.replyTo) out.replyTo = { messageId: m.replyTo.messageId, role: m.replyTo.role, snippet: m.replyTo.snippet };
   // B0SS's predefined (zero-token) recharge reply: the inline Wallet card draws from this
   if (m.notice?.kind === 'recharge') out.notice = { kind: 'recharge', variant: m.notice.variant, language: m.notice.language, dir: m.notice.dir, text: m.notice.text, action: m.notice.action, reason: m.notice.reason, needsGoogle: Boolean(m.notice.needsGoogle), needsAccount: Boolean(m.notice.needsAccount) };
@@ -113,6 +114,11 @@ export async function deleteChat(userId, chatId) {
   await getChatRecord(userId, chatId);
   await userData(userId).chats.remove(chatId);
   await getStore().remove(huntDir(userId, chatId));
+  // The hunt's verified public-program scope goes with it
+  await userData(userId).huntScopes.update((items) => {
+    const i = items.findIndex((x) => x.id === String(chatId));
+    if (i !== -1) items.splice(i, 1);
+  });
   await publishUserEvent(userId, 'chat_deleted', { chatId });
 }
 
@@ -137,8 +143,8 @@ export async function allMessages(userId, chatId) {
   return userData(userId).messages(chatId).all();
 }
 
-export async function addMessage(userId, chatId, { role, content, attachments, meta, replyTo, notice }, { before = null } = {}) {
-  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(replyTo ? { replyTo } : {}), ...(meta ? { meta } : {}), ...(notice ? { notice } : {}) };
+export async function addMessage(userId, chatId, { role, content, attachments, meta, replyTo, notice, choices }, { before = null } = {}) {
+  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(replyTo ? { replyTo } : {}), ...(meta ? { meta } : {}), ...(notice ? { notice } : {}), ...(cleanChoices(choices) ? { choices: cleanChoices(choices) } : {}) };
   if (before) {
     // A reply bubble that was on screen BEFORE messages the user typed while
     // it streamed: it goes above them, so a reload shows the same order.
@@ -194,6 +200,33 @@ export async function deleteUserMessage(userId, chatId, messageId) {
  * messages; the records come from buildMessageAttachments (already checked).
  * Other devices get a `message_updated` live-sync event.
  */
+/**
+ * Reply buttons under one of B0SS's messages ("Start hunt" / "Not now").
+ * Each is { id, label, reply }: tapping it sends `reply` as the user's message.
+ */
+export function cleanChoices(choices) {
+  if (!Array.isArray(choices) || !choices.length) return null;
+  const out = choices
+    .slice(0, 4)
+    .map((c) => ({ id: String(c.id ?? '').slice(0, 32), label: String(c.label ?? '').trim().slice(0, 40), reply: String(c.reply ?? c.label ?? '').trim().slice(0, 300) }))
+    .filter((c) => c.id && c.label && c.reply);
+  return out.length ? out : null;
+}
+
+export async function setMessageChoices(userId, chatId, messageId, choices) {
+  const updated = await userData(userId)
+    .messages(chatId)
+    .update((items) => {
+      const item = items.find((m) => m.id === messageId);
+      if (!item) throw errors.notFound('Message');
+      const clean = cleanChoices(choices);
+      if (clean) item.choices = clean;
+      return structuredClone(item);
+    });
+  await publishUserEvent(userId, 'message_updated', { chatId, message: toMessage(userId, updated) });
+  return updated;
+}
+
 export async function setMessageAttachments(userId, chatId, messageId, attachments) {
   const updated = await userData(userId)
     .messages(chatId)

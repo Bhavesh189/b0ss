@@ -14,7 +14,7 @@ import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { encryptJson, decryptJson, maskSecret } from '../lib/crypto.js';
 import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
-import { ArmoryCredential, ArmoryProgram, ArmoryReport } from '../db/models/secrets.js';
+import { ArmoryCredential, ArmoryProgram, ArmoryReport, PlatformLogin } from '../db/models/secrets.js';
 import { logger } from '../lib/logger.js';
 
 export const PLATFORMS = [
@@ -38,6 +38,8 @@ export const PLATFORMS = [
     availability: 'available',
     tokenUrl: 'https://bugcrowd.com/settings/api_credentials',
     credentialFields: [{ key: 'token', label: 'API token', type: 'secret', hint: 'In the format username:secret, from Settings → API credentials' }],
+    // Optional second way in: username + password, used by the agent only when asked
+    login: true,
   },
   {
     id: 'intigriti',
@@ -345,11 +347,16 @@ export function toPlatform(userId, def, cred) {
 }
 
 export async function listPlatforms(userId) {
-  const creds = await ArmoryCredential.find({ userId }).lean();
+  const [creds, logins] = await Promise.all([ArmoryCredential.find({ userId }).lean(), PlatformLogin.find({ userId }, { platform: 1, maskedUsername: 1, createdAt: 1 }).lean()]);
   const items = [];
   for (const def of PLATFORMS) {
     const cred = creds.find((c) => c.platform === def.id);
     const platform = toPlatform(userId, def, cred);
+    if (def.login) {
+      const l = logins.find((x) => x.platform === def.id);
+      // Agent logins need a headless browser on the server; until then: "Coming soon"
+      platform.login = { supported: true, saved: Boolean(l), username: l?.maskedUsername ?? null, savedAt: l?.createdAt?.toISOString?.() ?? null, agentLogin: loginBrowserAvailable() ? 'available' : 'coming_soon' };
+    }
     if (cred) {
       const [programs, reports] = await Promise.all([
         ArmoryProgram.countDocuments({ userId, platform: def.id }),
@@ -360,6 +367,47 @@ export async function listPlatforms(userId) {
     items.push(platform);
   }
   return { items };
+}
+
+/**
+ * Using a saved login needs a headless browser driven on the server. There is
+ * none yet (the 1 GB VM has no browser sandbox), so agent logins are
+ * "Coming soon"; saving / removing the login already works.
+ */
+export function loginBrowserAvailable() {
+  return false;
+}
+
+const maskUsername = (u) => {
+  const s = String(u ?? '').trim();
+  const [name, domain] = s.split('@');
+  const head = name.slice(0, 2);
+  return domain ? `${head}${'•'.repeat(Math.max(2, name.length - 2))}@${domain}` : `${head}${'•'.repeat(Math.max(2, s.length - 2))}`;
+};
+
+/** Saves (or replaces) the optional username + password. Nothing is verified or used now. */
+export async function savePlatformLogin(userId, platform, { username, password }) {
+  const def = platformDef(platform);
+  if (!def.login) throw errors.validation(`${def.name} has no username + password option`, { field: 'platform' });
+  const u = String(username ?? '').trim();
+  const pw = String(password ?? '');
+  if (!u) throw errors.validation('Username or email is required', { field: 'username' });
+  if (!pw) throw errors.validation('Password is required', { field: 'password' });
+  const encrypted = encryptJson({ username: u, password: pw });
+  await PlatformLogin.findOneAndUpdate({ userId, platform }, { $set: { ...encrypted, maskedUsername: maskUsername(u) } }, { upsert: true, new: true });
+  return { saved: true, username: maskUsername(u) };
+}
+
+export async function deletePlatformLogin(userId, platform) {
+  platformDef(platform);
+  await PlatformLogin.deleteOne({ userId, platform });
+}
+
+/** Internal only (agent tool, at the moment of use). Never from a route. */
+export async function platformLoginSecret(userId, platform) {
+  const doc = await PlatformLogin.findOne({ userId, platform });
+  if (!doc) return null;
+  return decryptJson(doc.toObject());
 }
 
 export async function connectPlatform(userId, platform, credentials) {

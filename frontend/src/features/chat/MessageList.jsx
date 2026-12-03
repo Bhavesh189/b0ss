@@ -14,7 +14,7 @@ import SecureCard from '../cards/SecureCard';
 import { placeCards } from './threadCards';
 import './MessageList.css';
 
-export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onReply, onDelete, onCardResolved }) {
+export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onReply, onDelete, onCardResolved, onChoice }) {
   const { settings } = useSettings();
   const speech = useSpeechSynthesis();
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
@@ -49,6 +49,8 @@ export default function MessageList({ messages, cards = [], isReplying, hasEarli
   const rows = useMemo(() => placeCards(groupMessages(messages), cards), [messages, cards]);
 
   const lastAssistantId = [...messages].reverse().find((message) => message.role === 'assistant')?.id;
+  // Reply buttons ("Start hunt" / "Not now") only on the newest message, while nothing is running
+  const choicesId = !isReplying && onChoice && messages.at(-1)?.role === 'assistant' ? messages.at(-1).id : null;
   const lastUserId = [...messages].reverse().find((message) => message.role === 'user')?.id;
 
   const loadEarlier = async () => {
@@ -96,6 +98,7 @@ export default function MessageList({ messages, cards = [], isReplying, hasEarli
             onFeedback={onFeedback}
             onReact={onReact}
             onReply={onReply}
+            onChoice={row.message.id === choicesId ? onChoice : undefined}
             speech={speech}
           />
         ),

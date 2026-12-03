@@ -47,7 +47,11 @@ test('typing while B0SS replies: folded into the turn, answered together, separa
   const amy = await signup('Amy');
   const chatId = await newChat(amy.token);
   const stream = readStream(`/v1/chats/${chatId}/messages`, amy.token, { body: { content: 'fold test one' }, timeoutMs: 30000 });
-  await new Promise((r) => setTimeout(r, 900)); // B0SS is mid-step (its first answer takes 1.5 s)
+  // Wait until the turn is really running (a fixed sleep was flaky under load);
+  // B0SS is then mid-step (its first answer takes 1.5 s).
+  const { Job } = await import('../src/db/models/ops.js');
+  await waitFor(() => Job.exists({ chatId, kind: 'turn', status: 'running' }), { timeoutMs: 10000, label: 'turn running' });
+  await new Promise((r) => setTimeout(r, 250));
   const extra = await request.post(`/v1/chats/${chatId}/inputs`).set(auth(amy.token)).send({ content: 'fold test two' });
   assert.equal(extra.status, 202, JSON.stringify(extra.body));
   assert.equal(extra.body.folded, true);

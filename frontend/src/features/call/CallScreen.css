@@ -597,3 +597,15 @@
 @media (max-width: 899px) and (min-height: 520px), (max-width: 599px) {
   .call-screen { --call-cards-bottom: calc(150px + env(safe-area-inset-bottom)); }
 }
+
+/* Call chat spacing = normal chat (Bhavesh 2026-12-03): each message gets the
+   same gap as a new message in a hunt (.message--first), including the live
+   bubble / B0SS's typing line after the saved messages. */
+.call-chat .call-lines {
+  gap: var(--space-6);
+}
+
+.call-chat .message-list + .call-lines--live,
+.call-chat .call-lines + .call-lines--live {
+  margin-top: var(--space-6);
+}

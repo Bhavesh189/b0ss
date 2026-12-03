@@ -136,6 +136,7 @@ export function userData(userId) {
     calls: c('calls'),
     exports: c('exports'),
     ownedAssets: c('owned-assets'),
+    huntScopes: c('hunt-scopes'), // verified public programs, one per hunt (publicPrograms.js)
     messages: (chatId) => new Collection(userId, `hunts/${safeSegment(chatId)}/messages`),
   };
 }

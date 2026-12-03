@@ -33,6 +33,19 @@ export function armoryRoutes() {
     res.json(await armory.testPlatform(req.userId, req.params.platform));
   }));
 
+  // Optional username + password (Bugcrowd). Write-only: it is never read back.
+  r.put('/armory/platforms/:platform/login', requireFullAccount(), limits.sensitive(), validate({
+    params: platformParam,
+    body: z.object({ username: z.string().min(1).max(320), password: z.string().min(1).max(500) }).strict(),
+  }), asyncHandler(async (req, res) => {
+    res.json(await armory.savePlatformLogin(req.userId, req.params.platform, req.body));
+  }));
+
+  r.delete('/armory/platforms/:platform/login', validate({ params: platformParam }), asyncHandler(async (req, res) => {
+    await armory.deletePlatformLogin(req.userId, req.params.platform);
+    res.status(204).end();
+  }));
+
   r.delete('/armory/platforms/:platform', validate({ params: platformParam }), asyncHandler(async (req, res) => {
     await armory.disconnectPlatform(req.userId, req.params.platform);
     res.status(204).end();

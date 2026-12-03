@@ -19,7 +19,7 @@ import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
 import { ConnectorToken, OAuthState } from '../db/models/secrets.js';
 import { WalletTransaction } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
-import { ArmoryCredential, ArmoryProgram, ArmoryReport, VaultSecret } from '../db/models/secrets.js';
+import { ArmoryCredential, ArmoryProgram, ArmoryReport, VaultSecret, PlatformLogin } from '../db/models/secrets.js';
 import { PlatformSubmission } from '../db/models/billing.js';
 import { PermissionGrant, Settings } from '../db/models/account.js';
 import { Job, Schedule } from '../db/models/ops.js';
@@ -247,6 +247,7 @@ export async function resetData(userId) {
   await wipeUserStorage(userId);
   await Promise.all([
     ArmoryCredential.deleteMany({ userId }),
+    PlatformLogin.deleteMany({ userId }), // the optional Bugcrowd username + password
     ArmoryProgram.deleteMany({ userId }),
     ArmoryReport.deleteMany({ userId }),
     ConnectorToken.deleteMany({ userId }),

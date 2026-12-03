@@ -16,6 +16,11 @@ import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } f
     { type: 'mute', muted }            B0SS muted the user's mic on request ("mute me")
   phase: connecting | listening | thinking | speaking | ended | failed
 */
+// How long a reply waits for its voice before it types out on its own
+const HOLD_FOR_VOICE_MS = 6000;
+/** One quick typewriter pass for a reply that was never spoken (2–3 s for a long one). */
+const typingPassMs = (text) => Math.min(3000, Math.max(600, String(text).length * 12));
+
 export function useCallSession({ voiceId, chatId = null, language = 'en', ringId = null }) {
   const [phase, setPhase] = useState('connecting');
   const [caption, setCaption] = useState('');
@@ -47,6 +52,8 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
     return () => clearTimeout(timer);
   }, [liveTurn]);
   const sessionRef = useRef(null);
+  const holdTimer = useRef(null);
+  useEffect(() => () => clearTimeout(holdTimer.current), []);
   const voiceIdRef = useRef(voiceId);
   const isMutedRef = useRef(false);
   useEffect(() => {
@@ -57,6 +64,29 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
     let isActive = true;
     let session = null;
 
+    // A held line whose voice never starts (speech failed): one typewriter pass, then final
+    const holdLine = (text) => {
+      const now = performance.now();
+      setSpeech((s) => (s && s.text === text && !s.done ? s : { text, startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true }));
+      clearTimeout(holdTimer.current);
+      holdTimer.current = setTimeout(() => {
+        if (!isActive) return;
+        setSpeech((s) => {
+          if (!s || s.text !== text || !s.held || s.done) return s;
+          clearTimeout(holdTimer.current);
+          holdTimer.current = setTimeout(() => {
+            if (!isActive) return;
+            setSpeech((cur) => {
+              if (!cur || cur.text !== text || cur.done) return cur;
+              cur.sync.onEnd();
+              return { ...cur, done: true };
+            });
+          }, typingPassMs(text));
+          return { ...s, held: false, fallback: { at: performance.now(), ms: typingPassMs(text) }, tick: s.tick + 1 };
+        });
+      }, HOLD_FOR_VOICE_MS);
+    };
+
     const onEvent = (event) => {
       if (!isActive) return;
       if (event.type === 'state') {
@@ -65,6 +95,10 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
       } else if (event.type === 'status') setActivity({ state: event.state, label: event.label });
       else if (event.type === 'caption') {
         if (event.role === 'assistant') setCaption(event.text);
+        // B0SS's reply: its line is held (nothing shown yet) from the moment the
+        // text arrives until the voice starts, so the full reply never flashes
+        // up and then re-types. Words then appear only with the voice, once.
+        if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text);
         // The user's own words: one live bubble, faded while talking, solid once sent
         if (event.role === 'user') setLiveTurn((state) => nextLiveTurn(state, event, Date.now()));
         if (event.final === false) setPartial({ role: event.role, text: event.text });
@@ -77,7 +111,9 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
       else if (event.type === 'speech') {
         const now = performance.now();
         if (event.state === 'start') {
-          setSpeech({ text: event.text, startedAt: now, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now }), tick: 0, done: false });
+          clearTimeout(holdTimer.current);
+          // The held line (same text) becomes the spoken line: same row, fresh timing from now
+          setSpeech((s) => ({ text: event.text, startedAt: s && s.text === event.text && !s.done ? s.startedAt : now, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now }), tick: (s?.tick ?? 0) + 1, done: false }));
         } else if (event.state === 'progress') {
           setSpeech((s) => {
             if (!s || s.text !== event.text) return s;

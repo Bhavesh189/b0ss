@@ -424,9 +424,17 @@ function TypedLine({ speech, who }) {
       setShown(speech.text.length);
       return undefined;
     }
+    if (speech.held) {
+      setShown(0); // waiting for the voice: nothing yet (never the whole reply first)
+      return undefined;
+    }
     let frame = 0;
     const tick = () => {
-      const next = speech.sync.shownAt(performance.now());
+      const now = performance.now();
+      // Not spoken (voice failed): one quick typewriter pass
+      const next = speech.fallback
+        ? Math.min(speech.text.length, Math.round((speech.text.length * (now - speech.fallback.at)) / speech.fallback.ms))
+        : speech.sync.shownAt(now);
       setShown((current) => (current === next ? current : next));
       frame = requestAnimationFrame(tick);
     };
@@ -435,6 +443,21 @@ function TypedLine({ speech, who }) {
   }, [speech]);
 
   const { text } = speech;
+  if (speech.held) {
+    // The reply has arrived but the voice hasn't started: a quiet "…" until it does
+    return (
+      <li className="call-line call-line--assistant call-line--typing call-line--held">
+        <span className="call-line__who">{who}</span>
+        <p className="call-line__text">
+          <span className="call-listening__dots" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </span>
+        </p>
+      </li>
+    );
+  }
   return (
     <li className="call-line call-line--assistant call-line--typing">
       <span className="call-line__who">{who}</span>

@@ -79,7 +79,7 @@ const obj = (properties, required = []) => ({ type: 'object', properties, requir
 
 export function buildTools(ctx) {
   const { userId, chatId, job } = ctx;
-  const scopeTarget = async (target) => assertInScope(userId, target);
+  const scopeTarget = async (target) => assertInScope(userId, target, { chatId });
   // Platform tools answer platform_not_connected (instead of failing) so the agent asks for a connect card.
   const missingPlatform = async (only) => {
     const wanted = only ? [only] : availablePlatformIds();
@@ -142,7 +142,7 @@ export function buildTools(ctx) {
       async ({ domain, check = false }) => {
         const host = hostOf(domain);
         if (!host || !host.includes('.')) throw errors.validation('That does not look like a domain', { field: 'domain' });
-        if (await isInScope(userId, host)) return { ok: true, verified: true, alreadyInScope: true, domain: host };
+        if (await isInScope(userId, host, { chatId })) return { ok: true, verified: true, alreadyInScope: true, domain: host };
         const token = recon.ownershipToken(userId, host);
         if (!check) {
           return {
@@ -181,7 +181,7 @@ export function buildTools(ctx) {
         const res = await recon.enumSubdomains(hostOf(domain), { wordlist });
         // Only report names that are themselves in scope.
         const inScope = [];
-        for (const s of res.subdomains) if (await isInScope(userId, s.name)) inScope.push(s);
+        for (const s of res.subdomains) if (await isInScope(userId, s.name, { chatId })) inScope.push(s);
         return { ...res, subdomains: inScope, count: inScope.length, live: inScope.filter((s) => s.resolves).length };
       },
       { action: true },
@@ -449,6 +449,43 @@ export function buildTools(ctx) {
       'Full scope (in-scope and out-of-scope assets, rules, max severity) for one program. Read this before testing anything.',
       obj({ programId: str('Program id from list_programs') }, ['programId']),
       async ({ programId }) => ({ ok: true, program: await getProgram(userId, programId) }),
+    ),
+
+    // ---- public programs: hunting without a connector ----
+    tool(
+      'verify_program',
+      'Check a bug bounty / VDP program from its public link (HackerOne, Bugcrowd, YesWeHack, Intigriti or a company security page) WITHOUT any connector: is it real, public, open for testing? If yes, its in-scope and out-of-scope assets and rules become this hunt\'s scope. Not verified = do not hunt.',
+      obj({ url: str('The program link the user gave'), startNow: { type: 'boolean', description: 'true when the user already asked to start hunting; false to offer Start hunt / Not now buttons' } }, ['url']),
+      async ({ url, startNow = false }) => {
+        const { verifyProgram, saveHuntScope, summary } = await import('./publicPrograms.js');
+        const out = await verifyProgram(url);
+        if (!out.ok) return { ok: false, verified: false, code: out.code, reason: out.reason, ...(out.program && { program: out.program }), note: 'Not verified: do not test anything for this program. Tell the user why in one or two lines.' + (out.code === 'private' ? ' A private program needs their platform account: offer request_platform_connect.' : '') };
+        await saveHuntScope(userId, chatId, out.program);
+        if (!startNow) ctx.choices = [{ id: 'start_hunt', label: 'Start hunt', reply: 'Start the hunt' }, { id: 'not_now', label: 'Not now', reply: 'Not now' }];
+        return {
+          ok: true,
+          verified: true,
+          program: summary(out.program),
+          note: startNow
+            ? 'Verified and saved as this hunt\'s scope. Start hunting now, strictly inside inScope and never touching outOfScope; follow the rules.'
+            : 'Verified and saved as this hunt\'s scope. Reply with the name, link and a short scope summary; Start hunt / Not now buttons are added under your reply. Do not start testing until the user says start.',
+        };
+      },
+    ),
+
+    tool(
+      'platform_login',
+      'Sign in to Bugcrowd with the username + password the user saved in Armory (optional; the API token is the default). ONLY when the user explicitly asked you to log in with it in their latest message. If the site asks for a 2FA code, ask the user for it at that moment with request_vault_secret. Never show or repeat the login.',
+      obj({ platform: str('bugcrowd') }, ['platform']),
+      async ({ platform: p }) => {
+        const { PlatformLogin } = await import('../db/models/secrets.js');
+        const { loginBrowserAvailable } = await import('./armory.js');
+        const asked = /(log ?in|login|sign ?in|password|username|लॉग ?इन)/i.test(String(ctx.lastUserText ?? ''));
+        if (!asked) return { ok: false, code: 'not_requested', note: 'Use the saved login only when the user explicitly asks for it. Use the API token (or a public program link) instead.' };
+        if (!(await PlatformLogin.exists({ userId, platform: String(p) }))) return { ok: false, code: 'no_login_saved', note: 'No username + password is saved. They can add one in Armory → Bugcrowd (optional), or use the API token.' };
+        if (!loginBrowserAvailable()) return { ok: false, code: 'coming_soon', note: 'Signing in with a saved username + password needs a headless browser on the server, which is coming soon. Tell the user plainly; the API token works now.' };
+        return { ok: false, code: 'coming_soon' };
+      },
     ),
 
     tool(

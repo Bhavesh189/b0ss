@@ -170,7 +170,7 @@ function ConfirmModal({ kind, onCancel, onConfirm }) {
   );
 }
 
-function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onReact, onReply, onSaveToLibrary }) {
+function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onReact, onReply, onSaveToLibrary, onChoice }) {
   // Live replies type themselves out; history shows at once (see typewriter.js)
   const typed = useTypewriter(message.content, message.animate, message.clientKey ?? message.id);
   const isWaiting = message.isStreaming && !message.content;
@@ -240,6 +240,17 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
         )}
 
         {message.notice?.kind === 'recharge' && <RechargeCard variant="inline" notice={message.notice} hideBody />}
+
+        {/* B0SS's reply buttons, e.g. Start hunt / Not now after a verified program */}
+        {onChoice && message.choices?.length > 0 && !message.isStreaming && (
+          <div className="message__choices" role="group" aria-label={t('chat.choices')}>
+            {message.choices.map((choice, i) => (
+              <button key={choice.id} type="button" className={`message__choice ${i === 0 ? 'message__choice--primary' : ''}`} onClick={() => onChoice(choice)}>
+                {choice.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {message.error?.code === 'budget_exceeded' && (
           <div className="message__error message__error--budget" role="alert">

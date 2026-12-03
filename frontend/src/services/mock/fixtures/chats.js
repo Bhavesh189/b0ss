@@ -23,5 +23,18 @@ export function createMessages() {
       { id: 'msg_3', role: 'user', content: 'Yes, and skip anything out of scope.', createdAt: minutesAgo(38) },
       { id: 'msg_4', role: 'assistant', content: 'On it. I will only touch assets listed as in scope and flag the rest.', createdAt: minutesAgo(38) },
     ],
+    chat_scope: [
+      { id: 'msg_s1', role: 'user', content: 'https://hackerone.com/example-program', createdAt: daysAgo(1) },
+      {
+        id: 'msg_s2',
+        role: 'assistant',
+        content: '**Example Program** (HackerOne, public, bounties) is verified: https://hackerone.com/example-program\n\n- In scope: `*.example-program.com` (max critical)\n- Out of scope: `admin.example-program.com`\n- Rules: no DoS, send the X-Bug-Bounty header.',
+        choices: [
+          { id: 'start_hunt', label: 'Start hunt', reply: 'Start the hunt' },
+          { id: 'not_now', label: 'Not now', reply: 'Not now' },
+        ],
+        createdAt: daysAgo(1),
+      },
+    ],
   };
 }

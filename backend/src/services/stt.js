@@ -171,7 +171,46 @@ async function openaiTranscribe(buffer, opts) {
  * { error } when the provider failed (the caller may fall back).
  * `userLanguage` is the user's usual language code (en | hi | hinglish | ...).
  */
-export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '' } = {}) {
+/** The writing system a line is mostly in: 'devanagari' | 'arabic' | 'latin' | 'other' | null. */
+export function scriptOf(text) {
+  const s = String(text ?? '');
+  const counts = {
+    devanagari: s.match(/[\u0900-\u097F]/g)?.length ?? 0,
+    arabic: s.match(ARABIC)?.length ?? 0,
+    latin: s.match(/[A-Za-z]/g)?.length ?? 0,
+    other: s.match(/[\u0980-\u0DFF\u0E00-\u0FFF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0400-\u04FF]/g)?.length ?? 0,
+  };
+  const [best, n] = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  return n >= 2 ? best : null;
+}
+
+/**
+ * The language to make Whisper write in, from what the live bubble showed:
+ * Hindi words on screen (Devanagari) -> 'hi'. Otherwise null (Whisper detects).
+ */
+export function languageFromLive(live, liveLang = null) {
+  if (scriptOf(live) === 'devanagari') return 'hi';
+  if (String(liveLang ?? '').toLowerCase() === 'hi' && scriptOf(live) !== 'latin' && String(live ?? '').trim()) return 'hi';
+  return null;
+}
+
+/**
+ * Bhavesh (2026-12-03): Hindi was shown live, then the sent message turned into
+ * English. If Whisper's final text is in another script than the live words he
+ * saw, the live words win (when there are real words, not a 1-word fragment).
+ */
+export function pickFinalText({ final, live }) {
+  const f = String(final ?? '').trim();
+  const l = String(live ?? '').replace(/\s+/g, ' ').trim();
+  if (!l || l === '…') return f;
+  if (!f) return l.split(/\s+/).length >= 2 ? l : f;
+  const ls = scriptOf(l);
+  const fs = scriptOf(f);
+  if (ls && fs && ls !== fs && l.split(/\s+/).length >= 2) return l;
+  return f;
+}
+
+export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '', language = null } = {}) {
   const provider = sttProvider();
   if (!provider || !buffer?.length) return null;
   if (provider === 'legacy') {
@@ -187,8 +226,13 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
     return { text, language: data?.language ?? null };
   }
   const prompt = sttPrompt({ userLanguage, userName });
-  let out = await openaiTranscribe(buffer, { mimeType, prompt });
+  // A language seen live (Hindi on screen) is used as is: transcribe, never translate.
+  let out = await openaiTranscribe(buffer, { mimeType, prompt, ...(language && { language }) });
   if (out.error) return out;
+  if (language) {
+    const forced = cleanTranscript(out.text, { audioBytes: buffer.length });
+    return { text: forced, language: language === 'hi' ? 'hindi' : language };
+  }
   const retry = languageRetry({ detected: out.language, text: out.text, userLanguage });
   if (retry) {
     // Hindi heard as Turkish / written in Urdu script: decode once more as Hindi.

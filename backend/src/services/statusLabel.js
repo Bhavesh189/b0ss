@@ -141,6 +141,8 @@ const TOOLS = {
   list_programs: ['recon', (a) => `Finding ${platformName(a.platform) || 'bug bounty'} programs`],
   find_programs: ['recon', (a) => `Finding ${platformName(a.platform) || 'bug bounty'} programs${a.query && a.query !== 'any' ? ` for ${redact(a.query)}` : ''}`],
   get_program_scope: ['recon', (a) => `Reading ${platformName(a.platform) || ''} scope${a.handle || a.program ? ` for ${redact(a.handle ?? a.program)}` : ''}`.replace('  ', ' ')],
+  verify_program: ['recon', () => 'Checking the program and its scope'],
+  platform_login: ['thinking', () => 'Checking your saved login'],
   request_approval: ['thinking', () => 'Waiting for your approval'],
   request_vault_secret: ['thinking', () => 'Needs a key from you (Secure Vault)'],
   request_platform_connect: ['thinking', (a) => `Needs ${platformName(a.platform) || 'a platform'} connected`],

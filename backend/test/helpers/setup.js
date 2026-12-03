@@ -157,6 +157,22 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
 
   async function teardown() {
     worker?.stop();
+    // Let in-flight turns / after-hunt memory saves finish before the database
+    // goes away (they used to hit a closed Mongo client -> flaky file failures).
+    try {
+      const { Job } = await import('../../src/db/models/ops.js');
+      const until = Date.now() + 8000;
+      while (Date.now() < until && (await Job.countDocuments({ status: { $in: ['queued', 'running'] } })) > 0) await new Promise((r) => setTimeout(r, 100));
+    } catch {
+      /* best effort */
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    // Anything still running after this point is fire-and-forget work of a test
+    // that already passed; a closed client there is not a failure of that test.
+    process.on('unhandledRejection', (err) => {
+      if (err?.name === 'MongoNotConnectedError' || /Client must be connected|topology was destroyed|MongoClientClosedError/i.test(String(err?.message))) return;
+      throw err;
+    });
     // Open call sockets (and SSE streams) would keep server.close() waiting.
     for (const client of voiceWss?.clients ?? []) client.terminate();
     voiceWss?.close();

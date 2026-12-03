@@ -42,7 +42,7 @@ process.env.ADMIN_EMAILS = 'stt-admin@example.com';
 const { setup } = await import('./helpers/setup.js');
 const t = await setup({ startWorker: false });
 const { request, auth, signupAdmin, base } = t;
-const { transcribeAudio, cleanTranscript, sttConfigured } = await import('../src/services/stt.js');
+const { transcribeAudio, cleanTranscript, sttConfigured, pickFinalText, languageFromLive, scriptOf } = await import('../src/services/stt.js');
 const { speakable, speechChunks } = await import('../src/services/speakable.js');
 let user;
 
@@ -137,6 +137,47 @@ test('call: server tells the client the language to listen in; eot -> transcript
   assert.equal(sttRequests.length, 1);
   await waitFor(() => frames.some((f) => f.type === 'lang' && f.code === 'hi'), 'recogniser switched to Hindi');
   await waitFor(() => frames.some((f) => f.type === 'caption' && f.role === 'assistant'), 'reply');
+  ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
+  ws.close();
+});
+
+test('Hindi shown live: Whisper is asked in Hindi (transcribe, never translate) and English never replaces it', async () => {
+  assert.equal(scriptOf('मेरा नाम भावेश है'), 'devanagari');
+  assert.equal(languageFromLive('मेरा नाम भावेश है', 'hi'), 'hi');
+  assert.equal(languageFromLive('check my report', 'en'), null);
+  // Final text in another script than the live words: live wins
+  assert.equal(pickFinalText({ final: 'My name is Bhavesh', live: 'मेरा नाम भावेश है' }), 'मेरा नाम भावेश है');
+  // Same script: Whisper's (better) text wins
+  assert.equal(pickFinalText({ final: 'मेरा नाम भावेश है।', live: 'मेरा नाम भावेश' }), 'मेरा नाम भावेश है।');
+  // No live words: Whisper's text
+  assert.equal(pickFinalText({ final: 'hello', live: '' }), 'hello');
+  sttRequests.length = 0;
+  nextAnswer = { text: 'मेरा नाम भावेश है', language: 'hindi' };
+  const out = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'en', language: 'hi' });
+  assert.equal(out.text, 'मेरा नाम भावेश है');
+  assert.equal(sttRequests.length, 1);
+  assert.equal(sttRequests[0].language, 'hi');
+  assert.equal(sttRequests[0].path, '/openai/v1/audio/transcriptions');
+});
+
+test('call: live Hindi bubble + English from Whisper -> the Hindi words are sent (once)', async () => {
+  nextAnswer = { text: 'My name is Bhavesh', language: 'english' };
+  sttRequests.length = 0;
+  const call = await request.post('/v1/calls').set(auth(user.token)).send({ voiceId: null });
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);
+  const frames = [];
+  ws.on('message', (raw, isBinary) => { if (!isBinary) frames.push(JSON.parse(raw.toString())); });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'auth', token: user.token, caps: ['playback', 'eot'] }));
+  await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'listening'), 'listening');
+  for (let i = 0; i < 4; i += 1) ws.send(Buffer.alloc(30_000, i + 1));
+  await new Promise((r) => setTimeout(r, 200));
+  ws.send(JSON.stringify({ type: 'eot', uid: 'u-hi-1', live: 'मेरा नाम भावेश है', liveLang: 'hi' }));
+  const cap = await waitFor(() => frames.find((f) => f.type === 'caption' && f.role === 'user' && f.final !== false && f.text), 'user caption');
+  assert.equal(cap.text, 'मेरा नाम भावेश है');
+  assert.equal(sttRequests[0].language, 'hi');
+  await waitFor(() => frames.some((f) => f.type === 'caption' && f.role === 'assistant'), 'reply');
+  assert.equal(frames.filter((f) => f.type === 'caption' && f.role === 'user' && f.text === 'मेरा नाम भावेश है').length, 1);
   ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
   ws.close();
 });

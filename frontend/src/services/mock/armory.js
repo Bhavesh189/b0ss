@@ -17,6 +17,7 @@ function toPlatform(meta) {
     lastSyncedAt: connection?.lastSyncedAt ?? null,
     lastError: null,
     counts: connection ? { programs: programs.length, reports: reports.length } : null,
+    ...(meta.id === 'bugcrowd' && { login: { supported: true, saved: Boolean(db.armory.logins?.[meta.id]), username: db.armory.logins?.[meta.id] ?? null, agentLogin: 'coming_soon' } }),
   };
 }
 
@@ -63,6 +64,19 @@ export const mockArmoryApi = {
     delete db.armory.connections[platformId];
     db.armory.programs = db.armory.programs.filter((program) => program.platform !== platformId);
     db.armory.reports = db.armory.reports.filter((report) => report.platform !== platformId);
+  },
+
+  async saveLogin(platformId, { username, password } = {}) {
+    findPlatform(platformId);
+    await delay(400);
+    if (!String(username ?? '').trim() || !password) throw new ApiError({ code: 'validation', status: 400, message: 'Username and password are required' });
+    db.armory.logins = { ...(db.armory.logins ?? {}), [platformId]: `${String(username).slice(0, 2)}••••` };
+    return { saved: true };
+  },
+
+  async deleteLogin(platformId) {
+    await delay(200);
+    if (db.armory.logins) delete db.armory.logins[platformId];
   },
 
   async test(platformId) {

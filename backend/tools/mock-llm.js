@@ -59,6 +59,9 @@ function decide(messages) {
     if (/mute (me|kar|karo)|mic (band|off)/i.test(user)) {
       return { content: '', toolCalls: [{ id: 'call_mute1', name: 'mute_user', arguments: JSON.stringify({ reply: 'Okay, muting your mic.' }) }] };
     }
+    if (/\bhunt\b/i.test(user) && /https?:\/\/\S+/.test(user)) {
+      return { content: '', toolCalls: [{ id: 'call_sh1', name: 'start_hunt', arguments: JSON.stringify({ url: user.match(/https?:\/\/\S+/)[0] }) }] };
+    }
     if (/bugcrowd|hackerone/i.test(user)) {
       const platform = /bugcrowd/i.test(user) ? 'bugcrowd' : 'hackerone';
       return { content: '', toolCalls: [{ id: 'call_vc1', name: 'request_platform_connect', arguments: JSON.stringify({ platform, reason: 'To read your programs' }) }] };
@@ -134,6 +137,22 @@ function decide(messages) {
       if (!hasToolCall(messages, 'memory_search') && folds.length === 1) return { content: 'Looking…', toolCalls: [{ id: 'call_fold1', name: 'memory_search', arguments: JSON.stringify({ query: 'fold' }) }], delayMs: 1500 };
       return { content: `Together: ${folds.map((m) => m.content).join(' + ')}`, toolCalls: [] };
     }
+  }
+  // Hunting without a connector: a program link -> verify_program -> scope summary (or a refusal)
+  const programLink = messages.filter((m) => m.role === 'user').map((m) => String(m.content)).reverse().find((c) => /^program link test/i.test(c));
+  if (programLink && /^program link test/i.test(user) || (programLink && /^start the hunt$/i.test(user))) {
+    const results = toolResultsText(messages);
+    const url = programLink.match(/https?:\/\/\S+/)?.[0];
+    const startNow = /\bhunt\b/i.test(programLink.replace(/^program link test/i, ''));
+    if (/^start the hunt$/i.test(user)) {
+      if (!messages.slice(messages.findLastIndex((m) => m.role === 'user')).some((m) => m.role === 'tool')) return { content: '', toolCalls: [{ id: 'call_hp2', name: 'http_probe', arguments: JSON.stringify({ target: 'admin.example-program.com' }) }] };
+      return { content: `Hunt started on the program scope. Out-of-scope host ${/not in scope/i.test(results) ? 'blocked' : 'NOT blocked'}.`, toolCalls: [] };
+    }
+    if (!hasToolCall(messages, 'verify_program')) return { content: '', toolCalls: [{ id: 'call_vp1', name: 'verify_program', arguments: JSON.stringify({ url, startNow }) }] };
+    if (/"verified":false/.test(results)) return { content: `Not verified: ${results.match(/"reason":"([^"]+)"/)?.[1] ?? 'unknown'}`, toolCalls: [] };
+    if (startNow && !hasToolCall(messages, 'http_probe')) return { content: '', toolCalls: [{ id: 'call_hp1', name: 'http_probe', arguments: JSON.stringify({ target: 'admin.example-program.com' }) }] };
+    const name = results.match(/"name":"([^"]+)"/)?.[1];
+    return { content: startNow ? `Hunting ${name} now. Out-of-scope host ${/not in scope/i.test(results) ? 'blocked' : 'NOT blocked'}.` : `${name}: scope verified. Start?`, toolCalls: [] };
   }
   // Platform connect flow: tool says not connected -> ask for the card -> resume -> retry
   if (messages.some((m) => m.role === 'user' && /my bugcrowd programs/i.test(String(m.content)))) {

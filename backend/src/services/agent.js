@@ -25,7 +25,7 @@ import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, re
 import { resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
-import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent, setMessageAttachments } from './chats.js';
+import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent, setMessageAttachments, setMessageChoices } from './chats.js';
 import { filesFromToolCall, addTurnFiles, buildMessageAttachments } from './messageFiles.js';
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
@@ -61,10 +61,12 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `You are working inside a hunt. Everything you do is logged and shown to the user as it happens.`,
     accountNameLine(userName, { email: userEmail, calledName }),
     ``,
-    `AUTHORISATION (the one hard rule): only test targets that are in scope of a program the user is enrolled in, or assets they verified they own. Never test anything else, and never help test anything else. Respect each program's rules and rate limits. If a target is not in scope, say so and stop — do not work around it.`,
+    `AUTHORISATION (the one hard rule): only test targets that are in scope of a program the user is enrolled in (Armory), of the public program verified for THIS hunt (verify_program), or assets they verified they own. Never test anything else, and never help test anything else. Respect each program's rules and rate limits. If a target is not in scope, say so and stop — do not work around it.`,
+    `PROGRAM LINKS (no connector needed): when the user gives a bug bounty / VDP link (HackerOne, Bugcrowd, YesWeHack, Intigriti or a company's security page), or asks you to pick a program, call verify_program({ url, startNow }) FIRST. Do NOT ask them to connect Armory for a public program. startNow=true only when they already said to hunt/start ("hunt karo", "start", "go"); then begin the hunt in the same turn. Otherwise reply with the program name, its link and a short scope summary (in / out of scope, key rules); Start hunt / Not now buttons are added under your reply by themselves, so don't write them. If verify_program says it is not verified, do NOT hunt: say why in one or two lines. Ask for a platform connect only when account data is really needed (a private/invite-only program, submitting a report, reading their own reports).`,
+    scope.huntProgram ? `This hunt's verified program: ${scope.huntProgram.name} (${scope.huntProgram.url}).${scope.excluded?.length ? ` OUT of scope (never touch): ${scope.excluded.slice(0, 40).map((x) => x.identifier).join(', ')}.` : ''}` : '',
     scope.assets.length
-      ? `In-scope assets right now:\n${scope.assets.map((a) => `- ${a.identifier} (${a.assetType}${a.programName ? `, ${a.programName}` : ''}${a.maxSeverity ? `, max severity ${a.maxSeverity}` : ''}${a.instruction ? ` — ${a.instruction}` : ''})`).join('\n')}`
-      : `No programs are linked yet and no assets are verified. Ask the user to link a program in Armory, or run verify_ownership for a site they own, before testing anything. You can still answer questions and plan.`,
+      ? `In-scope assets right now:\n${scope.assets.slice(0, 80).map((a) => `- ${a.identifier} (${a.assetType}${a.programName ? `, ${a.programName}` : ''}${a.maxSeverity ? `, max severity ${a.maxSeverity}` : ''}${a.instruction ? ` — ${a.instruction.slice(0, 160)}` : ''})`).join('\n')}`
+      : `Nothing is in scope yet. To hunt, ask for a program link (verify_program checks it, no connector needed), or run verify_ownership for a site they own. You can still answer questions and plan.`,
     ``,
     memories ? `${memories}\n` : '',
     profile && Object.keys(profile).length ? `What you know about this user: ${JSON.stringify(profile)}\n` : '',
@@ -77,7 +79,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     ``,
     `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
     `- Logins/keys for a target or any other service ("where do I put my API key?", "give me the secure vault"): call request_vault_secret. A Secure Vault card appears in the chat; you only get a vault:<id> reference.`,
-    `- HackerOne / Bugcrowd tokens, or any tool answering platform_not_connected: call request_platform_connect({ platform, reason }). A "Connect <platform>" card opens the Armory dialog in place, and the hunt resumes by itself once the token is verified. Don't fail or stop the hunt for a missing link.`,
+    `- HackerOne / Bugcrowd tokens (only when account data is needed), or any tool answering platform_not_connected: call request_platform_connect({ platform, reason }). A "Connect <platform>" card opens the Armory dialog in place, and the hunt resumes by itself once the token is verified. Don't fail or stop the hunt for a missing link.`,
     `- After calling either, tell the user in one line that the card is on screen.`,
     ``,
     `REACTIONS: you may react to the user's message with react_to_message, but rarely — only when it genuinely fits (they thank you, share a win, make a clear joke). Never on routine requests or questions, never more than once per turn, and still write your normal reply. If a note says the user reacted to one of your messages, you may acknowledge it in a few words when natural; otherwise ignore it.`,
@@ -361,6 +363,24 @@ let inlineWorker = null;
 export function setInlineWorker(worker) {
   inlineWorker = worker;
 }
+/**
+ * A call asked B0SS to hunt a verified public program: the real hunting agent
+ * runs it in this hunt (queued like a typed message), while the call carries on.
+ * The call turn already went through the message gate, so this is not charged
+ * as a second message; the hunt's own token use is metered as usual.
+ */
+export async function startHuntFromCall(userId, chatId, content) {
+  const chat = await getChatRecord(userId, chatId);
+  if (await chatBusy(userId, chatId).catch(() => false)) return { queued: false, busy: true };
+  const userMessage = await addMessage(userId, chatId, { role: 'user', content, meta: { via: 'voice' } });
+  await appendEvent(userId, chatId, 'user_message', { message: userMessage });
+  await touchChat(userId, chatId, { preview: content.slice(0, 120) });
+  const job = await enqueueJob(userId, { kind: 'turn', chatId, title: `Hunt: ${chat.title || content.slice(0, 60)}`, payload: { chatId, userMessageId: userMessage.id } });
+  await publishUserEvent(userId, 'chat_status', { chatId, running: true });
+  kickInlineWorker();
+  return { queued: true, jobId: String(job._id) };
+}
+
 export function kickInlineWorker() {
   inlineWorker?.kick?.();
 }
@@ -503,12 +523,13 @@ export async function runTurn(job) {
       getSettings(userId),
       getProfile(userId),
       getToggles(userId),
-      resolveScope(userId),
+      resolveScope(userId, { chatId }),
       User.findById(userId, { name: 1, email: 1, isGuest: 1 }).lean().catch(() => null),
     ]);
     const calledName = await preferredName(userId).catch(() => null);
     const userMessage = (await allMessages(userId, chatId)).find((m) => m.id === job.payload.userMessageId);
     if (!userMessage) throw errors.notFound('Message');
+    ctx.lastUserText = userMessage.content; // platform_login: only on an explicit ask
 
     // Live title for the avatar: "Hunting on example.com", else "Thinking…".
     const turn = turnStatus(userMessage.content);
@@ -649,9 +670,12 @@ export async function runTurn(job) {
     const attachments = await buildMessageAttachments(userId, turnFiles).catch(() => []);
     let assistantMessage = !replyText.trim() && lastSegment
       ? lastSegment
-      : await addMessage(userId, chatId, { role: 'assistant', content: replyText || 'Done.', attachments, meta: { model: pickModel('strong'), tokens: tokensUsed } });
+      : await addMessage(userId, chatId, { role: 'assistant', content: replyText || 'Done.', attachments, choices: ctx.choices ?? null, meta: { model: pickModel('strong'), tokens: tokensUsed } });
     if (assistantMessage === lastSegment && attachments.length) {
       assistantMessage = await setMessageAttachments(userId, chatId, lastSegment.id, attachments).catch(() => lastSegment);
+    }
+    if (assistantMessage === lastSegment && ctx.choices?.length) {
+      assistantMessage = await setMessageChoices(userId, chatId, lastSegment.id, ctx.choices).catch(() => lastSegment);
     }
     const preview = replyText.replace(/[#*`>\n]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
     let title = chat.title;

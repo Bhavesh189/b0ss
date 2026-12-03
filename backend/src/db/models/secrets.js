@@ -35,6 +35,24 @@ armoryCredentialSchema.index({ userId: 1, platform: 1 }, { unique: true });
 export const ArmoryCredential =
   mongoose.models.ArmoryCredential || mongoose.model('ArmoryCredential', armoryCredentialSchema);
 
+/**
+ * Optional, opt-in platform LOGIN (Bugcrowd username + password, Bhavesh
+ * 2026-12-03). Encrypted like every other secret; never sent to the client,
+ * never put in a prompt or a log. The API token stays the default way in.
+ */
+const platformLoginSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, required: true },
+    platform: { type: String, required: true },
+    ...encrypted,
+    maskedUsername: { type: String, default: null },
+    lastUsedAt: { type: Date, default: null },
+  },
+  { timestamps: true, toJSON: publicJson(hideSecret) },
+);
+platformLoginSchema.index({ userId: 1, platform: 1 }, { unique: true });
+export const PlatformLogin = mongoose.models.PlatformLogin || mongoose.model('PlatformLogin', platformLoginSchema);
+
 const scopeSchema = new Schema(
   {
     id: String,

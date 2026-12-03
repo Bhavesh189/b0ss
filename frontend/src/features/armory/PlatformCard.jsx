@@ -16,11 +16,25 @@ const STATUS_KEY = {
 };
 
 // One platform: status, account, last sync and the link / test / unlink actions
-export default function PlatformCard({ platform, onConnect, onDisconnect, onUpdated }) {
+export default function PlatformCard({ platform, onConnect, onDisconnect, onUpdated, onAddLogin, onLoginRemoved }) {
   const toast = useToast();
   const [isTesting, setIsTesting] = useState(false);
   const isComingSoon = platform.availability !== 'available';
   const isLinked = !isComingSoon && platform.status !== 'disconnected';
+
+  const [isRemoving, setIsRemoving] = useState(false);
+  const removeLogin = async () => {
+    setIsRemoving(true);
+    try {
+      await api.armory.deleteLogin(platform.id);
+      toast.success(t('armory.loginRemoved'));
+      onLoginRemoved?.();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setIsRemoving(false);
+    }
+  };
 
   const test = async () => {
     setIsTesting(true);
@@ -84,6 +98,27 @@ export default function PlatformCard({ platform, onConnect, onDisconnect, onUpda
       )}
 
       {platform.lastError && <p className="platform-card__error">{platform.lastError.message}</p>}
+
+      {!isComingSoon && platform.login?.supported && (
+        <div className="platform-card__login">
+          <div className="platform-card__login-text">
+            <span className="platform-card__login-title">{t('armory.loginOptional')}</span>
+            <span className="platform-card__login-sub">
+              {platform.login.saved ? t('armory.loginSavedAs', { username: platform.login.username ?? '' }) : t('armory.loginHint')}
+            </span>
+            {platform.login.agentLogin === 'coming_soon' && <span className="tag platform-card__login-soon">{t('armory.loginAgentSoon')}</span>}
+          </div>
+          {platform.login.saved ? (
+            <Button size="sm" variant="ghost" onClick={removeLogin} isLoading={isRemoving}>
+              {t('armory.loginRemove')}
+            </Button>
+          ) : (
+            <Button size="sm" variant="ghost" onClick={() => onAddLogin?.(platform)}>
+              {t('armory.loginAdd')}
+            </Button>
+          )}
+        </div>
+      )}
 
       {!isComingSoon && (
         <div className="platform-card__actions">

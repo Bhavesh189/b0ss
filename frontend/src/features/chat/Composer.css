@@ -262,7 +262,8 @@
     align-items: end;
     column-gap: 6px;
     row-gap: 0;
-    padding: 7px 8px;
+    /* Same space above and below the 34px buttons (Bhavesh 2026-12-03) */
+    padding: 8px;
     border-radius: 26px;
     border-color: color-mix(in srgb, var(--border-strong) 80%, transparent);
     background: color-mix(in srgb, var(--surface) 86%, transparent);
@@ -301,7 +302,9 @@
   .composer__tools {
     grid-area: attach;
     align-self: end;
-    padding-bottom: 2px;
+    display: flex;
+    align-items: center;
+    height: 34px;
   }
 
   .composer__tools .composer__attach {
@@ -312,11 +315,12 @@
 
   .composer__input {
     grid-area: input;
-    min-height: 40px;
+    /* One line is exactly the buttons' height, so all three sit on one line */
+    min-height: 34px;
     /* ~8 lines (15px × 1.55), then it scrolls inside */
-    max-height: calc(8 * 1.55em + 16px);
+    max-height: calc(8 * 1.55em + 12px);
     overflow-y: auto;
-    padding: 9px 4px;
+    padding: max(0px, calc((34px - 1.55em) / 2)) 4px;
     line-height: 1.55;
     scrollbar-width: thin;
   }
@@ -324,7 +328,7 @@
   .composer__send-area {
     grid-area: send;
     align-self: end;
-    padding-bottom: 2px;
+    height: 34px;
     gap: 4px;
   }
 

@@ -24,11 +24,15 @@ import { userData } from '../storage/userData.js';
 
 export const ASSET_TYPES = ['url', 'wildcard', 'cidr', 'api', 'android', 'ios', 'source_code', 'hardware', 'other'];
 
-/** All in-scope assets for a user: program scopes + assets they verified they own. */
-export async function resolveScope(userId) {
-  const [programs, owned] = await Promise.all([
+/**
+ * All in-scope assets for a user: program scopes + assets they verified they own
+ * + (inside one hunt) the public program B0SS verified for that hunt.
+ */
+export async function resolveScope(userId, { chatId = null } = {}) {
+  const [programs, owned, hunt] = await Promise.all([
     ArmoryProgram.find({ userId }).lean(),
     userData(userId).ownedAssets.all(),
+    chatId ? userData(userId).huntScopes.get(String(chatId)) : null,
   ]);
   const assets = [];
   for (const p of programs) {
@@ -49,7 +53,22 @@ export async function resolveScope(userId) {
   for (const o of owned) {
     assets.push({ identifier: o.identifier, assetType: o.assetType ?? 'url', programId: null, platform: null, programName: 'Your assets', maxSeverity: null, instruction: o.instruction ?? '' });
   }
-  return { assets, programs: programs.map((p) => ({ id: String(p._id), platform: p.platform, handle: p.handle, name: p.name })) };
+  // The hunt's verified public program: its in-scope assets, minus its out-of-scope ones
+  const excluded = [];
+  if (hunt) {
+    for (const a of hunt.inScope ?? []) {
+      assets.push({ identifier: a.identifier, assetType: a.assetType ?? 'url', programId: null, platform: hunt.platform, programName: `${hunt.name} (public program)`, maxSeverity: a.maxSeverity ?? null, instruction: a.instruction ?? '', huntProgram: true });
+    }
+    for (const a of hunt.outOfScope ?? []) excluded.push({ identifier: a.identifier, assetType: a.assetType ?? 'url', programName: hunt.name });
+  }
+  return { assets, excluded, huntProgram: hunt ? { name: hunt.name, url: hunt.url, platform: hunt.platform } : null, programs: programs.map((p) => ({ id: String(p._id), platform: p.platform, handle: p.handle, name: p.name })) };
+}
+
+/** Exact-host match only, for out-of-scope lists (a listed host and, for *.x, its subdomains). */
+function excludedMatches(asset, host) {
+  const id = String(asset.identifier).trim().toLowerCase();
+  if (id.startsWith('*.')) return host === id.slice(2) || host.endsWith(id.slice(1));
+  return host === hostOf(id);
 }
 
 /** Pulls a hostname out of a URL, a bare domain or "host:port". */
@@ -86,22 +105,27 @@ function assetMatches(asset, host) {
 }
 
 /** Returns the matching scope asset, or null. */
-export async function findScopeAsset(userId, target) {
+export async function findScopeAsset(userId, target, { chatId = null } = {}) {
   const host = hostOf(target);
   if (!host) return null;
-  const { assets } = await resolveScope(userId);
-  return assets.find((a) => assetMatches(a, host)) ?? null;
+  const { assets, excluded } = await resolveScope(userId, { chatId });
+  const hit = assets.find((a) => assetMatches(a, host)) ?? null;
+  // A public program's out-of-scope host is never tested through that program
+  if (hit?.huntProgram && excluded.some((x) => excludedMatches(x, host))) {
+    return assets.find((a) => !a.huntProgram && assetMatches(a, host)) ?? null;
+  }
+  return hit;
 }
 
-export async function isInScope(userId, target) {
-  return (await findScopeAsset(userId, target)) !== null;
+export async function isInScope(userId, target, opts = {}) {
+  return (await findScopeAsset(userId, target, opts)) !== null;
 }
 
 /** Throws 403 when the target is not authorised. Used by every testing tool. */
-export async function assertInScope(userId, target) {
-  if (!(await isInScope(userId, target))) {
+export async function assertInScope(userId, target, opts = {}) {
+  if (!(await isInScope(userId, target, opts))) {
     throw errors.forbidden(
-      `That target is not in scope for any of your linked programs. Link the program in Armory or verify you own the asset first.`,
+      `That target is not in scope for this hunt's program, your linked programs or your verified assets. Give B0SS the program link, link the program in Armory, or verify you own the asset first.`,
     );
   }
   return true;

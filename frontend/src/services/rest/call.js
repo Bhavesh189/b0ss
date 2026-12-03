@@ -399,6 +399,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
       // header), tell the server the turn ended, then start recording the next one.
       function endServerTurn() {
         serverListeningShown = false;
+        // What the live bubble showed: the server keeps it if Whisper's final text
+        // comes back in another language (Hindi shown live, English after send).
+        const live = `${liveText.finals} ${liveText.interim}`.trim().slice(0, 2000);
+        const liveLang = heardLang || null;
         liveText = { finals: '', interim: '' }; // the next turn's live words start fresh
         liveWords?.restart(); // late words of this turn never start a second bubble
         if (!recorder || recorder.state !== 'recording') return;
@@ -406,7 +410,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         const rec = recorder;
         rec.onstop = () => {
           rec.onstop = null;
-          socket.send({ type: 'eot', uid });
+          socket.send({ type: 'eot', uid, ...(live && { live, liveLang }) });
           if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
         rec.stop();
