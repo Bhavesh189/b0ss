@@ -110,3 +110,77 @@ export function rechargeMessage(language, variant = 'free') {
   const row = RECHARGE_MESSAGES[key];
   return { language: key, dir: row.dir, text: variant === 'balance' ? row.balance : row.free };
 }
+
+// ---- one language from the recent conversation (Bhavesh 2026-12-03 21:15) ----
+// One short message is not enough: "Go into dark mod" read as Italian and the
+// predefined recharge text came out in Italian for a Hinglish speaker. Now the
+// language is a weighted vote over the user's last messages plus the saved one.
+
+const EN_WORDS = new Set(
+  ('the a an and or but if is are was were be been am i you he she it we they me my your our their this that these those ' +
+    'to of in on at for with from by into onto up down out over about as so not no yes do does did done can could will would ' +
+    'should shall may might must have has had go get got make made give take see look find check scan show tell please now ' +
+    'what why how when where who which there here all any some more most other new good bad ok okay hi hello thanks thank ' +
+    'just only also very really then than too again still mode dark light theme name call hunt bug report site target').split(' '),
+);
+const COMMON = new Set(['en', 'hinglish', 'hi']);
+const latinWords = (s) => s.toLowerCase().match(/[a-z\u00C0-\u024F']+/g) ?? [];
+
+/** The language of ONE message, or null when it's too short or unclear to count. */
+export function voteFor(text) {
+  const s = String(text ?? '').trim().slice(0, 2000);
+  if (!s) return null;
+  const nonLatin = s.match(/[^\u0000-\u024F\s\d\p{P}\p{S}]/gu)?.length ?? 0;
+  const latin = s.match(/[A-Za-z\u00C0-\u024F]/g)?.length ?? 0;
+  // Other scripts (Devanagari, Arabic, CJK…) are reliable even when short
+  if (nonLatin >= 3 && nonLatin >= latin / 2) return detectUserLanguage(s);
+  const words = latinWords(s);
+  if (words.length < 4) return null; // "k", "ok bro", typos: never decide from these
+  if (detectLanguage(s)?.code === 'hinglish') return 'hinglish';
+  const english = words.filter((w) => EN_WORDS.has(w)).length;
+  if (english / words.length >= 0.3) return 'en';
+  // A real sentence in another Latin language (Italian, Spanish…)
+  if (words.length >= 5 && s.length >= 25) {
+    const guess = ISO3[franc(s, { minLength: 20 })];
+    if (guess && RECHARGE_MESSAGES[guess]) return guess;
+  }
+  return null;
+}
+
+/**
+ * The user's language: `recent` = their latest messages, NEWEST FIRST
+ * (including the one just sent); `saved` = user.language. Hinglish stays
+ * Hinglish (Latin), Devanagari is Hindi; an uncommon language only wins when
+ * at least two recent messages are clearly written in it. Default English.
+ */
+export function chooseUserLanguage(recent = [], saved = null) {
+  // A real sentence in another SCRIPT (Devanagari, Arabic, CJK…) is unambiguous:
+  // the newest one wins at once, like a person switching language mid-chat.
+  const newest = String(recent[0] ?? '');
+  const scriptChars = newest.match(/[^\u0000-\u024F\s\d\p{P}\p{S}]/gu)?.length ?? 0;
+  if (scriptChars >= 8) {
+    const code = voteFor(newest);
+    if (code) return code;
+  }
+  const scores = new Map();
+  const counts = new Map();
+  recent.slice(0, 10).forEach((text, i) => {
+    const code = voteFor(text);
+    if (!code) return;
+    scores.set(code, (scores.get(code) ?? 0) + 0.85 ** i);
+    counts.set(code, (counts.get(code) ?? 0) + 1);
+  });
+  const savedKey = saved && RECHARGE_MESSAGES[saved] ? saved : null;
+  // The saved language helps, but an uncommon saved one (maybe a bad old guess) counts less
+  if (savedKey) scores.set(savedKey, (scores.get(savedKey) ?? 0) + (COMMON.has(savedKey) || nonLatinLanguage(savedKey) ? 0.9 : 0.4));
+  const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1]);
+  for (const [code] of ranked) {
+    if (COMMON.has(code) || nonLatinLanguage(code)) return code;
+    if ((counts.get(code) ?? 0) >= 2) return code;
+  }
+  return 'en';
+}
+
+function nonLatinLanguage(code) {
+  return !['en', 'hinglish', 'it', 'es', 'fr', 'de', 'pt', 'nl', 'sv', 'no', 'da', 'fi', 'pl', 'cs', 'sk', 'sl', 'hr', 'bs', 'ro', 'hu', 'tr', 'id', 'ms', 'tl', 'vi', 'sw', 'af', 'sq', 'et', 'lv', 'lt', 'is', 'ga', 'cy', 'eu', 'ca', 'gl', 'mt', 'uz', 'az', 'ha', 'yo', 'ig', 'zu', 'xh', 'so', 'jv', 'su', 'mg', 'eo', 'la'].includes(code);
+}

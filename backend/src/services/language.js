@@ -34,10 +34,14 @@ const HINGLISH_WORDS = new Set(
     'karo kar karna karke kardo karde dena diya liya lena raha rahi rahe hoga hogi ' +
     'bhai yaar accha acha theek thik sahi abhi phir fir aur bhi toh sab kaam baat bata batao bolo dekh dekho ' +
     'chahiye chalo wala wali wale matlab samjha samajh pata aaj jaldi zara thoda bahut bohot ek baar ' +
-    'kaat khatam rakh rakho gaya gayi hua hui ke ki ka ko se mein').split(' '),
+    'kaat khatam rakh rakho gaya gayi hua hui ke ki ka ko se mein ' +
+    // Common spellings people actually type ("mene bola ... bolio muje")
+    'mene maine muje mujhko muze hu hoon hun bola boli bolio boliyo bolna bol diyo dijiye kijiye krna kro kr ' +
+    'naam kyunki lekin isko usko iska uska inka unka yeh woh wahi kal parso bhej bhejo chahta chahti pehle baad ' +
+    'jaise waise kab tak mat dikha dikhao sun suno samjhao kaha kaho').split(' '),
 );
 // One of these alone is enough in a short message ("theek hai", "nahi").
-const STRONG_HINDI = new Set('hai hain nahi nahin haan kya kyu kyun kaise accha acha theek thik bhai yaar bolo batao chahiye kaat karo kardo mujhe'.split(' '));
+const STRONG_HINDI = new Set('hai hain nahi nahin haan kya kyu kyun kaise accha acha theek thik bhai yaar bolo batao chahiye kaat karo kardo mujhe muje mene maine bolio'.split(' '));
 
 const NAMES = { en: 'English', hi: 'Hindi (Devanagari script)', hinglish: 'Hinglish (Hindi in Roman script, casual)' };
 

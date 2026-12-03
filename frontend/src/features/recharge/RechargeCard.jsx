@@ -57,7 +57,7 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
     return (
       <section className={`recharge-card recharge-card--${variant} recharge-card--testing ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
         <div className="recharge-card__text">
-          <h2 id={`recharge-title-${variant}`} className="recharge-card__title">{t('recharge.testingTitle')}</h2>
+          <h2 id={`recharge-title-${variant}`} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>{t('recharge.testingTitle')}</h2>
           {hideBody ? null : text ? (
             <p className="recharge-card__body" dir={text.dir} lang={text.language === 'hinglish' ? 'hi-Latn' : text.language}>{text.text}</p>
           ) : (
@@ -71,7 +71,9 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
   return (
     <section className={`recharge-card recharge-card--${variant} ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
       <div className="recharge-card__text">
-        <h2 id={`recharge-title-${variant}`} className="recharge-card__title">
+        {/* Inside a B0SS reply (hideBody) the bubble already says this in the
+            user's language: no second English line, only a screen-reader label */}
+        <h2 id={`recharge-title-${variant}`} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>
           {isBalance ? t('recharge.balanceTitle') : t('recharge.freeTitle')}
         </h2>
         {hideBody ? null : localized ? (

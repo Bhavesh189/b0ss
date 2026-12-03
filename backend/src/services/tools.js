@@ -274,6 +274,19 @@ export function buildTools(ctx) {
     ),
 
     tool(
+      'remember',
+      'Save one durable fact about the user right away (e.g. the name they want to be called, a preference, a decision). Use it when the user tells you something to remember. One short sentence; never secrets.',
+      obj({ fact: str('One short factual sentence, e.g. "User wants to be called Infinity."'), calledName: str('If the fact is the name they want to be called: just that name (optional)') }, ['fact']),
+      async ({ fact, calledName }) => {
+        const { rememberFact, rememberPreferredName } = await import('./memory.js');
+        if (/(password|api key|token|secret|cookie)/i.test(String(fact))) return { ok: false, error: 'Secrets are never stored in memory' };
+        if (calledName) return { ok: true, saved: await rememberPreferredName(userId, calledName, chatId) };
+        const saved = await rememberFact(userId, fact, chatId);
+        return saved ? { ok: true, saved: saved.content } : { ok: false, error: 'Nothing to save' };
+      },
+    ),
+
+    tool(
       'read_past_messages',
       'Search past hunts for messages matching keywords, optionally within one hunt or a time range.',
       obj({ query: str('Keywords'), chatId: str('Limit to one hunt (optional)'), since: str('ISO date, optional'), until: str('ISO date, optional') }),

@@ -21,7 +21,7 @@ import { assertWithinBudget } from './metering.js';
 import { AppError } from '../lib/errors.js';
 import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm, toWireToolCall } from './llm.js';
 import { buildTools, toolSchemas, runTool, logActivity } from './tools.js';
-import { memoryContextBlock, extractMemories } from './memory.js';
+import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, rememberPreferredName } from './memory.js';
 import { resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
@@ -31,7 +31,7 @@ import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
 import { consumeMessage, rememberLanguage, refundFreeMessage, RECHARGE_REQUIRED_CODE } from './messageGate.js';
-import { detectUserLanguage } from './rechargeText.js';
+import { chooseUserLanguage } from './rechargeText.js';
 import { redactSecrets } from '../lib/redact.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { User } from '../db/models/account.js';
@@ -52,14 +52,14 @@ class WaitingError extends Error {
 // Prompt
 // ---------------------------------------------------------------------------
 
-function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '', userName = '' }) {
+function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '', userName = '', userEmail = null, calledName = null }) {
   const fallback = { en: 'English', hi: 'Hindi (Devanagari)', hinglish: 'Hinglish (Hindi in Roman script, casual)' }[settings.replyLanguage] ?? 'English';
   const lang = detectLanguage(userText)?.name ?? fallback;
   const lines = [
     `You are ${settings.assistantName || 'B0SS'}, an autonomous bug bounty hunting agent. You think and plan for yourself: there is no script. Given a target or a question, decide what to do next, call tools, follow the leads you find, verify what you claim, and report honestly.`,
     `LANGUAGE: always reply in the language and script the user is writing in, and switch whenever they switch (Hindi in Devanagari → Hindi in Devanagari, Hinglish → Hinglish, English → English, any other language → that language). Their latest message is in ${lang}, so reply in ${lang}. If a message is too short to tell, use ${fallback}. Code, commands, URLs and report templates stay as they are. Be ${settings.speakingStyle === 'concise' ? 'brief and to the point' : settings.speakingStyle === 'detailed' ? 'thorough, with detail' : 'clear and balanced'}.`,
     `You are working inside a hunt. Everything you do is logged and shown to the user as it happens.`,
-    accountNameLine(userName),
+    accountNameLine(userName, { email: userEmail, calledName }),
     ``,
     `AUTHORISATION (the one hard rule): only test targets that are in scope of a program the user is enrolled in, or assets they verified they own. Never test anything else, and never help test anything else. Respect each program's rules and rate limits. If a target is not in scope, say so and stop — do not work around it.`,
     scope.assets.length
@@ -94,10 +94,18 @@ async function saveRechargeExchange(userId, chatId, { content, replyTo, details 
 }
 
 /** Who the user is, from their account (B0SS never has to guess or ask). */
-export function accountNameLine(userName) {
-  const name = String(userName ?? '').replace(/[\r\n"]/g, ' ').trim().slice(0, 60);
-  if (!name) return '';
-  return `User's account name: ${name}. Asked their name, answer this; a name heard on a call never replaces it.`;
+export function accountNameLine(userName, { email = null, calledName = null } = {}) {
+  const clean = (v, n) => String(v ?? '').replace(/[\r\n"]/g, ' ').trim().slice(0, n);
+  const name = clean(userName, 60);
+  const called = clean(calledName, 40);
+  const mail = clean(email, 120);
+  if (!name && !called) return '';
+  const parts = [`ACCOUNT (from the user's profile, always true): display name "${name || called}"${mail ? `, email ${mail}` : ''}.`];
+  if (called) parts.push(`They asked to be called "${called}": use that name.`);
+  parts.push(
+    `You DO know who they are: if asked their name, answer ${called ? `"${called}" (account name "${name}")` : `"${name}"`} — never say you don't have it. If they tell you a new name to use, it is saved automatically; use it from then on. A name heard on a voice call never replaces it.`,
+  );
+  return parts.join(' ');
 }
 
 // ---------------------------------------------------------------------------
@@ -117,8 +125,19 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
 
   // The user's language, detected locally (no AI) and kept on the account, so a
   // blocked message can be answered with the predefined text in that language.
-  const language = regenerateOf ? null : detectUserLanguage(content);
-  if (language) await rememberLanguage(userId, language);
+  // Picked from the recent conversation (weighted), never from one short message.
+  let language = null;
+  if (!regenerateOf) {
+    const [recent, saved] = await Promise.all([
+      allMessages(userId, chatId).then((list) => list.filter((m) => m.role === 'user' && !m.meta?.source).slice(-9).reverse().map((m) => m.content)).catch(() => []),
+      User.findById(userId, { language: 1 }).lean().then((u) => u?.language ?? null).catch(() => null),
+    ]);
+    language = chooseUserLanguage([content, ...recent], saved);
+    if (language !== saved) await rememberLanguage(userId, language);
+    // A name the user types ("call me X", "mujhe X bolo") is saved for good
+    const toldName = nameFromMessage(content);
+    if (toldName) await rememberPreferredName(userId, toldName, chatId).catch(() => {});
+  }
 
   // Message gate: one free message per account (and device/network), then a
   // recharged balance. Throws 402 recharge_required with the localized text.
@@ -485,8 +504,9 @@ export async function runTurn(job) {
       getProfile(userId),
       getToggles(userId),
       resolveScope(userId),
-      User.findById(userId, { name: 1 }).lean().catch(() => null),
+      User.findById(userId, { name: 1, email: 1, isGuest: 1 }).lean().catch(() => null),
     ]);
+    const calledName = await preferredName(userId).catch(() => null);
     const userMessage = (await allMessages(userId, chatId)).find((m) => m.id === job.payload.userMessageId);
     if (!userMessage) throw errors.notFound('Message');
 
@@ -500,7 +520,7 @@ export async function runTurn(job) {
       // Reactions the user left since the last turn: told to the agent once (taken = cleared).
       const reactionNotes = await takeReactionNotes(userId, chatId);
       transcript = [
-        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content, userName: account?.name }) },
+        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content, userName: account?.name, userEmail: account?.isGuest ? null : account?.email, calledName }) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
         ...(reactionNotes.length ? [{ role: 'system', content: reactionNotes.join('\n') }] : []),
         // A reply carries the quoted message in front of the text (short, for tokens).

@@ -177,3 +177,76 @@ export async function updateTask(userId, taskId, changes) {
   if (!updated) throw errors.notFound('Task');
   return toTask(updated);
 }
+
+// ---- the name the user wants to be called (no AI) ---------------------------
+// Bhavesh 2026-12-03: "mene bola Infinity bolio muje" and B0SS still said it
+// didn't know his name. A name the user TYPES is caught here locally and saved
+// as a memory; the agent then always gets it in its prompt. Calls never set it
+// (one shaky transcript must not rename anyone).
+
+const NAME_TOKEN = "([A-Za-z][A-Za-z'-]{1,30}|[\\u0900-\\u097F]{2,30})";
+const NAME_PATTERNS = [
+  new RegExp(`\\b(?:my name is|my name's|call me|you can call me|i am called|i'm called)\\s+${NAME_TOKEN}`, 'i'),
+  new RegExp(`\\bmera naam\\s+${NAME_TOKEN}(?:\\s+(?:hai|h)\\b|\\s*$)`, 'i'),
+  new RegExp(`\\bnaam\\s+${NAME_TOKEN}\\s+(?:hai|h)\\s+mera\\b`, 'i'),
+  new RegExp(`\\bmu(?:jhe|je|jhko|jko|ze)\\s+${NAME_TOKEN}\\s+(?:bol|bolo|bolna|bolio|boliyo|bulao|bulana|kaho|kehna|kah)\\b`, 'i'),
+  new RegExp(`\\b${NAME_TOKEN}\\s+(?:bol|bolo|bolna|bolio|boliyo|bulao|bulana|kaho|kehna)\\s+mu(?:jhe|je|jhko|jko|ze)\\b`, 'i'),
+  new RegExp(`मेरा नाम\\s+${NAME_TOKEN}`),
+  new RegExp(`मुझे\\s+${NAME_TOKEN}\\s+(?:बोलो|बुलाओ|कहो)`),
+];
+const NOT_A_NAME = new Set(
+  'is the a an not what maybe later back now again when if so here there kya kaun koi kuch mera meri tera aap tum main me hai hain nahi bhi to ye yeh wo woh this that it your my bhai yaar boss b0ss please pls है क्या'.split(' '),
+);
+
+/** "Infinity" from "mene bola Infinity bolio muje", or null. */
+export function nameFromMessage(text) {
+  const s = String(text ?? '').slice(0, 400);
+  for (const re of NAME_PATTERNS) {
+    const m = s.match(re);
+    const name = m?.[1]?.replace(/['-]+$/, '');
+    if (name && !NOT_A_NAME.has(name.toLowerCase())) return name.charAt(0).toUpperCase() + name.slice(1);
+  }
+  return null;
+}
+
+const CALLED_RE = /^User wants to be called (.+)\.$/;
+
+/** The name the user asked B0SS to use (newest), or null. */
+export async function preferredName(userId) {
+  const items = (await userData(userId).memories.all()).filter((m) => !m.superseded && CALLED_RE.test(m.content));
+  items.sort((a, b) => String(b.updatedAt ?? b.createdAt).localeCompare(String(a.updatedAt ?? a.createdAt)));
+  return items[0]?.content.match(CALLED_RE)?.[1] ?? null;
+}
+
+/** Saves (or replaces) "User wants to be called X." */
+export async function rememberPreferredName(userId, name, chatId = null) {
+  const clean = String(name ?? '').replace(/[\r\n."]/g, ' ').trim().slice(0, 40);
+  if (!clean) return null;
+  const content = `User wants to be called ${clean}.`;
+  const now = new Date().toISOString();
+  const all = (await userData(userId).memories.all()).filter((m) => !m.superseded && CALLED_RE.test(m.content));
+  if (all.length) {
+    await userData(userId).memories.patch(all[0].id, { content, embedding: embedLocal(content), updatedAt: now, confidence: 1 });
+    for (const old of all.slice(1)) await userData(userId).memories.patch(old.id, { superseded: true, updatedAt: now });
+    return content;
+  }
+  await userData(userId).memories.insert({ id: id('mem'), content, source: chatId, confidence: 1, embedding: embedLocal(content), createdAt: now, updatedAt: now });
+  return content;
+}
+
+/** Saves one fact the agent was told to remember (the remember tool). */
+export async function rememberFact(userId, fact, chatId = null) {
+  const content = String(fact ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 300);
+  if (content.length < 3) return null;
+  const now = new Date().toISOString();
+  const vec = embedLocal(content);
+  const existing = (await userData(userId).memories.all()).filter((m) => !m.superseded);
+  const near = existing.find((m) => cosine(vec, m.embedding ?? embedLocal(m.content)) > 0.85);
+  if (near) {
+    await userData(userId).memories.patch(near.id, { content, embedding: vec, updatedAt: now, confidence: 1 });
+    return toMemory({ ...near, content });
+  }
+  const item = { id: id('mem'), content, source: chatId, confidence: 0.9, embedding: vec, createdAt: now, updatedAt: now };
+  await userData(userId).memories.insert(item);
+  return toMemory(item);
+}
