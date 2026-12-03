@@ -10,8 +10,15 @@
   padding: var(--space-3) var(--space-4) var(--space-4);
   border-left: 1px solid var(--border);
   background: var(--bg-elevated);
-  /* the step list scrolls on its own; the avatar stays put */
-  overflow: hidden;
+  /* The whole panel is ONE scroll container, so its slim scrollbar runs the
+     full height, top to bottom, at the panel's edge (no short inner bar
+     starting halfway down next to the step list). */
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-gutter: stable;
   animation: avatar-panel-in var(--duration-slow, 280ms) var(--ease-out, ease-out);
   box-sizing: border-box;
 }
@@ -71,6 +78,26 @@
 
 .avatar-panel__stage {
   flex: none;
+}
+
+.avatar-panel::-webkit-scrollbar {
+  width: 6px;
+}
+.avatar-panel::-webkit-scrollbar-track {
+  background: transparent;
+}
+.avatar-panel::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+.avatar-panel > * {
+  flex-shrink: 0;
+}
+
+/* Inside the desktop panel the list just grows; the panel scrolls it */
+.avatar-panel .step-log {
+  flex: none;
+  overflow: visible;
 }
 
 .step-log {

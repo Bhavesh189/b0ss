@@ -21,6 +21,22 @@ import { formatRelativeDate } from '../../utils/date';
 import { ErrorLine } from './AdminAnalytics';
 import './AdminPlatform.css';
 
+/** Fills every field the tab reads, so an older or partial server response can't crash it. */
+export function normalizeState(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const num = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : d);
+  return {
+    mode: raw.mode === 'production' ? 'production' : 'test',
+    testMessageLimit: num(raw.testMessageLimit, 10),
+    freeMessageLimit: num(raw.freeMessageLimit, 5),
+    modeChangedAt: raw.modeChangedAt ?? null,
+    modeChangedBy: raw.modeChangedBy ?? null,
+    admins: (Array.isArray(raw.admins) ? raw.admins : [])
+      .filter((a) => a && typeof a.email === 'string')
+      .map((a) => ({ email: a.email, name: a.name ?? null, active: !!a.active, owner: !!a.owner, grantedBy: a.grantedBy ?? null, grantedAt: a.grantedAt ?? null })),
+  };
+}
+
 const MODES = [
   {
     id: 'test',
@@ -34,9 +50,9 @@ const MODES = [
   },
 ];
 
-export function PlatformTab() {
+export function PlatformTab({ initialState = null } = {}) {
   const { user, refreshUser } = useAuth();
-  const [state, setState] = useState(null);
+  const [state, setState] = useState(() => normalizeState(initialState));
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(null); // 'mode' | 'grant' | email being removed
   const [email, setEmail] = useState('');
@@ -44,7 +60,7 @@ export function PlatformTab() {
 
   const load = useCallback(async () => {
     try {
-      setState(await api.adminPlatform.get());
+      setState(normalizeState(await api.adminPlatform.get()));
       setError(null);
     } catch (err) {
       setError(err);
@@ -59,7 +75,7 @@ export function PlatformTab() {
     setBusy(kind);
     setError(null);
     try {
-      setState(await fn());
+      setState(normalizeState(await fn()));
       refreshUser?.();
       return true;
     } catch (err) {
@@ -238,8 +254,8 @@ function duration(sec) {
 }
 
 /** Read-only view of the Oracle server: API, database, memory, disk, hunt queue. Refreshes every 15 s. */
-export function HealthTab() {
-  const [data, setData] = useState(null);
+export function HealthTab({ initialData = null } = {}) {
+  const [data, setData] = useState(initialData);
   const [error, setError] = useState(null);
 
   useEffect(() => {
@@ -262,13 +278,15 @@ export function HealthTab() {
   const host = data?.host;
   const swapUsed = host?.swapTotalBytes != null ? host.swapTotalBytes - host.swapFreeBytes : null;
   const AI_TEXT = { reachable: 'Reachable', error: 'Answering with errors', unreachable: 'Not reachable', not_configured: 'Not configured', unknown: 'Unknown' };
+  const api_ = data?.api ?? {};
+  const hostLoad = Array.isArray(host?.load) ? host.load : [];
   const rows = data && host
     ? [
-        ['API', data.api.ok ? 'Running' : 'Down', `up ${duration(data.api.uptimeSec)} · Node ${data.api.node}`, data.api.ok ? 'ok' : 'bad'],
+        ['API', api_.ok ? 'Running' : 'Down', `up ${duration(api_.uptimeSec)} · Node ${api_.node ?? '—'}`, api_.ok ? 'ok' : 'bad'],
         ['Database', data.db === 'up' ? 'Connected' : 'Not connected', 'MongoDB Atlas', data.db === 'up' ? 'ok' : 'bad'],
         ['AI provider', AI_TEXT[data.ai?.state] ?? '—', data.ai?.ms != null ? `answered in ${data.ai.ms} ms` : '', data.ai?.state === 'reachable' ? 'ok' : 'bad'],
-        ['CPU', `${host.cpus} CPU`, `load ${host.load.join(' / ')}`, host.load[0] > host.cpus * 1.5 ? 'warn' : 'ok'],
-        ['RAM', `${mb(host.totalBytes - host.availableBytes)} of ${mb(host.totalBytes)} used`, memLimit ? `app ${mb(memUsed)} of ${mb(memLimit)}` : `app ${mb(data.api.rssBytes)}`, host.availableBytes / host.totalBytes < 0.1 ? 'warn' : 'ok'],
+        ['CPU', `${host.cpus} CPU`, `load ${hostLoad.length ? hostLoad.join(' / ') : '—'}`, hostLoad[0] > (host.cpus ?? 1) * 1.5 ? 'warn' : 'ok'],
+        ['RAM', `${mb(host.totalBytes - host.availableBytes)} of ${mb(host.totalBytes)} used`, memLimit ? `app ${mb(memUsed)} of ${mb(memLimit)}` : `app ${mb(api_.rssBytes)}`, host.totalBytes && host.availableBytes / host.totalBytes < 0.1 ? 'warn' : 'ok'],
         ['Swap', swapUsed != null ? `${mb(swapUsed)} of ${mb(host.swapTotalBytes)} used` : '—', '', swapUsed != null && host.swapTotalBytes && swapUsed / host.swapTotalBytes > 0.8 ? 'warn' : 'ok'],
         ['Disk', data.disk ? `${gb(data.disk.freeBytes)} free of ${gb(data.disk.totalBytes)}` : '—', 'hunts, files, memory', data.disk && data.disk.freeBytes / data.disk.totalBytes < 0.1 ? 'warn' : 'ok'],
         ['Hunts', data.queue ? `${data.queue.huntsRunning} running · ${data.queue.huntsQueued} waiting` : '—', data.queue ? `max ${data.queue.maxConcurrentHunts} at a time · ${data.queue.huntsFailed24h} failed in 24 h` : '', 'ok'],
@@ -283,7 +301,7 @@ export function HealthTab() {
       <section className="admin-card" aria-labelledby="ap-health-title" aria-live="polite">
         <div className="ap__head">
           <h2 id="ap-health-title" className="ap__title">Server health</h2>
-          {data && <span className="ap__sub">Checked {new Date(data.checkedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>}
+          {data?.checkedAt && <span className="ap__sub">Checked {new Date(data.checkedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>}
         </div>
         {!data && !error && <p className="ap__sub">Checking…</p>}
         <ul className="ap-list">
@@ -301,7 +319,7 @@ export function HealthTab() {
       {data && (
         <section className="admin-card" aria-labelledby="ap-errors-title">
           <h2 id="ap-errors-title" className="ap__title">Last errors</h2>
-          {data.recentErrors?.length ? (
+          {Array.isArray(data.recentErrors) && data.recentErrors.length ? (
             <ul className="ap-list">
               {data.recentErrors.map((e) => (
                 <li key={`${e.at}-${e.message}`} className="ap-row">

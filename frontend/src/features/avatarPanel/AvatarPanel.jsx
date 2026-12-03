@@ -112,7 +112,8 @@ export function StepLog() {
   // list itself: scrollIntoView also scrolled the panel and the whole page
   // (the page slid up and showed blank space under the app).
   useEffect(() => {
-    const list = endRef.current?.closest('.step-log');
+    // desktop: the whole panel scrolls; phone sheet: the list scrolls itself
+    const list = endRef.current?.closest('.avatar-panel') ?? endRef.current?.closest('.step-log');
     if (list && list.scrollHeight > list.clientHeight) list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
   }, [steps.length, last?.status]);
 

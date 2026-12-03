@@ -96,6 +96,59 @@ test('Admin -> Health tab renders before data and with partial data', async () =
   assert.match(renderToString(h(mod.HealthTab)), /Server health/);
 });
 
+// Exact shapes returned by the live Oracle server on 2026-12-03 (emails/names replaced).
+const LIVE_PLATFORM = {
+  mode: 'test', testMessageLimit: 5, freeMessageLimit: 5, modeChangedAt: null, modeChangedBy: null,
+  admins: [{ email: 'owner@example.com', name: 'Owner', active: true, owner: true, grantedBy: null, grantedAt: null }],
+};
+const LIVE_HEALTH = {
+  checkedAt: '2026-12-03T11:26:33.244Z',
+  api: { ok: true, uptimeSec: 4, node: 'v20.20.2', rssBytes: 88932352, heapUsedBytes: 25278992 },
+  db: 'up',
+  ai: { state: 'reachable', httpStatus: 200, ms: 1203 },
+  host: { cpus: 2, load: [0.45, 0.36, 0.35], uptimeSec: 24673, totalBytes: 998359040, availableBytes: 563208192, swapTotalBytes: 3221221376, swapFreeBytes: 3109695488 },
+  container: { limitBytes: 734003200, usedBytes: 161779712 },
+  disk: { totalBytes: 102888095744, freeBytes: 95455076352 },
+  queue: { huntsRunning: 0, huntsQueued: 0, huntsFailed24h: 1, maxConcurrentHunts: 1 },
+  restarts: { last24h: 2, lastStartAt: '2026-12-03T11:08:25.948Z' },
+  recentErrors: [],
+};
+
+test('Admin -> Platform renders the live server response (data loaded)', async () => {
+  const mod = await load('features/admin/AdminPlatform.jsx');
+  const html = renderToString(h(mod.PlatformTab, { initialState: LIVE_PLATFORM }));
+  assert.match(html, /Test mode is on/);
+  assert.match(html, /owner@example\.com/);
+  assert.match(html, /Owner, set on the server/);
+  assert.match(html, /value="5"/);
+});
+
+test('Admin -> Platform survives partial / odd responses', async () => {
+  const mod = await load('features/admin/AdminPlatform.jsx');
+  for (const raw of [{}, { mode: 'production' }, { admins: null }, { admins: [null, { email: 'a@example.com' }] }, { testMessageLimit: null, freeMessageLimit: 'x' }]) {
+    assert.doesNotThrow(() => renderToString(h(mod.PlatformTab, { initialState: raw })), JSON.stringify(raw));
+  }
+  assert.equal(mod.normalizeState(null), null);
+  assert.deepEqual(mod.normalizeState({ admins: 'nope' }).admins, []);
+});
+
+test('Admin -> Health renders the live server response and partial ones', async () => {
+  const mod = await load('features/admin/AdminPlatform.jsx');
+  const html = renderToString(h(mod.HealthTab, { initialData: LIVE_HEALTH }));
+  assert.match(html, /Connected/);
+  assert.match(html, /load 0.45 \/ 0.36 \/ 0.35/);
+  assert.match(html, /No errors since the last start/);
+  for (const raw of [{ host: {} }, { host: { load: null }, api: null }, { checkedAt: 'x', recentErrors: 'no' }]) {
+    assert.doesNotThrow(() => renderToString(h(mod.HealthTab, { initialData: raw })), JSON.stringify(raw));
+  }
+});
+
+test('Admin page: each tab sits inside its own error boundary', async () => {
+  const { readFileSync } = await import('node:fs');
+  const page = readFileSync(path.join(src, 'features/admin/AdminPage.jsx'), 'utf8');
+  assert.match(page, /<ErrorBoundary key=\{tab\} fallback=\{TabError\}>/);
+});
+
 test('Home screen shows starters and no recent hunts list', async () => {
   globalThis.__chats = [{ id: 'c1', title: 'Old hunt', updatedAt: new Date().toISOString(), status: 'idle' }];
   const mod = await load('features/chat/HomeScreen.jsx');

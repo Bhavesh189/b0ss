@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import BrandMark from '../../components/brand/BrandMark';
 import Icon from '../../components/Icon';
+import ErrorBoundary from '../../components/ErrorBoundary';
 import { ROUTES } from '../../config/app';
 import { useAuth } from '../../context/AuthContext';
 import { ActivityTab, OverviewTab, UsersTab } from './AdminAnalytics';
@@ -25,6 +26,18 @@ import './AdminPage.css';
   for non-admins. There is no server On/Off and nothing laptop-related here
   any more: the server runs non-stop on Oracle; Health only reads.
 */
+
+/** Shown inside a tab that failed to render; the other tabs keep working. */
+function TabError({ error, reset }) {
+  return (
+    <div className="admin-card" role="alert">
+      <p className="admin-card__error">
+        <Icon name="alert" size={15} /> This tab could not load ({String(error?.message || 'unknown error').slice(0, 120)}).
+      </p>
+      <button type="button" className="admin-tab-retry" onClick={reset}>Try again</button>
+    </div>
+  );
+}
 
 const TABS = [
   { id: 'overview', label: 'Overview' },
@@ -113,14 +126,18 @@ function AdminShell({ onBack }) {
           ))}
         </nav>
         <div id="admin-panel" role="tabpanel" aria-labelledby={`admin-tab-${tab}`} className="admin-panel">
-          {tab === 'overview' && <OverviewTab />}
-          {tab === 'users' && <UsersTab />}
-          {tab === 'activity' && <ActivityTab />}
-          {tab === 'inbox' && <InboxTab />}
-          {tab === 'payments' && <PaymentsTab />}
-          {tab === 'feed' && <FeedTab />}
-          {tab === 'platform' && <PlatformTab />}
-          {tab === 'health' && <HealthTab />}
+          {/* One boundary per tab (keyed by tab): a bad field in one tab shows a small
+              message there instead of taking down the whole Admin screen. */}
+          <ErrorBoundary key={tab} fallback={TabError}>
+            {tab === 'overview' && <OverviewTab />}
+            {tab === 'users' && <UsersTab />}
+            {tab === 'activity' && <ActivityTab />}
+            {tab === 'inbox' && <InboxTab />}
+            {tab === 'payments' && <PaymentsTab />}
+            {tab === 'feed' && <FeedTab />}
+            {tab === 'platform' && <PlatformTab />}
+            {tab === 'health' && <HealthTab />}
+          </ErrorBoundary>
         </div>
       </main>
     </div>
