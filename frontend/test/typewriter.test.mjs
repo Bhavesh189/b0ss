@@ -52,3 +52,13 @@ test('done text stays done', () => {
   assert.deepEqual(revealStep(10, 'short', 16), { pos: 5, shown: 5 });
   assert.deepEqual(revealStep(0, '', 16), { pos: 0, shown: 0 });
 });
+
+import { isRevealed, markRevealed } from '../src/features/chat/typewriter.js';
+
+test('r15: a reply typed once (or spoken live on a call) never types again', () => {
+  assert.equal(isRevealed({ key: 'reply-temp-1' }), false);
+  markRevealed({ key: 'reply-temp-1', text: 'Haan Bhavesh,  scan shuru.' });
+  assert.equal(isRevealed({ key: 'reply-temp-1' }), true, 'same bubble key (clientKey survives the saved id)');
+  assert.equal(isRevealed({ key: 'msg_saved', text: 'Haan Bhavesh, scan shuru.' }), true, 'the saved copy of a spoken line');
+  assert.equal(isRevealed({ key: 'msg_other', text: 'Something new' }), false);
+});

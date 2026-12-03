@@ -70,3 +70,17 @@ test('two "hi"s: folded message joins the turn, waiting ends it, nothing shows t
   m = run([{ seq: 7, type: 'user_message' }, { seq: 8, type: 'status', state: 'thinking', label: 'Thinking…' }, { seq: 9, type: 'delta', text: 'x' }, { seq: 10, type: 'status', state: 'thinking', label: 'Needs HackerOne connected' }, { seq: 11, type: 'done' }], m);
   assert.deepEqual(m.items.map((s) => s.text), ['Thinking…', 'Writing the reply', 'Needs HackerOne connected']);
 });
+
+import { visibleSteps } from '../src/features/avatar/huntSteps.js';
+
+test('r15: the panel shows the latest turn only, each step once', () => {
+  const items = [
+    { id: 'a', turn: 1, text: 'Thinking…', status: 'done' },
+    { id: 'b', turn: 1, text: 'Needs HackerOne connected', status: 'stopped' },
+    { id: 'c', turn: 2, text: 'Needs HackerOne connected', status: 'stopped' },
+    { id: 'd', turn: 2, text: 'Needs HackerOne connected', status: 'stopped' },
+    { id: 'e', turn: 2, text: 'Writing the reply', status: 'active' },
+  ];
+  assert.deepEqual(visibleSteps(items).map((s) => s.id), ['d', 'e']);
+  assert.deepEqual(visibleSteps([]), []);
+});

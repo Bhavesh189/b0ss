@@ -27,11 +27,13 @@ import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { StatusLabel, useAvatarActivity, useAvatarSteps } from '../avatar';
 import { DEFAULT_LABELS } from '../avatar/avatarStore';
+import { visibleSteps } from '../avatar/huntSteps';
 import AvatarStage from './AvatarStage';
 import ScheduleMessageDialog from './ScheduleMessage';
 import ScheduledList from './ScheduledList';
 import { useCallPath } from '../call/callLink';
 import { setAvatarPanelOpen, useAvatarPanel } from './avatarPanelStore';
+import { useConnectionPhase } from '../../services/connectionStatus';
 import './AvatarPanel.css';
 
 export default function AvatarPanel() {
@@ -39,6 +41,7 @@ export default function AvatarPanel() {
   const { settings } = useSettings();
   const callTo = useCallPath(); // a call from a hunt continues that hunt
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const connection = useConnectionPhase();
 
   if (!panelOpen) {
     return (
@@ -49,7 +52,7 @@ export default function AvatarPanel() {
   }
 
   return (
-    <aside className="avatar-panel" aria-label={t('avatarPanel.label')}>
+    <aside className="avatar-panel" aria-label={t('avatarPanel.label')} data-connection={connection}>
       <AvatarStage shape="circle" size={196} name={settings.assistantName} showStatus={false} className="avatar-panel__stage" followWork />
       <AgentTitle name={settings.assistantName} />
       <div className="avatar-panel__actions">
@@ -92,13 +95,17 @@ export function statusLine(state, label) {
 
 /** Name under the avatar (in the logo's own lettering), live state line under it. */
 export function AgentTitle({ name }) {
-  const { state, label } = useAvatarActivity();
+  const activity = useAvatarActivity();
+  const connection = useConnectionPhase();
+  // Offline / reconnecting wins over the normal line; "Connected" shows briefly after
+  const state = connection === 'connecting' ? 'connecting' : connection === 'connected' ? 'connected' : activity.state;
+  const label = connection === 'connecting' ? t('avatarPanel.connecting') : connection === 'connected' ? t('avatarPanel.connected') : activity.label;
   return (
     <div className="agent-title">
       <span className="agent-title__name">
         {name === APP.name ? <Wordmark height={18} label={APP.name} /> : name}
       </span>
-      <StatusLabel state={state} label={statusLine(state, label)} />
+      <StatusLabel state={state} label={connection === 'ok' ? statusLine(state, label) : label} />
     </div>
   );
 }
@@ -107,7 +114,7 @@ const STEP_STATUS = { active: 'avatarPanel.stepRunning', done: 'avatarPanel.step
 
 /** Every step of this hunt as a card (oldest first); nothing when there are none yet. */
 export function StepLog() {
-  const steps = useAvatarSteps();
+  const steps = visibleSteps(useAvatarSteps());
   const endRef = useRef(null);
   const last = steps.at(-1);
 

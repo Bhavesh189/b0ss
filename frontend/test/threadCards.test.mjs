@@ -40,3 +40,12 @@ test('open cards dock above the input, one per platform; answered ones stay in t
   assert.deepEqual(docked.map((c) => c.id), ['h2', 'b1']);
   assert.deepEqual(inThread.map((c) => c.id), ['g1', 'v1']);
 });
+
+test('r15: one history line per platform, none while it is asked again', () => {
+  const c = (id, status, at) => ({ id, kind: 'connect', platform: 'hackerone', status, createdAt: at });
+  const ignored = splitCards([c('1', 'ignored', '2026-12-03T10:00:00Z'), c('2', 'ignored', '2026-12-03T10:01:00Z'), c('3', 'ignored', '2026-12-03T10:02:00Z')]);
+  assert.deepEqual(ignored.inThread.map((x) => x.id), ['3']);
+  const again = splitCards([c('1', 'ignored', '2026-12-03T10:00:00Z'), c('4', 'pending', '2026-12-03T10:03:00Z')]);
+  assert.deepEqual(again.docked.map((x) => x.id), ['4']);
+  assert.deepEqual(again.inThread, []);
+});

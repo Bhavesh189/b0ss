@@ -45,14 +45,28 @@ export function withoutLocked(changes = {}) {
   return out;
 }
 
+/*
+  Default voice (Bhavesh, 2026-12-03 18:52 IST): every user hears B0SS's own
+  server voice (Andrew Multilingual) unless they pick another one. The old
+  default, the browser voice "Microsoft Mark", was saved into many accounts
+  as if picked; it is cleared once so those users get the new default. A
+  voice picked from now on is marked (voicePicked) and always kept.
+*/
+const OLD_DEFAULT_VOICE = /^device:Microsoft Mark\b/i;
+export function migrateVoice(values = {}) {
+  if (!values.voicePicked && OLD_DEFAULT_VOICE.test(String(values.voiceId ?? ''))) return { ...values, voiceId: null };
+  return values;
+}
+
 export async function getSettings(userId) {
   const doc = await Settings.findOne({ userId }).lean();
-  return { ...SETTINGS_DEFAULTS, ...(doc?.values ?? {}), ...LOCKED_SETTINGS };
+  return { ...SETTINGS_DEFAULTS, ...migrateVoice(doc?.values ?? {}), ...LOCKED_SETTINGS };
 }
 
 export async function patchSettings(userId, changes) {
   const current = await getSettings(userId);
   const next = { ...current, ...withoutLocked(changes), ...LOCKED_SETTINGS };
+  if (Object.prototype.hasOwnProperty.call(changes ?? {}, 'voiceId')) next.voicePicked = changes.voiceId != null;
   await Settings.updateOne({ userId }, { $set: { values: next } }, { upsert: true });
   return next;
 }

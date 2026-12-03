@@ -26,7 +26,7 @@ const sidecar = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
-    heard.push(JSON.parse(body || '{}'));
+    { const b = JSON.parse(body || '{}'); if (b.text !== 'Hi.') heard.push(b); } // the call-start warm-up 'Hi.' is not a reply
     if (mode === 'error') return res.writeHead(502).end('no');
     const send = () => res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(Buffer.alloc(2000, 7));
     if (mode === 'slow') setTimeout(send, 2500);

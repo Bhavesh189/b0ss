@@ -24,9 +24,12 @@ import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 
 const STYLE_PROMPT = {
-  hinglish: 'Haan bhai, main theek hoon. Ye bug report check karo aur batao kya scene hai.',
-  hi: 'हाँ भाई, मैं ठीक हूँ। ये बग रिपोर्ट चेक करो और बताओ।',
+  hinglish: 'Haan bhai, main theek hoon. Mera naam hai. Ye bug report check karo aur batao kya scene hai.',
+  hi: 'हाँ भाई, मैं ठीक हूँ। मेरा नाम है। ये बग रिपोर्ट चेक करो और बताओ।',
+  en: 'Okay, my name is. Check this bug report and tell me what is going on.',
 };
+/** Words Whisper should spell right on a B0SS call (prompt hint, never forced). */
+const VOCAB = 'B0SS, HackerOne, Bugcrowd, bug bounty, recon, subdomain, XSS, IDOR, SSRF, API, scope, report';
 
 const ARABIC = /[\u0600-\u06FF]/g;
 const HALLUCINATIONS = [
@@ -35,6 +38,17 @@ const HALLUCINATIONS = [
   /^(please subscribe.*|like and subscribe.*)$/i,
   /^(you|bye[.!]*|\.+|…)$/i,
 ];
+
+/*
+  Language guard (Bhavesh, 2026-12-03): his Hindi was written as Turkish
+  ("Eğilin birine bekle") and in Urdu script. Whisper still detects the
+  language itself (so English stays English and Hindi stays Hindi), but a
+  result in a language the user doesn't speak is decoded once more in the
+  user's main spoken language. Languages Whisper typically mistakes Hindi for:
+*/
+const HINDI_LOOKALIKES = new Set(['urdu', 'turkish', 'arabic', 'persian', 'punjabi', 'nepali', 'sindhi', 'pashto', 'azerbaijani', 'uzbek', 'malay', 'indonesian', 'tagalog', 'swahili', 'ur', 'tr', 'ar', 'fa', 'pa', 'ne', 'sd', 'ps', 'az', 'uz', 'ms', 'id', 'tl', 'sw']);
+/** Whisper language names / codes for the user's languages we always accept. */
+const NAME_OF = { en: 'english', hi: 'hindi', hinglish: 'hindi', ur: 'urdu' };
 
 export function sttProvider() {
   if (config.STT_PROVIDER === 'openai' && config.STT_BASE_URL && config.STT_API_KEY) return 'openai';
@@ -53,39 +67,111 @@ export function cleanTranscript(text, { audioBytes = Infinity } = {}) {
   return t;
 }
 
-async function openaiTranscribe(buffer, { mimeType, language, prompt }) {
+/** The prompt hint: a line in the user's style + the B0SS words + their first name. */
+export function sttPrompt({ userLanguage = null, userName = '' } = {}) {
+  const style = STYLE_PROMPT[userLanguage] ?? STYLE_PROMPT.hinglish;
+  const first = String(userName ?? '').trim().split(/\s+/)[0]?.replace(/[^\p{L}\p{M}'-]/gu, '').slice(0, 30);
+  return `${style} ${VOCAB}.${first ? ` ${first}.` : ''}`.slice(0, 600);
+}
+
+/**
+ * Should this result be decoded again in the user's main language?
+ * Returns the ISO code to force ('hi' | 'en' | ...) or null to keep it.
+ */
+export function languageRetry({ detected, text, userLanguage }) {
+  const lang = String(detected ?? '').toLowerCase();
+  const arabicChars = String(text ?? '').match(ARABIC)?.length ?? 0;
+  const own = NAME_OF[userLanguage] ?? null;
+  // A user whose own language is written in Arabic script (Urdu, Arabic, Persian) keeps it.
+  if (['ur', 'ar', 'fa'].includes(String(userLanguage))) return null;
+  if (lang === 'english' || lang === 'en' || lang === 'hindi' || lang === 'hi') {
+    // Hindi in Urdu script still slips through sometimes
+    return arabicChars >= 3 ? 'hi' : null;
+  }
+  if (own && (lang === own || lang === userLanguage)) return null;
+  // A user whose language is something else (es, fr, ...) keeps what Whisper heard
+  if (userLanguage && !own && lang === String(userLanguage)) return null;
+  if (HINDI_LOOKALIKES.has(lang) || arabicChars >= 3) return 'hi';
+  return null;
+}
+
+/*
+  Model choice: whisper-large-v3 first (best accuracy for Hindi/Hinglish).
+  When Groq answers 429 (free limit) or a 5xx, that model rests for a while
+  and the turbo model (separate free quota) takes over, then back again.
+*/
+const resting = new Map(); // model -> until (ms)
+const REST_MS = { 429: 10 * 60_000, 5: 60_000 };
+export function sttModels() {
+  const primary = config.STT_MODEL || 'whisper-large-v3';
+  const second = config.STT_FALLBACK_MODEL || (primary === 'whisper-large-v3' ? 'whisper-large-v3-turbo' : '');
+  const list = [primary, second].filter(Boolean);
+  const now = Date.now();
+  const awake = list.filter((m) => (resting.get(m) ?? 0) <= now);
+  return awake.length ? awake : list; // both resting: try anyway
+}
+/** Tests */
+export function resetSttModels() {
+  resting.clear();
+}
+
+/** Test hook */
+let fetchImpl = (...args) => fetch(...args);
+export function setSttFetch(fn) {
+  fetchImpl = fn ?? ((...args) => fetch(...args));
+}
+
+async function openaiOnce(buffer, { mimeType, language, prompt, model }) {
   const form = new FormData();
   const ext = /ogg/.test(mimeType) ? 'ogg' : /wav/.test(mimeType) ? 'wav' : /mp4|m4a/.test(mimeType) ? 'm4a' : 'webm';
   form.append('file', new Blob([buffer], { type: mimeType }), `turn.${ext}`);
-  form.append('model', config.STT_MODEL || 'whisper-large-v3');
+  form.append('model', model);
   form.append('response_format', 'verbose_json');
   form.append('temperature', '0');
   if (language) form.append('language', language);
   if (prompt) form.append('prompt', prompt);
-  const res = await fetch(`${config.STT_BASE_URL.replace(/\/$/, '')}/audio/transcriptions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${config.STT_API_KEY}` },
-    body: form,
-    signal: AbortSignal.timeout(30000),
-  }).catch((err) => {
+  let res;
+  try {
+    res = await fetchImpl(`${config.STT_BASE_URL.replace(/\/$/, '')}/audio/transcriptions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${config.STT_API_KEY}`, 'User-Agent': 'b0ss-api' },
+      body: form,
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (err) {
     logger.debug({ err: err.message }, 'stt request failed');
-    return null;
-  });
+    return { error: 'network' };
+  }
   if (!res?.ok) {
-    if (res) logger.debug({ status: res.status }, 'stt provider error');
-    return null;
+    logger.debug({ status: res?.status, model }, 'stt provider error');
+    if (res?.status === 429) resting.set(model, Date.now() + REST_MS[429]);
+    else if (res?.status >= 500) resting.set(model, Date.now() + REST_MS[5]);
+    return { error: res?.status === 429 ? 'limit' : 'provider', status: res?.status };
   }
   const data = await res.json().catch(() => null);
-  if (!data) return null;
+  if (!data) return { error: 'provider' };
   return { text: String(data.text ?? ''), language: data.language ? String(data.language).toLowerCase() : null };
+}
+
+/** Tries each awake model in order; the first real answer wins. */
+async function openaiTranscribe(buffer, opts) {
+  let last = { error: 'provider' };
+  for (const model of sttModels()) {
+    const out = await openaiOnce(buffer, { ...opts, model });
+    if (!out.error) return out;
+    last = out;
+    if (out.error === 'network') break; // the provider is unreachable: don't hammer it
+  }
+  return last;
 }
 
 /**
  * One finished utterance -> { text, language } (language as the provider
- * reports it, e.g. "hindi"), or null when nothing usable came back.
+ * reports it, e.g. "hindi"); { text: '' } when nothing was said; or
+ * { error } when the provider failed (the caller may fall back).
  * `userLanguage` is the user's usual language code (en | hi | hinglish | ...).
  */
-export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null } = {}) {
+export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '' } = {}) {
   const provider = sttProvider();
   if (!provider || !buffer?.length) return null;
   if (provider === 'legacy') {
@@ -95,23 +181,22 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
       body: buffer,
       signal: AbortSignal.timeout(30000),
     }).catch(() => null);
-    if (!res?.ok) return null;
+    if (!res?.ok) return { error: 'provider' };
     const data = await res.json().catch(() => null);
     const text = cleanTranscript(data?.text, { audioBytes: buffer.length });
-    return text ? { text, language: data?.language ?? null } : null;
+    return { text, language: data?.language ?? null };
   }
-  const prompt = STYLE_PROMPT[userLanguage] ?? undefined;
+  const prompt = sttPrompt({ userLanguage, userName });
   let out = await openaiTranscribe(buffer, { mimeType, prompt });
-  if (!out) return null;
-  const hindiUser = userLanguage === 'hi' || userLanguage === 'hinglish';
-  const arabicChars = out.text.match(ARABIC)?.length ?? 0;
-  if (hindiUser && arabicChars >= 3 && out.language !== 'arabic' && out.language !== 'ar') {
-    // Hindi speech written in Urdu script: decode once more as Hindi.
-    const again = await openaiTranscribe(buffer, { mimeType, language: 'hi', prompt });
-    if (again?.text) out = { ...again, language: 'hindi' };
+  if (out.error) return out;
+  const retry = languageRetry({ detected: out.language, text: out.text, userLanguage });
+  if (retry) {
+    // Hindi heard as Turkish / written in Urdu script: decode once more as Hindi.
+    const again = await openaiTranscribe(buffer, { mimeType, language: retry, prompt });
+    if (!again.error && again.text) out = { ...again, language: retry === 'hi' ? 'hindi' : retry };
   }
   const text = cleanTranscript(out.text, { audioBytes: buffer.length });
-  return text ? { text, language: out.language } : null;
+  return { text, language: out.language };
 }
 
 /* ---------------------------------------------------------------- TTS --- */

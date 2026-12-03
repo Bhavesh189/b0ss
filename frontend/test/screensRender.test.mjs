@@ -166,7 +166,7 @@ test('Admin -> Payments renders a pending row with every field the admin checks'
   assert.match(html, /Pending/);
 });
 
-test('Chat: a reply shows its quote; every B0SS message renders in its own bubble', async () => {
+test('Chat: a reply shows its quote; every B0SS message renders in its own bubble; no action buttons on screen', async () => {
   const mod = await load('features/chat/MessageBubble.jsx');
   const speech = { speakingId: null, isSupported: false, speak() {}, stop() {} };
   const common = { assistantName: 'B0SS', isFirstInGroup: true, isLastInGroup: true, speech, onReply: () => {}, onReact: () => {}, onFeedback() {}, onRegenerate() {}, onEdit() {} };
@@ -178,15 +178,28 @@ test('Chat: a reply shows its quote; every B0SS message renders in its own bubbl
   assert.match(user, /reply-quote/);
   assert.match(user, /Found an open redirect on \/login/);
   assert.match(user, />B0SS</); // author of the quoted message
-  assert.match(user, /aria-label="Reply"/);
+  // Actions live only in the right-click / long-press menu: the bubble opens it, no buttons show
+  assert.match(user, /aria-haspopup="menu"/);
+  assert.doesNotMatch(user, /aria-label="(Reply|Copy message|Edit)"/);
 
   const a1 = renderToString(h(mod.default, { ...common, message: { id: 'msg_a1', role: 'assistant', content: 'First part', createdAt: now } }));
   const a2 = renderToString(h(mod.default, { ...common, isFirstInGroup: false, message: { id: 'msg_a2', role: 'assistant', content: 'Second part\n\n```js\nconsole.log(1)\n```', createdAt: now } }));
   for (const html of [a1, a2]) assert.match(html, /class="message__content message__swipe/);
   assert.match(a2, /code-block/);
-  assert.match(a1, /aria-label="Reply"/);
+  assert.match(a1, /aria-haspopup="menu"/);
+  for (const html of [a1, a2]) {
+    assert.doesNotMatch(html, /message__actions/);
+    assert.doesNotMatch(html, /aria-label="(Reply|React|Copy message|Good reply|Bad reply|Regenerate reply|Read aloud)"/);
+  }
 
-  // A message still being sent can't be quoted yet
+  // Files B0SS wrote this turn: one chip each (name, type, size), Library uploads are not chips
+  const withFiles = renderToString(h(mod.default, { ...common, message: { id: 'msg_a3', role: 'assistant', content: 'Report ready.', createdAt: now, attachments: [{ path: 'reports/xss.md', name: 'xss.md', mimeType: 'text/markdown', kind: 'doc', size: 1300 }, { path: 'screenshots/a.png', name: 'a.png', mimeType: 'image/png', kind: 'image', size: 2048 }] } }));
+  assert.equal((withFiles.match(/class="message__file"/g) ?? []).length, 2);
+  assert.match(withFiles, /xss\.md/);
+  assert.match(withFiles, /Markdown(<!-- -->)? · 1\.3 KB/);
+  assert.match(withFiles, /title="reports\/xss\.md"/);
+
+  // A message still being sent shows no buttons either
   const pending = renderToString(h(mod.default, { ...common, message: { id: 'user_tmp1', role: 'user', content: 'hi', attachments: [], createdAt: now, isPending: true } }));
   assert.doesNotMatch(pending, /aria-label="Reply"/);
 });
@@ -198,4 +211,24 @@ test('Composer reply preview: author, snippet and cancel', async () => {
   assert.match(html, /scan example.com/);
   assert.match(html, /aria-label="Cancel reply"/);
   assert.equal(renderToString(h(mod.ReplyPreview, { replyTo: null, assistantName: 'B0SS', onCancel() {} })), '');
+});
+
+test('File viewer: header (name, type · size, menu, close) and a quiet loading state', async () => {
+  const mod = await load('features/fileViewer/FileViewer.jsx');
+  const { MemoryRouter } = await import('react-router-dom');
+  const file = { path: 'reports/xss.md', name: 'xss.md', mimeType: 'text/markdown', size: 2048 };
+  const side = renderToString(h(MemoryRouter, null, h(mod.default, { file, onClose() {} })));
+  assert.match(side, /class="file-viewer__name"[^>]*>xss\.md</);
+  assert.match(side, /Markdown · 2\.0 KB/);
+  assert.match(side, /aria-label="File options"/);
+  assert.match(side, /aria-label="Close file"/);
+  assert.match(side, /Opening the file…/);
+  assert.doesNotMatch(side, /Back to the chat/);
+  // Phone: full screen with a back button instead of Close
+  const full = renderToString(h(MemoryRouter, null, h(mod.default, { file, isFullScreen: true, onClose() {} })));
+  assert.match(full, /aria-label="Back to the chat"/);
+  assert.match(full, /aria-modal="true"/);
+  // A file type with no preview: Download only, nothing is fetched
+  const zip = renderToString(h(MemoryRouter, null, h(mod.default, { file: { path: 'exports/a.zip', name: 'a.zip', size: 10 }, onClose() {} })));
+  assert.match(zip, /can&#x27;t be previewed here/);
 });

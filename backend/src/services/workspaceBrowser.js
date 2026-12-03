@@ -132,6 +132,10 @@ export async function listWorkspace(userId, { path: rawPath, cursor, limit } = {
 }
 
 /** Checks a path is an existing, real, visible file in the workspace. */
+export async function statWorkspaceFile(userId, rel) {
+  return statFile(userId, rel);
+}
+
 async function statFile(userId, rel) {
   if (!rel) throw errors.validation('Pick a file', { field: 'path' });
   const full = await resolveSafe(userId, rel);
@@ -174,4 +178,35 @@ export async function previewWorkspaceText(userId, rawPath, { maxBytes = 200_000
   } finally {
     await fh.close();
   }
+}
+
+/** Most a single /workspace/content request will read (the viewer caps text at 1 MB itself). */
+export const MAX_CONTENT_BYTES = 25 * 1024 * 1024;
+
+/** Types the content route may label as themselves; everything else goes out as bytes. */
+const SAFE_CONTENT_TYPE = /^(image\/(png|jpeg|gif|webp)|application\/pdf|application\/json|text\/(plain|markdown|csv))$/;
+
+/**
+ * The bytes of one workspace file for the in-chat file viewer (an
+ * authenticated route: the session's userId, never a client-supplied one).
+ * `limit` reads only the first N bytes (text previews). Returns what the
+ * route needs to stream it: { full, name, mimeType, size, end } where `end`
+ * is the last byte to send (inclusive), or -1 for an empty file.
+ */
+export async function openWorkspaceContent(userId, rawPath, { limit } = {}) {
+  const rel = normalizeRelPath(rawPath);
+  const { full, st } = await statFile(userId, rel);
+  const name = cleanFileName(path.basename(rel));
+  const guessed = guessMime(name);
+  const cap = Math.min(MAX_CONTENT_BYTES, Number(limit) > 0 ? Number(limit) : MAX_CONTENT_BYTES);
+  if (!limit && st.size > MAX_CONTENT_BYTES) throw errors.fileTooLarge('This file is too large to preview. Download it instead.');
+  return {
+    full,
+    path: rel,
+    name,
+    // HTML, SVG and unknown types are never labelled as such (no rendering on our origin)
+    mimeType: SAFE_CONTENT_TYPE.test(guessed) ? guessed : guessed.startsWith('text/') ? 'text/plain' : 'application/octet-stream',
+    size: st.size,
+    end: Math.min(st.size, cap) - 1,
+  };
 }

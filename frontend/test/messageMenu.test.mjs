@@ -7,9 +7,9 @@ const ids = (items) => items.map((item) => item.id);
 const b0ss = { id: 'msg_a', role: 'assistant', content: 'Found **two** leads' };
 const mine = { id: 'msg_u', role: 'user', content: 'scan example.com' };
 
-test('B0SS reply: reply, react, copy x2, select, regenerate, save — never share', () => {
+test('B0SS reply: reply, react, copy x2, select, save, regenerate — never share', () => {
   const items = menuItems(b0ss, { canReply: true, canReact: true, canRegenerate: true, canSave: true });
-  assert.deepEqual(ids(items), ['reply', 'react', 'copy', 'copyMarkdown', 'select', 'regenerate', 'save']);
+  assert.deepEqual(ids(items), ['reply', 'react', 'copy', 'copyMarkdown', 'select', 'save', 'regenerate']);
   assert.ok(!ids(items).some((id) => /share/i.test(id)));
 });
 
@@ -22,6 +22,27 @@ test('Own message: reply, copy x2, select, edit, delete (danger) — no react / 
   assert.deepEqual(ids(items), ['reply', 'copy', 'copyMarkdown', 'select', 'edit', 'delete']);
   assert.equal(items.at(-1).tone, 'danger');
   assert.ok(!ids(items).some((id) => /share/i.test(id)));
+});
+
+test('Own message: React only when reacting to your own messages is supported', () => {
+  const items = menuItems(mine, { canReply: true, canReactOwn: true, canEdit: true, canDelete: true });
+  assert.deepEqual(ids(items), ['reply', 'react', 'copy', 'copyMarkdown', 'select', 'edit', 'delete']);
+});
+
+test('Dividers: one before the copy group and one before the closing actions', () => {
+  const items = menuItems(b0ss, { canReply: true, canReact: true, canRegenerate: true, canSave: true });
+  assert.deepEqual(items.filter((item) => item.divider).map((item) => item.id), ['copy', 'save']);
+  // Regenerate alone (an empty reply can't be saved) still gets its divider
+  const lone = menuItems({ ...b0ss, content: '' }, { canRegenerate: true, canSave: true });
+  assert.deepEqual(lone.map((item) => [item.id, Boolean(item.divider)]), [['regenerate', true]]);
+});
+
+test('No option is ever a like / dislike / share / speaker action', () => {
+  const all = [
+    ...menuItems(b0ss, { canReply: true, canReact: true, canRegenerate: true, canSave: true }),
+    ...menuItems(mine, { canReply: true, canReactOwn: true, canEdit: true, canDelete: true }),
+  ];
+  assert.ok(!all.some((item) => /share|like|thumb|feedback|speak|read/i.test(item.id + item.icon)));
 });
 
 test('While B0SS is replying your messages cannot be edited or deleted', () => {

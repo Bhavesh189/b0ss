@@ -57,7 +57,8 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
       return;
     }
     settle('done', event.at);
-    for (let i = steps.length - 1; i >= 0; i -= 1) if (steps[i].text === text && steps[i].status === 'done') steps.splice(i, 1);
+    // a repeat of an earlier finished / stopped / failed step: one card, moved to the end
+    for (let i = steps.length - 1; i >= 0; i -= 1) if (steps[i].text === text && steps[i].status !== 'active') steps.splice(i, 1);
     open = { id: `s${event.seq}`, seq: event.seq, turn, text, state: state ?? 'thinking', action: action ?? null, status: 'active', startedAt: event.at ?? null, endedAt: null, ...(queue ? { queue } : {}) };
     steps.push(open);
   };

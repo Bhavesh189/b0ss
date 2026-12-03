@@ -197,6 +197,8 @@ const schema = z.object({
   STT_BASE_URL: str(''),
   STT_API_KEY: str(''),
   STT_MODEL: str('whisper-large-v3'),
+  // Second model with its own free quota (Groq): used while the first one is rate-limited.
+  STT_FALLBACK_MODEL: str(''),
   // OpenAI-compatible text-to-speech (POST <base>/audio/speech). Off by default;
   // calls then use the on-device / browser voice.
   TTS_PROVIDER: z.enum(['', 'openai']).default(''),
@@ -209,7 +211,7 @@ const schema = z.object({
   // via the edge-tts sidecar (backend/edge-tts). Empty URL = off (client voices).
   EDGE_TTS_URL: str(''),
   EDGE_TTS_VOICE: str('en-US-AndrewMultilingualNeural'),
-  EDGE_TTS_TIMEOUT_MS: int(3000),
+  EDGE_TTS_TIMEOUT_MS: int(4500),
 
   // --- B0SS calls the user (incoming-call screen) ---
   // Seconds an incoming call rings before it counts as missed.

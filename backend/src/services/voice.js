@@ -22,12 +22,12 @@ import { userData } from '../storage/userData.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { chatCompletions, pickModel } from './llm.js';
 import { logger } from '../lib/logger.js';
-import { consumeMessage, accessMode, rechargeRequiredError, RECHARGE_REQUIRED_CODE, rememberLanguage } from './messageGate.js';
+import { consumeMessage, accessMode, rechargeRequiredError, RECHARGE_REQUIRED_CODE } from './messageGate.js';
 import { detectUserLanguage } from './rechargeText.js';
 import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { detectLanguage, callLine } from './language.js';
-import { isLikelyEcho, estimateSpeechMs } from './voiceTurns.js';
+import { isLikelyEcho, isDuplicateTurn, estimateSpeechMs } from './voiceTurns.js';
 
 // Kokoro's published voice ids (kokoro-v1). Names/genders follow the project docs.
 const KOKORO_VOICES = [
@@ -246,6 +246,10 @@ export async function createCall(userId, { voiceId = null, chatId = null, ringId
   }
   const callId = id('call');
   const now = new Date().toISOString();
+  // Wake the voice up while the call connects: the first request after a quiet
+  // spell is slow (3.1 s measured), which used to push B0SS's first reply onto
+  // the browser voice. Fire and forget; nothing is played or kept.
+  warmEdgeVoice();
   // Answering B0SS's incoming call: this call is in that hunt and B0SS speaks first
   let opening = null;
   if (ringId) {
@@ -259,6 +263,14 @@ export async function createCall(userId, { voiceId = null, chatId = null, ringId
   await userData(userId).calls.insert({ id: callId, voiceId, chatId: chatId || null, status: 'active', startedAt: now, endedAt: null, transcript: [], ...(opening && { opening }) });
   // `stt`: the server transcribes uploaded audio; without it the client recognises speech on the device
   return { callId, socketUrl: voiceSocketUrl(), stt: sttConfigured() };
+}
+
+let lastWarmAt = 0;
+/** One tiny synthesis at most every 2 minutes keeps the edge-tts connection warm. */
+export function warmEdgeVoice() {
+  if (!edgeConfigured() || Date.now() - lastWarmAt < 120_000) return;
+  lastWarmAt = Date.now();
+  edgeSpeech('Hi.', { timeoutMs: 10000 }).catch(() => {});
 }
 
 export async function endCall(userId, callId) {
@@ -286,6 +298,17 @@ const VOICE_TOOLS = [
   { type: 'function', function: { name: 'mute_user', description: 'Mute the user\'s microphone because they asked to be muted.', parameters: { type: 'object', properties: { reply: { type: 'string', description: 'Short confirmation to speak' } }, required: ['reply'] } } },
 ];
 
+/**
+ * The account name, so B0SS always knows who it is talking to. Speech
+ * recognition can mishear words that sound like names ("naam hai mera" ->
+ * "Meera"), so a name heard on the call never replaces the account name.
+ */
+export function nameLine(userName) {
+  const name = String(userName ?? '').replace(/[\r\n"]/g, ' ').trim().slice(0, 60);
+  if (!name) return '';
+  return `\nThe user's name is ${name} (from their B0SS account; call them by their first name). This is fixed: speech recognition can mishear words as names, so never decide their name is something else from what you hear on the call. Only if they clearly say their name is different, ask them to change it in Settings.`;
+}
+
 // Used only if the AI call fails, so "bye"/"call kaat de" still hangs up.
 const HANGUP_FALLBACK = /^(ok(ay)?[, ]*)?(bye|bye bye|goodbye|hang ?up|end (the )?call|call (kaat|cut|end|band|khatam) (de|do|karo|kar do|kardo))[.! ]*$/i;
 
@@ -294,7 +317,7 @@ const HANGUP_FALLBACK = /^(ok(ay)?[, ]*)?(bye|bye bye|goodbye|hang ?up|end (the 
  * plus an optional action: 'end_call' (user asked to hang up) or 'mute'.
  * Only voice-call turns get these tools.
  */
-export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, free = false }) {
+export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, free = false, userName = '' }) {
   const language = lang ?? detectLanguage(text) ?? { code: 'en', name: 'English' };
   try {
     const brief = userId ? await reportsBrief(userId) : '';
@@ -302,7 +325,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       ...(userId && { meter: { userId, kind: 'voice', free } }),
       model: pickModel('fast'),
       messages: [
-        { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
+        { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}${nameLine(userName)}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
         ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
         ...(history.at(-1)?.text === text && history.at(-1)?.role === 'user' ? [] : [{ role: 'user', content: text }]),
       ],
@@ -438,6 +461,10 @@ export function attachVoiceServer(httpServer) {
     let voiceId = null;
     let lang = { code: 'en', name: 'English' }; // follows the user's last utterance
     let userLanguage = null; // the user's usual language (account), hint for STT
+    let userName = ''; // the account name: B0SS knows who it talks to, Whisper gets it as a hint
+    let sttFailures = 0; // provider errors in a row; 2 -> the client listens on the device instead
+    let sttOff = false; // told the client to use its own recogniser for the rest of the call
+    let lastUser = null; // { text, at, uid } of the last user turn (duplicate guard)
     let idle = null; // silence timer, created once the call is authenticated
     let busy = false;
     let audioBuf = [];
@@ -481,17 +508,29 @@ export function attachVoiceServer(httpServer) {
     }
 
     /** One finished user utterance (typed, on-device recognised or server STT). */
-    async function onUserText(rawText) {
+    async function onUserText(rawText, { uid = null } = {}) {
       const text = String(rawText ?? '').trim().slice(0, 2000);
       if (!text) return;
       if (isLikelyEcho(text, spokenLines)) {
         logger.debug('ignored echo of B0SS on a call');
         return;
       }
+      // One utterance is one turn: the same words arriving twice (two
+      // listeners, a resent frame) are dropped, never saved or answered twice.
+      if (isDuplicateTurn(lastUser, { text, uid, at: Date.now() })) {
+        logger.debug('dropped a duplicate call turn');
+        return;
+      }
+      const turn = { text, uid, at: Date.now(), answered: false };
+      lastUser = turn;
       if (speaking) stopSpeaking(); // talking over B0SS: it stops and listens
       history.push({ role: 'user', text, at: new Date().toISOString() });
       send({ type: 'caption', role: 'user', text, final: true });
-      await respond(text);
+      try {
+        await respond(text);
+      } finally {
+        turn.answered = true; // after a reply, only the same uid/words count as a repeat
+      }
     }
 
     ws.on('message', async (raw, isBinary) => {
@@ -539,7 +578,10 @@ export function attachVoiceServer(httpServer) {
           const prefs = await getSettings(authed.userId).catch(() => ({}));
           voiceId = prefs.voiceId ?? null;
           lang = { code: prefs.replyLanguage || 'en', name: prefs.replyLanguage === 'hi' ? 'Hindi (Devanagari script)' : prefs.replyLanguage === 'hinglish' ? 'Hinglish' : 'English' };
+          // A voice transcript once saved "ur" for a Hindi speaker; Urdu only counts
+          // when the user writes it (chat), see messageGate.rememberLanguage.
           userLanguage = user.language || prefs.replyLanguage || null;
+          userName = user.name || '';
           // The client's on-device recogniser listens in this language first
           send({ type: 'lang', code: userLanguage || lang.code });
           // Auto hang-up is always on, for every user: no setting or client
@@ -587,17 +629,22 @@ export function attachVoiceServer(httpServer) {
       if (!authed) return; // ignore everything until auth succeeds
       if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
         // Typed (or on-device recognised) speech: same path as transcribed audio.
-        await onUserText(msg.text);
+        await onUserText(msg.text, { uid: typeof msg.uid === 'string' ? msg.uid.slice(0, 64) : null });
         return;
       }
       if (msg.type === 'eot') {
         // The user finished speaking: transcribe the whole utterance, then answer.
-        if (muted || !sttConfigured() || !audioBuf.length) return;
+        const uid = typeof msg.uid === 'string' ? msg.uid.slice(0, 64) : null;
+        if (muted || !sttConfigured() || !audioBuf.length) {
+          send({ type: 'caption', role: 'user', text: '', final: true, uid }); // nothing to write: the bubble goes
+          return;
+        }
         const chunk = Buffer.concat(audioBuf);
         audioBuf = [];
         audioBytes = 0;
         const text = await transcribe(chunk).catch(() => null);
-        if (text) await onUserText(text);
+        if (text) await onUserText(text, { uid });
+        else send({ type: 'caption', role: 'user', text: '', final: true, uid });
         return;
       }
       if (msg.type === 'barge_in') {
@@ -625,7 +672,18 @@ export function attachVoiceServer(httpServer) {
 
     /** Whole-utterance STT: exactly what was said, in the language and script spoken. */
     async function transcribe(chunk) {
-      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: userLanguage ?? lang.code });
+      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: userLanguage ?? lang.code, userName });
+      if (out?.error) {
+        // Groq down or both free models used up: after two misses in a row the
+        // client listens with the browser's recogniser for the rest of the call.
+        sttFailures += 1;
+        if (!sttOff && (sttFailures >= 2 || out.error === 'limit')) {
+          sttOff = true;
+          send({ type: 'stt_fallback', reason: out.error });
+        }
+        return null;
+      }
+      sttFailures = 0;
       return out?.text || null;
     }
 
@@ -657,12 +715,21 @@ export function attachVoiceServer(httpServer) {
         const say = speakable(text, lang.code).slice(0, LIMITS.ttsChars);
         const edge = edgeVoiceFor(voiceId);
         if (edge && say) {
-          // B0SS's default voice (Andrew Multilingual). Errors / >3 s: the client voice speaks instead.
-          const audio = await edgeSpeech(say, { voice: edge, lang: lang.code });
+          // B0SS's default voice (Andrew Multilingual). The first sentence is made
+          // on its own so B0SS starts talking sooner; the rest follows while it
+          // plays. Errors / no first audio within EDGE_TTS_TIMEOUT_MS: the client
+          // voice speaks the reply instead.
+          const [first, rest] = splitFirstSentence(say);
+          const audio = await edgeSpeech(first, { voice: edge, lang: lang.code });
           if (audio) {
             send({ type: 'caption', role: 'assistant', text, final: true });
-            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
+            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest });
             sentAudio = true;
+            if (rest) {
+              const more = await edgeSpeech(rest, { voice: edge, lang: lang.code, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+              // The rest failed: still close the line so the client stops waiting
+              send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true } : { type: 'audio_end' });
+            }
           }
         } else if (v && !v.startsWith('device:') && say) {
           const audio = await synthesize({ voiceId: v, text: say });
@@ -740,8 +807,9 @@ export function attachVoiceServer(httpServer) {
       // Every spoken turn counts as a message for the message gate.
       let gate;
       try {
+        // Not saved as the user's language: a misheard transcript (Hindi written
+        // in Urdu script) once turned a Hindi speaker into "ur". Chat does that.
         const spoken = detectUserLanguage(text);
-        if (spoken) await rememberLanguage(authed.userId, spoken);
         gate = await consumeMessage(authed.userId, { language: spoken });
         await recordActivity(authed.userId, 'message_sent', { meta: { via: 'voice' } });
       } catch (err) {
@@ -752,7 +820,7 @@ export function attachVoiceServer(httpServer) {
       await saveToChat('user', text);
       busy = true;
       send({ type: 'state', state: 'thinking' });
-      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang, userId: authed.userId, callId, free: Boolean(gate?.free) });
+      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang, userId: authed.userId, callId, free: Boolean(gate?.free), userName });
       // The user said more while B0SS was thinking: that newer turn answers both.
       if (myTurn !== turnSeq || ws.readyState !== 1) return;
       // Card tools: put the secure card on screen (call view + approvals).
@@ -787,6 +855,17 @@ export function attachVoiceServer(httpServer) {
     });
   });
   return wss;
+}
+
+/**
+ * Splits a spoken line after its first sentence when the line is long
+ * enough to be worth it: ['first sentence.', 'the rest'] or [line, ''].
+ */
+export function splitFirstSentence(line) {
+  const text = String(line ?? '').trim();
+  if (text.length < 90) return [text, ''];
+  const m = /^(.{20,220}?[.!?।]["')\]]?)\s+(\S[\s\S]*)$/u.exec(text);
+  return m ? [m[1], m[2]] : [text, ''];
 }
 
 /** The hunt's last few messages as call context (model only; never re-saved). */

@@ -142,7 +142,11 @@ export function useChat(chatId) {
             finishBubble(event.message);
             break;
           case 'done':
-            if (event.message && messagesRef.current.some((message) => message.id === event.message.id && message.id !== currentReplyId)) finishBubble(null);
+            if (event.message && messagesRef.current.some((message) => message.id === event.message.id && message.id !== currentReplyId)) {
+              finishBubble(null);
+              // The reply was an earlier bubble: it may only now get the files B0SS wrote
+              if (event.message.attachments?.length) patchMessage(event.message.id, () => ({ attachments: event.message.attachments }));
+            }
             else if (event.message) setMessages((current) => current.map((message) => (message.id === currentReplyId ? { ...event.message, clientKey: message.clientKey ?? message.id, animate: true } : message)));
             else finishBubble(null);
             if (event.chat) {
@@ -172,9 +176,20 @@ export function useChat(chatId) {
         } else if (error?.code === 'recharge_required') {
           // Not a failure: B0SS answers with the predefined recharge message (in the
           // user's language, zero AI tokens) and the composer becomes the recharge card.
+          // The server saved both (savedUserMessageId / savedReplyId): take its ids so
+          // the live copy of the same messages never shows twice.
           const details = error.details ?? {};
-          patchMessage(currentReplyId, () => ({ isStreaming: false, content: details.text || error.message || '', notice: { kind: 'recharge', ...details } }));
-          markNeedsRecharge(details);
+          const { savedUserMessageId, savedReplyId, ...notice } = details;
+          setMessages((current) =>
+            current
+              .filter((message) => message.id !== savedReplyId && message.id !== savedUserMessageId)
+              .map((message) => {
+                if (message.id === currentReplyId) return { ...message, id: savedReplyId ?? message.id, clientKey: message.clientKey ?? message.id, isStreaming: false, content: notice.text || error.message || '', notice: { kind: 'recharge', ...notice } };
+                if (userTempId && message.id === userTempId) return { ...message, id: savedUserMessageId ?? message.id, clientKey: message.clientKey ?? message.id, isPending: false };
+                return message;
+              }),
+          );
+          markNeedsRecharge(notice);
         } else {
           failed = true;
           patchMessage(currentReplyId, () => ({ isStreaming: false, error }));
@@ -324,6 +339,10 @@ export function useChat(chatId) {
         case 'message_deleted':
           if (event.messageId) setMessages((current) => current.filter((message) => message.id !== event.messageId));
           break;
+        case 'message_updated':
+          // Files attached to a reply after it was shown (see backend setMessageAttachments)
+          if (event.message?.id) patchMessage(event.message.id, () => ({ attachments: event.message.attachments ?? [] }));
+          break;
         case 'message_reaction':
           if (event.messageId && event.reactions) patchMessage(event.messageId, () => ({ reactions: event.reactions }));
           break;
@@ -366,12 +385,14 @@ export function useChat(chatId) {
         if (!folded && streamRef.current?.chatId !== chatId) resume();
       } catch (error) {
         if (error?.code === 'recharge_required') {
-          const details = error.details ?? {};
+          const { savedUserMessageId, savedReplyId, ...notice } = error.details ?? {};
           setMessages((current) => [
-            ...current.map((item) => (item.id === temp.id ? { ...item, isPending: false } : item)),
-            { id: clientId('reply'), role: 'assistant', content: details.text || error.message || '', createdAt: new Date().toISOString(), notice: { kind: 'recharge', ...details } },
+            ...current
+              .filter((item) => item.id !== savedReplyId && item.id !== savedUserMessageId)
+              .map((item) => (item.id === temp.id ? { ...item, id: savedUserMessageId ?? item.id, clientKey: item.id, isPending: false, isQueued: false } : item)),
+            { id: savedReplyId ?? clientId('reply'), role: 'assistant', content: notice.text || error.message || '', createdAt: new Date().toISOString(), notice: { kind: 'recharge', ...notice } },
           ]);
-          markNeedsRecharge(details);
+          markNeedsRecharge(notice);
         } else {
           setMessages((current) => current.map((item) => (item.id === temp.id ? { ...item, isPending: false, error } : item)));
         }

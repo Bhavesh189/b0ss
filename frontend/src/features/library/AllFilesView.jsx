@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import AsyncContent from '../../components/AsyncContent';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
@@ -27,9 +27,10 @@ const workspaceLoaders = {
   downloaded, wrote or was given), browsed folder by folder. Read-only:
   open a folder, go back with the breadcrumbs, preview or download a file.
 */
-export default function AllFilesView() {
+export default function AllFilesView({ initialPath = '', highlightPath = '' }) {
   const toast = useToast();
-  const [path, setPath] = useState('');
+  // initialPath / highlightPath: opened from a chat file chip ("Open in Library")
+  const [path, setPath] = useState(initialPath);
   const [state, setState] = useState({ isLoading: true, error: null, items: [], breadcrumbs: [], nextCursor: null, total: 0 });
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [previewFile, setPreviewFile] = useState(null);
@@ -107,7 +108,7 @@ export default function AllFilesView() {
             item.type === 'dir' ? (
               <FolderRow key={item.path} item={item} onOpen={() => setPath(item.path)} />
             ) : (
-              <WorkspaceFileRow key={item.path} item={item} onPreview={setPreviewFile} onDownload={download} />
+              <WorkspaceFileRow key={item.path} item={item} isHighlighted={item.path === highlightPath} onPreview={setPreviewFile} onDownload={download} />
             ),
           )}
         </ul>
@@ -145,13 +146,18 @@ function FolderRow({ item, onOpen }) {
   );
 }
 
-function WorkspaceFileRow({ item, onPreview, onDownload }) {
+function WorkspaceFileRow({ item, isHighlighted = false, onPreview, onDownload }) {
   const kind = KIND_BADGES[item.kind] ? item.kind : 'other';
+  // The file a chat chip linked to: scrolled into view and marked once
+  const rowRef = useRef(null);
+  useEffect(() => {
+    if (isHighlighted) rowRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [isHighlighted]);
   // Uploads are stored under an id; show the name the user gave them
   const title = item.label || item.name;
   const file = { ...item, name: title };
   return (
-    <li className="library-item">
+    <li ref={rowRef} className={`library-item ${isHighlighted ? 'all-files__row--linked' : ''}`} aria-current={isHighlighted ? 'true' : undefined}>
       <span className="library-item__badge" style={{ '--badge-color': `var(--file-${kind})` }} aria-hidden="true">
         {KIND_BADGES[kind]}
       </span>

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useChats } from '../context/ChatsContext';
 import AsyncContent from '../components/AsyncContent';
 import Button from '../components/Button';
@@ -55,8 +55,12 @@ export default function LibraryPage() {
   const [category, setCategory] = useState('all');
   const [grouped, setGrouped] = useState(true);
   const [previewFile, setPreviewFile] = useState(null);
-  // 'library' = what B0SS shared + uploads; 'all' = the whole agent workspace
-  const [view, setView] = useState('library');
+  // 'library' = what B0SS shared + uploads; 'all' = the whole agent workspace.
+  // Deep link from a chat file chip: /library?view=all&path=<folder>&file=<file path>
+  const [searchParams] = useSearchParams();
+  const linkedFolder = searchParams.get('path') ?? '';
+  const linkedFile = searchParams.get('file') ?? '';
+  const [view, setView] = useState(searchParams.get('view') === 'all' ? 'all' : 'library');
   const searchQuery = useDebouncedValue(query.trim(), SEARCH_DELAY_MS);
   const chats = useChats();
 
@@ -147,7 +151,7 @@ export default function LibraryPage() {
         ))}
       </div>
 
-      {view === 'all' && <AllFilesView />}
+      {view === 'all' && <AllFilesView key={`${linkedFolder}|${linkedFile}`} initialPath={linkedFolder} highlightPath={linkedFile} />}
 
       {view === 'library' && (
         <>

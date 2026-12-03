@@ -4,10 +4,9 @@ import { memo, useState } from 'react';
 import BrandMark from '../../components/brand/BrandMark';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
-import IconButton from '../../components/IconButton';
 import Markdown from '../../components/markdown/Markdown';
 import { Link } from 'react-router-dom';
-import { FEATURES, ROUTES } from '../../config/app';
+import { ROUTES } from '../../config/app';
 import { t } from '../../i18n';
 import { formatTime } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
@@ -21,11 +20,15 @@ import MessageMenu from './MessageMenu';
 import { menuItems } from './menuOptions';
 import { useMessageMenu } from './useMessageMenu';
 import { useTypewriter } from './typewriter';
+import { openFileViewer } from '../fileViewer/fileViewerStore';
+import { typeLabel } from '../fileViewer/fileKinds';
 import Modal from '../../components/Modal';
 import './MessageBubble.css';
 
-const COPIED_RESET_MS = 1500;
-
+// No buttons live under or beside a message: every action (reply, react, copy,
+// save, regenerate, edit, delete) is in the right-click menu on desktop
+// (Shift+F10 / the context-menu key on a focused message) or the long-press
+// sheet on a phone. The send time shows as a hover tooltip.
 // Memoised: while a reply streams only the streaming bubble re-renders, not the whole history
 export default memo(function MessageBubble({ message, isFirstInGroup, isLastInGroup, ...props }) {
   const groupClass = `${isFirstInGroup ? 'message--first' : ''} ${isLastInGroup ? 'message--last' : ''}`;
@@ -41,7 +44,7 @@ function UserMessage({ message, groupClass, canEdit, canChange, onEdit, onDelete
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
   const [confirm, setConfirm] = useState(null); // 'delete' | 'edit' (an earlier message)
-  // Reply: hover button (desktop), swipe right or the long-press menu (phone)
+  // Reply: right-click menu (desktop), swipe right or the long-press menu (phone)
   const canReply = Boolean(onReply) && canQuote(message);
   const isSaved = !message.isPending && !String(message.id).startsWith('tmp') && !String(message.id).startsWith('user_');
   const items = menuItems(message, {
@@ -108,7 +111,7 @@ function UserMessage({ message, groupClass, canEdit, canChange, onEdit, onDelete
   }
 
   return (
-    <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''} ${menu.isOpen ? 'message--menu-open' : ''}`} data-message-id={message.id}>
+    <div className={`message message--user ${groupClass} ${message.isPending ? 'message--pending' : ''} ${menu.isOpen ? 'message--menu-open' : ''}`} data-message-id={message.id} title={formatTime(message.createdAt) || undefined}>
       <Avatar className="message__user-avatar" name={user?.name} src={user?.avatarUrl} size={26} />
       <div className="message__stack">
         {message.replyTo && <QuotedMessage replyTo={message.replyTo} assistantName={assistantName} align="end" />}
@@ -125,19 +128,6 @@ function UserMessage({ message, groupClass, canEdit, canChange, onEdit, onDelete
             <span className="message__reaction message__reaction--start">
               <ReactionBadge emoji={message.reactions.agent} by="agent" />
             </span>
-          )}
-        </div>
-        <div className="message__actions message__actions--end">
-          <span className="message__time">{formatTime(message.createdAt)}</span>
-          <CopyButton text={message.content} />
-          {canReply && <IconButton icon="reply" size={15} label={t('reply.action')} onClick={() => onReply(message)} />}
-          {canEdit && (
-            <IconButton
-              icon="edit"
-              size={15}
-              label={t('chat.edit')}
-              onClick={startEdit}
-            />
           )}
         </div>
       </div>
@@ -180,12 +170,12 @@ function ConfirmModal({ kind, onCancel, onConfirm }) {
   );
 }
 
-function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onFeedback, onReact, onReply, onSaveToLibrary, speech }) {
+function AssistantMessage({ message, groupClass, showOrb, assistantName, canRegenerate, onRegenerate, onReact, onReply, onSaveToLibrary }) {
   // Live replies type themselves out; history shows at once (see typewriter.js)
-  const typed = useTypewriter(message.content, message.animate);
+  const typed = useTypewriter(message.content, message.animate, message.clientKey ?? message.id);
   const isWaiting = message.isStreaming && !message.content;
-  const isSpeaking = speech.speakingId === message.id;
-  // Smiley button (desktop) or "React" in the right-click menu: the emoji row
+  // "React" in the right-click menu (desktop) opens the emoji row; on a phone
+  // the long-press sheet carries the emoji row itself
   const [isPicking, setIsPicking] = useState(false);
   const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp') && !String(message.id).startsWith('reply_');
   const canReply = Boolean(onReply) && canQuote(message) && !message.notice;
@@ -211,7 +201,7 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
   const touchHandlers = mergeHandlers(items.length ? longPress.handlers : {}, canReply ? swipe.handlers : {}, menu.contextMenuProps);
 
   return (
-    <div className={`message message--assistant ${groupClass} ${menu.isOpen ? 'message--menu-open' : ''}`} data-message-id={message.id}>
+    <div className={`message message--assistant ${groupClass} ${menu.isOpen ? 'message--menu-open' : ''}`} data-message-id={message.id} title={formatTime(message.createdAt) || undefined}>
       <div className="message__avatar">{showOrb && <BrandMark size={24} state={message.isStreaming ? 'thinking' : 'idle'} />}</div>
 
       <div className="message__body">
@@ -236,6 +226,11 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
             )}
             {isPicking && canReact && <ReactionPicker current={myReaction} onPick={(emoji) => onReact(message.id, emoji)} onClose={() => setIsPicking(false)} />}
           </div>
+        )}
+
+        {/* Files B0SS wrote this turn: click to open them in the file viewer */}
+        {!message.isStreaming && !typed.isTyping && message.attachments?.some((file) => file.path) && (
+          <AgentFiles files={message.attachments.filter((file) => file.path)} />
         )}
 
         {myReaction && (
@@ -283,61 +278,9 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
           />
         )}
 
-        {!message.isStreaming && !message.error && (
-          <div className={`message__actions ${typed.isTyping ? 'message__actions--typing' : ''}`}>
-            <CopyButton text={message.content} />
-            {canReact && (
-              <IconButton icon="smile" size={15} label={t('reactions.add')} isActive={isPicking} onClick={() => setIsPicking((open) => !open)} />
-            )}
-            {canReply && <IconButton icon="reply" size={15} label={t('reply.action')} onClick={() => onReply(message)} />}
-            {FEATURES.readAloud && speech.isSupported && (
-              <IconButton
-                icon={isSpeaking ? 'stop' : 'speaker'}
-                size={15}
-                label={isSpeaking ? t('chat.stopReading') : t('chat.readAloud')}
-                isActive={isSpeaking}
-                onClick={() => (isSpeaking ? speech.stop() : speech.speak(message.id, message.content))}
-              />
-            )}
-            <IconButton
-              icon="thumbsUp"
-              size={15}
-              label={t('chat.goodReply')}
-              isActive={message.feedback === 'up'}
-              aria-pressed={message.feedback === 'up'}
-              onClick={() => onFeedback(message.id, message.feedback === 'up' ? null : 'up')}
-            />
-            <IconButton
-              icon="thumbsDown"
-              size={15}
-              label={t('chat.badReply')}
-              isActive={message.feedback === 'down'}
-              aria-pressed={message.feedback === 'down'}
-              onClick={() => onFeedback(message.id, message.feedback === 'down' ? null : 'down')}
-            />
-            {canRegenerate && <IconButton icon="refresh" size={15} label={t('chat.regenerate')} onClick={() => onRegenerate(message.id)} />}
-            <span className="message__time">{formatTime(message.createdAt)}</span>
-          </div>
-        )}
       </div>
     </div>
   );
-}
-
-function CopyButton({ text }) {
-  const [copied, setCopied] = useState(false);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), COPIED_RESET_MS);
-    } catch {
-      // Clipboard blocked; nothing to do
-    }
-  };
-
-  return <IconButton icon={copied ? 'check' : 'copy'} size={15} label={copied ? t('common.copied') : t('chat.copyMessage')} onClick={copy} />;
 }
 
 function Attachments({ files }) {
@@ -352,4 +295,37 @@ function Attachments({ files }) {
       ))}
     </ul>
   );
+}
+
+/** File chips under a B0SS reply (files from its workspace: name, type, size). */
+function AgentFiles({ files }) {
+  return (
+    <ul className="message__files" aria-label={t('fileViewer.filesLabel')}>
+      {files.map((file) => {
+        const type = typeLabel(file.name, file.mimeType);
+        return (
+          <li key={file.path}>
+            <button type="button" className="message__file" onClick={() => openFileViewer(file)} title={file.path}>
+              <span className="message__file-badge" aria-hidden="true">
+                {badgeOf(file.name, type)}
+              </span>
+              <span className="message__file-text">
+                <span className="message__file-name">{file.name}</span>
+                <span className="message__file-meta">
+                  {type}
+                  {Number.isFinite(file.size) && ` · ${formatBytes(file.size)}`}
+                </span>
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** Up to 4 letters on the chip's badge: the extension (MD, PDF, LOG, PNG…). */
+function badgeOf(name, type) {
+  const ext = String(name).split('.').pop();
+  return (ext && ext !== name ? ext : type).slice(0, 4).toUpperCase();
 }

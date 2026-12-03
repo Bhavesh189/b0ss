@@ -19,5 +19,8 @@ export function createLibraryApi(http) {
     getWorkspaceDownloadUrl: (path) => http.get('/workspace/download', { query: { path } }),
     // -> { text, truncated }
     previewWorkspace: (path) => http.get('/workspace/preview', { query: { path } }),
+    // The in-chat file viewer: raw bytes of one workspace file -> Blob
+    // (`limit` = first N bytes only, for big text files)
+    getWorkspaceContent: (path, { limit, signal } = {}) => http.download('/workspace/content', { query: { path, limit }, signal }),
   };
 }

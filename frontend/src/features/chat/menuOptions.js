@@ -4,10 +4,15 @@
   Pure helpers for the message menu (right-click on desktop, long-press on a
   phone). Unit-tested in test/messageMenu.test.mjs; no React or DOM here.
 
-  - menuItems(): which options a message gets. Both sides: Reply, Copy text,
-    Copy as Markdown, Select text. B0SS's replies also: React, Regenerate
-    (latest reply only), Save to Library. Your own messages also: Edit and
-    resend, Delete. There is deliberately NO share option.
+  - menuItems(): which options a message gets. This menu is the ONLY place
+    message actions live: nothing is shown under or beside a message (no
+    hover toolbar, no like / dislike, no visible regenerate).
+      B0SS:  Reply, React, Copy text, Copy as Markdown, Select text,
+             Save to Library, Regenerate (latest reply only).
+      Yours: Reply, React (only if the backend ever allows reacting to your
+             own messages — it doesn't today), Copy text, Copy as Markdown,
+             Select text, Edit and resend, Delete.
+    There is deliberately NO share option.
   - clampMenu(): keeps the menu fully inside the viewport near the cursor.
   - keepNativeMenu(): right-clicking a link, an input, or text the user has
     selected keeps the browser's own menu (copy link, paste, …).
@@ -16,7 +21,7 @@
 
 /**
  * @param {object} message
- * @param {{ canReply?: boolean, canReact?: boolean, canRegenerate?: boolean, canEdit?: boolean, canDelete?: boolean, canSave?: boolean }} can
+ * @param {{ canReply?: boolean, canReact?: boolean, canReactOwn?: boolean, canRegenerate?: boolean, canEdit?: boolean, canDelete?: boolean, canSave?: boolean }} can
  * @returns {{ id: string, icon: string, tone?: 'danger', divider?: boolean }[]}
  */
 export function menuItems(message, can = {}) {
@@ -25,7 +30,7 @@ export function menuItems(message, can = {}) {
   const hasText = Boolean(String(message.content ?? '').trim());
   const items = [];
   if (can.canReply) items.push({ id: 'reply', icon: 'reply' });
-  if (!mine && can.canReact) items.push({ id: 'react', icon: 'smile' });
+  if (mine ? can.canReactOwn : can.canReact) items.push({ id: 'react', icon: 'smile' });
   if (hasText) {
     items.push({ id: 'copy', icon: 'copy', divider: items.length > 0 });
     items.push({ id: 'copyMarkdown', icon: 'copyMarkdown' });
@@ -35,8 +40,9 @@ export function menuItems(message, can = {}) {
     if (can.canEdit && hasText) items.push({ id: 'edit', icon: 'edit', divider: true });
     if (can.canDelete) items.push({ id: 'delete', icon: 'trash', tone: 'danger', divider: !(can.canEdit && hasText) });
   } else {
-    if (can.canRegenerate) items.push({ id: 'regenerate', icon: 'refresh', divider: true });
-    if (can.canSave && hasText) items.push({ id: 'save', icon: 'saveToLibrary', divider: !can.canRegenerate });
+    const canSave = can.canSave && hasText;
+    if (canSave) items.push({ id: 'save', icon: 'saveToLibrary', divider: true });
+    if (can.canRegenerate) items.push({ id: 'regenerate', icon: 'refresh', divider: !canSave });
   }
   return items;
 }

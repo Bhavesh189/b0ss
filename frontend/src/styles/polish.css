@@ -180,14 +180,6 @@
   box-shadow: var(--edge-hi);
 }
 
-:root .message__actions button {
-  transition: color var(--duration-fast) ease, background-color var(--duration-fast) ease, transform 160ms var(--ease-spring);
-}
-
-:root .message__actions button:active {
-  transform: scale(0.9);
-}
-
 /* --- hunt cards (approvals, secure cards, Google gate) --------------------- */
 
 :root .approval-card,

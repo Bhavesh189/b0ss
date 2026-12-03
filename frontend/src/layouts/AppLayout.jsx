@@ -20,6 +20,7 @@ import Sidebar from './Sidebar';
 import AvatarPanel from '../features/avatarPanel/AvatarPanel';
 import AvatarSheet from '../features/avatarPanel/AvatarSheet';
 import { useAvatarPanel } from '../features/avatarPanel/avatarPanelStore';
+import { FileViewerHost } from '../features/fileViewer/FileViewer';
 import StandbyBanner from './StandbyBanner';
 import './AppLayout.css';
 
@@ -118,6 +119,9 @@ export default function AppLayout() {
         onCloseFlyout={closeFlyout}
       />
       <div className={`app-layout__backdrop ${isDrawerOpen ? 'app-layout__backdrop--visible' : ''}`} onClick={closeDrawer} aria-hidden="true" />
+
+      {/* Files B0SS made, opened from a chip: left of the chat on desktop, full screen on phones (closes on navigation) */}
+      <FileViewerHost />
 
       <div className="app-layout__main">
         <MobileTopBar onMenuClick={() => setIsDrawerOpen(true)} />

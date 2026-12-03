@@ -12,19 +12,44 @@ import { t } from '../../i18n';
 const LEAVE_MS = 180;
 
 export default function DockedCards({ cards, onResolved }) {
-  // Cards that just left the dock stay a moment so they can animate out
+  // Cards that just left the dock stay a moment so they can animate out.
+  // Worked out DURING render (not in an effect): an effect let the dock vanish
+  // for one frame and come back to animate, so the chat jumped twice.
   const [leaving, setLeaving] = useState([]);
-  const previous = useRef(cards);
+  const [previous, setPrevious] = useState(cards);
+  const timers = useRef(new Map());
+
+  const idsKey = cards.map((card) => card.id).join('|');
+  const previousKey = previous.map((card) => card.id).join('|');
+  if (idsKey !== previousKey) {
+    const ids = new Set(cards.map((card) => card.id));
+    const gone = previous.filter((card) => !ids.has(card.id));
+    const goneIds = new Set(gone.map((card) => card.id));
+    setPrevious(cards);
+    if (gone.length) setLeaving((current) => [...current.filter((card) => !ids.has(card.id) && !goneIds.has(card.id)), ...gone]);
+    else if (leaving.some((card) => ids.has(card.id))) setLeaving((current) => current.filter((card) => !ids.has(card.id)));
+  }
+
+  // Each leaving card is removed after its own LEAVE_MS (never reset by later
+  // list changes, which once left an invisible card holding space after Ignore)
+  useEffect(() => {
+    const live = timers.current;
+    for (const card of leaving) {
+      if (live.has(card.id)) continue;
+      live.set(
+        card.id,
+        setTimeout(() => {
+          live.delete(card.id);
+          setLeaving((current) => current.filter((item) => item.id !== card.id));
+        }, LEAVE_MS),
+      );
+    }
+  }, [leaving]);
 
   useEffect(() => {
-    const ids = new Set(cards.map((card) => card.id));
-    const gone = previous.current.filter((card) => !ids.has(card.id));
-    previous.current = cards;
-    if (!gone.length) return undefined;
-    setLeaving((current) => [...current.filter((card) => !ids.has(card.id)), ...gone]);
-    const timer = setTimeout(() => setLeaving((current) => current.filter((card) => !gone.includes(card))), LEAVE_MS);
-    return () => clearTimeout(timer);
-  }, [cards]);
+    const live = timers.current;
+    return () => live.forEach((timer) => clearTimeout(timer));
+  }, []);
 
   if (!cards.length && !leaving.length) return null;
   return (

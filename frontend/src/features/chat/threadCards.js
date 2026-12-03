@@ -2,8 +2,9 @@
   Connect <platform> / Secure Vault cards.
   - Waiting for the user (pending): docked ABOVE the input box, exactly one
     per platform (or per vault secret), with Connect / Ignore. Never copies.
-  - Answered (connected / ignored / saved): stay in the thread as a small
-    line of history, where they happened.
+  - Answered (connected / ignored / saved): ONE small line of history per
+    platform (the newest answer), where it happened; none while the same
+    platform is asked again in the dock.
   The server keeps one open card per platform per hunt and tells the agent
   which cards are on screen; splitCards is the client-side safety net.
   Pure helpers so they can be unit-tested without React.
@@ -57,10 +58,13 @@ const cardKey = (card) => `${card.kind}:${String(card.platform ?? card.secretNam
  */
 export function splitCards(cards = []) {
   const open = new Map();
-  const inThread = [];
+  const answered = new Map();
   for (const card of cards) {
     if ((card.status ?? 'pending') === 'pending') open.set(cardKey(card), card); // later (newer) replaces older
-    else inThread.push(card);
+    else answered.set(cardKey(card), card); // only the newest answer per platform stays in history
   }
+  // A platform asked again (open card in the dock) shows no older "Ignored" line too
+  const inThread = [...answered.entries()].filter(([key]) => !open.has(key)).map(([, card]) => card);
+  inThread.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   return { docked: [...open.values()], inThread };
 }

@@ -388,7 +388,11 @@ user message, or with a short LLM-generated title, and return it in the `done` e
   side. `user` is the user's reaction to an **assistant** message; `agent` is B0SS's reaction
   to a **user** message. Allowed emoji (server constant `REACTION_EMOJI`):
   `👍 ❤️ 😂 😮 🙏 🔥 👀 ✅`.
-- `attachments` is optional, and is usually only present on user messages.
+- `attachments` is optional. On user messages they are Library uploads
+  (`{ id, name, size, mimeType, url }`). On B0SS's replies they are files the
+  agent wrote or shared in its workspace during that turn:
+  `{ path, name, mimeType, kind, size }` — `path` is workspace-relative (never
+  a server path); open it with `GET /workspace/content?path=`.
 - `replyTo` is present only on a message that replies to another one:
   `{ "messageId": "msg_123", "role": "assistant"|"user", "snippet": "…" }`. The server builds
   it from the stored message (one line, at most 160 characters, `…` when cut); the client
@@ -725,6 +729,7 @@ browser can open (a signed URL is fine); `null` hides the link.
 | GET | `/workspace/files?path=&cursor=&limit=` | Library -> All files: one folder of the agent's workspace. `{ path, breadcrumbs: [{ name, path }], items: [{ name, label?, path, type: "dir"\|"file", size, updatedAt, kind?, mimeType?, previewable? }], total, nextCursor }`. Folders first. `label` = the Library name of an upload. `..`, absolute, hidden (`.x`) and symlinked paths answer `400`/`404`. |
 | GET | `/workspace/download?path=` | `{ url, expiresAt }`, a ≤ 5 min signed link (`/workspace-files/:userId/:base64urlPath`). |
 | GET | `/workspace/preview?path=` | `{ path, name, mimeType, text, truncated }` for text files. |
+| GET | `/workspace/content?path=&limit=` | Raw bytes of one of your workspace files (bearer session; the in-chat file viewer). `limit` = first N bytes only. Always `Content-Disposition: attachment`, `nosniff`, sandbox CSP; HTML/SVG go out as `text/plain` / octet-stream. 400 bad path, 404 not found (incl. another user's path), 413 over 25 MB without `limit`. |
 
 The chat composer uploads attachments through the same `POST /files` before
 sending, then passes the IDs as `attachmentIds`.

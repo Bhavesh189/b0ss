@@ -1,0 +1,295 @@
+/* ==========================================================================
+   File viewer (FileViewer.jsx)
+   Desktop: a panel on the left of the main area; the chat narrows beside it.
+   Phones / tablets: full screen.
+   ========================================================================== */
+
+.file-viewer-host {
+  --file-viewer-width: clamp(420px, 46vw, 820px);
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* ---- desktop: slides in from the left, pushing the chat aside ---- */
+
+.file-viewer-host--side {
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--file-viewer-width);
+  height: 100%;
+  overflow: hidden;
+  border-right: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.file-viewer-host--side.file-viewer-host--open {
+  animation: file-viewer-grow var(--duration-slow, 280ms) var(--ease-out, ease-out) both;
+}
+
+.file-viewer-host--side.file-viewer-host--closing {
+  animation: file-viewer-shrink 220ms var(--ease-out, ease-out) both;
+  pointer-events: none;
+}
+
+/* The content keeps its full width while the panel grows, so nothing reflows inside */
+.file-viewer-host--side .file-viewer {
+  width: var(--file-viewer-width);
+}
+
+@keyframes file-viewer-grow {
+  from {
+    width: 0;
+    opacity: 0.4;
+  }
+  to {
+    width: var(--file-viewer-width);
+    opacity: 1;
+  }
+}
+
+@keyframes file-viewer-shrink {
+  from {
+    width: var(--file-viewer-width);
+    opacity: 1;
+  }
+  to {
+    width: 0;
+    opacity: 0;
+  }
+}
+
+/* ---- phones / tablets: full screen ---- */
+
+.file-viewer-host--full {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-modal) - 1);
+}
+
+.file-viewer-host--full.file-viewer-host--open {
+  animation: file-viewer-rise var(--duration-base, 200ms) var(--ease-out, ease-out) both;
+}
+
+.file-viewer-host--full.file-viewer-host--closing {
+  animation: file-viewer-rise 180ms var(--ease-out, ease-out) reverse both;
+  pointer-events: none;
+}
+
+@keyframes file-viewer-rise {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .file-viewer-host--open,
+  .file-viewer-host--closing {
+    animation: none !important;
+  }
+}
+
+/* ---- the viewer itself ---- */
+
+.file-viewer {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  outline: none;
+}
+
+.file-viewer__header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--topbar-height, 56px);
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.file-viewer--full .file-viewer__header {
+  padding-left: var(--space-2);
+  padding-top: calc(var(--space-2) + env(safe-area-inset-top, 0px));
+}
+
+.file-viewer__title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.file-viewer__name {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-viewer__meta {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.file-viewer__mode .segmented__item {
+  height: 26px;
+  padding: 0 10px;
+  font-size: var(--text-xs);
+}
+
+.file-viewer__body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+}
+
+.file-viewer--full .file-viewer__body {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Loading / error / no preview: quiet, centred text */
+.file-viewer__state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  min-height: 220px;
+  height: 100%;
+  padding: var(--space-6, 32px);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.file-viewer__state-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.file-viewer__note {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.file-viewer__link {
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.file-viewer__markdown {
+  box-sizing: border-box;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: var(--space-5, 24px) var(--space-6, 32px) var(--space-8, 48px);
+  overflow-wrap: anywhere;
+}
+
+.file-viewer__text {
+  box-sizing: border-box;
+  margin: 0;
+  min-height: 100%;
+  padding: var(--space-4) var(--space-5, 24px);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.65;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+
+.file-viewer__code {
+  background: var(--code-bg, var(--surface-muted));
+}
+
+.file-viewer__code code {
+  font: inherit;
+  background: none;
+  padding: 0;
+}
+
+/* Syntax colours come from the theme, so every colour theme works */
+.file-viewer__code .tok-comment {
+  color: var(--text-faint);
+  font-style: italic;
+}
+.file-viewer__code .tok-string {
+  color: var(--success);
+}
+.file-viewer__code .tok-number {
+  color: var(--warning);
+}
+.file-viewer__code .tok-keyword {
+  color: var(--accent);
+}
+.file-viewer__code .tok-tag {
+  color: var(--danger);
+}
+
+.file-viewer__image {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: var(--space-4);
+  box-sizing: border-box;
+}
+
+.file-viewer__image img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.file-viewer__pdf {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 480px;
+  border: 0;
+  background: var(--surface);
+}
+
+@media (max-width: 760px) {
+  .file-viewer__markdown {
+    padding: var(--space-4);
+  }
+  .file-viewer__text {
+    padding: var(--space-3) var(--space-4);
+  }
+}
+
+/* The ⋯ menu: one line per option */
+.file-viewer .menu__popover {
+  min-width: 200px;
+}
+.file-viewer .menu__item {
+  white-space: nowrap;
+}

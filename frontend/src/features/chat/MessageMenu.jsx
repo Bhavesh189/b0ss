@@ -108,9 +108,10 @@ export default function MessageMenu({ items, point, variant = 'popover', reactio
           ))}
         </div>
       )}
-      {items.map((item) => (
+      {items.map((item, index) => (
         <div key={item.id} className="message-menu__row">
-          {item.divider && <hr className="message-menu__divider" aria-hidden="true" />}
+          {/* No divider above the very first option (or right under the emoji row) */}
+          {item.divider && index > 0 && <hr className="message-menu__divider" aria-hidden="true" />}
           <button type="button" role="menuitem" className={`message-menu__item ${item.tone === 'danger' ? 'message-menu__item--danger' : ''}`} onClick={() => pick(item.id)}>
             <Icon name={item.icon} size={16} />
             <span>{t(`messageMenu.${item.id}`)}</span>

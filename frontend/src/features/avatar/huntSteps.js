@@ -69,7 +69,8 @@ export function reduceSteps(model, event) {
       // The line moved: same card, new position
       return { ...next, items: [...next.items.slice(0, -1), { ...last, text, queue }] };
     }
-    const items = settleOpen(next.items, 'done').filter((s) => !(s.text === text && s.status === 'done'));
+    // A repeat of an earlier finished/stopped/failed step moves to the end (one card, never four)
+    const items = settleOpen(next.items, 'done').filter((s) => !(s.text === text && s.status !== 'active'));
     const id = typeof event.seq === 'number' ? `s${event.seq}` : `l${++localSeq}`;
     const added = [...items, { id, seq: event.seq ?? 0, turn: next.turn, text, state: state ?? 'thinking', status: 'active', action, queue }];
     return { ...next, items: added.length > MAX_STEPS ? added.slice(-MAX_STEPS) : added };
@@ -101,4 +102,24 @@ export function reduceSteps(model, event) {
 export function settleSteps(model, failed = false) {
   if (model.turnEnded) return model;
   return { ...model, items: settleOpen(model.items, failed ? 'error' : 'done'), turnEnded: true };
+}
+
+/**
+ * What the panel shows: only the latest turn of THIS hunt (the newest thing
+ * B0SS did), and each step once. Older turns stay in the log (the agent can
+ * read them with hunt_steps) but no longer pile up beside the avatar.
+ */
+export function visibleSteps(items = []) {
+  if (!items.length) return items;
+  const latest = items.at(-1).turn;
+  const mine = items.filter((s) => s.turn === latest);
+  const seen = new Set();
+  const out = [];
+  for (let i = mine.length - 1; i >= 0; i -= 1) {
+    const key = mine[i].text;
+    if (seen.has(key)) continue; // keep the newest copy of a repeated step
+    seen.add(key);
+    out.unshift(mine[i]);
+  }
+  return out;
 }

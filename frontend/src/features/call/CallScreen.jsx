@@ -28,6 +28,7 @@ import Avatar from '../avatar';
 import UserAvatar from '../../components/Avatar';
 import MessageList from '../chat/MessageList';
 import { useChat } from '../chat/useChat';
+import { markRevealed } from '../chat/typewriter';
 import { useCallSession } from './useCallSession';
 import { setCallNotice } from './callNotice';
 import Waveform from './Waveform';
@@ -231,14 +232,6 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
             />
             <Waveform isActive={isListening} />
 
-            {call.cards.length > 0 && (
-              <div className="call-cards" aria-label={t('secureCards.onScreen')}>
-                {call.cards.map((card) => (
-                  <SecureCard key={card.approvalId} card={card} compact onResolved={() => call.dropCard(card.approvalId)} />
-                ))}
-              </div>
-            )}
-
             {(call.errorCode === 'mic_blocked' || call.errorCode === 'no_speech_input') && (
               <div className="call-screen__error" role="alert">
                 <Icon name="alert" size={16} />
@@ -270,6 +263,16 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
             />
           </footer>
           <OutputPicker value={call.outputId} onChange={call.setOutput} />
+
+          {/* Connect / Secure Vault cards float in their own slot above the
+              controls: they never push the avatar or the chat (no layout shift) */}
+          {call.cards.length > 0 && (
+            <div className="call-cards" aria-label={t('secureCards.onScreen')}>
+              {call.cards.map((card) => (
+                <SecureCard key={card.approvalId} card={card} compact onResolved={() => call.dropCard(card.approvalId)} />
+              ))}
+            </div>
+          )}
         </div>
 
         {/* The conversation itself, beside the avatar: no heading, just the words */}
@@ -412,6 +415,10 @@ function CallLine({ role, who, text, isPartial = false }) {
  */
 function TypedLine({ speech, who }) {
   const [shown, setShown] = useState(() => (prefersReducedMotion() ? speech.text.length : 0));
+  // Typed live with the voice: its saved copy in the chat must not type again
+  useEffect(() => {
+    markRevealed({ text: speech.text });
+  }, [speech.text]);
   useEffect(() => {
     if (prefersReducedMotion()) {
       setShown(speech.text.length);

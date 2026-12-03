@@ -91,14 +91,31 @@
   padding: var(--space-3);
 }
 
+/* Call screen: an overlay slot above the controls (out of the layout flow, so the
+   avatar never jumps when a card appears or goes). Bottom offset = controls height. */
 .call-cards {
+  position: absolute;
+  z-index: 6;
+  left: 50%;
+  bottom: var(--call-cards-bottom, 140px);
+  transform: translateX(-50%);
   display: grid;
   gap: var(--space-2);
-  width: min(100%, 460px);
-  margin: 0 auto;
-  flex-shrink: 0;
-  max-height: 45dvh;
+  box-sizing: border-box;
+  width: min(calc(100% - 24px), 460px);
+  max-height: min(42dvh, 340px);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: 0 12px 32px -12px var(--shadow-color, rgb(0 0 0 / 0.35));
+  animation: call-cards-in 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes call-cards-in {
+  from { opacity: 0; transform: translate(-50%, 8px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .call-cards { animation: none; }
 }
 
 /* Phones: stack the button under the text */
@@ -198,6 +215,7 @@
 .chat-page__dock-item--leaving {
   animation: dock-card-out 180ms ease forwards;
   pointer-events: none;
+  overflow: hidden;
 }
 
 @keyframes dock-card-in {
@@ -207,10 +225,16 @@
   }
 }
 
+/* Fades AND collapses, so the slot is already zero-height when it's removed */
 @keyframes dock-card-out {
+  from {
+    max-height: 240px;
+  }
   to {
     opacity: 0;
     transform: translateY(6px) scale(0.98);
+    max-height: 0;
+    margin-block: 0;
   }
 }
 

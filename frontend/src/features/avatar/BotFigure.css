@@ -368,8 +368,10 @@
   stroke-width: 1;
 }
 .bb-cap-logo {
-  font: 700 16px/1 var(--font-mono, ui-monospace, monospace);
-  fill: var(--avatar-glow);
+  fill: none;
+  stroke: var(--avatar-glow);
+  stroke-width: 2.2;
+  stroke-linecap: round;
 }
 
 .bb-chain {

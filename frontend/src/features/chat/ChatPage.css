@@ -57,6 +57,22 @@
   max-height: 40vh;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* Only scrolls when cards truly don't fit; then a slim, theme-coloured bar */
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong, var(--border)) transparent;
+}
+
+.chat-page__dock::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chat-page__dock::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: var(--border-strong, var(--border));
+}
+
+.chat-page__dock:empty {
+  display: none;
 }
 
 @media (max-width: 760px) {

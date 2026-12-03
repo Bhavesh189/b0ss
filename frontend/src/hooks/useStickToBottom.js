@@ -20,9 +20,13 @@ export function useStickToBottom(contentKey) {
   useEffect(() => {
     const node = containerRef.current;
     if (!node) return undefined;
+    let lastTop = node.scrollTop;
     const handleScroll = () => {
       const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-      const atBottom = distance < LIMITS.autoScrollThreshold;
+      // Only the user scrolling UP unpins. The list getting shorter (cards
+      // docking above the input) also grows `distance` but must keep it pinned.
+      const atBottom = distance < LIMITS.autoScrollThreshold || (isAtBottomRef.current && node.scrollTop >= lastTop);
+      lastTop = node.scrollTop;
       isAtBottomRef.current = atBottom;
       setIsAtBottom(atBottom);
     };
@@ -46,6 +50,9 @@ export function useStickToBottom(contentKey) {
     const resize = new ResizeObserver(follow);
     const watchChildren = () => {
       resize.disconnect();
+      // The list itself too: when the cards/input area under it grows or
+      // shrinks (a card dismissed), stay pinned so nothing hides behind it
+      resize.observe(node);
       for (const child of node.children) resize.observe(child);
     };
     watchChildren();

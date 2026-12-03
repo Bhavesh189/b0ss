@@ -239,3 +239,29 @@ button.b0ss-avatar-dock:focus-visible {
     box-shadow: none;
   }
 }
+
+/* Connection dropped / reconnecting: a calm amber dot and a breathing ellipsis */
+.b0ss-avatar__label[data-state='connecting'] .b0ss-avatar__dot {
+  background: var(--warning, #e0a100);
+  animation: b0ss-connecting-dot 1.2s ease-in-out infinite;
+  box-shadow: none;
+}
+.b0ss-avatar__label[data-state='connecting'] .b0ss-avatar__label-text--in {
+  animation: b0ss-connecting-text 1.6s ease-in-out infinite;
+}
+.b0ss-avatar__label[data-state='connected'] .b0ss-avatar__dot {
+  background: var(--success, #2fb36b);
+  animation: none;
+}
+@keyframes b0ss-connecting-dot {
+  0%, 100% { opacity: 0.35; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+@keyframes b0ss-connecting-text {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .b0ss-avatar__label[data-state='connecting'] .b0ss-avatar__dot,
+  .b0ss-avatar__label[data-state='connecting'] .b0ss-avatar__label-text--in { animation: none; }
+}

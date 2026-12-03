@@ -68,6 +68,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         // The user's own words: one live bubble, faded while talking, solid once sent
         if (event.role === 'user') setLiveTurn((state) => nextLiveTurn(state, event, Date.now()));
         if (event.final === false) setPartial({ role: event.role, text: event.text });
+        else if (!event.text?.trim()) setPartial(null); // the turn was silence: its live line goes
         else if (event.text?.trim()) {
           setPartial(null);
           setTranscript((lines) => [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text, createdAt: new Date().toISOString() }]);

@@ -55,3 +55,48 @@ export function isLikelyEcho(heard, spoken, now = Date.now()) {
   }
   return false;
 }
+
+/** How close together two copies of one utterance arrive (two listeners, a resend). */
+export const DUPLICATE_WINDOW_MS = 4000;
+
+const scriptOf = (text) => {
+  const s = String(text ?? '');
+  if (/[\u0600-\u06FF]/.test(s)) return 'arabic';
+  if (/[\u0900-\u097F]/.test(s)) return 'devanagari';
+  if (/[A-Za-z]/.test(s)) return 'latin';
+  return 'other';
+};
+
+/**
+ * True when `next` is the same spoken turn as `previous` arriving a second
+ * time: the same utterance id, or within a few seconds the same words, one
+ * containing the other, or the same length of speech written in another
+ * script (Devanagari + Urdu copies of one sentence). A real follow-up
+ * ("aur ek baat") within the window is different words in the same script,
+ * so it still goes through.
+ * @param {{ text: string, at: number, uid?: string|null }|null} previous
+ * @param {{ text: string, at: number, uid?: string|null }} next
+ */
+const CROSS_SCRIPT_WINDOW_MS = 1500;
+
+export function isDuplicateTurn(previous, next) {
+  if (!previous || !next) return false;
+  if (previous.uid && next.uid && previous.uid === next.uid) return true;
+  if (next.at - previous.at > DUPLICATE_WINDOW_MS) return false;
+  const a = normalizeSpeech(previous.text);
+  const b = normalizeSpeech(next.text);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (!previous.answered && a.length >= 6 && b.length >= 6 && (a.includes(b) || b.includes(a))) return true;
+  const sa = scriptOf(previous.text);
+  const sb = scriptOf(next.text);
+  // Same words in another script (two recognisers on one utterance) arrive
+  // together; a real reply in a new language comes later and must go through.
+  if (previous.answered || next.at - previous.at > CROSS_SCRIPT_WINDOW_MS) return false;
+  if (sa !== sb && sa !== 'other' && sb !== 'other') {
+    const wa = a.split(' ').length;
+    const wb = b.split(' ').length;
+    return Math.abs(wa - wb) <= Math.max(1, Math.round(Math.max(wa, wb) * 0.4));
+  }
+  return false;
+}

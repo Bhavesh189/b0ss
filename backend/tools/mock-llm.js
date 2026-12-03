@@ -103,6 +103,14 @@ function decide(messages) {
   if (/^Scheduled run of/.test(user)) {
     return { content: 'Scheduled check done: nothing new since last run.', toolCalls: [] };
   }
+  // Agent files in chat: write two files (one scratch), then answer -> the reply carries the chip
+  if (/attach file test/i.test(user) && !hasToolCall(messages, 'file_write')) {
+    return { content: '', toolCalls: [
+      { id: 'call_fw1', name: 'file_write', arguments: JSON.stringify({ path: 'notes/attach-test.md', content: '# Notes\n\nTwo leads.' }) },
+      { id: 'call_fw2', name: 'file_write', arguments: JSON.stringify({ path: 'tmp/scratch.txt', content: 'scratch' }) },
+    ] };
+  }
+  if (/attach file test/i.test(user)) return { content: 'Saved my notes.', toolCalls: [] };
   if (/set a reminder/i.test(user) && !hasToolCall(messages, 'set_reminder')) {
     return { content: '', toolCalls: [{ id: 'call_rem1', name: 'set_reminder', arguments: JSON.stringify({ note: 'Check the scan results', inMinutes: 10 }) }] };
   }

@@ -13,6 +13,7 @@
 */
 import { useEffect } from 'react';
 import { api } from './index';
+import { setStreamUp } from './connectionStatus';
 
 const listeners = new Set();
 
@@ -30,6 +31,9 @@ function emit(event) {
     }
   });
 }
+
+// Dev only (dropped from production builds): lets the layout sweep show live screens
+if (import.meta.env?.DEV && typeof window !== 'undefined') window.__b0ssEmitLive = emit;
 
 const MIN_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30000;
@@ -61,6 +65,7 @@ export function useLiveSyncConnection(isSignedIn) {
             if (typeof event.seq === 'number') lastSeq = Math.max(lastSeq ?? 0, event.seq);
             if (event.type === 'hello') {
               backoff = MIN_BACKOFF_MS;
+              setStreamUp(true); // avatar status: back to normal ("Connected" briefly)
               if (connectedOnce) resync(); // back after a drop: catch up on screens
               connectedOnce = true;
               return;
@@ -73,6 +78,7 @@ export function useLiveSyncConnection(isSignedIn) {
         // Network drop, server restart, sleep: retry below
       }
       if (stopped) return;
+      setStreamUp(false); // avatar status: "Connecting…" (after a short grace)
       retryTimer = setTimeout(connect, backoff);
       backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
     };
@@ -93,6 +99,7 @@ export function useLiveSyncConnection(isSignedIn) {
     window.addEventListener('online', onOnline);
     return () => {
       stopped = true;
+      setStreamUp(true); // signed out: nothing to connect to
       clearTimeout(retryTimer);
       controller?.abort();
       window.removeEventListener('focus', onFocus);

@@ -610,9 +610,11 @@ export default function BotFigure({ px, state, action, streaming, colors, reduce
               <path className="bb-cap-crown" d="M74 38 C76 6 164 6 166 38 Q120 30 74 38 Z" />
               <path className="bb-cap-brim" d="M66 40 Q120 26 178 36 Q184 44 172 46 Q120 38 70 48 Q60 46 66 40 Z" />
               <path className="bb-cap-seam" d="M120 12 L120 33" />
-              <text className="bb-cap-logo" x="120" y="30" textAnchor="middle">
-                0
-              </text>
+              {/* the cap's lime "0", drawn (not text) so it never shows up in copied page text */}
+              <g className="bb-cap-logo" aria-hidden="true">
+                <ellipse cx="120" cy="24.5" rx="4.2" ry="6" />
+                <path d="M117.4 29 L122.6 20" />
+              </g>
             </g>
           </g>
         </g>

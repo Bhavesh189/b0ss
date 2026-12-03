@@ -125,6 +125,17 @@ test('gate: one free message + reply, then 402 recharge_required (no logout)', a
   assert.equal(second.body.error.details.variant, 'free');
   assert.equal(second.body.error.details.needsAccount, true, 'guests are told to sign in first');
   assert.match(second.body.error.details.text, /B0SS/);
+  // Out of recharge (r15): the message is kept and B0SS answers it in the chat
+  // with the predefined text (zero AI tokens), saved with its recharge notice.
+  assert.ok(second.body.error.details.savedUserMessageId && second.body.error.details.savedReplyId);
+  const saved = (await request.get(`/v1/chats/${chatId}/messages`).set(auth(token))).body;
+  const list = saved.items ?? saved.messages ?? [];
+  const blocked = list.find((m) => m.id === second.body.error.details.savedUserMessageId);
+  const answer = list.find((m) => m.id === second.body.error.details.savedReplyId);
+  assert.equal(blocked?.content, 'and again please');
+  assert.equal(answer?.role, 'assistant');
+  assert.equal(answer?.notice?.kind, 'recharge');
+  assert.equal(answer?.content, second.body.error.details.text);
 
   // Session is still valid (the frontend must not log out on this 402).
   assert.equal((await request.get('/v1/me').set(auth(token))).status, 200);

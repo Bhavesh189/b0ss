@@ -9,6 +9,7 @@ import { id } from '../lib/crypto.js';
 import { pageArray, newestFirst, oldestFirst, parseLimit, decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { userData, huntDir, getStore } from '../storage/userData.js';
 import { attachmentWithUrl } from './files.js';
+import { isPathAttachment, toPathAttachment } from './messageFiles.js';
 import { publishUserEvent } from './userEvents.js';
 
 export function toChat(c) {
@@ -29,9 +30,12 @@ const reactionsOf = (m) => ({ user: m.reactions?.user ?? null, agent: m.reaction
 
 export function toMessage(userId, m) {
   const out = { id: m.id, role: m.role, content: m.content, feedback: m.feedback ?? null, reactions: reactionsOf(m), createdAt: m.createdAt };
-  if (m.attachments?.length) out.attachments = m.attachments.map((a) => attachmentWithUrl(userId, a));
+  // Library uploads (id + signed url) or files B0SS wrote in its workspace (path only, see messageFiles.js)
+  if (m.attachments?.length) out.attachments = m.attachments.map((a) => (isPathAttachment(a) ? toPathAttachment(a) : attachmentWithUrl(userId, a)));
   else if (m.role === 'user') out.attachments = [];
   if (m.replyTo) out.replyTo = { messageId: m.replyTo.messageId, role: m.replyTo.role, snippet: m.replyTo.snippet };
+  // B0SS's predefined (zero-token) recharge reply: the inline Wallet card draws from this
+  if (m.notice?.kind === 'recharge') out.notice = { kind: 'recharge', variant: m.notice.variant, language: m.notice.language, dir: m.notice.dir, text: m.notice.text, action: m.notice.action, reason: m.notice.reason, needsGoogle: Boolean(m.notice.needsGoogle), needsAccount: Boolean(m.notice.needsAccount) };
   return out;
 }
 
@@ -133,8 +137,8 @@ export async function allMessages(userId, chatId) {
   return userData(userId).messages(chatId).all();
 }
 
-export async function addMessage(userId, chatId, { role, content, attachments, meta, replyTo }, { before = null } = {}) {
-  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(replyTo ? { replyTo } : {}), ...(meta ? { meta } : {}) };
+export async function addMessage(userId, chatId, { role, content, attachments, meta, replyTo, notice }, { before = null } = {}) {
+  const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(replyTo ? { replyTo } : {}), ...(meta ? { meta } : {}), ...(notice ? { notice } : {}) };
   if (before) {
     // A reply bubble that was on screen BEFORE messages the user typed while
     // it streamed: it goes above them, so a reload shows the same order.
@@ -182,6 +186,26 @@ export async function deleteUserMessage(userId, chatId, messageId) {
       items.splice(i, 1);
     });
   await publishUserEvent(userId, 'message_deleted', { chatId, messageId });
+}
+
+/**
+ * Puts the files B0SS wrote this turn on one of its replies (when the turn's
+ * last bubble was already saved before the files were known). Only assistant
+ * messages; the records come from buildMessageAttachments (already checked).
+ * Other devices get a `message_updated` live-sync event.
+ */
+export async function setMessageAttachments(userId, chatId, messageId, attachments) {
+  const updated = await userData(userId)
+    .messages(chatId)
+    .update((items) => {
+      const item = items.find((m) => m.id === messageId);
+      if (!item) throw errors.notFound('Message');
+      if (item.role !== 'assistant') throw errors.validation('Only replies carry agent files', { field: 'messageId' });
+      item.attachments = attachments;
+      return structuredClone(item);
+    });
+  await publishUserEvent(userId, 'message_updated', { chatId, message: toMessage(userId, updated) });
+  return updated;
 }
 
 export async function setFeedback(userId, chatId, messageId, value) {

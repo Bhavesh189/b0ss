@@ -2,6 +2,7 @@
  * /files — the Library — plus signed download routes (no bearer header needed).
  */
 import { Router } from 'express';
+import fs from 'node:fs';
 import multer from 'multer';
 import { z } from 'zod';
 import { asyncHandler, errors } from '../lib/errors.js';
@@ -45,6 +46,22 @@ export function fileRoutes() {
   }));
   r.get('/workspace/preview', validate({ query: z.object({ path: z.string().min(1).max(500) }) }), asyncHandler(async (req, res) => {
     res.json(await workspace.previewWorkspaceText(req.userId, req.query.path));
+  }));
+  // The in-chat file viewer: the raw bytes of one of YOUR workspace files
+  // (bearer session, so another user's path simply isn't there -> 404).
+  // `limit` = first N bytes only (text previews are capped in the viewer).
+  r.get('/workspace/content', validate({ query: z.object({ path: z.string().min(1).max(500), limit: z.string().regex(/^\d{1,9}$/).optional() }) }), asyncHandler(async (req, res) => {
+    const file = await workspace.openWorkspaceContent(req.userId, req.query.path, { limit: req.query.limit });
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`);
+    res.type(file.mimeType);
+    if (file.end < 0) return res.status(200).end();
+    res.set('Content-Length', String(file.end + 1));
+    const stream = fs.createReadStream(file.full, { start: 0, end: file.end });
+    stream.on('error', () => (res.headersSent ? res.destroy() : res.status(404).end()));
+    stream.pipe(res);
   }));
   return r;
 }

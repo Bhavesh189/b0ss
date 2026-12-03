@@ -54,16 +54,41 @@ export function prefersReducedMotion() {
   return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 }
 
+/*
+  Already revealed: a message that finished typing once (here, or live on a
+  call in step with B0SS's voice) never types again — not when its temp id is
+  swapped for the saved one, not when a list re-mounts it, not when the saved
+  copy arrives after the spoken line. Keys: the bubble's stable key
+  (clientKey ?? id) and the text itself (the call's spoken line has no id).
+*/
+const revealedKeys = new Set();
+const revealedTexts = new Set();
+const MAX_REVEALED = 500;
+const textKey = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+const remember = (set, value) => {
+  if (!value) return;
+  set.add(value);
+  if (set.size > MAX_REVEALED) set.delete(set.values().next().value);
+};
+export function markRevealed({ key = null, text = null } = {}) {
+  remember(revealedKeys, key);
+  remember(revealedTexts, textKey(text));
+}
+export function isRevealed({ key = null, text = null } = {}) {
+  return Boolean((key && revealedKeys.has(key)) || (text && revealedTexts.has(textKey(text))));
+}
+
 /**
  * @param {string} text the reply (grows while streaming)
  * @param {boolean} animate type it out (live reply) or show it at once (history)
+ * @param {string|null} key stable id of the bubble (survives temp -> saved id)
  * @returns {{ text: string, isTyping: boolean }}
  */
-export function useTypewriter(text, animate) {
+export function useTypewriter(text, animate, key = null) {
   const full = String(text ?? '');
   // Decided once per bubble: a message from history never starts typing later
   const animated = useRef(null);
-  if (animated.current === null) animated.current = Boolean(animate) && !prefersReducedMotion();
+  if (animated.current === null) animated.current = Boolean(animate) && !prefersReducedMotion() && !isRevealed({ key, text: full });
   const posRef = useRef(animated.current ? 0 : full.length);
   const [shown, setShown] = useState(posRef.current);
 
@@ -92,5 +117,9 @@ export function useTypewriter(text, animate) {
   }, [full]);
 
   const visible = Math.min(shown, full.length);
+  const done = visible >= full.length && full.length > 0;
+  useEffect(() => {
+    if (done) markRevealed({ key, text: full });
+  }, [done, key, full]);
   return { text: visible >= full.length ? full : full.slice(0, visible), isTyping: visible < full.length };
 }

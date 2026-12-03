@@ -94,3 +94,9 @@ button.all-files__crumb:focus-visible {
     display: none;
   }
 }
+
+/* The file a chat file chip linked to ("Open in Library") */
+.all-files__row--linked {
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: var(--accent-soft);
+}

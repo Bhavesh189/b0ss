@@ -584,3 +584,16 @@
     opacity: 0.6;
   }
 }
+
+/* The card slot (.call-cards, see SecureCards.css) is positioned against the
+   left column (desktop / landscape) or the whole body (portrait phones). */
+.call-screen__left,
+.call-screen__body {
+  position: relative;
+}
+@media (min-width: 600px) and (max-height: 519px) {
+  .call-screen { --call-cards-bottom: 84px; }
+}
+@media (max-width: 899px) and (min-height: 520px), (max-width: 599px) {
+  .call-screen { --call-cards-bottom: calc(150px + env(safe-area-inset-bottom)); }
+}

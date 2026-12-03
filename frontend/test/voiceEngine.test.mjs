@@ -21,7 +21,7 @@ function fakeTimers() {
 }
 
 test('a turn waits ~1.7 s of quiet; short pauses mid-thought stay in the same turn', () => {
-  assert.ok(TURN_GAP_MS >= 1600 && TURN_GAP_MS <= 2000);
+  assert.ok(TURN_GAP_MS >= 1000 && TURN_GAP_MS <= 1500);
   const clock = fakeTimers();
   const sent = [];
   const buf = createTurnBuffer({ onTurn: (x) => sent.push(x), ...clock });
@@ -49,14 +49,14 @@ test('words never get lost when the recogniser restarts without a final result',
   assert.deepEqual(sent, ['example dot com pe scan chala do bhai'], 'the unfinished tail is sent, not dropped');
 });
 
-test('server-STT end-of-turn waits for ~1.7 s of silence, not 0.9 s', () => {
+test('server-STT end-of-turn: sent ~1.4 s after he stops (a 1.2 s pause is the same turn)', () => {
   const d = createEndOfTurnDetector();
   let t = 0;
   for (; t < 1000; t += 50) d.update(0.2, t); // talking
   let fired = false;
-  for (; t < 1000 + 1500; t += 50) fired = fired || d.update(0.0, t);
-  assert.equal(fired, false, 'a 1.5 s pause is still the same turn');
-  for (; t < 1000 + 1800; t += 50) fired = fired || d.update(0.0, t);
+  for (; t < 1000 + 1200; t += 50) fired = fired || d.update(0.0, t);
+  assert.equal(fired, false, 'a 1.2 s pause is still the same turn');
+  for (; t < 1000 + 1600; t += 50) fired = fired || d.update(0.0, t);
   assert.equal(fired, true);
 });
 

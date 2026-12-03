@@ -21,7 +21,17 @@ import './ChatPage.css';
 export default function ExistingChat({ chatId }) {
   const navigate = useNavigate();
   const chat = useChat(chatId);
-  const { docked, inThread: cards } = useMemo(() => splitCards(threadCards(chat.approvals)), [chat.approvals]);
+  const { docked: realDocked, inThread: cards } = useMemo(() => splitCards(threadCards(chat.approvals)), [chat.approvals]);
+  // Dev only (dropped from production builds): the layout sweep shows N fake docked cards
+  const [devDocked, setDevDocked] = useState(null);
+  useEffect(() => {
+    if (!import.meta.env.DEV) return undefined;
+    const platforms = ['hackerone', 'bugcrowd', 'intigriti'];
+    window.__b0ssDock = (count) =>
+      setDevDocked(platforms.slice(0, count).map((platform) => ({ id: `dev_${platform}`, kind: 'connect', status: 'pending', platform, platformName: platform, title: `Connect ${platform}`, description: 'Needed to read your programs.' })));
+    return () => delete window.__b0ssDock;
+  }, []);
+  const docked = devDocked ?? realDocked;
   const lastMessage = chat.messages[chat.messages.length - 1];
   const { containerRef, isAtBottom, scrollToBottom } = useStickToBottom(
     `${chat.messages.length}:${lastMessage?.content.length ?? 0}:${chat.status}:${cards.length}:${docked.length}`,

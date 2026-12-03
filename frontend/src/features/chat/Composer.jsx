@@ -5,7 +5,6 @@ import Kbd from '../../components/Kbd';
 import { FEATURES, LIMITS, SHORTCUTS } from '../../config/app';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
-import RechargeCard from '../recharge/RechargeCard';
 import { useCallNotice } from '../call/callNotice';
 import { useHotkeys } from '../../hooks/useHotkeys';
 import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
@@ -23,7 +22,7 @@ import { ReplyPreview } from './ReplyQuote';
 */
 export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, placeholder: customPlaceholder, showHint = true, className = '', replyTo = null, onCancelReply }) {
   const { settings } = useSettings();
-  const { needsRecharge, rechargeNotice } = useAuth();
+
   const callNotice = useCallNotice();
   const [text, setText] = useState(initialText);
   const textareaRef = useRef(null);
@@ -119,7 +118,8 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
   const placeholder = dictation.isListening ? t('chat.listening') : customPlaceholder ?? t('chat.placeholder', { name: settings.assistantName });
 
   // Message gate: the free message (or the balance) is used, so recharging is the way on
-  if (needsRecharge) return <RechargeCard className={className} notice={rechargeNotice} />;
+  // Out of recharge: the input stays. A message still goes into the chat and
+  // B0SS answers it there with the predefined text + the Wallet card (no banner).
 
   return (
     <div className={`composer ${className}`}>

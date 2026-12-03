@@ -63,8 +63,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       const player = createAudioPlayer();
       const voice = createDeviceVoice(voiceId);
-      // On-device models (voiceEngine.js): start loading now, never wait for them
-      engine.prepareForCall();
+      // On-device models (voiceEngine.js) are only for calls without server
+      // Whisper: with it (Groq whisper-large-v3) the server writes every turn,
+      // which is far more accurate, and nothing heavy loads on the device.
+      if (!serverStt) engine.prepareForCall();
       const modelVoice = createModelVoice(kokoroName(voiceId));
       // A device voice the user picked always speaks; otherwise Kokoro (its pick, or the default) for English
       let userPickedVoice = String(voiceId ?? '').startsWith('device:');
@@ -87,6 +89,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let segmentStartAt = null; // VAD: when the current utterance started
       let serverListeningShown = false; // server STT: the "listening…" bubble is up
       let discardRecording = false; // server STT: dropping a recording that held B0SS's voice
+      let modelStarting = false; // on-device VAD is starting (never two at once)
+      let liveWords = null; // server STT: a display-only browser recogniser for the live bubble
+      let liveText = { finals: '', interim: '' }; // what it heard in the current turn
+      let serverSttOn = Boolean(serverStt); // false after the server said its Whisper is unavailable
       const detector = createBargeInDetector();
       const endOfTurn = createEndOfTurnDetector();
 
@@ -94,20 +100,31 @@ export function createCallApi(http, { voiceSocketUrl }) {
       const turns = createTurnBuffer({
         onTurn: (text) => {
           if (isLikelyEcho(text, spoken, Date.now())) return;
-          socket.send({ type: 'text', text });
+          socket.send({ type: 'text', text, uid: newUid() });
         },
       });
 
       const socket = openSocket(url.toString(), {
         onMessage(message) {
           if (message.type === 'audio') {
-            const text = awaitingAudio ?? '';
-            awaitingAudio = null;
-            startSpeaking(text, 'audio');
+            // A reply can come in parts (first sentence first, then the rest):
+            // only part 0 starts the line, only the last part ends it.
+            const isFirst = !(message.part > 0);
+            const isLast = message.last !== false;
+            if (isFirst) {
+              const text = awaitingAudio ?? '';
+              awaitingAudio = null;
+              startSpeaking(text, 'audio');
+              // Server audio has no word events: the typewriter estimates from now
+              onEvent({ type: 'speech', state: 'progress', text, boundary: 'start', charIndex: 0, charLength: 0 });
+            }
             player.enqueue(message.data, message.mimeType);
-            // Server audio has no word events: the typewriter estimates from now
-            onEvent({ type: 'speech', state: 'progress', text, boundary: 'start', charIndex: 0, charLength: 0 });
-            player.whenIdle(estimateSpeechMs(text) * 3 + 5000).then(() => speaking?.kind === 'audio' && finishSpeaking(false));
+            if (isLast) endAudioLineWhenPlayed();
+          } else if (message.type === 'audio_end') {
+            endAudioLineWhenPlayed();
+          } else if (message.type === 'stt_fallback') {
+            // The server's Whisper is down or out of free requests: listen on the device
+            useDeviceListening();
           } else if (message.type === 'caption' && message.role === 'assistant' && message.final !== false) {
             onEvent(message);
             if (message.speak) {
@@ -151,12 +168,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
       });
       socket.send({ type: 'auth', token: tokenStore.get(), caps: ['playback', 'eot'] });
 
+      function endAudioLineWhenPlayed() {
+        const text = speaking?.text ?? '';
+        player.whenIdle(estimateSpeechMs(text) * 3 + 5000).then(() => speaking?.kind === 'audio' && finishSpeaking(false));
+      }
+
+      /** A fresh id for one utterance, so the server can never save it twice. */
+      const newUid = () => (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+
       function startSpeaking(text, kind) {
         const now = Date.now();
         speaking = { text, startedAt: now, kind };
         spoken.push({ text, startedAt: now, endsAt: now + estimateSpeechMs(text) });
         if (spoken.length > 4) spoken.shift();
         turns.clear(); // nothing half-heard before B0SS spoke is a new turn
+        liveText = { finals: '', interim: '' };
         detector.reset();
         onEvent({ type: 'speech', state: 'start', text, durationMs: estimateSpeechMs(text), rate: SPEECH_RATE });
       }
@@ -215,11 +241,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (!code || code === heardLang) return;
         heardLang = code;
         recognizer?.setLanguage(code);
+        liveWords?.setLanguage(code);
       }
 
       /* ---- On-device listening: Silero VAD cuts the turn, Whisper writes it ---- */
       async function startModelListening() {
-        if (listenMode === 'model' || ended || sttGuard.tripped) return;
+        if (listenMode === 'model' || modelStarting || ended || sttGuard.tripped || serverSttOn) return;
+        modelStarting = true; // the engine can report "ready" more than once: one VAD only
         try {
           const started = await engine.startVad(micStream, {
             silenceMs: 1600,
@@ -248,6 +276,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
           listenMode = 'model';
         } catch {
           sttGuard.trip(); // VAD could not start here: stay on the fallback
+        } finally {
+          modelStarting = false;
         }
       }
 
@@ -268,7 +298,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
           const text = stripEcho(String(out.text ?? '').trim(), spoken, Date.now());
           if (text && !isLikelyEcho(text, spoken, Date.now())) {
             onEvent({ type: 'caption', role: 'user', text, final: false });
-            socket.send({ type: 'text', text });
+            socket.send({ type: 'text', text, uid: newUid() });
             const lang = preferHindiOverUrdu(out.language, language);
             if (lang && lang !== heardLang) heardLang = lang;
           } else onEvent({ type: 'caption', role: 'user', text: '', final: false });
@@ -288,12 +318,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
       }
 
       function startFallbackListening() {
-        if (serverStt) {
+        if (serverSttOn) {
           listenMode = 'server';
           recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
           // The server drops audio while B0SS speaks; don't even send it
           recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && !discardRecording && socket.sendBinary(event.data);
           recorder.start(AUDIO_CHUNK_MS);
+          startLiveWords();
         } else if (Recognition) {
           listenMode = 'device';
           recognizer = createRecognizer({ language: heardLang, onHeard, onRestart: () => turns.promoteTail(), isActive: () => !ended && !muted });
@@ -304,17 +335,81 @@ export function createCallApi(http, { voiceSocketUrl }) {
         }
       }
 
+      /*
+        Live words while the user talks (server STT calls), like Muse: a
+        display-only browser recogniser grows the faded bubble word by word.
+        It never sends anything; when the turn ends the server's Whisper text
+        replaces it and the bubble turns solid (sent once). Desktop only: on
+        phones the browser recogniser fights MediaRecorder for the mic, so the
+        bubble shows "…" until Whisper's words arrive.
+      */
+      function startLiveWords() {
+        if (!Recognition || liveWords || ended) return;
+        const coarse = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+        if (coarse) return;
+        liveWords = createRecognizer({
+          language: heardLang,
+          onHeard: (text, isFinal) => {
+            if (listenMode !== 'server' || muted || ended || speaking) return;
+            const clean = stripEcho(String(text ?? '').trim(), spoken, Date.now());
+            if (isFinal) {
+              if (clean) liveText.finals = `${liveText.finals} ${clean}`.trim();
+              liveText.interim = '';
+            } else liveText.interim = clean;
+            const words = `${liveText.finals} ${liveText.interim}`.trim();
+            if (words && !isLikelyEcho(words, spoken, Date.now())) {
+              serverListeningShown = true;
+              onEvent({ type: 'caption', role: 'user', text: words, final: false });
+            }
+          },
+          onRestart: () => {
+            if (liveText.interim) liveText = { finals: `${liveText.finals} ${liveText.interim}`.trim(), interim: '' };
+          },
+          isActive: () => !ended && !muted && listenMode === 'server',
+        });
+        liveWords.onError = () => {
+          liveWords?.stop(); // no live words here (e.g. no network for it): the "…" bubble stays
+          liveWords = null;
+        };
+        if (!muted) liveWords.start();
+      }
+
+      function stopLiveWords() {
+        liveWords?.stop();
+        liveWords = null;
+        liveText = { finals: '', interim: '' };
+      }
+
+      /** Server Whisper unavailable: the rest of the call listens on the device. */
+      function useDeviceListening() {
+        if (!serverSttOn) return;
+        serverSttOn = false;
+        stopLiveWords();
+        if (recorder) {
+          recorder.onstop = null;
+          recorder.ondataavailable = null;
+          if (recorder.state !== 'inactive') recorder.stop();
+        }
+        recorder = null;
+        listenMode = null;
+        startFallbackListening();
+      }
+
       // Server STT: close this utterance as one complete recording (with its own
       // header), tell the server the turn ended, then start recording the next one.
       function endServerTurn() {
         serverListeningShown = false;
+        liveText = { finals: '', interim: '' }; // the next turn's live words start fresh
+        liveWords?.restart(); // late words of this turn never start a second bubble
         if (!recorder || recorder.state !== 'recording') return;
-        recorder.onstop = () => {
-          recorder.onstop = null;
-          socket.send({ type: 'eot' });
-          if (!ended) recorder.start(AUDIO_CHUNK_MS);
+        const uid = newUid();
+        const rec = recorder;
+        rec.onstop = () => {
+          rec.onstop = null;
+          socket.send({ type: 'eot', uid });
+          if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
-        recorder.stop();
+        rec.stop();
       }
 
       // Server STT: when B0SS stops talking, start a brand-new recording. The
@@ -322,14 +417,16 @@ export function createCallApi(http, { voiceSocketUrl }) {
       // dropped the recording's header, so turn 2 onwards could not be decoded.
       function restartServerRecording() {
         endOfTurn.reset();
+        liveText = { finals: '', interim: '' };
         if (!recorder || recorder.state === 'inactive' || ended) return;
         discardRecording = true;
-        recorder.onstop = () => {
-          recorder.onstop = null;
+        const rec = recorder;
+        rec.onstop = () => {
+          rec.onstop = null;
           discardRecording = false;
-          if (!ended) recorder.start(AUDIO_CHUNK_MS);
+          if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
-        recorder.stop();
+        rec.stop();
       }
 
       function stopListening() {
@@ -337,6 +434,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (recorder && recorder.state !== 'inactive') recorder.stop();
         micStream?.getTracks().forEach((track) => track.stop());
         recognizer?.stop();
+        stopLiveWords();
         vad?.destroy?.();
         vad = null;
         levelMeter?.stop();
@@ -356,7 +454,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
             const now = Date.now();
             if (endOfTurn.update(level, now)) endServerTurn();
             // The server writes the words after the turn: a "listening…" bubble meanwhile
-            else if (!serverListeningShown && endOfTurn.isTalking(now)) {
+            else if (!serverListeningShown && !liveText.finals && !liveText.interim && endOfTurn.isTalking(now)) {
               serverListeningShown = true;
               onEvent({ type: 'caption', role: 'user', text: '…', final: false });
             }
@@ -366,7 +464,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         // The call starts at once on the fallback and switches when the model is ready.
         startFallbackListening();
         unsubscribeEngine = engine.subscribe((st) => {
-          if (st.listen === 'ready' && listenMode !== 'model' && !ended) startModelListening();
+          if (st.listen === 'ready' && listenMode !== 'model' && !ended && !serverSttOn) startModelListening();
         });
       } catch {
         onEvent({ type: 'error', error: { code: 'mic_blocked' } });
@@ -381,10 +479,12 @@ export function createCallApi(http, { voiceSocketUrl }) {
           }
           if (muted) {
             recognizer?.stop();
+            liveWords?.stop();
             vad?.pause?.();
             turns.clear();
           } else {
             recognizer?.start();
+            liveWords?.start();
             vad?.start?.();
           }
           socket.send({ type: 'mute', muted });
@@ -460,7 +560,10 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
       if (wanted && isActive()) setTimeout(() => wanted && isActive() && start(), 120);
     };
     r.onerror = (event) => {
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') wanted = false;
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed' || event.error === 'audio-capture') {
+        wanted = false;
+        api.onError?.(event.error);
+      }
     };
     return r;
   };
@@ -477,7 +580,8 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
     }
   }
 
-  return {
+  const api = {
+    onError: null, // set by the caller: the recogniser can't run here
     start,
     /** A fresh session (same language): the next phrase never continues the last one. */
     restart() {
@@ -515,6 +619,7 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
       running = false;
     },
   };
+  return api;
 }
 
 /* ------------------------------------------------------------------------ */

@@ -69,7 +69,7 @@ export function createStandbyApi() {
     },
     goals: { list: emptyList, create: notLive, update: notLive, pause: notLive, resume: notLive, remove: notLive },
     feed: { list: async () => ({ items: [], nextCursor: null, mine: [], awaitingDisclosure: 0 }), setOptOut: notLive, verifyBugcrowd: notLive, adminList: async () => ({ items: [] }), adminSetHidden: notLive },
-    library: { list: emptyPage, upload: notLive, remove: notLive, getDownloadUrl: notLive, preview: notLive, listWorkspace: async () => ({ path: '', breadcrumbs: [{ name: 'workspace', path: '' }], items: [], total: 0, nextCursor: null }), getWorkspaceDownloadUrl: notLive, previewWorkspace: notLive },
+    library: { list: emptyPage, upload: notLive, remove: notLive, getDownloadUrl: notLive, preview: notLive, listWorkspace: async () => ({ path: '', breadcrumbs: [{ name: 'workspace', path: '' }], items: [], total: 0, nextCursor: null }), getWorkspaceDownloadUrl: notLive, previewWorkspace: notLive, getWorkspaceContent: notLive },
     warroom: { graph: async () => ({ targets: [], nodes: [], edges: [], chains: [] }), timeline: emptyList, setChainStatus: notLive, removeNode: notLive },
     settings: {
       get: async () => ({ ...DEFAULT_SETTINGS, ...readLocalSettings() }),

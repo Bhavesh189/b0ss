@@ -25,11 +25,12 @@ import { memoryContextBlock, extractMemories } from './memory.js';
 import { resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
-import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent } from './chats.js';
+import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent, setMessageAttachments } from './chats.js';
+import { filesFromToolCall, addTurnFiles, buildMessageAttachments } from './messageFiles.js';
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
-import { consumeMessage, rememberLanguage, refundFreeMessage } from './messageGate.js';
+import { consumeMessage, rememberLanguage, refundFreeMessage, RECHARGE_REQUIRED_CODE } from './messageGate.js';
 import { detectUserLanguage } from './rechargeText.js';
 import { redactSecrets } from '../lib/redact.js';
 import { isAdminUser } from '../lib/controlToken.js';
@@ -51,13 +52,14 @@ class WaitingError extends Error {
 // Prompt
 // ---------------------------------------------------------------------------
 
-function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '' }) {
+function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '', userName = '' }) {
   const fallback = { en: 'English', hi: 'Hindi (Devanagari)', hinglish: 'Hinglish (Hindi in Roman script, casual)' }[settings.replyLanguage] ?? 'English';
   const lang = detectLanguage(userText)?.name ?? fallback;
   const lines = [
     `You are ${settings.assistantName || 'B0SS'}, an autonomous bug bounty hunting agent. You think and plan for yourself: there is no script. Given a target or a question, decide what to do next, call tools, follow the leads you find, verify what you claim, and report honestly.`,
     `LANGUAGE: always reply in the language and script the user is writing in, and switch whenever they switch (Hindi in Devanagari → Hindi in Devanagari, Hinglish → Hinglish, English → English, any other language → that language). Their latest message is in ${lang}, so reply in ${lang}. If a message is too short to tell, use ${fallback}. Code, commands, URLs and report templates stay as they are. Be ${settings.speakingStyle === 'concise' ? 'brief and to the point' : settings.speakingStyle === 'detailed' ? 'thorough, with detail' : 'clear and balanced'}.`,
     `You are working inside a hunt. Everything you do is logged and shown to the user as it happens.`,
+    accountNameLine(userName),
     ``,
     `AUTHORISATION (the one hard rule): only test targets that are in scope of a program the user is enrolled in, or assets they verified they own. Never test anything else, and never help test anything else. Respect each program's rules and rate limits. If a target is not in scope, say so and stop — do not work around it.`,
     scope.assets.length
@@ -81,6 +83,21 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `REACTIONS: you may react to the user's message with react_to_message, but rarely — only when it genuinely fits (they thank you, share a win, make a clear joke). Never on routine requests or questions, never more than once per turn, and still write your normal reply. If a note says the user reacted to one of your messages, you may acknowledge it in a few words when natural; otherwise ignore it.`,
   ];
   return lines.filter((l) => l !== '').join('\n');
+}
+
+/** The blocked message + B0SS's predefined recharge reply, both saved in the hunt. */
+async function saveRechargeExchange(userId, chatId, { content, replyTo, details }) {
+  const userMessage = await addMessage(userId, chatId, { role: 'user', content, replyTo });
+  const reply = await addMessage(userId, chatId, { role: 'assistant', content: details.text || 'Your recharge has finished.', notice: { kind: 'recharge', ...details } });
+  await touchChat(userId, chatId, { preview: String(content).slice(0, 120) });
+  return { savedUserMessageId: userMessage.id, savedReplyId: reply.id };
+}
+
+/** Who the user is, from their account (B0SS never has to guess or ask). */
+export function accountNameLine(userName) {
+  const name = String(userName ?? '').replace(/[\r\n"]/g, ' ').trim().slice(0, 60);
+  if (!name) return '';
+  return `User's account name: ${name}. Asked their name, answer this; a name heard on a call never replaces it.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -107,9 +124,21 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
   // recharged balance. Throws 402 recharge_required with the localized text.
   // A regenerated reply costs the same as a new message (Bhavesh's rule), so it
   // goes through the same gate: free messages / test-mode limit / balance.
-  const gate = await consumeMessage(userId, { language, deviceHash });
-  // Out of tokens / platform budget? Answer 402 now, before the stream starts.
-  await assertWithinBudget(userId, { free: Boolean(gate.free) });
+  let gate;
+  try {
+    gate = await consumeMessage(userId, { language, deviceHash });
+    // Out of tokens / platform budget? Answer 402 now, before the stream starts.
+    await assertWithinBudget(userId, { free: Boolean(gate.free) });
+  } catch (err) {
+    // Out of recharge (Bhavesh 2026-12-03 20:13): the message still goes into the
+    // chat, and B0SS itself answers with the predefined text in the user's
+    // language plus the inline Wallet card. Zero AI tokens; saved, so a reload
+    // or another device shows the same exchange. Still a 402 for the client.
+    if (err?.code === RECHARGE_REQUIRED_CODE && !regenerateOf && !editOf && String(content ?? '').trim()) {
+      err.details = { ...(err.details ?? {}), ...(await saveRechargeExchange(userId, chatId, { content, replyTo, details: err.details ?? {} }).catch(() => ({}))) };
+    }
+    throw err;
+  }
 
   let userMessage = null;
 
@@ -385,11 +414,13 @@ export async function runTurn(job) {
   let steps = checkpoint.steps ?? 0;
   let tokensUsed = checkpoint.tokensUsed ?? 0;
   let replyText = checkpoint.replyText ?? '';
+  // Workspace files written / shared this turn: attached to the final reply as file chips
+  let turnFiles = checkpoint.turnFiles ?? [];
   // Per-turn token cap: small for the one free message, none for admins.
   const owner = await User.findById(userId, { isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
   const budget = job.payload?.freeTurn ? config.FREE_MESSAGE_TOKEN_BUDGET : isAdminUser(owner) ? Infinity : config.AGENT_TOKEN_BUDGET_PER_HUNT;
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, replyText });
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, replyText, turnFiles });
   let lastSegment = null; // the newest reply bubble already saved in this turn
 
   // Text written so far becomes its own bubble, so what comes next (after a card,
@@ -449,11 +480,12 @@ export async function runTurn(job) {
 
   try {
     requireLlm();
-    const [settings, profile, toggles, scope] = await Promise.all([
+    const [settings, profile, toggles, scope, account] = await Promise.all([
       getSettings(userId),
       getProfile(userId),
       getToggles(userId),
       resolveScope(userId),
+      User.findById(userId, { name: 1 }).lean().catch(() => null),
     ]);
     const userMessage = (await allMessages(userId, chatId)).find((m) => m.id === job.payload.userMessageId);
     if (!userMessage) throw errors.notFound('Message');
@@ -463,12 +495,12 @@ export async function runTurn(job) {
     await emitStatus(userId, chatId, turn.state, turn.label, turn.action);
 
     if (!transcript) {
-      const history = (await allMessages(userId, chatId)).filter((m) => m.id !== userMessage.id);
+      const history = (await allMessages(userId, chatId)).filter((m) => m.id !== userMessage.id && !m.notice); // predefined recharge replies are not the AI's words
       const memories = await memoryContextBlock(userId, userMessage.content);
       // Reactions the user left since the last turn: told to the agent once (taken = cleared).
       const reactionNotes = await takeReactionNotes(userId, chatId);
       transcript = [
-        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content }) },
+        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content, userName: account?.name }) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
         ...(reactionNotes.length ? [{ role: 'system', content: reactionNotes.join('\n') }] : []),
         // A reply carries the quoted message in front of the text (short, for tokens).
@@ -554,7 +586,9 @@ export async function runTurn(job) {
           const step = toolStatus(tc.name, args);
           await emitStatus(userId, chatId, step.state, step.label, step.action);
         }
-        settled.push({ tc, result: await runTool(ctx, tools, tc) });
+        const result = await runTool(ctx, tools, tc);
+        turnFiles = addTurnFiles(turnFiles, filesFromToolCall(tc.name, args, result));
+        settled.push({ tc, result });
       }
       // The assistant message with the tool calls comes before the tool results.
       transcript.push({
@@ -591,9 +625,14 @@ export async function runTurn(job) {
 
     // Save the reply, update the hunt, extract memories, notify.
     // Nothing new after the last saved bubble: that bubble is the reply (no empty "Done.").
-    const assistantMessage = !replyText.trim() && lastSegment
+    // Files B0SS wrote this turn ride on that reply as chips (checked paths, see messageFiles.js).
+    const attachments = await buildMessageAttachments(userId, turnFiles).catch(() => []);
+    let assistantMessage = !replyText.trim() && lastSegment
       ? lastSegment
-      : await addMessage(userId, chatId, { role: 'assistant', content: replyText || 'Done.', meta: { model: pickModel('strong'), tokens: tokensUsed } });
+      : await addMessage(userId, chatId, { role: 'assistant', content: replyText || 'Done.', attachments, meta: { model: pickModel('strong'), tokens: tokensUsed } });
+    if (assistantMessage === lastSegment && attachments.length) {
+      assistantMessage = await setMessageAttachments(userId, chatId, lastSegment.id, attachments).catch(() => lastSegment);
+    }
     const preview = replyText.replace(/[#*`>\n]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
     let title = chat.title;
     if (!title) {

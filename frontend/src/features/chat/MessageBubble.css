@@ -175,47 +175,9 @@
   flex: 1;
 }
 
-/* ---------- Actions ---------- */
-
-.message__actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  margin-top: 6px;
-  margin-left: -8px;
-  opacity: 0;
-  transition: opacity var(--duration-fast) ease;
-}
-
-.message__actions--end {
-  margin: 0 -6px 0 0;
-}
-
-.message__actions .icon-button {
-  width: 28px;
-  height: 28px;
-  color: var(--text-faint);
-}
-
-.message:hover .message__actions,
-.message:focus-within .message__actions,
-.message--last.message--assistant .message__actions {
-  opacity: 1;
-}
-
-.message__time {
-  padding: 0 var(--space-2);
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
-}
-
-@media (hover: none) {
-  .message__actions {
-    opacity: 1;
-  }
-}
+/* ---------- Actions ----------
+   There are none on screen: every message action lives in the right-click
+   menu / long-press sheet (MessageMenu). */
 
 /* ---------- Attachments ---------- */
 
@@ -250,6 +212,89 @@
 
 .message__attachment-size {
   color: var(--text-faint);
+}
+
+/* Files B0SS wrote this turn (chips under its reply; open the file viewer) */
+.message__files {
+  list-style: none;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.message__file {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: min(320px, 100%);
+  padding: 6px 12px 6px 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--duration-fast) ease, background-color var(--duration-fast) ease, transform 160ms var(--ease-spring);
+}
+
+.message__file:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.message__file:active {
+  transform: scale(0.98);
+}
+
+.message__file:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.message__file-badge {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.02em;
+}
+
+.message__file-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.message__file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.message__file-meta {
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message__file {
+    transition: none;
+  }
 }
 
 @keyframes message-in {
@@ -346,12 +391,6 @@
 }
 .message__notice[dir='rtl'] {
   text-align: right;
-}
-
-/* While a reply types itself out its buttons keep their space (no jump at the end) but stay hidden */
-:root .message .message__actions--typing {
-  opacity: 0;
-  pointer-events: none;
 }
 
 /* The focusable bubble (for Shift+F10) shows no ring on mouse focus */

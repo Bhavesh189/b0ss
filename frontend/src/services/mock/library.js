@@ -59,6 +59,10 @@ export const mockLibraryApi = {
   async previewWorkspace() {
     return { text: '', truncated: false };
   },
+  async getWorkspaceContent() {
+    await delay();
+    return new Blob([''], { type: 'text/plain' });
+  },
   async remove(fileId) {
     await delay(150);
     db.files = db.files.filter((file) => file.id !== fileId);

@@ -544,3 +544,29 @@
   padding-top: var(--space-3);
   border-top: 1px solid var(--border);
 }
+
+/* Connecting: the avatar dims a little and a soft scan line passes over it.
+   The idle look-around keeps playing underneath. */
+.avatar-panel[data-connection='connecting'] .avatar-panel__stage {
+  position: relative;
+  filter: saturate(0.55) brightness(0.92);
+  transition: filter 0.4s ease;
+}
+.avatar-panel[data-connection='connecting'] .avatar-panel__stage::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--accent) 22%, transparent) 50%, transparent 100%);
+  background-size: 100% 40%;
+  background-repeat: no-repeat;
+  animation: avatar-connect-scan 2.2s ease-in-out infinite;
+}
+@keyframes avatar-connect-scan {
+  0% { background-position: 0 -40%; }
+  100% { background-position: 0 140%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .avatar-panel[data-connection='connecting'] .avatar-panel__stage::after { animation: none; opacity: 0.4; }
+}

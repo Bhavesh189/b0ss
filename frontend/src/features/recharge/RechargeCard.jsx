@@ -1,11 +1,18 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Button from '../../components/Button';
 import GoogleButton, { isGoogleSignInAvailable } from '../../components/auth/GoogleButton';
 import { useAuth } from '../../context/AuthContext';
 import { ROUTES } from '../../config/app';
 import { t } from '../../i18n';
+import { useToast } from '../../context/ToastContext';
 import { errorMessage } from '../../utils/errors';
+import { useAsync } from '../../hooks/useAsync';
+import { api } from '../../services';
+import { formatMoney, formatTokens } from '../../utils/tokens';
+import { detectRegion } from '../../utils/region';
+import UpiPayDialog from '../settings/UpiPayDialog';
+import { announceUsageChanged } from '../usage/useTokenUsage';
 import './RechargeCard.css';
 
 /*
@@ -82,9 +89,11 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
           ) : (
             <p className="recharge-card__note">{t('errors.googleNotConfigured')}</p>
           )
+        ) : variant === 'inline' ? (
+          <InlinePacks />
         ) : (
           <Link to={ROUTES.settingsSection('wallet')} className="recharge-card__link">
-            <Button variant="primary" size={variant === 'inline' ? 'sm' : 'md'}>{t('recharge.cta')}</Button>
+            <Button variant="primary" size="md">{t('recharge.cta')}</Button>
           </Link>
         )}
         {error && (
@@ -94,5 +103,71 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
         )}
       </div>
     </section>
+  );
+}
+
+/*
+  The token packs right inside B0SS's recharge reply: tap a pack and the UPI
+  QR (exact amount) opens here, no trip to Settings. Outside India, or while
+  payments are closed, the Wallet link stays the way in.
+*/
+function InlinePacks() {
+  const wallet = useAsync(() => api.wallet.get().catch(() => null), []);
+  const region = useMemo(() => detectRegion(), []);
+  const toast = useToast();
+  const [busyId, setBusyId] = useState(null);
+  const [order, setOrder] = useState(null);
+  const data = wallet.data;
+  const inIndia = (data?.paymentRegions ?? ['IN']).includes(region);
+  const ready = Boolean(data?.paymentsAvailable) && !(data?.platformMode === 'test' && data?.topupsOpen === false);
+  const walletLink = (
+    <Link to={ROUTES.settingsSection('wallet')} className="recharge-card__link">
+      <Button variant="secondary" size="sm">{t('recharge.cta')}</Button>
+    </Link>
+  );
+  if (wallet.isLoading) return null;
+  if (!data?.packs?.length || !ready || !inIndia) return walletLink;
+
+  const buy = async (pack) => {
+    setBusyId(pack.id);
+    try {
+      setOrder(await api.wallet.createTopup({ packId: pack.id, region }));
+    } catch (failure) {
+      toast.error(errorMessage(failure));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <>
+      <div className="recharge-packs" role="list" aria-label={t('wallet.topUp')}>
+        {data.packs.map((pack) => (
+          <button
+            key={pack.id}
+            type="button"
+            role="listitem"
+            className={`recharge-pack ${pack.badge ? 'recharge-pack--featured' : ''}`}
+            onClick={() => buy(pack)}
+            disabled={Boolean(busyId)}
+            aria-busy={busyId === pack.id || undefined}
+          >
+            <span className="recharge-pack__name">{pack.name}</span>
+            <span className="recharge-pack__tokens">{formatTokens(pack.tokens)} {t('wallet.tokens')}</span>
+            <span className="recharge-pack__price">{formatMoney(pack.price)}</span>
+          </button>
+        ))}
+      </div>
+      {order && (
+        <UpiPayDialog
+          order={order}
+          onClose={() => setOrder(null)}
+          onSubmitted={() => {
+            wallet.reload();
+            announceUsageChanged();
+          }}
+        />
+      )}
+    </>
   );
 }

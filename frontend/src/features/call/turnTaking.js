@@ -187,7 +187,7 @@ export function createBargeInDetector({ minLevel = 0.06, ratio = 2.2, holdMs = 3
 }
 
 /** How long the user may pause before their turn counts as finished. */
-export const TURN_GAP_MS = 1700;
+export const TURN_GAP_MS = 1400; // Bhavesh: sent ~1–1.5 s after he stops (1.7 s felt slow)
 
 /**
  * Joins the user's sentences until a quiet gap, then flushes them as one turn.

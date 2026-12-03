@@ -367,7 +367,7 @@ export function buildTools(ctx) {
 
     tool(
       'file_write',
-      'Write a file into the agent workspace. Files are saved to the user\'s Library automatically, grouped by this hunt: use reports/, logs/, screenshots/, exports/, evidence/ or notes/ folders. Paths under tmp/ or scratch/ stay private scratch.',
+      'Write a file into the agent workspace. Files are saved to the user\'s Library automatically, grouped by this hunt: use reports/, logs/, screenshots/, exports/, evidence/ or notes/ folders. Paths under tmp/ or scratch/ stay private scratch. Files you write are also attached to your reply in the chat as file chips the user can open.',
       obj({ path: str('Workspace-relative path'), content: str('File contents') }, ['path', 'content']),
       async ({ path: p, content }) => {
         const res = await writeFile(userId, p, content);
@@ -402,7 +402,7 @@ export function buildTools(ctx) {
 
     tool(
       'share_file',
-      'Share a workspace file with the user: it appears in their Library with a download link.',
+      'Share a workspace file with the user: it is attached to your reply in the chat as a file chip they can open, and appears in their Library with a download link. Use it for a file you did not just write (e.g. something from an earlier hunt or under tmp/).',
       obj({ path: str('Workspace-relative path'), name: str('Display name (optional)') }, ['path']),
       async ({ path: p, name }) => ({ ok: true, file: await shareWorkspaceFile(userId, p, { name, chatId }) }),
     ),
