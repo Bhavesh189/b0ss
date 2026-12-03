@@ -23,6 +23,7 @@ import { appendEvent } from '../storage/eventLog.js';
 import { chatCompletions, pickModel } from './llm.js';
 import { logger } from '../lib/logger.js';
 import { consumeMessage, accessMode, rechargeRequiredError, RECHARGE_REQUIRED_CODE } from './messageGate.js';
+import { isBlocked, blockedError } from './abuse.js';
 import { detectUserLanguage } from './rechargeText.js';
 import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
@@ -269,6 +270,9 @@ async function callCard(userId, callId, toolCall) {
 export async function createCall(userId, { voiceId = null, chatId = null, ringId = null } = {}) {
   // A call is a conversation: it needs the free message or a recharged balance.
   const user = await User.findById(userId).lean();
+  // Abuse-blocked first, like the chat gate: a blocked account gets the 403
+  // "contact Support" notice, never the 402 recharge card.
+  if (isBlocked(user)) throw blockedError(user);
   if (accessMode(user) === 'blocked') throw rechargeRequiredError(user);
   // Started from a hunt: the call continues that same conversation.
   if (chatId) {
@@ -741,9 +745,16 @@ export function attachVoiceServer(httpServer) {
     /**
      * Says one line: caption + audio (when TTS is configured). With playback
      * acks it resolves when the client finished playing it (or was cut off);
-     * otherwise right away.
+     * otherwise right away. A turn reply passes its own language (the reply
+     * must stay in the language of the message it answers, even if a newer
+     * turn flipped the shared `lang` meanwhile) and an isStale check: when a
+     * newer turn arrived, this line is never sent — the newer turn answers
+     * both. Lines without a turn (hang-up, idle check-in, ring opening) use
+     * the current language and are never stale.
      */
-    async function speak(text) {
+    async function speak(text, { langCode = lang.code, isStale = null } = {}) {
+      const stale = () => isStale?.() ?? false;
+      if (stale()) return { interrupted: true };
       send({ type: 'state', state: 'speaking' });
       idle?.pause();
       audioBuf = []; // nothing heard before or during this line is the user
@@ -754,9 +765,9 @@ export function attachVoiceServer(httpServer) {
       if (spokenLines.length > 4) spokenLines.shift();
       let sentAudio = false;
       try {
-        const v = voiceForLanguage(voiceId, lang.code);
+        const v = voiceForLanguage(voiceId, langCode);
         // Only the spoken version drops links, code and symbols; the caption keeps all.
-        const say = speakable(text, lang.code).slice(0, LIMITS.ttsChars);
+        const say = speakable(text, langCode).slice(0, LIMITS.ttsChars);
         const edge = edgeVoiceFor(voiceId);
         if (edge && say) {
           // B0SS's default voice (Andrew Multilingual). The first sentence is made
@@ -764,19 +775,22 @@ export function attachVoiceServer(httpServer) {
           // plays. Errors / no first audio within EDGE_TTS_TIMEOUT_MS: the client
           // voice speaks the reply instead.
           const [first, rest] = splitFirstSentence(say);
-          const audio = await edgeSpeech(first, { voice: edge, lang: lang.code });
+          const audio = await edgeSpeech(first, { voice: edge, lang: langCode });
+          if (stale()) return { interrupted: true };
           if (audio) {
             send({ type: 'caption', role: 'assistant', text, final: true });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest });
             sentAudio = true;
             if (rest) {
-              const more = await edgeSpeech(rest, { voice: edge, lang: lang.code, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+              const more = await edgeSpeech(rest, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
               // The rest failed: still close the line so the client stops waiting
-              send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true } : { type: 'audio_end' });
+              if (stale()) send({ type: 'audio_end' });
+              else send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true } : { type: 'audio_end' });
             }
           }
         } else if (v && !v.startsWith('device:') && say) {
           const audio = await synthesize({ voiceId: v, text: say });
+          if (stale()) return { interrupted: true };
           send({ type: 'caption', role: 'assistant', text, final: true });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
           sentAudio = true;
@@ -784,6 +798,7 @@ export function attachVoiceServer(httpServer) {
           // Optional OpenAI-compatible server voice (off by default). A device
           // voice the user picked always wins.
           const audio = await serverSpeech(say);
+          if (stale()) return { interrupted: true };
           if (audio) {
             send({ type: 'caption', role: 'assistant', text, final: true });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
@@ -793,7 +808,10 @@ export function attachVoiceServer(httpServer) {
       } catch {
         /* no TTS: the client voices the caption itself */
       }
-      if (!sentAudio) send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: lang.code, say: speakable(text, lang.code) });
+      if (!sentAudio) {
+        if (stale()) return { interrupted: true };
+        send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode) });
+      }
       if (!playbackAcks) return { interrupted: false };
       // Wait for the client to say it finished (or a generous safety timeout).
       const result = await new Promise((resolve) => {
@@ -843,10 +861,16 @@ export function attachVoiceServer(httpServer) {
 
     async function respond(text) {
       const myTurn = ++turnSeq;
+      // A newer turn arrived: this one answers nothing (the newer turn answers both).
+      const isStale = () => myTurn !== turnSeq;
       idle?.userSpoke();
       idle?.pause();
       const before = lang.code;
       lang = detectLanguage(text) ?? lang; // follow the language the user is speaking now
+      // Pin this turn's language: a newer turn may flip the shared `lang`
+      // while this reply is still being made, and the reply must stay in the
+      // language of the message it answers.
+      const turnLang = lang;
       if (lang.code !== before) send({ type: 'lang', code: lang.code }); // recogniser follows too
       // Every spoken turn counts as a message for the message gate.
       let gate;
@@ -882,9 +906,9 @@ export function attachVoiceServer(httpServer) {
       await saveToChat('user', text);
       busy = true;
       send({ type: 'state', state: 'thinking' });
-      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang, userId: authed.userId, callId, chatId, free: Boolean(gate?.free), userName });
+      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang: turnLang, userId: authed.userId, callId, chatId, free: Boolean(gate?.free), userName });
       // The user said more while B0SS was thinking: that newer turn answers both.
-      if (myTurn !== turnSeq || ws.readyState !== 1) return;
+      if (isStale() || ws.readyState !== 1) return;
       // Card tools: put the secure card on screen (call view + approvals).
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {
@@ -892,10 +916,13 @@ export function attachVoiceServer(httpServer) {
         await hangUp('user_asked', reply);
         return;
       }
+      // A newer turn may have arrived while the reply was being made or
+      // saved: it answers both, so this one is never pushed, saved or spoken.
+      if (isStale()) return;
       history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });
       await saveToChat('assistant', reply);
-      await speak(reply);
-      if (myTurn !== turnSeq) return; // cut off and already answering something newer
+      await speak(reply, { langCode: turnLang.code, isStale });
+      if (isStale()) return; // cut off and already answering something newer
       // Persist the transcript on the call record.
       await userData(authed.userId).calls.patch(callId, { transcript: history }).catch(() => {});
       if (action === 'mute') {
