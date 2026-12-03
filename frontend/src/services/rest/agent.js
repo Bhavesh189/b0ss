@@ -24,6 +24,12 @@ export function createAgentApis(http) {
       update: (scheduleId, changes) => http.patch(`/schedules/${scheduleId}`, changes),
       remove: (scheduleId) => http.delete(`/schedules/${scheduleId}`),
     },
+    // A message the user writes now; the server posts it as theirs at `at` and B0SS replies
+    scheduledMessages: {
+      list: () => http.get('/scheduled-messages'),
+      create: ({ content, at, chatId = null, timezone }) => http.post('/scheduled-messages', { content, at, chatId, timezone }),
+      cancel: (id) => http.delete(`/scheduled-messages/${id}`),
+    },
     notifications: {
       list: ({ cursor, limit } = {}) => http.get('/notifications', { query: { cursor, limit } }),
       markRead: (ids) => http.post('/notifications/read', { ids }),

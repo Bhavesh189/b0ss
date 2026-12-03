@@ -97,7 +97,7 @@ export function toSchedule(s) {
 export async function listSchedules(userId, { kind, includeFinished = false } = {}) {
   const filter = { userId };
   // Goal runs are shown on their goal, not in the schedules list.
-  filter.kind = kind || { $ne: 'goal' };
+  filter.kind = kind || { $nin: ['goal', 'message'] }; // scheduled messages have their own list
   if (!includeFinished) filter.status = { $in: ['active', 'paused'] };
   const rows = await Schedule.find(filter).sort({ createdAt: -1 }).limit(200).lean();
   return rows.map(toSchedule);
@@ -158,6 +158,48 @@ export async function createReminder(userId, { at, inMinutes, note, chatId, crea
     status: 'active',
     nextRunAt: when,
     createdByJobId,
+  });
+  return toSchedule(row);
+}
+
+/**
+ * Scheduled message: the user writes a message now and picks when it is sent.
+ * At that time it is posted into the hunt as the user's own message (word for
+ * word) and B0SS replies, exactly as if they had typed it then. With no hunt
+ * (or if that hunt was deleted meanwhile) a new hunt is created.
+ *
+ * Like every background run it needs a recharged balance or the monthly
+ * allowance (admins are exempt); the single free message only covers a
+ * message typed live. Checked here and again when it fires.
+ */
+export async function createScheduledMessage(userId, { content, at, chatId = null, timezone = 'Asia/Kolkata' }, now = new Date()) {
+  const text = String(content ?? '').trim();
+  if (!text) throw errors.validation('Write the message to send', { field: 'content' });
+  const when = new Date(at);
+  if (Number.isNaN(when.getTime())) throw errors.validation('Pick a valid date and time', { field: 'at' });
+  if (when.getTime() < now.getTime() + 30_000) throw errors.validation('Pick a time at least a minute from now', { field: 'at' });
+  if (when.getTime() - now.getTime() > MAX_REMINDER_AHEAD_MS) throw errors.validation('Messages can be scheduled at most a year ahead', { field: 'at' });
+  const tz = timezone && validTimezone(timezone) ? timezone : 'Asia/Kolkata';
+  const { assertCanReply } = await import('./messageGate.js');
+  await assertCanReply(userId);
+  if (chatId) {
+    const { getChatRecord } = await import('./chats.js');
+    await getChatRecord(userId, chatId); // 404 for someone else's hunt
+  }
+  const pending = await Schedule.countDocuments({ userId, kind: 'message', status: 'active' });
+  if (pending >= config.REMINDER_MAX_PENDING_PER_USER) {
+    throw errors.validation(`Up to ${config.REMINDER_MAX_PENDING_PER_USER} messages can be scheduled at once`, { field: 'at' });
+  }
+  const row = await Schedule.create({
+    userId,
+    sid: id('msg'),
+    kind: 'message',
+    title: text.replace(/\s+/g, ' ').slice(0, 80),
+    prompt: text.slice(0, 4000),
+    timezone: tz,
+    chatId,
+    status: 'active',
+    nextRunAt: when,
   });
   return toSchedule(row);
 }
@@ -280,24 +322,26 @@ async function fire(row, ownerId, now) {
       await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'cancelled', lastError: 'hunt_deleted', nextRunAt: null, ...release } });
       return { fired: false, skipped: 'hunt_deleted' };
     }
-    const chat = await createChat(userId, { title: row.kind === 'goal' ? `Goal: ${row.title}`.slice(0, 120) : row.title || 'Scheduled hunt' });
+    const chat = await createChat(userId, { title: row.kind === 'goal' ? `Goal: ${row.title}`.slice(0, 120) : row.title || (row.kind === 'message' ? 'Scheduled message' : 'Scheduled hunt') });
     chatId = chat.id;
   }
 
   const { goalPrompt } = await import('./goals.js');
-  const content = row.kind === 'reminder'
+  const content = row.kind === 'message'
+    ? row.prompt
+    : row.kind === 'reminder'
     ? `Reminder you set: ${row.prompt}\n\n(This is your own one-time reminder firing. Check task_list and list_past_jobs for where things stand, including any sub-agent results, then continue the work.)`
     : row.kind === 'goal'
       ? goalPrompt(goal)
       : `Scheduled run of "${row.title}": ${row.prompt}`;
-  const runTitle = { reminder: 'Reminder', goal: 'Goal', cron: 'Scheduled' }[row.kind];
+  const runTitle = { reminder: 'Reminder', goal: 'Goal', cron: 'Scheduled', message: 'Scheduled message' }[row.kind];
 
   let job = null;
   try {
     ({ job } = await startSystemTurn(userId, chatId, {
       content,
       title: `${runTitle}: ${row.title}`,
-      source: { reminder: 'reminder', goal: 'goal', cron: 'schedule' }[row.kind],
+      source: { reminder: 'reminder', goal: 'goal', cron: 'schedule', message: 'scheduled_message' }[row.kind],
       dedupeKey,
     }));
   } catch (err) {
@@ -323,8 +367,8 @@ async function fire(row, ownerId, now) {
     await markGoalRunning(userId, row.goalId, { chatId }).catch(() => null);
   }
   await notify(userId, {
-    type: { reminder: 'reminder_fired', goal: 'goal_started', cron: 'schedule_ran' }[row.kind],
-    title: { reminder: `Reminder: ${row.title}`, goal: `Goal started: ${row.title}`, cron: `Scheduled hunt started: ${row.title}` }[row.kind],
+    type: { reminder: 'reminder_fired', goal: 'goal_started', cron: 'schedule_ran', message: 'scheduled_message_sent' }[row.kind],
+    title: { reminder: `Reminder: ${row.title}`, goal: `Goal started: ${row.title}`, cron: `Scheduled hunt started: ${row.title}`, message: `Scheduled message sent: ${row.title}` }[row.kind],
     chatId,
   });
   return { fired: true, jobId: String(job._id), chatId };

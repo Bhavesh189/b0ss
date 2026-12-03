@@ -9,7 +9,7 @@ import { listApprovals, decideApproval, createVaultRequest, fulfilVaultRequest, 
 import { listJobs, getJob, cancelJob, pauseJob } from '../services/jobs.js';
 import { listMemories, updateMemory, deleteMemory } from '../services/memory.js';
 import { userData } from '../storage/userData.js';
-import { listSchedules, createCronSchedule, updateSchedule, deleteSchedule } from '../services/scheduler.js';
+import { listSchedules, createCronSchedule, updateSchedule, deleteSchedule, createScheduledMessage, cancelSchedule } from '../services/scheduler.js';
 import { id } from '../lib/crypto.js';
 
 const idParam = (key) => z.object({ [key]: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
@@ -80,6 +80,23 @@ export function agentRoutes() {
   }));
   r.delete('/schedules/:id', validate({ params: idParam('id') }), asyncHandler(async (req, res) => {
     if (!(await deleteSchedule(req.userId, req.params.id))) throw errors.notFound('Schedule');
+    res.status(204).end();
+  }));
+
+  // ---- scheduled messages (sent to B0SS as the user at the chosen time) ----
+  r.get('/scheduled-messages', asyncHandler(async (req, res) => {
+    res.json({ items: await listSchedules(req.userId, { kind: 'message' }) });
+  }));
+  r.post('/scheduled-messages', validate({ body: z.object({
+    content: z.string().trim().min(1).max(4000),
+    at: z.string().max(40),
+    chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).nullable().optional(),
+    timezone: z.string().max(60).optional(),
+  }).strict() }), asyncHandler(async (req, res) => {
+    res.status(201).json(await createScheduledMessage(req.userId, req.body));
+  }));
+  r.delete('/scheduled-messages/:id', validate({ params: idParam('id') }), asyncHandler(async (req, res) => {
+    if (!(await cancelSchedule(req.userId, req.params.id))) throw errors.notFound('Scheduled message');
     res.status(204).end();
   }));
 

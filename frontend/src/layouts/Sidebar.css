@@ -380,25 +380,99 @@
 .sidebar__empty {
   display: grid;
   justify-items: start;
-  gap: 2px;
-  margin: 2px 4px;
-  padding: var(--space-2) var(--space-3);
+  gap: 4px;
+  margin: 4px;
+  padding: 14px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
 }
 
 .sidebar__empty-title {
+  margin: 0;
   font-size: var(--text-sm);
-  color: var(--text-muted);
+  font-weight: var(--weight-medium);
+  color: var(--text);
 }
 
-.sidebar__empty-link {
+.sidebar__empty-body {
+  margin: 0;
   font-size: var(--text-xs);
   color: var(--text-muted);
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
 
-.sidebar__empty-link:hover {
+/* A real button, not a bare underlined link */
+.sidebar__empty-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
   color: var(--text);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+  transition: border-color var(--duration-fast) ease, background-color var(--duration-fast) ease;
+}
+
+.sidebar__empty-cta svg {
+  color: var(--brand);
+}
+
+.sidebar__empty-cta:hover,
+.sidebar__empty-cta:focus-visible {
+  border-color: var(--border-strong, var(--border));
+  background: var(--surface-hover);
+}
+
+/* Search inside the hunt lists */
+.hunts-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 4px 6px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted, var(--surface));
+  color: var(--text-muted);
+  transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+}
+
+.hunts-search:focus-within {
+  border-color: var(--border-strong, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 18%, transparent);
+  color: var(--text);
+}
+
+.hunts-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  outline: none;
+}
+
+.hunts-search input::placeholder {
+  color: var(--text-faint, var(--text-muted));
+}
+
+.hunts-search input::-webkit-search-cancel-button {
+  cursor: pointer;
+}
+
+.hunts-search__none {
+  margin: 4px 14px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
 }
 
 /* ---------- Footer ---------- */
@@ -590,8 +664,33 @@
   }
 
   .sidebar__flyout-close {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
     margin-left: auto;
-    color: var(--text-faint);
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+  }
+
+  .sidebar__flyout-close:hover,
+  .sidebar__flyout-close:focus-visible {
+    border-color: var(--border);
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+
+  .sidebar__flyout-close svg {
+    transition: transform var(--duration-fast) ease;
+  }
+
+  .sidebar__flyout-close:hover svg {
+    transform: translateX(-2px);
   }
 
   .hunts-panel__new {

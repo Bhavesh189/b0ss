@@ -1,11 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import BrandMark from '../components/brand/BrandMark';
 import Wordmark from '../components/brand/Wordmark';
 import Icon from '../components/Icon';
 import IconButton from '../components/IconButton';
 import Kbd from '../components/Kbd';
-import { APP, FEATURES, NAV_ITEMS, ROUTES, SHORTCUTS } from '../config/app';
+import { APP, NAV_ITEMS, ROUTES, SHORTCUTS } from '../config/app';
 import { useChats } from '../context/ChatsContext';
 import { useSettings } from '../context/SettingsContext';
 import { shortcutLabel } from '../hooks/useHotkeys';
@@ -107,13 +107,6 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
           <span className="sidebar__label">{t('nav.newChat')}</span>
           <Kbd>{shortcutLabel(SHORTCUTS.newChat)}</Kbd>
         </Link>
-        {FEATURES.commandPalette && (
-          <button type="button" className="sidebar__item sidebar__search" onClick={onOpenPalette} data-tip={t('nav.search')} data-anim="search">
-            <Icon name="search" size={17} />
-            <span className="sidebar__label">{t('nav.search')}</span>
-            <Kbd>{shortcutLabel(SHORTCUTS.commandPalette)}</Kbd>
-          </button>
-        )}
       </div>
 
       <nav className="sidebar__nav" aria-label={t('nav.main')}>
@@ -133,7 +126,7 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
           </h2>
           {chats.items.length > 0 && <span className="sidebar__count">{chats.items.length}</span>}
         </div>
-        <RecentHunts chats={chats} onClose={onClose} />
+        <RecentHunts chats={chats} onClose={onClose} searchable />
       </section>
 
       <div className="sidebar__footer">
@@ -150,13 +143,15 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
               {t('nav.showHunts')}
             </h2>
             {chats.items.length > 0 && <span className="sidebar__count">{chats.items.length}</span>}
-            <IconButton icon="panelClose" label={t('common.close')} className="sidebar__flyout-close" size={16} onClick={onCloseFlyout} />
+            <button type="button" className="sidebar__flyout-close" onClick={onCloseFlyout} aria-label={t('nav.hideHunts')} title={t('nav.hideHunts')}>
+              <Icon name="chevronsLeft" size={17} strokeWidth={2} />
+            </button>
           </div>
           <Link to={ROUTES.home} className="hunts-panel__new" data-anim="plus" onPointerDown={playIconOnTap}>
             <Icon name="plus" size={15} strokeWidth={2.4} />
             {t('nav.newChat')}
           </Link>
-          <RecentHunts chats={chats} onClose={() => {}} />
+          <RecentHunts chats={chats} onClose={() => {}} searchable />
         </section>
       </div>
     </>
@@ -223,7 +218,31 @@ function useSwipeToClose(ref, onClose) {
   };
 }
 
-function RecentHunts({ chats, onClose }) {
+/*
+  The hunt list (drawer and Previous Hunts sidebar). With `searchable`, a
+  search box above it filters the loaded hunts by title as you type (shown
+  once there are hunts to search).
+*/
+function RecentHunts({ chats, onClose, searchable = false }) {
+  const [query, setQuery] = useState('');
+  const q = query.trim().toLowerCase();
+  const visible = q ? chats.items.filter((chat) => (chat.title || t('chat.untitled')).toLowerCase().includes(q)) : chats.items;
+  const search = searchable && chats.items.length > 0 && (
+    <label className="hunts-search" data-anim="search">
+      <Icon name="search" size={15} />
+      <input
+        type="search"
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        onKeyDown={(event) => event.key === 'Escape' && query && (event.stopPropagation(), setQuery(''))}
+        placeholder={t('nav.searchHunts')}
+        aria-label={t('nav.searchHunts')}
+        autoComplete="off"
+        spellCheck={false}
+      />
+    </label>
+  );
+
   if (chats.isLoading && chats.items.length === 0) {
     return (
       <div className="sidebar__hunts-loading" role="status" aria-label={t('common.loading')}>
@@ -247,8 +266,10 @@ function RecentHunts({ chats, onClose }) {
     return (
       <div className="sidebar__empty">
         <p className="sidebar__empty-title">{t('nav.noChats')}</p>
+        <p className="sidebar__empty-body">{t('nav.noChatsBody')}</p>
         {/* Same as New Hunt */}
-        <Link to={ROUTES.home} className="sidebar__empty-link" onClick={onClose}>
+        <Link to={ROUTES.home} className="sidebar__empty-cta" onClick={onClose}>
+          <Icon name="plus" size={14} strokeWidth={2.4} />
           {t('nav.startFirstHunt')}
         </Link>
       </div>
@@ -256,8 +277,11 @@ function RecentHunts({ chats, onClose }) {
   }
 
   return (
+    <>
+    {search}
+    {visible.length === 0 && <p className="hunts-search__none">{t('nav.noHuntsMatch')}</p>}
     <ul className="sidebar__hunts">
-      {chats.items.map((chat) => (
+      {visible.map((chat) => (
         <li key={chat.id}>
           <NavLink to={ROUTES.chat(chat.id)} className="sidebar__hunt" onClick={onClose}>
             {/* Hunts keep running server-side; a pulsing dot marks the live ones */}
@@ -267,7 +291,7 @@ function RecentHunts({ chats, onClose }) {
           </NavLink>
         </li>
       ))}
-      {chats.hasMore && (
+      {chats.hasMore && !q && (
         <li>
           <button type="button" className="sidebar__text-button" onClick={chats.loadMore}>
             {t('common.loadMore')}
@@ -275,5 +299,6 @@ function RecentHunts({ chats, onClose }) {
         </li>
       )}
     </ul>
+    </>
   );
 }

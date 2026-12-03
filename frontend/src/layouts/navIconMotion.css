@@ -7,14 +7,14 @@
   lucide line icons (no extra assets). Off for reduced motion.
 
     history  clock hands sweep round, the arrow ticks back
-    search   full 360 spin
+    search   flips a full 360 around its vertical axis (like a coin)
     plus     turns a quarter
     home     the house draws itself
     goal     rings pulse, the flag arrow lands
     feed     the lines slide in
     library  the folder opens
-    armory   the vault handle turns
-    spaces   (War Room) the nodes pulse one after another
+    armory   two swords slash in from either side and cross with a clash
+    warRoom  the radar arm sweeps a full turn, the blips light up
 
   Selectors target the icon's own SVG parts by order, so Icon.jsx is
   untouched. If an icon is swapped, its animation falls back to a gentle
@@ -37,9 +37,9 @@
     animation: nav-tick-back 520ms cubic-bezier(0.34, 1.56, 0.64, 1);
   }
 
-  /* search: full spin */
-  :is([data-anim='search']:hover, [data-anim='search']:focus-visible, [data-anim='search'][data-play]) svg {
-    animation: nav-spin 480ms cubic-bezier(0.4, 0, 0.2, 1);
+  /* search: a full 360 flip around the vertical axis (3D, not a flat spin) */
+  :is([data-anim='search']:hover, [data-anim='search']:focus-visible, [data-anim='search'][data-play], [data-anim='search']:focus-within) svg {
+    animation: nav-flip 620ms cubic-bezier(0.4, 0, 0.2, 1);
   }
 
   /* plus: quarter turn with a little give */
@@ -83,32 +83,41 @@
     animation: nav-open 440ms cubic-bezier(0.34, 1.56, 0.64, 1);
   }
 
-  /* armory: the vault handle turns (spokes + hub, not the frame or bolts) */
-  :is([data-anim='armory']:hover, [data-anim='armory']:focus-visible, [data-anim='armory'][data-play]) svg > :is(path, :last-child) {
-    animation: nav-half 500ms cubic-bezier(0.4, 0, 0.2, 1);
+  /* armory: each sword slashes in from its own side, they cross, a small clash */
+  :is([data-anim='armory']:hover, [data-anim='armory']:focus-visible, [data-anim='armory'][data-play]) svg .sword {
+    transform-box: view-box;
+    transform-origin: 12px 12px;
+  }
+  :is([data-anim='armory']:hover, [data-anim='armory']:focus-visible, [data-anim='armory'][data-play]) svg .sword--a {
+    animation: nav-slash-a 520ms cubic-bezier(0.2, 0.9, 0.25, 1.15);
+  }
+  :is([data-anim='armory']:hover, [data-anim='armory']:focus-visible, [data-anim='armory'][data-play]) svg .sword--b {
+    animation: nav-slash-b 520ms 60ms cubic-bezier(0.2, 0.9, 0.25, 1.15) backwards;
+  }
+  :is([data-anim='armory']:hover, [data-anim='armory']:focus-visible, [data-anim='armory'][data-play]) svg {
+    animation: nav-clash 220ms 430ms ease-out;
   }
 
-  /* spaces / War Room: nodes pulse one after another */
-  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > * {
+  /* War Room: the radar arm sweeps a full turn, blips light up as it passes */
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__arm {
+    transform-box: view-box;
+    transform-origin: 12px 12px;
+    animation: nav-spin 900ms cubic-bezier(0.45, 0, 0.3, 1);
+  }
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__blip {
     transform-box: fill-box;
     transform-origin: center;
-    animation: nav-node 420ms ease-out backwards;
+    animation: nav-blip 360ms ease-out backwards;
   }
-  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(2) {
-    animation-delay: 60ms;
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__blip--a {
+    animation-delay: 300ms;
   }
-  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(3) {
-    animation-delay: 120ms;
-  }
-  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(4) {
-    animation-delay: 180ms;
-  }
-  :is(:is([data-anim='spaces'], [data-anim='warRoom']):hover, :is([data-anim='spaces'], [data-anim='warRoom']):focus-visible, :is([data-anim='spaces'], [data-anim='warRoom'])[data-play]) svg > :nth-child(n + 5) {
-    animation-delay: 240ms;
+  :is([data-anim='warRoom']:hover, [data-anim='warRoom']:focus-visible, [data-anim='warRoom'][data-play]) svg .radar__blip--b {
+    animation-delay: 640ms;
   }
 
   /* Anything else with data-anim (a renamed icon): a gentle lift */
-  :is([data-anim]:hover, [data-anim]:focus-visible, [data-anim][data-play]):not([data-anim='history'], [data-anim='search'], [data-anim='plus'], [data-anim='home'], [data-anim='goal'], [data-anim='feed'], [data-anim='library'], [data-anim='armory'], :is([data-anim='spaces'], [data-anim='warRoom'])) svg {
+  :is([data-anim]:hover, [data-anim]:focus-visible, [data-anim][data-play]):not([data-anim='history'], [data-anim='search'], [data-anim='plus'], [data-anim='home'], [data-anim='goal'], [data-anim='feed'], [data-anim='library'], [data-anim='armory'], [data-anim='warRoom']) svg {
     animation: nav-lift 360ms cubic-bezier(0.34, 1.56, 0.64, 1);
   }
 }
@@ -203,5 +212,64 @@
 @keyframes nav-lift {
   45% {
     transform: translateY(-2px);
+  }
+}
+
+@keyframes nav-flip {
+  from {
+    transform: perspective(80px) rotateY(0deg);
+  }
+  to {
+    transform: perspective(80px) rotateY(360deg);
+  }
+}
+
+/* Sword A (hilt bottom-left) comes in from the left, B from the right */
+@keyframes nav-slash-a {
+  0% {
+    transform: translate(-9px, 6px) rotate(-38deg);
+    opacity: 0;
+  }
+  55% {
+    opacity: 1;
+  }
+  80% {
+    transform: translate(0.8px, -0.6px) rotate(4deg);
+  }
+  100% {
+    transform: none;
+  }
+}
+
+@keyframes nav-slash-b {
+  0% {
+    transform: translate(9px, 6px) rotate(38deg);
+    opacity: 0;
+  }
+  55% {
+    opacity: 1;
+  }
+  80% {
+    transform: translate(-0.8px, -0.6px) rotate(-4deg);
+  }
+  100% {
+    transform: none;
+  }
+}
+
+@keyframes nav-clash {
+  40% {
+    transform: scale(1.12);
+  }
+}
+
+@keyframes nav-blip {
+  0% {
+    transform: scale(0.2);
+    opacity: 0.2;
+  }
+  55% {
+    transform: scale(1.7);
+    opacity: 1;
   }
 }

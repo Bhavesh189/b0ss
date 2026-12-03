@@ -11,6 +11,8 @@ import {
   AudioLines,
   BarChart3,
   BookOpen,
+  CalendarClock,
+  ChevronsLeft,
   Bell,
   Bug,
   Clock,
@@ -30,7 +32,6 @@ import {
   FolderOpen,
   Goal,
   Globe,
-  Vault,
   HelpCircle,
   History,
   House,
@@ -79,13 +80,85 @@ import {
   Wallet,
   WifiOff,
   X,
-  Waypoints,
   Pause,
 } from 'lucide-react';
 
+/*
+  Two hand-drawn icons (lucide has nothing that animates the way we want).
+  Same 24x24 grid, round caps and stroke as lucide, so they sit in line.
+  Each moving part is its own <g> with a class, so navIconMotion.css can
+  animate them independently.
+
+  CrossedSwords  Armory: two blades crossed in an X. On hover each sword
+                 slashes in from its own side and they meet in the middle.
+  WarRoomRadar   War Room: a radar scope (the hunt's map of targets) with a
+                 sweep arm and two blips; on hover the arm sweeps a full turn
+                 and the blips light up as it passes.
+*/
+function makeSvg(children, name) {
+  function DrawnIcon({ className = '', size = 24, strokeWidth = 2, ...rest }) {
+    return (
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className={`b0ss-icon b0ss-icon--${name} ${className}`}
+        {...rest}
+      >
+        {children}
+      </svg>
+    );
+  }
+  DrawnIcon.displayName = name;
+  return DrawnIcon;
+}
+
+const CrossedSwords = makeSvg(
+  <>
+    {/* blade from bottom-left to top-right, hilt bottom-left */}
+    <g className="sword sword--a">
+      <path d="M20 4 9.5 14.5" />
+      <path d="M20 4v3.2L10.8 16" />
+      <path d="M6.5 13.5l4 4" />
+      <path d="M8.5 15.5 4 20" />
+    </g>
+    {/* blade from bottom-right to top-left, hilt bottom-right */}
+    <g className="sword sword--b">
+      <path d="M4 4l10.5 10.5" />
+      <path d="M4 4v3.2l9.2 8.8" />
+      <path d="M17.5 13.5l-4 4" />
+      <path d="M15.5 15.5 20 20" />
+    </g>
+  </>,
+  'swords',
+);
+
+const WarRoomRadar = makeSvg(
+  <>
+    <circle className="radar__ring" cx="12" cy="12" r="9" />
+    <g className="radar__arm">
+      {/* the sweep: a faint wedge trailing the arm */}
+      <path d="M12 12 18.36 5.64A9 9 0 0 1 21 12Z" fill="currentColor" fillOpacity="0.28" stroke="none" />
+      <path d="M12 12 18.4 5.6" />
+    </g>
+    <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
+    <circle className="radar__blip radar__blip--a" cx="15.6" cy="15" r="1.1" fill="currentColor" stroke="none" />
+    <circle className="radar__blip radar__blip--b" cx="7.6" cy="9" r="1.1" fill="currentColor" stroke="none" />
+  </>,
+  'radar',
+);
+
 const ICONS = {
   alert: AlertCircle,
-  armory: Vault,
+  armory: CrossedSwords,
+  calendarClock: CalendarClock,
+  chevronsLeft: ChevronsLeft,
   arrowDown: ArrowDown,
   arrowRight: ArrowRight,
   arrowUp: ArrowUp,
@@ -146,7 +219,7 @@ const ICONS = {
   settings: Settings,
   sparkle: Sparkles,
   smile: SmilePlus,
-  warRoom: Waypoints,
+  warRoom: WarRoomRadar,
   pause: Pause,
   speaker: Volume2,
   star: Star,

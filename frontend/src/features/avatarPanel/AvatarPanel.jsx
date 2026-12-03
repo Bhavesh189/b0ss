@@ -10,25 +10,30 @@
              a spinner while it runs, a green tick when done, the next
              step added underneath. Saved with the hunt (the server
              rebuilds them from the hunt's log), so they survive reloads.
-             With nothing yet, a single "Start hunt" action instead
+    actions  Call, Schedule message, Close (Close hides the panel; the tab
+             on the right edge brings it back)
   When closed, a small tab on the right edge brings it back. Below 1100px
   the panel is not rendered; the header DP opens <AvatarSheet> instead.
 */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import Wordmark from '../../components/brand/Wordmark';
-import { APP, ROUTES } from '../../config/app';
+import { APP, FEATURES } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { StatusLabel, useAvatarActivity, useAvatarSteps } from '../avatar';
 import AvatarStage from './AvatarStage';
+import ScheduleMessageDialog from './ScheduleMessage';
+import { useCallPath } from '../call/callLink';
 import { setAvatarPanelOpen, useAvatarPanel } from './avatarPanelStore';
 import './AvatarPanel.css';
 
 export default function AvatarPanel() {
   const { panelOpen } = useAvatarPanel();
   const { settings } = useSettings();
+  const callTo = useCallPath(); // a call from a hunt continues that hunt
+  const [scheduleOpen, setScheduleOpen] = useState(false);
 
   if (!panelOpen) {
     return (
@@ -42,12 +47,26 @@ export default function AvatarPanel() {
     <aside className="avatar-panel" aria-label={t('avatarPanel.label')}>
       <header className="avatar-panel__head">
         <AgentTitle name={settings.assistantName} />
-        <button type="button" className="avatar-panel__close" onClick={() => setAvatarPanelOpen(false)} aria-label={t('avatarPanel.close')} title={t('avatarPanel.close')}>
-          <Icon name="chevronRight" size={16} strokeWidth={2.2} />
-        </button>
       </header>
       <AvatarStage shape="circle" size={176} name={settings.assistantName} showStatus={false} className="avatar-panel__stage" followWork />
+      <div className="avatar-panel__actions">
+        {FEATURES.voiceCall && (
+          <Link to={callTo} className="avatar-panel__action avatar-panel__action--primary">
+            <Icon name="phone" size={15} />
+            {t('avatarPanel.call')}
+          </Link>
+        )}
+        <button type="button" className="avatar-panel__action" onClick={() => setScheduleOpen(true)}>
+          <Icon name="calendarClock" size={15} />
+          {t('avatarPanel.schedule')}
+        </button>
+        <button type="button" className="avatar-panel__action avatar-panel__action--quiet" onClick={() => setAvatarPanelOpen(false)} aria-label={t('avatarPanel.close')}>
+          <Icon name="close" size={15} />
+          {t('avatarPanel.closeShort')}
+        </button>
+      </div>
       <StepLog />
+      <ScheduleMessageDialog isOpen={scheduleOpen} onClose={() => setScheduleOpen(false)} />
     </aside>
   );
 }
@@ -67,8 +86,8 @@ export function AgentTitle({ name }) {
 
 const STEP_STATUS = { active: 'avatarPanel.stepRunning', done: 'avatarPanel.stepDone', error: 'avatarPanel.stepFailed', stopped: 'avatarPanel.stepStopped' };
 
-/** Every step of this hunt as a card (oldest first); "Start hunt" when there is nothing yet. */
-export function StepLog({ onStart }) {
+/** Every step of this hunt as a card (oldest first); nothing when there are none yet. */
+export function StepLog() {
   const steps = useAvatarSteps();
   const endRef = useRef(null);
   const last = steps.at(-1);
@@ -78,14 +97,7 @@ export function StepLog({ onStart }) {
     endRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
   }, [steps.length, last?.status]);
 
-  if (steps.length === 0) {
-    return (
-      <Link to={ROUTES.home} className="step-log__start" onClick={onStart}>
-        <Icon name="plus" size={15} strokeWidth={2.4} />
-        {t('avatarPanel.startHunt')}
-      </Link>
-    );
-  }
+  if (steps.length === 0) return null;
 
   return (
     <ol className="step-log" aria-label={t('avatarPanel.steps')}>

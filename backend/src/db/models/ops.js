@@ -138,7 +138,7 @@ const scheduleSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, required: true },
     sid: { type: String, required: true, unique: true }, // public id, e.g. sch_… / rem_…
-    kind: { type: String, enum: ['cron', 'reminder', 'goal'], required: true },
+    kind: { type: String, enum: ['cron', 'reminder', 'goal', 'message'], required: true }, // message: a user's scheduled message
     goalId: { type: String, default: null }, // kind 'goal': the goal this run belongs to
     title: { type: String, default: '', maxlength: 200 },
     prompt: { type: String, default: '', maxlength: 4000 }, // cron: what to do; reminder: the note

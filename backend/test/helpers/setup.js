@@ -19,13 +19,15 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   process.env.JWT_SECRET = 'test-jwt-secret-that-is-long-enough-123456';
   process.env.ENCRYPTION_KEY = crypto.randomBytes(32).toString('base64');
   process.env.URL_SIGNING_SECRET = 'test-signing-secret-long-enough';
-  process.env.AI_BASE_URL = 'http://127.0.0.1:11434/v1';
+  // Mock ports can be moved (TEST_PORT_BASE) so two test runs can share a machine
+  const PB = Number(process.env.TEST_PORT_BASE || 11434);
+  process.env.AI_BASE_URL = `http://127.0.0.1:${PB}/v1`;
   process.env.AI_MODEL = 'mock-model';
   process.env.AI_API_KEY = 'mock-key';
   process.env.AI_FAST_MODEL = 'mock-model';
-  process.env.HACKERONE_API_BASE = 'http://127.0.0.1:11435/v1';
-  process.env.BUGCROWD_API_BASE = 'http://127.0.0.1:11436/v1';
-  process.env.WEB_SEARCH_URL = 'http://127.0.0.1:11434/search';
+  process.env.HACKERONE_API_BASE = `http://127.0.0.1:${PB + 1}/v1`;
+  process.env.BUGCROWD_API_BASE = `http://127.0.0.1:${PB + 2}/v1`;
+  process.env.WEB_SEARCH_URL = `http://127.0.0.1:${PB}/search`;
   process.env.ALLOW_PRIVATE_NETWORK_TARGETS = allowPrivateTargets ? 'true' : 'false';
   process.env.WORKER_MODE = 'inline';
   process.env.CORS_ORIGINS = 'http://localhost:5173';
@@ -53,9 +55,9 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   const mockH1 = createHackerOneMock();
   const mockBc = createBugcrowdMock();
   await Promise.all([
-    new Promise((r) => mockLlm.listen(11434, r)),
-    new Promise((r) => mockH1.listen(11435, r)),
-    new Promise((r) => mockBc.listen(11436, r)),
+    new Promise((r) => mockLlm.listen(PB, r)),
+    new Promise((r) => mockH1.listen(PB + 1, r)),
+    new Promise((r) => mockBc.listen(PB + 2, r)),
   ]);
 
   const { connectMongo, disconnectMongo } = await import('../../src/db/mongo.js');

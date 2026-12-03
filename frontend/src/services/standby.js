@@ -105,6 +105,7 @@ export function createStandbyApi() {
     approvals: { list: emptyPage, approve: notLive, deny: notLive },
     jobs: { list: emptyPage },
     schedules: { list: emptyPage, create: notLive, update: notLive, remove: notLive },
+    scheduledMessages: { list: emptyPage, create: notLive, cancel: notLive },
     notifications: { list: async () => ({ items: [], nextCursor: null, unreadCount: 0 }), markRead: async () => {}, markAllRead: async () => {} },
     memories: { list: emptyPage, update: notLive, remove: notLive },
   };

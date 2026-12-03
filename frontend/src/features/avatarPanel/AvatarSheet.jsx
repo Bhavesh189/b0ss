@@ -5,7 +5,7 @@
   avatar dock in the hunt header). Swipe down, tap the backdrop or press
   Escape to close. Desktop uses <AvatarPanel> instead.
 */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import { FEATURES, ROUTES } from '../../config/app';
@@ -13,6 +13,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { AgentTitle, StepLog } from './AvatarPanel';
 import AvatarStage from './AvatarStage';
+import ScheduleMessageDialog from './ScheduleMessage';
 import { setAvatarSheetOpen, useAvatarPanel } from './avatarPanelStore';
 import './AvatarSheet.css';
 import { useCallPath } from '../call/callLink';
@@ -25,6 +26,7 @@ export default function AvatarSheet() {
   const { settings } = useSettings();
   const sheetRef = useRef(null);
   const drag = useRef(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
 
   useEffect(() => {
     if (!sheetOpen) return undefined;
@@ -54,6 +56,7 @@ export default function AvatarSheet() {
   };
 
   return (
+    <>
     <div className={`avatar-sheet ${sheetOpen ? 'avatar-sheet--open' : ''}`} aria-hidden={!sheetOpen}>
       <div className="avatar-sheet__backdrop" onClick={() => setAvatarSheetOpen(false)} />
       <div
@@ -73,7 +76,7 @@ export default function AvatarSheet() {
           <>
             <AgentTitle name={settings.assistantName} />
             <AvatarStage shape="circle" size={168} name={settings.assistantName} showStatus={false} followWork />
-            <StepLog onStart={() => setAvatarSheetOpen(false)} />
+            <StepLog />
           </>
         )}
         <div className="avatar-sheet__actions">
@@ -87,11 +90,25 @@ export default function AvatarSheet() {
             <Icon name="plus" size={16} />
             {t('nav.newChat')}
           </Link>
+          <button
+            type="button"
+            className="avatar-sheet__btn"
+            onClick={() => {
+              setAvatarSheetOpen(false);
+              setScheduleOpen(true);
+            }}
+          >
+            <Icon name="calendarClock" size={16} />
+            {t('avatarPanel.schedule')}
+          </button>
           <button type="button" className="avatar-sheet__btn" onClick={() => setAvatarSheetOpen(false)}>
             {t('common.close')}
           </button>
         </div>
       </div>
     </div>
+    {/* Outside the sheet: the sheet ignores pointer events while closed */}
+    <ScheduleMessageDialog isOpen={scheduleOpen} onClose={() => setScheduleOpen(false)} />
+    </>
   );
 }

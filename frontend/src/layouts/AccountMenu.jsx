@@ -1,4 +1,6 @@
 import * as Menu from '@radix-ui/react-dropdown-menu';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icon';
@@ -9,11 +11,17 @@ import { env } from '../config/env';
 import { t } from '../i18n';
 import { clearControlToken } from '../features/admin/controlApi';
 import { useTokenUsage } from '../features/usage/useTokenUsage';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import './AccountMenu.css';
 
 /*
   The profile button at the bottom of the sidebar. Opens a menu with
   account destinations; Log out sits at the bottom, separated.
+
+  Desktop: a dropdown beside the button. Phones (<= 760px, the button lives
+  in the drawer): the SAME items open as a bottom sheet over the drawer. A
+  dropdown there was a bug: its modal layer swallowed the tap and the tap
+  fell through to the drawer's backdrop, closing the drawer instead.
 */
 export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
   const navigate = useNavigate();
@@ -40,6 +48,39 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
     { icon: 'issue', label: t('account.reportIssue'), run: () => navigate(`${ROUTES.settingsSection('help')}?form=issue`) },
     { icon: 'legal', label: t('account.legal'), run: () => navigate(ROUTES.settingsSection('legal')) },
   ];
+
+  const isPhone = useMediaQuery('(max-width: 760px)');
+  const header = { displayName, avatarUrl: user?.avatarUrl, email: isGuestAccount ? t('guest.notSaved') : user?.email || t('account.preLaunchBody') };
+  const extra = [
+    ...(isGuestAccount ? [{ icon: 'key', label: t('guest.save'), run: () => navigate(ROUTES.settingsSection('general')), tone: 'accent' }] : []),
+  ];
+  const endItems = !isPreview && status === 'signed-in'
+    ? [{ icon: 'logout', label: t('settings.signOut'), run: () => { clearControlToken(); logout(); }, tone: 'danger' }]
+    : isPreview
+      ? [{ icon: 'user', label: t('auth.signIn'), run: () => navigate(ROUTES.login) }]
+      : [];
+
+  const trigger = (
+    <>
+      <Avatar name={displayName} src={user?.avatarUrl} size={collapsed ? 40 : 34} />
+      {!collapsed && (
+        <>
+          <span className="account-trigger__text">
+            <span className="account-trigger__name">
+              {displayName}
+              {isGuestAccount && <span className="guest-badge">{t('guest.badge')}</span>}
+            </span>
+            <span className="account-trigger__meta">{meta}</span>
+          </span>
+          <Icon name="more" size={16} className="account-trigger__more" />
+        </>
+      )}
+    </>
+  );
+
+  if (isPhone) {
+    return <PhoneAccountSheet trigger={trigger} collapsed={collapsed} header={header} groups={[extra, items, helpItems, endItems]} />;
+  }
 
   return (
     <Menu.Root>
@@ -114,5 +155,81 @@ function MenuItem({ icon, label, run, hint, tone, meter }) {
         </span>
       )}
     </Menu.Item>
+  );
+}
+
+/* Phones: the account menu as a bottom sheet (same items as desktop). */
+function PhoneAccountSheet({ trigger, collapsed, header, groups }) {
+  const [open, setOpen] = useState(false);
+  const sheetRef = useRef(null);
+  const buttonRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation(); // Escape closes the sheet, not the drawer under it
+      setOpen(false);
+      buttonRef.current?.focus();
+    };
+    window.addEventListener('keydown', onKey, true);
+    sheetRef.current?.querySelector('button')?.focus();
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open]);
+
+  const choose = (run) => {
+    setOpen(false);
+    run?.();
+  };
+  // Taps inside the sheet must never reach the drawer (swipe / backdrop handlers)
+  const stop = (event) => event.stopPropagation();
+
+  return (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        className={`account-trigger ${collapsed ? 'account-trigger--rail' : ''}`}
+        aria-label={t('account.menu')}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={(event) => {
+          event.stopPropagation();
+          setOpen(true);
+        }}
+      >
+        {trigger}
+      </button>
+      {open &&
+        createPortal(
+          <div className="account-sheet" onClick={stop} onTouchStart={stop} onTouchMove={stop} onTouchEnd={stop} onPointerDown={stop}>
+            <div className="account-sheet__backdrop" onClick={() => setOpen(false)} />
+            <div ref={sheetRef} className="account-sheet__panel" role="dialog" aria-modal="true" aria-label={t('account.menu')}>
+              <span className="account-sheet__grabber" aria-hidden="true" />
+              <div className="account-menu__header">
+                <Avatar name={header.displayName} src={header.avatarUrl} size={40} />
+                <span className="account-menu__identity">
+                  <span className="account-menu__name">{header.displayName}</span>
+                  <span className="account-menu__email">{header.email}</span>
+                </span>
+              </div>
+              {groups
+                .filter((group) => group.length)
+                .map((group, index) => (
+                  <div key={index} className="account-sheet__group">
+                    {group.map((item) => (
+                      <button key={item.label} type="button" className={`account-sheet__item ${item.tone ? `dropdown__item--${item.tone}` : ''}`} onClick={() => choose(item.run)}>
+                        <Icon name={item.icon} size={18} />
+                        <span>{item.label}</span>
+                        {typeof item.meter === 'number' && <span className="account-sheet__meta">{Math.round(item.meter)}%</span>}
+                      </button>
+                    ))}
+                  </div>
+                ))}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }

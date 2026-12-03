@@ -1,6 +1,24 @@
+/* Radix Dialog renders plain elements at the end of <body>, not a native
+   <dialog>: without fixed positioning the palette landed in the page flow,
+   pushed everything down and scrolled the app (the "layout breaks" bug). */
+.palette__overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  background: var(--overlay);
+  backdrop-filter: blur(2px);
+  animation: fade-in var(--duration-base) ease;
+}
+
 .palette {
+  position: fixed;
+  top: 12vh;
+  left: 50%;
+  z-index: var(--z-modal);
+  transform: translateX(-50%);
   width: min(100% - 32px, 580px);
-  margin: 12vh auto auto;
+  margin: 0;
+  box-sizing: border-box;
   padding: 0;
   border: none;
   background: transparent;

@@ -4,7 +4,7 @@
 import { ApiError } from '../http/errors';
 import { clone, delay, mockId } from './utils';
 
-const store = { schedules: [], memories: [] };
+const store = { schedules: [], memories: [], messages: [] };
 
 const notFound = () => {
   throw new ApiError({ code: 'not_found', status: 404, message: 'Not found' });
@@ -38,6 +38,18 @@ export const mockAgentApis = {
     async remove(scheduleId) {
       await delay(120);
       store.schedules = store.schedules.filter((item) => item.id !== scheduleId);
+    },
+  },
+  scheduledMessages: {
+    list: async () => ({ items: clone(store.messages) }),
+    async create({ content, at, chatId = null, timezone }) {
+      await delay(150);
+      const item = { id: mockId('msg'), kind: 'message', title: content.slice(0, 80), prompt: content, chatId, timezone, status: 'active', nextRunAt: new Date(at).toISOString() };
+      store.messages.unshift(item);
+      return clone(item);
+    },
+    async cancel(id) {
+      store.messages = store.messages.filter((item) => item.id !== id);
     },
   },
   notifications: {

@@ -474,3 +474,24 @@ ol[class] {
 .sev-dot--medium, .sev-badge--medium { --sev: var(--sev-medium); }
 .sev-dot--low, .sev-badge--low { --sev: var(--sev-low); }
 .sev-dot--info, .sev-badge--info { --sev: var(--text-faint); }
+
+/* Keyboard shortcuts dialog: bigger and easier to read on desktop (phones keep the compact size) */
+@media (min-width: 761px) {
+  .shortcut-list__row {
+    padding-block: 12px;
+    font-size: 16px;
+  }
+
+  .shortcut-list__row dt {
+    color: var(--text);
+  }
+
+  .shortcut-list .kbd {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm, 6px);
+    color: var(--text);
+    font-size: 14px;
+    border-color: var(--border-strong, var(--border));
+  }
+}
