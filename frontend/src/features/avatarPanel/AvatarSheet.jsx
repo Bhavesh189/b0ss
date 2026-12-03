@@ -79,31 +79,35 @@ export default function AvatarSheet() {
             <StepLog />
           </>
         )}
+        {/* New Hunt on its own, big; Call, Schedule message and Hide in one row at the very bottom */}
         <div className="avatar-sheet__actions">
-          {FEATURES.voiceCall && (
-            <Link to={callTo} className="avatar-sheet__btn avatar-sheet__btn--primary" onClick={() => setAvatarSheetOpen(false)}>
-              <Icon name="phone" size={16} />
-              {t('chat.call')}
-            </Link>
-          )}
-          <Link to={ROUTES.home} className="avatar-sheet__btn" onClick={() => setAvatarSheetOpen(false)}>
-            <Icon name="plus" size={16} />
+          <Link to={ROUTES.home} className="avatar-sheet__btn avatar-sheet__btn--hunt" onClick={() => setAvatarSheetOpen(false)}>
+            <Icon name="plus" size={18} strokeWidth={2.4} />
             {t('nav.newChat')}
           </Link>
-          <button
-            type="button"
-            className="avatar-sheet__btn"
-            onClick={() => {
-              setAvatarSheetOpen(false);
-              setScheduleOpen(true);
-            }}
-          >
-            <Icon name="calendarClock" size={16} />
-            {t('avatarPanel.schedule')}
-          </button>
-          <button type="button" className="avatar-sheet__btn" onClick={() => setAvatarSheetOpen(false)}>
-            {t('common.close')}
-          </button>
+          <div className="avatar-sheet__row">
+            {FEATURES.voiceCall && (
+              <Link to={callTo} className="avatar-sheet__btn avatar-sheet__btn--primary" onClick={() => setAvatarSheetOpen(false)}>
+                <Icon name="phone" size={16} />
+                <span>{t('chat.call')}</span>
+              </Link>
+            )}
+            <button
+              type="button"
+              className="avatar-sheet__btn"
+              onClick={() => {
+                setAvatarSheetOpen(false);
+                setScheduleOpen(true);
+              }}
+            >
+              <Icon name="calendarClock" size={16} />
+              <span>{t('avatarPanel.schedule')}</span>
+            </button>
+            <button type="button" className="avatar-sheet__btn avatar-sheet__btn--quiet" onClick={() => setAvatarSheetOpen(false)} aria-label={t('avatarPanel.hideSheet')}>
+              <Icon name="chevronDown" size={16} />
+              <span>{t('avatarPanel.closeShort')}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

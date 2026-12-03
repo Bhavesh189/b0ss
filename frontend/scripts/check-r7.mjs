@@ -154,7 +154,7 @@ for (const theme of ['light', 'dark']) {
 
       if (wide) {
         const actions = await page.evaluate(() => [...document.querySelectorAll('.avatar-panel__actions > *')].map((e) => e.textContent.trim()));
-        check(`${tag}: panel actions are Call, Schedule message, Close`, actions.join('|') === 'Call|Schedule message|Close', JSON.stringify(actions));
+        check(`${tag}: panel actions are Call, Schedule message, Hide`, actions.join('|') === 'Call|Schedule message|Hide', JSON.stringify(actions));
         check(`${tag}: no Start hunt in the panel`, (await page.locator('.step-log__start').count()) === 0);
         const circle = await page.evaluate(() => !!document.querySelector('.avatar-panel [class*="circle"]'));
         check(`${tag}: avatar still in a circle`, circle);
@@ -190,10 +190,10 @@ for (const theme of ['light', 'dark']) {
           await sleep(300);
         }
         // Close hides, the tab brings it back
-        await page.locator('.avatar-panel__action', { hasText: 'Close' }).click();
+        await page.locator('.avatar-panel__action', { hasText: 'Hide' }).click();
         await sleep(300);
         const closed = (await page.locator('.avatar-panel').count()) === 0 && (await page.locator('.avatar-panel-tab').count()) === 1;
-        check(`${tag}: Close hides the panel, tab remains`, closed);
+        check(`${tag}: Hide hides the panel, tab remains`, closed);
         await page.locator('.avatar-panel-tab').click();
         await sleep(300);
         check(`${tag}: panel reopens`, (await page.locator('.avatar-panel').count()) === 1);
@@ -205,9 +205,9 @@ for (const theme of ['light', 'dark']) {
         if (await dp.count()) {
           await dp.click();
           await sleep(500);
-          const btns = await page.evaluate(() => [...document.querySelectorAll('.avatar-sheet--open .avatar-sheet__actions > *')].map((e) => e.textContent.trim()));
-          check(`${tag}: sheet has Call, New Hunt, Schedule message, Close`, btns.join('|') === 'Call|New Hunt|Schedule message|Close', JSON.stringify(btns));
-          const fit = await page.evaluate(() => [...document.querySelectorAll('.avatar-sheet--open .avatar-sheet__actions > *')].every((e) => { const b = e.getBoundingClientRect(); return b.bottom <= innerHeight + 1 && b.right <= innerWidth + 1 && b.left >= -1; }));
+          const btns = await page.evaluate(() => [...document.querySelectorAll('.avatar-sheet--open .avatar-sheet__btn')].map((e) => e.textContent.trim()));
+          check(`${tag}: sheet has New Hunt, Call, Schedule message, Hide`, btns.join('|') === 'New Hunt|Call|Schedule message|Hide', JSON.stringify(btns));
+          const fit = await page.evaluate(() => [...document.querySelectorAll('.avatar-sheet--open .avatar-sheet__btn')].every((e) => { const b = e.getBoundingClientRect(); return b.bottom <= innerHeight + 1 && b.right <= innerWidth + 1 && b.left >= -1; }));
           check(`${tag}: sheet buttons fit the screen`, fit);
           if (SHOTS) await page.screenshot({ path: `${SHOTS}/${tag.replace(/ /g, '_')}-sheet.png` });
           await page.locator('.avatar-sheet__btn', { hasText: 'Schedule message' }).click();

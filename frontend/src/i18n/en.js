@@ -38,7 +38,8 @@ const en = {
     openSheet: 'Show what B0SS is doing',
     call: 'Call',
     schedule: 'Schedule message',
-    closeShort: 'Close',
+    closeShort: 'Hide',
+    hideSheet: 'Hide B0SS',
   },
   scheduleMessage: {
     title: 'Schedule a message',

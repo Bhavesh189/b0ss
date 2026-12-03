@@ -5,6 +5,8 @@
 */
 import {
   AlertCircle,
+  ChevronDown,
+  PanelRightClose,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -170,6 +172,8 @@ const ICONS = {
   chevronRight: ChevronRight,
   clock: Clock,
   close: X,
+  chevronDown: ChevronDown,
+  hidePanel: PanelRightClose,
   command: Command,
   connectors: Plug,
   copy: Copy,

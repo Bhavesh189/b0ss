@@ -10,7 +10,8 @@
              a spinner while it runs, a green tick when done, the next
              step added underneath. Saved with the hunt (the server
              rebuilds them from the hunt's log), so they survive reloads.
-    actions  Call, Schedule message, Close (Close hides the panel; the tab
+    actions  Call (full-width accent), then Schedule message + Hide (Hide
+             tucks the panel away; the tab
              on the right edge brings it back)
   When closed, a small tab on the right edge brings it back. Below 1100px
   the panel is not rendered; the header DP opens <AvatarSheet> instead.
@@ -52,17 +53,17 @@ export default function AvatarPanel() {
       <div className="avatar-panel__actions">
         {FEATURES.voiceCall && (
           <Link to={callTo} className="avatar-panel__action avatar-panel__action--primary">
-            <Icon name="phone" size={15} />
-            {t('avatarPanel.call')}
+            <Icon name="phone" size={16} strokeWidth={2.2} />
+            <span>{t('avatarPanel.call')}</span>
           </Link>
         )}
         <button type="button" className="avatar-panel__action" onClick={() => setScheduleOpen(true)}>
-          <Icon name="calendarClock" size={15} />
-          {t('avatarPanel.schedule')}
+          <Icon name="calendarClock" size={16} />
+          <span>{t('avatarPanel.schedule')}</span>
         </button>
-        <button type="button" className="avatar-panel__action avatar-panel__action--quiet" onClick={() => setAvatarPanelOpen(false)} aria-label={t('avatarPanel.close')}>
-          <Icon name="close" size={15} />
-          {t('avatarPanel.closeShort')}
+        <button type="button" className="avatar-panel__action avatar-panel__action--quiet" onClick={() => setAvatarPanelOpen(false)} aria-label={t('avatarPanel.close')} title={t('avatarPanel.close')}>
+          <Icon name="hidePanel" size={16} />
+          <span>{t('avatarPanel.closeShort')}</span>
         </button>
       </div>
       <StepLog />
