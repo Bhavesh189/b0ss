@@ -395,7 +395,7 @@ export function attachVoiceServer(httpServer) {
     let muted = false;
     let voiceId = null;
     let lang = { code: 'en', name: 'English' }; // follows the user's last utterance
-    let idle = null; // silence timer (null when auto-hangup is off)
+    let idle = null; // silence timer, created once the call is authenticated
     let busy = false;
     let audioBuf = [];
     let audioBytes = 0;
@@ -496,14 +496,16 @@ export function attachVoiceServer(httpServer) {
           const prefs = await getSettings(authed.userId).catch(() => ({}));
           voiceId = prefs.voiceId ?? null;
           lang = { code: prefs.replyLanguage || 'en', name: prefs.replyLanguage === 'hi' ? 'Hindi (Devanagari script)' : prefs.replyLanguage === 'hinglish' ? 'Hinglish' : 'English' };
-          if (prefs.callAutoHangup !== false) {
-            idle = createIdleWatch({
-              promptMs: Number(config.CALL_IDLE_PROMPT_SEC) * 1000,
-              hangupMs: Number(config.CALL_IDLE_HANGUP_SEC) * 1000,
-              onPrompt: () => idleCheckIn().catch(() => {}),
-              onHangup: () => idleHangup().catch(() => {}),
-            });
-          }
+          // Auto hang-up is always on, for every user: no setting or client
+          // frame can turn it off. It still never fires while B0SS is
+          // thinking/working or speaking, or while the user is muted (the
+          // watch is paused then; see idleCheckIn / idleHangup guards).
+          idle = createIdleWatch({
+            promptMs: Number(config.CALL_IDLE_PROMPT_SEC) * 1000,
+            hangupMs: Number(config.CALL_IDLE_HANGUP_SEC) * 1000,
+            onPrompt: () => idleCheckIn().catch(() => {}),
+            onHangup: () => idleHangup().catch(() => {}),
+          });
           send({ type: 'state', state: 'listening' });
           if (!muted) idle?.start();
         } catch {

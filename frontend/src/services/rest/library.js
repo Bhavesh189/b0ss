@@ -11,5 +11,13 @@ export function createLibraryApi(http) {
     remove: (fileId) => http.delete(`/files/${fileId}`),
     // Short-lived signed URL for files B0SS made or you uploaded -> { url, expiresAt }
     getDownloadUrl: (fileId) => http.get(`/files/${fileId}/download`),
+
+    // "All files": the agent's whole workspace on the server (read-only).
+    // -> { path, breadcrumbs: [{ name, path }], items: [{ name, label?, path, type: 'dir'|'file', size, updatedAt, kind?, previewable? }], total, nextCursor }
+    listWorkspace: ({ path, cursor, limit } = {}) => http.get('/workspace/files', { query: { path: path || undefined, cursor, limit } }),
+    // -> { url, expiresAt } (short-lived signed link)
+    getWorkspaceDownloadUrl: (path) => http.get('/workspace/download', { query: { path } }),
+    // -> { text, truncated }
+    previewWorkspace: (path) => http.get('/workspace/preview', { query: { path } }),
   };
 }

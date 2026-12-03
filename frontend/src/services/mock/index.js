@@ -33,6 +33,7 @@ export function createMockApi() {
     // No TTS provider in local dev: the UI falls back to the browser's device voices
     voices: {
       list: async () => ({ items: [], ttsAvailable: false }),
+      reportDevice: async ({ voices = [] } = {}) => ({ ok: true, count: voices.length }),
       speak: async () => {
         throw new ApiError({ code: 'tts_unavailable', status: 503, message: 'Text to speech is not configured' });
       },

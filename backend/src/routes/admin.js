@@ -25,31 +25,8 @@ import { isAdminUser } from '../lib/controlToken.js';
 import { recordActivity } from '../services/activity.js';
 import { publicState, setMode, setLimits, grantAdmin, revokeAdmin, validAdminEmail, MODES, MAX_TEST_LIMIT } from '../services/platformState.js';
 import { User } from '../db/models/account.js';
-import os from 'node:os';
-import fs from 'node:fs/promises';
-import { mongoose } from '../db/mongo.js';
-import { config } from '../config/env.js';
 import { queueHealth } from '../services/jobs.js';
-
-const STARTED_AT = Date.now();
-
-/** Container memory limit (cgroup v2 / v1), or null when unlimited/unknown. */
-async function cgroupMemory() {
-  const read = (p) => fs.readFile(p, 'utf8').then((v) => v.trim()).catch(() => null);
-  const max = (await read('/sys/fs/cgroup/memory.max')) ?? (await read('/sys/fs/cgroup/memory/memory.limit_in_bytes'));
-  const cur = (await read('/sys/fs/cgroup/memory.current')) ?? (await read('/sys/fs/cgroup/memory/memory.usage_in_bytes'));
-  const limit = max && /^\d+$/.test(max) && Number(max) < 2 ** 50 ? Number(max) : null;
-  return { limitBytes: limit, usedBytes: cur && /^\d+$/.test(cur) ? Number(cur) : null };
-}
-
-async function diskFree(dir) {
-  try {
-    const s = await fs.statfs(dir);
-    return { totalBytes: s.blocks * s.bsize, freeBytes: s.bavail * s.bsize };
-  } catch {
-    return null;
-  }
-}
+import { serverHealth } from '../services/serverHealth.js';
 
 export function adminRoutes() {
   const r = Router();
@@ -80,18 +57,7 @@ export function adminRoutes() {
 
   // Read-only: nothing here can stop or restart the server (it runs non-stop).
   r.get('/admin/health', adminOnly, asyncHandler(async (_req, res) => {
-    const mem = process.memoryUsage();
-    const [container, disk, queue] = await Promise.all([cgroupMemory(), diskFree(config.DATA_DIR), queueHealth().catch(() => null)]);
-    res.json({
-      checkedAt: new Date().toISOString(),
-      api: { ok: true, uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000), node: process.version, rssBytes: mem.rss, heapUsedBytes: mem.heapUsed },
-      db: mongoose.connection.readyState === 1 ? 'up' : 'down',
-      ai: config.aiConfigured ? 'configured' : 'not_configured',
-      host: { cpus: os.cpus().length, load: os.loadavg().map((n) => Math.round(n * 100) / 100), totalMemBytes: os.totalmem(), freeMemBytes: os.freemem(), uptimeSec: Math.round(os.uptime()) },
-      container,
-      disk,
-      queue,
-    });
+    res.json(await serverHealth({ queue: await queueHealth().catch(() => null) }));
   }));
 
   r.get('/admin/platform', adminOnly, asyncHandler(async (_req, res) => {

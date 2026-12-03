@@ -118,6 +118,15 @@ function decide(messages) {
     if (!r) return { content: '', toolCalls: [] };
     return { content: `Final: ${r.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
   }
+  // Typing while B0SS replies: every "fold" message is answered in ONE reply
+  const folds = messages.filter((m) => m.role === 'user' && /^fold test/i.test(String(m.content)));
+  if (folds.length && /^fold test/i.test(String(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '')) || (folds.length && messages.at(-1)?.role === 'system' && /while you were working/.test(messages.at(-1).content))) {
+    const answered = messages.some((m) => m.role === 'assistant' && /^Together:/.test(String(m.content)));
+    if (!answered) {
+      if (!hasToolCall(messages, 'memory_search') && folds.length === 1) return { content: 'Looking…', toolCalls: [{ id: 'call_fold1', name: 'memory_search', arguments: JSON.stringify({ query: 'fold' }) }], delayMs: 1500 };
+      return { content: `Together: ${folds.map((m) => m.content).join(' + ')}`, toolCalls: [] };
+    }
+  }
   // Platform connect flow: tool says not connected -> ask for the card -> resume -> retry
   if (messages.some((m) => m.role === 'user' && /my bugcrowd programs/i.test(String(m.content)))) {
     const calls = messages.filter((m) => m.role === 'assistant').flatMap((m) => m.tool_calls ?? []).map((tc) => tc.function?.name);
@@ -128,7 +137,7 @@ function decide(messages) {
       return { content: '', toolCalls: [{ id: 'call_rc1', name: 'request_platform_connect', arguments: JSON.stringify({ platform: 'bugcrowd', reason: 'To list your Bugcrowd programs' }) }] };
     }
     if (calls.includes('request_platform_connect') && finds === 1) {
-      const resumed = messages.some((m) => m.role === 'user' && /approved your request/.test(m.content));
+      const resumed = messages.some((m) => m.role === 'user' && /approved your request|is now connected/.test(m.content));
       if (!resumed) return { content: '', toolCalls: [] };
       return { content: '', toolCalls: [{ id: 'call_fp2', name: 'find_programs', arguments: JSON.stringify({ query: 'any', platform: 'bugcrowd' }) }] };
     }
@@ -157,7 +166,7 @@ function decide(messages) {
     };
   }
   if (hasToolCall(messages, 'request_vault_secret')) {
-    const approved = messages.some((m) => m.role === 'user' && /approved your request/.test(m.content));
+    const approved = messages.some((m) => m.role === 'user' && /approved your request|is now connected/.test(m.content));
     const vaultRef = (JSON.stringify(messages).match(/vault:[a-f0-9]{24}/) ?? [null])[0];
     if (approved && vaultRef) {
       if (!hasToolCall(messages, 'http_fetch')) {
@@ -239,6 +248,11 @@ export function createMockLlmServer() {
         }
         requests.push(parsed);
         const decision = decide(parsed.messages ?? []);
+        // "fold test": the first answer takes a moment, so the test can type more meanwhile
+        const delayMs = decision.delayMs ?? 0;
+        setTimeout(() => reply(decision, parsed), delayMs);
+      });
+      const reply = (decision, parsed) => {
         if (parsed.stream) {
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
           const send = (delta) => res.write(`data: ${JSON.stringify({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
@@ -255,7 +269,7 @@ export function createMockLlmServer() {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ id: 'chatcmpl-mock', object: 'chat.completion', model: parsed.model, choices: [toOpenAIChoice(decision, false)], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } }));
         }
-      });
+      };
       return;
     }
     res.writeHead(404).end('not found');

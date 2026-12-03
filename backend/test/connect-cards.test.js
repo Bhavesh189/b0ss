@@ -57,10 +57,15 @@ test('unlinked platform -> connect card -> link -> hunt resumes by itself', asyn
   const ok = await request.post('/v1/armory/platforms/bugcrowd/connect').set(auth(bob.token)).send({ credentials: { token: 'valid-user:valid-secret' } });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
 
+  // The chat stream ended when the hunt paused on the card (`waiting`); the
+  // hunt then resumed by itself on the server and wrote its answer.
   const events = await stream;
-  const done = events.find((e) => e.type === 'done');
-  assert.ok(done, `hunt finished: ${events.map((e) => e.type)}`);
-  assert.match(done.data.message.content, /Bugcrowd is linked/);
+  assert.ok(events.some((e) => e.type === 'waiting'), `paused on the card: ${events.map((e) => e.type)}`);
+  const answer = await waitFor(async () => {
+    const res = await request.get(`/v1/chats/${chatId}/messages`).set(auth(bob.token));
+    return res.body.items.find((m) => m.role === 'assistant' && /Bugcrowd is linked/.test(m.content)) ?? null;
+  }, { label: 'resumed answer' });
+  assert.ok(answer);
   const after = await request.get(`/v1/approvals?chatId=${chatId}`).set(auth(bob.token));
   assert.equal(after.body.items.find((a) => a.id === card.id).status, 'approved');
 });

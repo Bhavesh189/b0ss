@@ -4,7 +4,6 @@ import Icon from '../../components/Icon';
 import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
-import SecureCard from '../cards/SecureCard';
 import { useAvatarSteps } from '../avatar';
 import './HuntActivity.css';
 
@@ -12,24 +11,21 @@ import './HuntActivity.css';
   What the server-side agent is doing in this hunt, shown just above the
   composer: small progress chips for jobs/sub-agents, and a card for every
   consequential action that is waiting for the user's decision.
-  Renders nothing when there's nothing to show.
+  Renders nothing when there's nothing to show. Connect / Secure Vault cards
+  are NOT here: they live inside the chat thread (MessageList).
 */
-export default function HuntActivity({ jobs, approvals: allApprovals, onDecide, onResolved, onLeaveQueue }) {
+export default function HuntActivity({ jobs, approvals: allApprovals, onDecide, onLeaveQueue }) {
   const activeJobs = jobs.filter((job) => job.status !== 'done');
-  const approvals = allApprovals.filter((approval) => !approval.status || approval.status === 'pending');
+  const approvals = allApprovals.filter((approval) => (!approval.status || approval.status === 'pending') && approval.kind !== 'connect' && approval.kind !== 'vault');
   const queue = useQueuePosition();
   if (!activeJobs.length && !approvals.length && !queue) return null;
 
   return (
     <div className="hunt-activity">
       {queue && <QueueNotice position={queue.position} onLeave={onLeaveQueue} />}
-      {approvals.map((approval) =>
-        approval.kind === 'connect' || approval.kind === 'vault' ? (
-          <SecureCard key={approval.id} card={{ ...approval, approvalId: approval.id }} onResolved={() => onResolved?.(approval.id)} />
-        ) : (
-          <ApprovalCard key={approval.id} approval={approval} onDecide={onDecide} />
-        ),
-      )}
+      {approvals.map((approval) => (
+        <ApprovalCard key={approval.id} approval={approval} onDecide={onDecide} />
+      ))}
       {activeJobs.length > 0 && (
         <ul className="job-chips" aria-label={t('hunt.jobs')}>
           {activeJobs.map((job) => (

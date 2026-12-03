@@ -9,6 +9,7 @@ import { LIMITS } from '../config/limits.js';
 import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
 import * as files from '../services/files.js';
+import * as workspace from '../services/workspaceBrowser.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: LIMITS.fileBytes, files: 1 } });
 
@@ -32,6 +33,19 @@ export function fileRoutes() {
   r.get('/files/:fileId/download', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
     res.json(await files.downloadUrl(req.userId, req.params.fileId));
   }));
+
+  // "All files": the user's whole agent workspace, read-only. Paths are
+  // validated again (and traversal-checked) in the service.
+  const wsPath = z.string().max(500).optional();
+  r.get('/workspace/files', validate({ query: z.object({ path: wsPath, cursor: z.string().max(200).optional(), limit: z.string().max(4).optional() }) }), asyncHandler(async (req, res) => {
+    res.json(await workspace.listWorkspace(req.userId, req.query));
+  }));
+  r.get('/workspace/download', validate({ query: z.object({ path: z.string().min(1).max(500) }) }), asyncHandler(async (req, res) => {
+    res.json(await workspace.workspaceDownloadUrl(req.userId, req.query.path));
+  }));
+  r.get('/workspace/preview', validate({ query: z.object({ path: z.string().min(1).max(500) }) }), asyncHandler(async (req, res) => {
+    res.json(await workspace.previewWorkspaceText(req.userId, req.query.path));
+  }));
   return r;
 }
 
@@ -53,6 +67,14 @@ export function signedRoutes() {
     query: z.object({ exp: z.string().max(20), sig: z.string().max(100) }),
   }), asyncHandler(async (req, res) => {
     const { full, meta } = await files.openSignedDownload(req.params.fileId, req.params.userId, req.query.exp, req.query.sig);
+    sendSafely(res, full, meta);
+  }));
+
+  r.get('/workspace-files/:userId/:encoded', validate({
+    params: z.object({ userId: z.string().regex(/^[a-f0-9]{24}$/), encoded: z.string().regex(/^[A-Za-z0-9_-]{1,800}$/) }),
+    query: z.object({ exp: z.string().max(20), sig: z.string().max(100) }),
+  }), asyncHandler(async (req, res) => {
+    const { full, meta } = await workspace.openWorkspaceDownload(req.params.userId, req.params.encoded, req.query.exp, req.query.sig);
     sendSafely(res, full, meta);
   }));
 

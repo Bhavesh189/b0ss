@@ -4,6 +4,7 @@ import { FEATURES, ROUTES, SHORTCUTS } from '../config/app';
 import { env } from '../config/env';
 import { useHotkeys } from '../hooks/useHotkeys';
 import { useMediaQuery } from '../hooks/useMediaQuery';
+import { useReportDeviceVoices } from '../hooks/useReportDeviceVoices';
 import { t } from '../i18n';
 import BottomNav from './BottomNav';
 import MobileTopBar from './MobileTopBar';
@@ -47,6 +48,8 @@ export default function AppLayout() {
   const isMobile = useMediaQuery(MOBILE_QUERY);
   const isWide = useMediaQuery(PANEL_QUERY);
   const { panelOpen } = useAvatarPanel();
+  // So B0SS can suggest voices this device really has ("change your voice")
+  useReportDeviceVoices();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   // Desktop Previous Hunts sidebar: a real sidebar, so it stays open across pages (remembered)
   const [isFlyoutOpen, setIsFlyoutOpen] = useState(() => readHuntsPanel());

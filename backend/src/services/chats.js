@@ -97,9 +97,20 @@ export async function allMessages(userId, chatId) {
   return userData(userId).messages(chatId).all();
 }
 
-export async function addMessage(userId, chatId, { role, content, attachments, meta }) {
+export async function addMessage(userId, chatId, { role, content, attachments, meta }, { before = null } = {}) {
   const msg = { id: id('msg'), role, content, attachments: attachments ?? [], feedback: null, reactions: { user: null, agent: null }, createdAt: new Date().toISOString(), ...(meta ? { meta } : {}) };
-  await userData(userId).messages(chatId).insert(msg);
+  if (before) {
+    // A reply bubble that was on screen BEFORE messages the user typed while
+    // it streamed: it goes above them, so a reload shows the same order.
+    await userData(userId).messages(chatId).update((items) => {
+      const at = items.findIndex((m) => m.id === before);
+      if (at === -1) items.push(msg);
+      else {
+        msg.createdAt = new Date(Date.parse(items[at].createdAt) - 1).toISOString();
+        items.splice(at, 0, msg);
+      }
+    });
+  } else await userData(userId).messages(chatId).insert(msg);
   await publishUserEvent(userId, 'message_added', { chatId, message: toMessage(userId, msg) });
   return msg;
 }

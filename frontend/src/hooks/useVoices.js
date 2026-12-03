@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { pickDeviceVoice } from '../features/call/voiceChoice';
 import { pulseSpeech, setAudioSource, setAvatarActivity } from '../features/avatar/avatarStore';
 import { api } from '../services';
 
@@ -8,6 +9,9 @@ const PREVIEW_TEXT = {
   hi: 'नमस्ते, मैं B0SS हूँ। एक in-scope target दीजिए, मैं काम शुरू करता हूँ।',
   hinglish: 'Hi, main B0SS hoon. Ek in-scope target do, main kaam shuru karta hoon.',
 };
+
+/** The short sample spoken by "Play sample", in the user's reply language. */
+export const sampleText = (language) => PREVIEW_TEXT[language] ?? PREVIEW_TEXT.en;
 
 const languageOf = (lang = '') => (lang.toLowerCase().startsWith('hi') ? 'hi' : lang.toLowerCase().startsWith('en') ? 'en' : lang.split('-')[0]);
 
@@ -64,6 +68,26 @@ export function useVoices() {
   return { items: [...server.items, ...device], isLoading: server.isLoading };
 }
 
+/**
+ * The voice a call would speak with right now, from the merged list above:
+ * the user's pick when it is set (and, for device voices, can say the
+ * language), otherwise B0SS's default device voice ("Microsoft Mark" and
+ * the other male voices; see features/call/voiceChoice.js). Same rule as
+ * the call itself, so "Play sample" sounds exactly like a call.
+ * @returns {{ voice: object|null, isChosen: boolean }}
+ */
+export function useCallVoice(items, voiceId, language = 'en') {
+  return useMemo(() => {
+    const chosen = items.find((voice) => voice.id === voiceId);
+    if (chosen && !chosen.isDevice) return { voice: chosen, isChosen: true };
+    const device = items.filter((voice) => voice.isDevice);
+    const preferredUri = String(voiceId ?? '').startsWith(DEVICE_PREFIX) ? String(voiceId).slice(DEVICE_PREFIX.length) : null;
+    const native = pickDeviceVoice(device.map((voice) => voice.native), language, preferredUri);
+    const voice = device.find((item) => item.native === native) ?? null;
+    return { voice, isChosen: Boolean(voice && voice.id === voiceId) };
+  }, [items, voiceId, language]);
+}
+
 /*
   Plays a short sample (or any text) in a voice and drives the avatar:
   server voices stream from POST /tts into an <audio> element whose output
@@ -98,6 +122,8 @@ export function useVoicePlayer() {
       if (voice.isDevice) {
         const utterance = new SpeechSynthesisUtterance(sample);
         utterance.voice = voice.native;
+        utterance.lang = voice.native?.lang ?? utterance.lang;
+        utterance.rate = 1; // same pace as calls
         // No audio stream to analyse: word boundaries drive the avatar's mouth instead
         utterance.onboundary = () => pulseSpeech(1);
         utterance.onend = stop;

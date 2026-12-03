@@ -121,7 +121,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   improveModels: false,
   sidebarWidth: 256,
   sidebarCollapsed: false,
-  callAutoHangup: true,
+  callAutoHangup: true, // locked on (shown as "Always on"); the server ignores any other value
 });
 
 // Message reactions (same set the server accepts)

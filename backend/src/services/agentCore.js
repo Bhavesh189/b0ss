@@ -23,6 +23,11 @@ import { appendEvent } from '../storage/eventLog.js';
 import { resumeJobDoc } from './jobs.js';
 import { hostOf } from './scope.js';
 
+async function publishCard(userId, approval) {
+  const { publishUserEvent } = await import('./userEvents.js');
+  await publishUserEvent(userId, 'approval_updated', { chatId: approval.chatId, approval: toApproval(approval) }).catch(() => {});
+}
+
 export function toApproval(a) {
   // kind tells the UI which card to draw: a Connect card, a Secure Vault card, or Approve/Deny.
   const kind = a.action === 'armory.connect' ? 'connect' : a.vaultId || a.action === 'vault.provide' ? 'vault' : 'approval';
@@ -47,6 +52,7 @@ export async function createApproval(userId, { chatId, jobId = null, title, desc
   const approval = { ...extra, id: id('apr'), chatId, jobId: jobId ? String(jobId) : null, title, description, action, status: 'pending', createdAt: now, decidedAt: null, reason: null };
   await userData(userId).approvals.insert(approval);
   await appendEvent(userId, chatId, 'approval', { approval: toApproval(approval) });
+  await publishCard(userId, approval);
   await notify(userId, { type: 'approval_needed', title, chatId });
   // Pause the job that asked; it resumes when the user decides.
   if (jobId) await Job.updateOne({ _id: jobId }, { $set: { status: 'waiting', waitingFor: { approvalId: approval.id } } });
@@ -54,8 +60,10 @@ export async function createApproval(userId, { chatId, jobId = null, title, desc
 }
 
 export async function listApprovals(userId, { status, chatId, cursor, limit }) {
+  // Opening a hunt also tidies it: duplicate connect cards are closed.
+  if (chatId) await import('./connectCards.js').then((m) => m.dedupeChatCards(userId, chatId)).catch(() => {});
   let items = await userData(userId).approvals.all();
-  if (status) items = items.filter((a) => a.status === status);
+  if (status && status !== 'all') items = items.filter((a) => a.status === status);
   if (chatId) items = items.filter((a) => a.chatId === chatId);
   items.sort((a, b) => newestFirst(`${a.createdAt}|${a.id}`, `${b.createdAt}|${b.id}`));
   const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (a) => `${a.createdAt}|${a.id}`, compare: newestFirst });
@@ -73,6 +81,8 @@ export async function decideApproval(userId, approvalId, decision, reason = null
   const now = new Date().toISOString();
   const updated = await userData(userId).approvals.patch(approvalId, { status: decision, decidedAt: now, reason });
   await appendEvent(userId, approval.chatId, 'approval', { approval: toApproval(updated) });
+  // Every open tab of this account flips the card (Connected / Ignored) at once.
+  await publishCard(userId, updated);
   // Report submissions run here, server-side, the moment the user approves.
   let platformResult = null;
   if (String(approval.action ?? '').startsWith('platform.')) {
@@ -82,9 +92,24 @@ export async function decideApproval(userId, approvalId, decision, reason = null
   // Wake the waiting job with the answer in its payload.
   if (approval.jobId) {
     const job = await Job.findById(approval.jobId);
-    if (job && job.status === 'waiting') {
-      job.payload = { ...job.payload, approvalDecision: { approvalId, decision, reason, ...(platformResult && { result: platformResult }) } };
+    const isConnect = approval.action === 'armory.connect';
+    const answer = {
+      approvalId,
+      decision,
+      reason,
+      ...(platformResult && { result: platformResult }),
+      // A verified connect: the agent announces it and carries on (see agent.js).
+      ...(isConnect && decision === 'approved' && { connected: true, platform: approval.platform, platformName: approval.platformName }),
+      ...(isConnect && decision !== 'approved' && { ignored: true, platform: approval.platform, platformName: approval.platformName }),
+    };
+    if (job && job.status === 'waiting' && (!job.waitingFor?.approvalId || job.waitingFor.approvalId === approvalId)) {
+      job.payload = { ...job.payload, approvalDecision: answer };
       await resumeJobDoc(job);
+      const { publishUserEvent } = await import('./userEvents.js');
+      await publishUserEvent(userId, 'chat_status', { chatId: approval.chatId, running: true });
+    } else if (job && ['queued', 'running'].includes(job.status)) {
+      // The turn already woke up (the user kept typing): it reads this on its next step.
+      await Job.updateOne({ _id: job._id }, { $set: { 'payload.approvalDecision': answer } });
     }
   }
   return toApproval(updated);

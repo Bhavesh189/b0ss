@@ -93,9 +93,12 @@ export function StepLog() {
   const endRef = useRef(null);
   const last = steps.at(-1);
 
-  // Follow the newest step as it is added (or finishes)
+  // Follow the newest step as it is added (or finishes). Scroll ONLY the step
+  // list itself: scrollIntoView also scrolled the panel and the whole page
+  // (the page slid up and showed blank space under the app).
   useEffect(() => {
-    endRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    const list = endRef.current?.closest('.step-log');
+    if (list && list.scrollHeight > list.clientHeight) list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
   }, [steps.length, last?.status]);
 
   if (steps.length === 0) return null;

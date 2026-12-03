@@ -797,6 +797,37 @@
   max-width: min(180px, 60vw);
 }
 
+/* "Play sample": the voice a call uses now, with a play button */
+.voice-sample {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-muted, transparent);
+}
+
+.voice-sample__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.voice-sample__label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.voice-sample__name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .voice-picker {
   display: grid;
   gap: var(--space-3);

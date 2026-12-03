@@ -13,7 +13,7 @@ import { limits } from '../middleware/rateLimit.js';
 import * as chats from '../services/chats.js';
 import { startTurn, cancelHunt, streamHuntEvents } from '../services/agent.js';
 import { deviceHashFromReq } from '../services/messageGate.js';
-import { chatRunning, listJobs } from '../services/jobs.js';
+import { chatRunning, chatBusy, listJobs } from '../services/jobs.js';
 import { lastSeq } from '../storage/eventLog.js';
 import { huntSteps } from '../services/huntSteps.js';
 
@@ -21,8 +21,10 @@ const idParam = z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
 const pageQuery = z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() });
 
 async function withStatus(userId, chat) {
-  const [running, seq] = await Promise.all([chatRunning(userId, chat.id), lastSeq(userId, chat.id)]);
-  return { ...chat, status: running ? 'running' : 'idle', running, lastSeq: seq };
+  // `running` = a reply is being worked on (the client follows it live);
+  // `waitingForUser` = the hunt is paused on a card in the chat.
+  const [busy, active, seq] = await Promise.all([chatBusy(userId, chat.id), chatRunning(userId, chat.id), lastSeq(userId, chat.id)]);
+  return { ...chat, status: busy ? 'running' : active ? 'waiting' : 'idle', running: busy, waitingForUser: active && !busy, lastSeq: seq };
 }
 
 export function chatRoutes() {
@@ -69,6 +71,19 @@ export function chatRoutes() {
     const before = await lastSeq(req.userId, req.params.chatId);
     await startTurn(req.userId, req.params.chatId, req.body, { deviceHash: deviceHashFromReq(req) });
     streamHuntEvents(req.userId, req.params.chatId, before, res);
+  }));
+
+  // A message typed while B0SS is still replying (the open stream keeps showing
+  // the reply). Folded into the running turn; answers JSON, not a stream.
+  r.post('/chats/:chatId/inputs', limits.messages(), validate({
+    params: idParam,
+    body: z.object({
+      content: z.string().trim().min(1).max(LIMITS.messageChars),
+      attachmentIds: z.array(z.string().regex(/^file_[A-Za-z0-9_-]+$/)).max(LIMITS.attachmentsPerMessage).optional(),
+    }).strict(),
+  }), asyncHandler(async (req, res) => {
+    const { userMessage, folded } = await startTurn(req.userId, req.params.chatId, req.body, { deviceHash: deviceHashFromReq(req) });
+    res.status(202).json({ message: userMessage, folded: Boolean(folded) });
   }));
 
   r.post('/chats/:chatId/messages/:messageId/regenerate', limits.messages(), validate({

@@ -267,3 +267,10 @@
 .ap-health--warn {
   color: var(--warning, #b7791f);
 }
+
+.ap-row__mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--text-xs, 12px);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}

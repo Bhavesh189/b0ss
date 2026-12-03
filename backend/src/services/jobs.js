@@ -54,6 +54,20 @@ export async function chatRunning(userId, chatId) {
   return n > 0;
 }
 
+/**
+ * Is a reply being worked on right now (queued / thinking / waiting on its own
+ * sub-agents)? A turn that only waits for the user's card is not "busy": its
+ * stream has ended and the composer is free.
+ */
+export async function chatBusy(userId, chatId) {
+  const n = await Job.countDocuments({
+    userId,
+    chatId,
+    $or: [{ status: { $in: ['queued', 'running'] } }, { status: 'waiting', 'waitingFor.subagents.0': { $exists: true } }],
+  });
+  return n > 0;
+}
+
 export async function cancelJobsForChat(userId, chatId) {
   const res = await Job.updateMany(
     { userId, chatId, status: { $in: ['queued', 'running', 'waiting', 'paused'] } },
@@ -291,6 +305,13 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
         // re-queues the job (this turn or the sub-agent) leaves it
         // immediately claimable instead of stuck behind a 60 s lease.
         await Job.updateOne({ _id: job._id, leaseOwner: ownerId }, { $set: { leaseOwner: null, leaseUntil: null } });
+        // The card was answered (or the user wrote again) while this turn was
+        // still pausing: nobody else will wake it, so carry on now.
+        if (fresh?.status === 'waiting' && (fresh.payload?.approvalDecision || fresh.payload?.pendingInputs?.length)) {
+          await Job.updateOne({ _id: job._id, status: 'waiting' }, { $set: { status: 'queued', waitingFor: null, runAfter: new Date(), leaseOwner: null, leaseUntil: null } });
+          import('./agent.js').then((m) => m.kickInlineWorker()).catch(() => {});
+          return;
+        }
         if (fresh?.status === 'waiting' && Array.isArray(fresh.waitingFor?.subagents) && fresh.waitingFor.subagents.length) {
           const pending = await Job.countDocuments({ _id: { $in: fresh.waitingFor.subagents }, status: { $in: ['queued', 'running', 'waiting'] } });
           if (!pending) {

@@ -60,12 +60,13 @@ test('stepsFromEvents: running turn keeps its last step active; errors and cance
   const stopped = stepsFromEvents([ev(1, 'user_message'), ev(2, 'status', { state: 'recon', label: 'Recon' }), ev(3, 'error', { error: { code: 'cancelled' } })]);
   assert.equal(stopped.items[0].status, 'stopped');
 
-  // Two turns stack; unlabeled/idle statuses are not steps.
+  // Two turns stack, but a step repeating an earlier one moves to the end
+  // (no duplicate cards); unlabeled/idle statuses are not steps.
   const two = stepsFromEvents([
     ev(1, 'user_message'), ev(2, 'status', { state: 'recon', label: 'A' }), ev(3, 'status', { state: 'thinking', label: '' }), ev(4, 'done'),
     ev(5, 'user_message'), ev(6, 'status', { state: 'recon', label: 'A' }), ev(7, 'done'),
   ]);
-  assert.deepEqual(two.items.map((s) => [s.turn, s.text]), [[1, 'A'], [2, 'A']]);
+  assert.deepEqual(two.items.map((s) => [s.turn, s.text]), [[2, 'A']]);
   assert.equal(stepsFromEvents([], {}).items.length, 0);
   assert.equal(stepsFromEvents(Array.from({ length: 30 }, (_, i) => ev(i + 1, 'status', { state: 'recon', label: `S${i}` })), { max: 10 }).items.length, 10);
 });

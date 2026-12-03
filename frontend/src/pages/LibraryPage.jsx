@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import Markdown from '../components/markdown/Markdown';
-import Spinner from '../components/Spinner';
 import { useChats } from '../context/ChatsContext';
 import AsyncContent from '../components/AsyncContent';
 import Button from '../components/Button';
 import Icon from '../components/Icon';
 import IconButton from '../components/IconButton';
 import Modal from '../components/Modal';
+import AllFilesView from '../features/library/AllFilesView';
+import PreviewModal from '../features/library/PreviewModal';
 import PageHeader from '../components/PageHeader';
 import { LIMITS, ROUTES } from '../config/app';
 import { useToast } from '../context/ToastContext';
@@ -16,7 +16,7 @@ import { t } from '../i18n';
 import { api } from '../services';
 import { formatRelativeDate } from '../utils/date';
 import { errorMessage } from '../utils/errors';
-import { goToSafeUrl, safeUrl } from '../utils/url';
+import { goToSafeUrl } from '../utils/url';
 import { formatBytes } from '../utils/format';
 import './LibraryPage.css';
 
@@ -55,6 +55,8 @@ export default function LibraryPage() {
   const [category, setCategory] = useState('all');
   const [grouped, setGrouped] = useState(true);
   const [previewFile, setPreviewFile] = useState(null);
+  // 'library' = what B0SS shared + uploads; 'all' = the whole agent workspace
+  const [view, setView] = useState('library');
   const searchQuery = useDebouncedValue(query.trim(), SEARCH_DELAY_MS);
   const chats = useChats();
 
@@ -137,84 +139,98 @@ export default function LibraryPage() {
         }}
       />
 
-      <div className="library-toolbar">
-        <label className="library-search">
-          <Icon name="search" size={18} />
-          <span className="visually-hidden">{t('library.search')}</span>
-          <input type="search" placeholder={t('library.search')} value={query} onChange={(event) => setQuery(event.target.value)} />
-        </label>
-        <div className="segmented library-group-toggle" role="group" aria-label={t('library.group.hunt')}>
-          <button type="button" className="segmented__item" aria-pressed={grouped} onClick={() => setGrouped(true)}>
-            {t('library.group.hunt')}
-          </button>
-          <button type="button" className="segmented__item" aria-pressed={!grouped} onClick={() => setGrouped(false)}>
-            {t('library.group.all')}
-          </button>
-        </div>
-      </div>
-
-      <div className="library-chips" role="tablist" aria-label={t('library.search')}>
-        {CATEGORIES.map((c) => (
-          <button key={c} type="button" role="tab" aria-selected={category === c} className="library-chip" onClick={() => setCategory(c)}>
-            {t(`library.categories.${c}`)}
+      <div className="segmented library-views" role="tablist" aria-label={t('library.title')}>
+        {['library', 'all'].map((v) => (
+          <button key={v} type="button" role="tab" className="segmented__item" aria-selected={view === v} onClick={() => setView(v)}>
+            {t(v === 'all' ? 'library.views.allFiles' : 'library.views.library')}
           </button>
         ))}
       </div>
 
-      {uploads.length > 0 && (
-        <ul className="library-uploads" aria-live="polite">
-          {uploads.map((item) => (
-            <li key={item.key} className="library-upload">
-              <span className="library-upload__name">{item.name}</span>
-              <span className="library-upload__bar" role="progressbar" aria-valuenow={Math.round(item.progress * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={t('chat.uploading')}>
-                <span style={{ width: `${item.progress * 100}%` }} />
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {view === 'all' && <AllFilesView />}
 
-      <AsyncContent
-        isLoading={files.isLoading}
-        error={files.error && files.items.length === 0 ? files.error : null}
-        onRetry={files.reload}
-        isEmpty={files.items.length === 0}
-        skeleton={{ count: 5, height: 64 }}
-        empty={
-          searchQuery
-            ? { icon: 'search', title: t('library.noMatch', { query: searchQuery }) }
-            : { icon: 'library', title: t('library.emptyTitle'), description: t('library.emptyBody'), action: uploadButton }
-        }
-      >
-        {(grouped ? groups : [{ key: 'all', title: null, files: files.items }]).map((group) => (
-          <section key={group.key} className="library-group" aria-label={group.title ?? t('library.group.all')}>
-            {group.title && (
-              <header className="library-group__head">
-                <h2 className="library-group__title">{group.title}</h2>
-                <span className="library-group__count">{t('library.files', { count: group.files.length })}</span>
-                {group.chatId && (
-                  <Link className="library-group__link" to={ROUTES.chat(group.chatId)}>
-                    {t('library.openHunt')}
-                  </Link>
-                )}
-              </header>
-            )}
-            <ul className="library-list">
-              {group.files.map((file) => (
-                <FileRow key={file.id} file={file} onPreview={setPreviewFile} onDownload={download} onDelete={setFileToDelete} />
+      {view === 'library' && (
+        <>
+          <div className="library-toolbar">
+            <label className="library-search">
+              <Icon name="search" size={18} />
+              <span className="visually-hidden">{t('library.search')}</span>
+              <input type="search" placeholder={t('library.search')} value={query} onChange={(event) => setQuery(event.target.value)} />
+            </label>
+            <div className="segmented library-group-toggle" role="group" aria-label={t('library.group.hunt')}>
+              <button type="button" className="segmented__item" aria-pressed={grouped} onClick={() => setGrouped(true)}>
+                {t('library.group.hunt')}
+              </button>
+              <button type="button" className="segmented__item" aria-pressed={!grouped} onClick={() => setGrouped(false)}>
+                {t('library.group.all')}
+              </button>
+            </div>
+          </div>
+
+          <div className="library-chips" role="tablist" aria-label={t('library.search')}>
+            {CATEGORIES.map((c) => (
+              <button key={c} type="button" role="tab" aria-selected={category === c} className="library-chip" onClick={() => setCategory(c)}>
+                {t(`library.categories.${c}`)}
+              </button>
+            ))}
+          </div>
+
+          {uploads.length > 0 && (
+            <ul className="library-uploads" aria-live="polite">
+              {uploads.map((item) => (
+                <li key={item.key} className="library-upload">
+                  <span className="library-upload__name">{item.name}</span>
+                  <span className="library-upload__bar" role="progressbar" aria-valuenow={Math.round(item.progress * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={t('chat.uploading')}>
+                    <span style={{ width: `${item.progress * 100}%` }} />
+                  </span>
+                </li>
               ))}
             </ul>
-          </section>
-        ))}
+          )}
 
-        {files.hasMore && (
-          <div className="load-more">
-            <Button variant="ghost" onClick={files.loadMore} isLoading={files.isLoadingMore}>
-              {t('common.loadMore')}
-            </Button>
-          </div>
-        )}
-      </AsyncContent>
+          <AsyncContent
+            isLoading={files.isLoading}
+            error={files.error && files.items.length === 0 ? files.error : null}
+            onRetry={files.reload}
+            isEmpty={files.items.length === 0}
+            skeleton={{ count: 5, height: 64 }}
+            empty={
+              searchQuery
+                ? { icon: 'search', title: t('library.noMatch', { query: searchQuery }) }
+                : { icon: 'library', title: t('library.emptyTitle'), description: t('library.emptyBody'), action: uploadButton }
+            }
+          >
+            {(grouped ? groups : [{ key: 'all', title: null, files: files.items }]).map((group) => (
+              <section key={group.key} className="library-group" aria-label={group.title ?? t('library.group.all')}>
+                {group.title && (
+                  <header className="library-group__head">
+                    <h2 className="library-group__title">{group.title}</h2>
+                    <span className="library-group__count">{t('library.files', { count: group.files.length })}</span>
+                    {group.chatId && (
+                      <Link className="library-group__link" to={ROUTES.chat(group.chatId)}>
+                        {t('library.openHunt')}
+                      </Link>
+                    )}
+                  </header>
+                )}
+                <ul className="library-list">
+                  {group.files.map((file) => (
+                    <FileRow key={file.id} file={file} onPreview={setPreviewFile} onDownload={download} onDelete={setFileToDelete} />
+                  ))}
+                </ul>
+              </section>
+            ))}
+
+            {files.hasMore && (
+              <div className="load-more">
+                <Button variant="ghost" onClick={files.loadMore} isLoading={files.isLoadingMore}>
+                  {t('common.loadMore')}
+                </Button>
+              </div>
+            )}
+          </AsyncContent>
+        </>
+      )}
 
       <PreviewModal file={previewFile} onClose={() => setPreviewFile(null)} onDownload={download} />
 
@@ -262,51 +278,5 @@ function FileRow({ file, onPreview, onDownload, onDelete }) {
       <IconButton icon="download" size={16} label={t('library.download', { name: file.name })} onClick={() => onDownload(file)} />
       <IconButton icon="trash" size={16} label={t('library.deleteFile', { name: file.name })} onClick={() => onDelete(file)} />
     </li>
-  );
-}
-
-/* Inline preview: images through their signed URL, text/markdown fetched as text. */
-function PreviewModal({ file, onClose, onDownload }) {
-  const [state, setState] = useState({ loading: false, text: null, url: null, truncated: false, error: null });
-  useEffect(() => {
-    if (!file) return undefined;
-    let active = true;
-    setState({ loading: true, text: null, url: null, truncated: false, error: null });
-    const load = file.kind === 'image' ? api.library.getDownloadUrl(file.id).then(({ url }) => ({ url })) : file.kind === 'pdf' ? Promise.resolve({}) : api.library.preview(file.id).then(({ text, truncated }) => ({ text, truncated }));
-    load
-      .then((res) => active && setState({ loading: false, text: res.text ?? null, url: res.url ?? null, truncated: Boolean(res.truncated), error: null }))
-      .catch((error) => active && setState({ loading: false, text: null, url: null, truncated: false, error }));
-    return () => {
-      active = false;
-    };
-  }, [file]);
-
-  const isMarkdown = /\.md$/i.test(file?.name ?? '');
-  return (
-    <Modal
-      isOpen={Boolean(file)}
-      onClose={onClose}
-      title={file?.name ?? ''}
-      size="lg"
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            {t('common.close')}
-          </Button>
-          <Button variant="primary" icon={<Icon name="download" size={16} />} onClick={() => onDownload(file)}>
-            {t('library.download', { name: '' }).trim()}
-          </Button>
-        </>
-      }
-    >
-      <div className="library-preview">
-        {state.loading && <Spinner />}
-        {state.error && <p className="library-preview__note">{errorMessage(state.error)}</p>}
-        {!state.loading && !state.error && file?.kind === 'pdf' && <p className="library-preview__note">{t('library.noPreview')}</p>}
-        {state.url && safeUrl(state.url) && <img className="library-preview__img" src={safeUrl(state.url)} alt={file?.name ?? ''} />}
-        {state.text !== null && (isMarkdown ? <div className="library-preview__md"><Markdown text={state.text} /></div> : <pre className="library-preview__pre">{state.text}</pre>)}
-        {state.truncated && <p className="library-preview__note">{t('library.truncated')}</p>}
-      </div>
-    </Modal>
   );
 }

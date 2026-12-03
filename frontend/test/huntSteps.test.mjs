@@ -23,8 +23,9 @@ test('reload: server steps + replayed events never duplicate; next turn stacks b
   m = run([{ type: 'status', seq: 2, state: 'recon', label: 'Recon on a.com' }, { type: 'status', seq: 3, state: 'scanning', label: 'Fuzzing a.com' }, { type: 'error', seq: 4, error: { code: 'cancelled' } }], m);
   assert.deepEqual(m.items.map((s) => [s.text, s.status]), [['Recon on a.com', 'done'], ['Fuzzing a.com', 'stopped']]);
   m = run([{ type: 'user_message', seq: 5 }, { type: 'status', seq: 6, state: 'recon', label: 'Recon on a.com' }], m);
-  assert.equal(m.items.length, 3);
-  assert.equal(m.items[2].turn, m.items[0].turn + 1);
+  // the repeated step moves to the end of the list instead of a second card
+  assert.deepEqual(m.items.map((s) => [s.text, s.status]), [['Fuzzing a.com', 'stopped'], ['Recon on a.com', 'active']]);
+  assert.equal(m.items[1].turn, m.items[0].turn + 1);
   m = settleSteps(m, true);
   assert.equal(m.items.at(-1).status, 'error');
 });
@@ -51,4 +52,21 @@ test('queue: "Queued — position N" is one card that counts down, then the hunt
   const r = stepsFromServer('c1', { items: [{ id: 's2', seq: 2, turn: 1, text: 'Queued — position 1', state: 'queued', status: 'active', action: 'queue', queue: { position: 1, ahead: 0 } }], running: true }, 2);
   assert.equal(r.items[0].action, 'queue');
   assert.equal(r.items[0].queue.position, 1);
+});
+
+test('two "hi"s: folded message joins the turn, waiting ends it, nothing shows twice', () => {
+  let m = emptySteps('c1');
+  m = run([
+    { seq: 1, type: 'user_message' },
+    { seq: 2, type: 'status', state: 'thinking', label: 'Thinking…' },
+    { seq: 3, type: 'user_message', folded: true },
+    { seq: 4, type: 'delta', text: 'Hi' },
+    { seq: 5, type: 'status', state: 'thinking', action: 'request_platform_connect', label: 'Needs HackerOne connected' },
+    { seq: 6, type: 'waiting' },
+  ], m);
+  assert.deepEqual(m.items.map((s) => [s.text, s.status]), [['Thinking…', 'done'], ['Writing the reply', 'done'], ['Needs HackerOne connected', 'done']]);
+  assert.equal(m.turnEnded, true);
+  // a later turn repeating the same steps does not stack a second copy
+  m = run([{ seq: 7, type: 'user_message' }, { seq: 8, type: 'status', state: 'thinking', label: 'Thinking…' }, { seq: 9, type: 'delta', text: 'x' }, { seq: 10, type: 'status', state: 'thinking', label: 'Needs HackerOne connected' }, { seq: 11, type: 'done' }], m);
+  assert.deepEqual(m.items.map((s) => s.text), ['Thinking…', 'Writing the reply', 'Needs HackerOne connected']);
 });

@@ -2,7 +2,7 @@
 // typewriter pacing and voice choice. Mock timers/levels only; no audio.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBargeInDetector, createTurnBuffer, isLikelyEcho, normalizeSpeech, pickDeviceVoice, typedLength } from '../src/features/call/turnTaking.js';
+import { createBargeInDetector, createTurnBuffer, isLikelyEcho, normalizeSpeech, pickDeviceVoice } from '../src/features/call/turnTaking.js';
 
 test('echo: B0SS hearing its own words is ignored, real replies are not', () => {
   const spoken = [{ text: 'Sure, I am on it. Starting recon on example.com now.', startedAt: 1000, endsAt: 5000 }];
@@ -50,16 +50,6 @@ test('turn buffer: waits for a pause before sending; interim speech keeps waitin
   buf.add('x');
   buf.clear();
   assert.equal(buf.pending(), '');
-});
-
-test('typewriter: follows the voice word by word, else the estimated time', () => {
-  const text = 'Recon is the first look at a target.';
-  assert.equal(typedLength(text, 0), 0);
-  assert.equal(typedLength(text, 1e9), text.length);
-  assert.equal(typedLength(text, 0, { spokenChars: 0 }), 'Recon'.length);
-  assert.equal(typedLength(text, 0, { spokenChars: 6 }), 'Recon is'.length);
-  const mid = typedLength(text, 500, { durationMs: 1000 });
-  assert.ok(mid > 10 && mid < 25);
 });
 
 test('device voice: chosen voice wins; Hindi replies get a Hindi voice; quality voices first', () => {

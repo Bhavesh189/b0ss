@@ -27,7 +27,7 @@ export function agentRoutes() {
   const r = Router();
 
   // ---- approvals ----
-  r.get('/approvals', validate({ query: z.object({ status: z.enum(['pending', 'approved', 'denied']).optional(), chatId: z.string().max(80).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }) }), asyncHandler(async (req, res) => {
+  r.get('/approvals', validate({ query: z.object({ status: z.enum(['pending', 'approved', 'denied', 'superseded', 'all']).optional(), chatId: z.string().max(80).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }) }), asyncHandler(async (req, res) => {
     res.json(await listApprovals(req.userId, req.query));
   }));
   r.post('/approvals/:id/approve', validate({ params: idParam('id'), body: z.object({}).strict() }), asyncHandler(async (req, res) => {

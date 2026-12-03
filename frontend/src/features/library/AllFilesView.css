@@ -1,0 +1,96 @@
+/* Library -> All files: breadcrumbs + folder rows on top of the Library list styles */
+.all-files__crumbs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  margin-bottom: var(--space-4);
+}
+
+.all-files__crumbs ol {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.all-files__crumbs li {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.all-files__sep {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.all-files__crumb {
+  max-width: 220px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+
+button.all-files__crumb:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+button.all-files__crumb:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.all-files__crumb--current {
+  color: var(--text);
+  font-weight: 600;
+  cursor: default;
+}
+
+.all-files__count {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.all-files__folder-badge {
+  --badge-color: var(--accent);
+}
+
+.all-files__chevron {
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+
+.all-files__real-name {
+  margin-right: 6px;
+  font-family: var(--font-mono, monospace);
+}
+
+.all-files__real-name::after {
+  content: ' ·';
+}
+
+@media (max-width: 760px) {
+  .all-files__crumb {
+    max-width: 140px;
+  }
+  .all-files__real-name {
+    display: none;
+  }
+}

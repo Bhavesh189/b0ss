@@ -21,6 +21,7 @@ import { attachVoiceServer } from './services/voice.js';
 import { runSchedulerLoop } from './services/scheduler.js';
 import { logger } from './lib/logger.js';
 import { loadPlatformState } from './services/platformState.js';
+import { recordBoot } from './services/serverHealth.js';
 
 async function ensureMongo() {
   if (config.MONGODB_URI) return connectMongo();
@@ -42,6 +43,7 @@ async function main() {
   await ensureMongo();
   // Admin list + Test/Production mode: load now, then keep the worker's copy fresh too.
   await loadPlatformState();
+  await recordBoot();
   setInterval(() => loadPlatformState(), 15_000).unref();
   const app = createApp();
   const server = http.createServer(app);

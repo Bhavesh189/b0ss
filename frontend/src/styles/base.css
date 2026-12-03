@@ -4,10 +4,23 @@
   box-sizing: border-box;
 }
 
+/* The app is locked to the viewport: the page itself never scrolls (only the
+   chat list, the step list and normal pages' content areas do). */
 html,
-body,
-#root {
+body {
   height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+/* Pages outside the app shell (sign-in, legal) scroll inside #root; the app
+   shell is exactly #root's height, so on app screens nothing here scrolls. */
+#root {
+  position: fixed;
+  inset: 0;
+  height: 100dvh;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 body {

@@ -48,6 +48,17 @@ export const mockLibraryApi = {
     const file = db.files.find((item) => item.id === fileId);
     return { url: file?.url ?? null, expiresAt: null };
   },
+  // Local dev has no server workspace: an empty root
+  async listWorkspace() {
+    await delay();
+    return { path: '', breadcrumbs: [{ name: 'workspace', path: '' }], items: [], total: 0, nextCursor: null };
+  },
+  async getWorkspaceDownloadUrl() {
+    return { url: null, expiresAt: null };
+  },
+  async previewWorkspace() {
+    return { text: '', truncated: false };
+  },
   async remove(fileId) {
     await delay(150);
     db.files = db.files.filter((file) => file.id !== fileId);

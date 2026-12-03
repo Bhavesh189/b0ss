@@ -19,7 +19,9 @@ import './SecureCards.css';
   - Secure Vault card: the login/key fields for a target. Values are sent once to
     the server and cleared; the agent only ever gets a vault:<id> reference.
 
-  Used in the chat (above the composer) and on the call screen.
+  Used inside the chat thread (as part of the conversation) and on the call
+  screen. A card keeps its place in the history: once linked it reads
+  "Connected", once ignored "Ignored" (it can still be connected later).
 */
 export default function SecureCard({ card, onResolved, compact = false }) {
   if (card.kind === 'connect') return <ConnectCard card={card} onResolved={onResolved} compact={compact} />;
@@ -32,9 +34,23 @@ function ConnectCard({ card, onResolved, compact }) {
   const toast = useToast();
   const [platform, setPlatform] = useState(null); // platform definition while the dialog is open
   const [isOpening, setIsOpening] = useState(false);
+  const [isIgnoring, setIsIgnoring] = useState(false);
   const name = card.platformName ?? card.platform;
+  const status = card.status ?? 'pending';
 
-  if (user?.isGuest) {
+  if (status === 'approved') {
+    return (
+      <div className={`secure-card secure-card--done ${compact ? 'secure-card--compact' : ''}`} role="status" aria-label={t('secureCards.connectedTitle', { platform: name })}>
+        <Icon name="check" size={16} className="secure-card__icon" />
+        <div className="secure-card__body">
+          <p className="secure-card__title">{t('secureCards.connectedTitle', { platform: name })}</p>
+          <p className="secure-card__text">{t('secureCards.connectedBody', { platform: name })}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (user?.isGuest && status === 'pending') {
     return <GoogleGateCard className="secure-card secure-card--google" body={t('secureCards.guestConnect', { platform: name })} />;
   }
 
@@ -52,25 +68,59 @@ function ConnectCard({ card, onResolved, compact }) {
     }
   };
 
+  // Ignore = "not now": the hunt carries on without it (the card stays, muted).
+  const ignore = async () => {
+    setIsIgnoring(true);
+    try {
+      await api.approvals.deny(card.approvalId, { reason: 'ignored' });
+      onResolved?.({ status: 'denied' });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setIsIgnoring(false);
+    }
+  };
+
+  const ignored = status === 'denied';
   return (
-    <div className={`secure-card ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title}>
+    <div className={`secure-card ${ignored ? 'secure-card--muted' : ''} ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title}>
       <Icon name="link" size={16} className="secure-card__icon" />
       <div className="secure-card__body">
         <p className="secure-card__title">{t('secureCards.connectTitle', { platform: name })}</p>
-        <p className="secure-card__text">{card.description || t('secureCards.connectBody', { platform: name })}</p>
+        <p className="secure-card__text">{ignored ? t('secureCards.ignoredBody', { platform: name }) : card.description || t('secureCards.connectBody', { platform: name })}</p>
       </div>
       <div className="secure-card__actions">
-        <Button size="sm" variant="primary" onClick={open} isLoading={isOpening}>
+        {status === 'pending' && (
+          <Button size="sm" variant="ghost" onClick={ignore} isLoading={isIgnoring} disabled={isOpening}>
+            {t('secureCards.ignore')}
+          </Button>
+        )}
+        <Button size="sm" variant={ignored ? 'secondary' : 'primary'} onClick={open} isLoading={isOpening} disabled={isIgnoring}>
           {t('secureCards.connect', { platform: name })}
         </Button>
       </div>
-      <ConnectPlatformModal platform={platform} onClose={() => setPlatform(null)} onConnected={() => onResolved?.(card)} />
+      <ConnectPlatformModal platform={platform} onClose={() => setPlatform(null)} onConnected={() => onResolved?.({ status: 'approved' })} />
     </div>
   );
 }
 
 function VaultCard({ card, onResolved, compact }) {
   const toast = useToast();
+  if (card.status && card.status !== 'pending') {
+    return (
+      <div className={`secure-card secure-card--done ${compact ? 'secure-card--compact' : ''}`} role="status">
+        <Icon name="lock" size={16} className="secure-card__icon" />
+        <div className="secure-card__body">
+          <p className="secure-card__title">{t('secureCards.vaultTitle')}</p>
+          <p className="secure-card__text">{card.status === 'approved' ? t('secureCards.vaultDone') : t('secureCards.vaultSkipped')}</p>
+        </div>
+      </div>
+    );
+  }
+  return <VaultForm card={card} onResolved={onResolved} compact={compact} toast={toast} />;
+}
+
+function VaultForm({ card, onResolved, compact, toast }) {
   const fields = card.fields?.length ? card.fields : ['value'];
   const [values, setValues] = useState({});
   const [isSaving, setIsSaving] = useState(false);
@@ -85,7 +135,7 @@ function VaultCard({ card, onResolved, compact }) {
       await api.vault.fulfil(card.vaultId, Object.fromEntries(fields.map((field) => [field, String(values[field])])));
       setValues({});
       toast.success(t('secureCards.vaultSaved'));
-      onResolved?.(card);
+      onResolved?.({ status: 'approved' });
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {

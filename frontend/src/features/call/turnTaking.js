@@ -14,7 +14,8 @@
   - createTurnBuffer(): the recogniser reports a sentence at a time; people
     pause mid-thought. Sentences are joined and sent only after a short quiet
     gap, so B0SS lets the user finish.
-  - typedLength(): how much of a reply to show for the typewriter effect.
+  (The typewriter's sync with the voice is in speechSync.js; the device
+  voice choice is in voiceChoice.js.)
 */
 
 export function normalizeSpeech(text) {
@@ -146,50 +147,8 @@ export function createTurnBuffer({ gapMs = 900, onTurn, setTimer = setTimeout, c
   };
 }
 
-/**
- * Characters of `text` to show for the typewriter effect.
- * `spokenChars` (from speech boundary events) wins when known; otherwise the
- * reveal follows the estimated speaking time.
- */
-export function typedLength(text, elapsedMs, { spokenChars = null, durationMs = estimateSpeechMs(text) } = {}) {
-  const length = String(text ?? '').length;
-  if (spokenChars !== null && spokenChars !== undefined) {
-    // a word ahead of the voice reads naturally
-    const nextSpace = String(text).indexOf(' ', spokenChars + 1);
-    return Math.min(length, nextSpace === -1 ? length : nextSpace);
-  }
-  if (durationMs <= 0) return length;
-  return Math.min(length, Math.max(0, Math.round((elapsedMs / durationMs) * length)));
-}
-
-/**
- * The device voice for a reply: the user's chosen one when it can speak the
- * language, otherwise the best-sounding voice for it.
- */
-// Better-sounding voices first ("Natural"/"Neural"/Google online voices)
-const QUALITY = [/natural/i, /neural/i, /google/i, /premium|enhanced/i, /microsoft/i];
-const LOCALE_FOR = { en: ['en-IN', 'en-GB', 'en-US', 'en'], hi: ['hi-IN', 'hi'], hinglish: ['en-IN', 'hi-IN', 'en'] };
-
-export function pickDeviceVoice(voices, language, preferredUri = null) {
-  if (!voices?.length) return null;
-  if (preferredUri) {
-    const chosen = voices.find((v) => v.voiceURI === preferredUri);
-    // The chosen voice is used unless the reply is in Hindi and it can't speak it
-    if (chosen && !(language === 'hi' && !String(chosen.lang).toLowerCase().startsWith('hi'))) return chosen;
-  }
-  const locales = LOCALE_FOR[language] ?? [language, 'en'];
-  for (const locale of locales) {
-    const matches = voices.filter((v) => String(v.lang).toLowerCase().startsWith(locale.toLowerCase()));
-    if (!matches.length) continue;
-    const score = (v) => {
-      const q = QUALITY.findIndex((re) => re.test(v.name));
-      return q === -1 ? QUALITY.length : q;
-    };
-    return [...matches].sort((a, b) => score(a) - score(b))[0];
-  }
-  return voices.find((v) => v.default) ?? voices[0];
-}
-
+// Device voice choice lives in voiceChoice.js; re-exported for older imports.
+export { pickDeviceVoice } from './voiceChoice.js';
 
 /**
  * End of the user's turn from the mic level (server-STT calls). Feed it the

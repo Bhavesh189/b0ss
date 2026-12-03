@@ -23,9 +23,9 @@ import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm, 
 import { buildTools, toolSchemas, runTool, logActivity } from './tools.js';
 import { memoryContextBlock, extractMemories } from './memory.js';
 import { resolveScope } from './scope.js';
-import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning } from './jobs.js';
+import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
-import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes } from './chats.js';
+import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction } from './chats.js';
 import { resolveAttachments } from './files.js';
 import { notify } from './agentCore.js';
 import { Job } from '../db/models/ops.js';
@@ -70,6 +70,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     toggles.activeScanning ? `Active scanning is enabled for in-scope assets.` : `Active scanning is off: prefer passive recon (headers, DNS, public data) unless the user asks for more.`,
     ``,
     `TOOLS: use them. Prefer facts over guesses: search memory and past hunts before acting (memory_search, read_past_messages, hunt_steps for what a hunt already did), keep notes in the workspace (file_write), and write findings as a report (write_report) when you have something solid. When you are done, reply with a clear summary.`,
+    `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
     ``,
     `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
@@ -88,7 +89,11 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
 
 export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null }, { deviceHash = null } = {}) {
   const chat = await getChatRecord(userId, chatId);
-  if (await chatRunning(userId, chatId)) throw errors.conflict('This hunt is already running', 'already_running');
+  // A turn already active in this hunt (thinking, or waiting on a card): a new
+  // message is folded INTO it instead of being refused, like a person who keeps
+  // typing while you think. Edit / regenerate still need the hunt to be idle.
+  const active = await activeTurn(userId, chatId);
+  if (active && (regenerateOf || editOf)) throw errors.conflict('This hunt is already running', 'already_running');
 
   // The user's language, detected locally (no AI) and kept on the account, so a
   // blocked message can be answered with the predefined text in that language.
@@ -102,6 +107,26 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
   await assertWithinBudget(userId, { free: Boolean(gate.free) });
 
   let userMessage = null;
+
+  if (active && !regenerateOf) {
+    // Every folded message still went through the gate above, so typing fast
+    // can never get around the free-message / test-mode limits.
+    const attachments = await resolveAttachments(userId, attachmentIds);
+    userMessage = await addMessage(userId, chatId, { role: 'user', content, attachments });
+    await appendEvent(userId, chatId, 'user_message', { message: userMessage, folded: true });
+    await touchChat(userId, chatId, { preview: content.slice(0, 120) });
+    await recordActivity(userId, 'message_sent', { meta: { chatId, via: 'chat' } });
+    if (await foldIntoTurn(active, userMessage.id)) {
+      await publishUserEvent(userId, 'chat_status', { chatId, running: true });
+      kickInlineWorker();
+      return { job: active, userMessage, folded: true };
+    }
+    // The turn finished in the meantime: this message starts the next one.
+    const job = await enqueueJob(userId, { kind: 'turn', chatId, title: `Hunt: ${chat.title || content.slice(0, 60)}`, payload: { chatId, userMessageId: userMessage.id, ...(gate.free ? { freeTurn: true } : {}) } });
+    await publishUserEvent(userId, 'chat_status', { chatId, running: true });
+    kickInlineWorker();
+    return { job, userMessage, folded: false };
+  }
 
   if (regenerateOf) {
     // Regenerate: drop the assistant message and everything after it; re-run the user message before it.
@@ -129,6 +154,47 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
   await publishUserEvent(userId, 'chat_status', { chatId, running: true });
   kickInlineWorker();
   return { job, userMessage };
+}
+
+async function lastUserMessage(userId, chatId) {
+  return [...(await allMessages(userId, chatId))].reverse().find((m) => m.role === 'user' && !m.meta?.source) ?? null;
+}
+
+/** The hunt's turn that is still going (queued, thinking, or waiting on the user), if any. */
+async function activeTurn(userId, chatId) {
+  return Job.findOne({ userId, chatId, kind: 'turn', status: { $in: ['queued', 'running', 'waiting'] } }).sort({ createdAt: -1 });
+}
+
+/**
+ * Adds a user message to an active turn's inbox. A turn that was only waiting
+ * for a card (connect / vault / approval) wakes up to answer it; a turn waiting
+ * for its sub-agents just keeps the message for when it continues.
+ * Returns false when the turn ended in between (the caller starts a new one).
+ */
+async function foldIntoTurn(job, messageId) {
+  const pushed = await Job.updateOne(
+    { _id: job._id, status: { $in: ['queued', 'running', 'waiting'] } },
+    { $push: { 'payload.pendingInputs': messageId } },
+  );
+  if (!pushed.modifiedCount) return false;
+  await Job.updateOne(
+    { _id: job._id, status: 'waiting', 'waitingFor.approvalId': { $exists: true, $ne: null } },
+    { $set: { status: 'queued', waitingFor: null, runAfter: new Date(), leaseOwner: null, leaseUntil: null } },
+  );
+  return true;
+}
+
+/** Takes (and clears) the messages the user sent while this turn was running. */
+async function takePendingInputs(userId, chatId, jobId) {
+  const before = await Job.findOneAndUpdate(
+    { _id: jobId, 'payload.pendingInputs.0': { $exists: true } },
+    { $set: { 'payload.pendingInputs': [] } },
+    { returnDocument: 'before', projection: { 'payload.pendingInputs': 1 } },
+  ).lean();
+  const ids = before?.payload?.pendingInputs ?? [];
+  if (!ids.length) return [];
+  const all = await allMessages(userId, chatId);
+  return ids.map((mid) => all.find((m) => m.id === mid)).filter(Boolean);
 }
 
 /**
@@ -319,6 +385,62 @@ export async function runTurn(job) {
   const budget = job.payload?.freeTurn ? config.FREE_MESSAGE_TOKEN_BUDGET : isAdminUser(owner) ? Infinity : config.AGENT_TOKEN_BUDGET_PER_HUNT;
 
   const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, replyText });
+  let lastSegment = null; // the newest reply bubble already saved in this turn
+
+  // Text written so far becomes its own bubble, so what comes next (after a card,
+  // or after the user's extra messages) starts a new one instead of being glued on.
+  const closeSegment = async (eventType = 'segment', { before = null } = {}) => {
+    const text = replyText.trim();
+    replyText = '';
+    const message = text ? await addMessage(userId, chatId, { role: 'assistant', content: text, meta: { segment: true } }, { before }) : null;
+    if (message) lastSegment = message;
+    await emit(userId, chatId, eventType, { message });
+    return message;
+  };
+
+  // The user linked the platform this hunt was waiting for: B0SS says so at once
+  // in the user's language and carries on. The ✅ reaction is set here, not left to the model.
+  const onPlatformConnected = async (list, d) => {
+    const name = d.platformName ?? d.platform ?? 'the platform';
+    list.push({ role: 'user', content: `[system] ${name} is now connected and its token was verified. Start your reply with ONE short line in the user's language saying ${name} is connected and what you are checking now (for example their programs), then continue the task from where you stopped.` });
+    await emitStatus(userId, chatId, 'thinking', `${name} connected`, 'connected');
+    const target = await lastUserMessage(userId, chatId);
+    if (target && !target.reactions?.agent) {
+      await setAgentReaction(userId, chatId, target.id, '✅').catch(() => {});
+      await appendEvent(userId, chatId, 'reaction', { messageId: target.id, side: 'agent', emoji: '✅' });
+    }
+  };
+
+  // A card was answered: tell the agent how, in plain words.
+  const applyDecision = async (d) => {
+    if (d.connected) return onPlatformConnected(transcript, d);
+    if (d.ignored) {
+      transcript.push({ role: 'user', content: `[system] The user chose Ignore on the "Connect ${d.platformName ?? d.platform}" card. Do not ask for it again in this turn; continue with what you can do without it, and say briefly what that means.` });
+      return undefined;
+    }
+    const outcome = d.result ? ` Result from the platform: ${JSON.stringify({ status: d.result.status, platformUrl: d.result.platformUrl, platformReportId: d.result.platformReportId, error: d.result.error ?? null })}.` : '';
+    transcript.push({ role: 'user', content: `The user ${d.decision} your request "${d.approvalId}"${d.reason ? ` (reason: ${d.reason})` : ''}.${outcome} Adapt and continue.` });
+    return undefined;
+  };
+
+  // Messages the user sent while the turn ran: fed in together, answered in one reply.
+  const takeNewInputs = async () => {
+    // A card answered while the turn was already running again (it woke up for a message).
+    const late = await takeInbox(job._id);
+    if (late.decision) await applyDecision(late.decision);
+    for (const r of late.results) transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
+    const inputs = await takePendingInputs(userId, chatId, job._id);
+    if (!inputs.length) {
+      if (late.decision || late.results.length) await save();
+      return false;
+    }
+    // Always close the bubble (even an empty one): the reply continues BELOW the new messages.
+    await closeSegment('segment', { before: inputs[0].id });
+    for (const m of inputs) transcript.push({ role: 'user', content: m.content });
+    transcript.push({ role: 'system', content: 'The user sent the message(s) above while you were working. Take them into account together with the task and answer everything in one reply (do not answer each separately, do not repeat what you already said).' });
+    await save();
+    return true;
+  };
 
   try {
     requireLlm();
@@ -351,11 +473,7 @@ export async function runTurn(job) {
 
     // A decision (approval / vault) or sub-agent result arrived while waiting: tell the agent and continue.
     const inbox = await takeInbox(job._id);
-    if (inbox.decision) {
-      const d = inbox.decision;
-      const outcome = d.result ? ` Result from the platform: ${JSON.stringify({ status: d.result.status, platformUrl: d.result.platformUrl, platformReportId: d.result.platformReportId, error: d.result.error ?? null })}.` : '';
-      transcript.push({ role: 'user', content: `The user ${d.decision} your request \"${d.approvalId}\"${d.reason ? ` (reason: ${d.reason})` : ''}.${outcome} Adapt and continue.` });
-    }
+    if (inbox.decision) await applyDecision(inbox.decision);
     for (const r of inbox.results) {
       transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
     }
@@ -372,6 +490,7 @@ export async function runTurn(job) {
     for (; steps < config.AGENT_MAX_STEPS; steps += 1) {
       const freshJob = await Job.findById(job._id).lean();
       if (freshJob?.cancelRequested || freshJob?.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+      await takeNewInputs();
       if (tokensUsed > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
       // The one free message: once 60% of its small budget (or 6 steps) is used,
       // the model gets no more tools and must answer, so the reply always lands.
@@ -404,7 +523,11 @@ export async function runTurn(job) {
       await save();
 
       if (!res.toolCalls?.length) {
-        // Final answer.
+        // Final answer — unless the user wrote again meanwhile: then keep going
+        // so the same turn answers that too.
+        transcript.push({ role: 'assistant', content: res.content || '' });
+        if (await takeNewInputs()) continue;
+        transcript.pop();
         break;
       }
 
@@ -444,6 +567,11 @@ export async function runTurn(job) {
       if (waiting) {
         // The job was already set to `waiting` by createApproval; stop here.
         // The worker loop leaves waiting jobs alone until the user decides.
+        // The reply so far is saved as its own message and the stream ends
+        // (`waiting`), so the composer is free while the card waits in the chat.
+        // A sub-agent wait is not the user's turn: that stream stays open.
+        if (!waiting.result.subagentJobId) await closeSegment('waiting');
+        await save();
         throw new WaitingError();
       }
       if (!res.toolCalls.every((tc) => isQuietTool(tc.name))) {
@@ -456,7 +584,10 @@ export async function runTurn(job) {
     }
 
     // Save the reply, update the hunt, extract memories, notify.
-    const assistantMessage = await addMessage(userId, chatId, { role: 'assistant', content: replyText || 'Done.', meta: { model: pickModel('strong'), tokens: tokensUsed } });
+    // Nothing new after the last saved bubble: that bubble is the reply (no empty "Done.").
+    const assistantMessage = !replyText.trim() && lastSegment
+      ? lastSegment
+      : await addMessage(userId, chatId, { role: 'assistant', content: replyText || 'Done.', meta: { model: pickModel('strong'), tokens: tokensUsed } });
     const preview = replyText.replace(/[#*`>\n]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
     let title = chat.title;
     if (!title) {
@@ -575,6 +706,10 @@ export async function runSubagent(job) {
 export async function cancelHunt(userId, chatId) {
   await getChatRecord(userId, chatId);
   await cancelJobsForChat(userId, chatId);
+  // Cards this hunt was waiting on stay in the chat (the user may still connect),
+  // but a stopped hunt is never resumed by them.
+  const { detachCardsFromStoppedHunt } = await import('./connectCards.js');
+  await detachCardsFromStoppedHunt(userId, chatId).catch(() => {});
   await emit(userId, chatId, 'error', { error: { code: 'cancelled', message: 'Hunt stopped' } });
 }
 
@@ -582,6 +717,9 @@ export async function cancelHunt(userId, chatId) {
  * Streams a hunt's events to an SSE response: replays everything after
  * `afterSeq`, then follows live events until `done`/`error`, then closes.
  */
+/** Events that end one reply stream. `waiting` = paused on a card in the chat. */
+const TERMINAL_EVENTS = new Set(['done', 'error', 'waiting']);
+
 export function streamHuntEvents(userId, chatId, afterSeq, res) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   // Early heartbeat: proxies (Render, Cloudflare) see bytes at once and the
@@ -620,12 +758,14 @@ export function streamHuntEvents(userId, chatId, afterSeq, res) {
     for (const e of events) {
       send(e);
       lastDelivered = Math.max(lastDelivered, e.seq);
-      if (e.type === 'done' || e.type === 'error') done = true;
+      // The newest event decides: a hunt that paused on a card (`waiting`) and
+      // then carried on must still be followed.
+      done = TERMINAL_EVENTS.has(e.type) ? true : e.type === 'approval' || e.type === 'reaction' ? done : false;
     }
     if (done || closed) return finish();
     tail = tailEvents(userId, chatId, lastDelivered, (event) => {
       send(event);
-      if (event.type === 'done' || event.type === 'error') finish();
+      if (TERMINAL_EVENTS.has(event.type)) finish();
     });
   }).catch(() => {
     // Never hang: a storage error ends the stream with a clean JSON error event.
@@ -635,7 +775,7 @@ export function streamHuntEvents(userId, chatId, afterSeq, res) {
   // If nothing is running, close with a (non-persisted) done so the client doesn't hang.
   setTimeout(async () => {
     if (closed) return;
-    const running = await chatRunning(userId, chatId).catch(() => false);
+    const running = await chatBusy(userId, chatId).catch(() => false);
     if (!running) {
       const messages = await allMessages(userId, chatId).catch(() => []);
       const last = [...messages].reverse().find((m) => m.role === 'assistant');

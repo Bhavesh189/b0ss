@@ -125,7 +125,9 @@ test('server health is read-only and admin-only', async () => {
   assert.equal(res.status, 200);
   assert.equal(res.body.api.ok, true);
   assert.equal(res.body.db, 'up');
-  assert.ok(res.body.host.totalMemBytes > 0);
+  assert.ok(res.body.host.totalBytes > 0);
+  assert.ok(Array.isArray(res.body.recentErrors));
+  assert.equal(typeof res.body.restarts.last24h, 'number');
   assert.equal(typeof res.body.queue.huntsRunning, 'number');
 });
 

@@ -1,10 +1,13 @@
 import { openSocket } from '../http/socket';
 import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
-import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho, pickDeviceVoice } from '../../features/call/turnTaking';
+import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho } from '../../features/call/turnTaking';
+import { pickDeviceVoice } from '../../features/call/voiceChoice';
 
 const AUDIO_CHUNK_MS = 250;
 const LEVEL_MS = 50;
+const SPEECH_RATE = 1; // speechSynthesis rate for call replies (the typewriter estimate uses it too)
+const VOICES_WAIT_MS = 1200; // voices load asynchronously in Chrome; wait this long at most
 
 const Recognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
 const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
@@ -34,7 +37,12 @@ const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
 
   Extra events for the call screen (besides the server's own frames):
     { type: 'caption', role: 'user', text, final: false }  live caption
-    { type: 'speech', state: 'start'|'progress'|'end', text, charIndex?, durationMs?, interrupted? }
+    { type: 'speech', state: 'start', text, durationMs, rate }
+    { type: 'speech', state: 'progress', text, boundary: 'start'|'word'|'sentence', charIndex, charLength }
+        'start' = the audio really began; 'word'/'sentence' = a speechSynthesis
+        boundary event. The call screen's typewriter follows these
+        (features/call/speechSync.js) so text appears as it is spoken.
+    { type: 'speech', state: 'end', text, interrupted }
     { type: 'barge_in' }
 */
 export function createCallApi(http, { voiceSocketUrl }) {
@@ -78,13 +86,17 @@ export function createCallApi(http, { voiceSocketUrl }) {
             awaitingAudio = null;
             startSpeaking(text, 'audio');
             player.enqueue(message.data, message.mimeType);
+            // Server audio has no word events: the typewriter estimates from now
+            onEvent({ type: 'speech', state: 'progress', text, boundary: 'start', charIndex: 0, charLength: 0 });
             player.whenIdle(estimateSpeechMs(text) * 3 + 5000).then(() => speaking?.kind === 'audio' && finishSpeaking(false));
           } else if (message.type === 'caption' && message.role === 'assistant' && message.final !== false) {
             onEvent(message);
             if (message.speak) {
               startSpeaking(message.text, 'device');
+              const progress = (boundary, charIndex = 0, charLength = 0) => onEvent({ type: 'speech', state: 'progress', text: message.text, boundary, charIndex, charLength });
               voice.speak(message.text, message.lang ?? language, {
-                onBoundary: (charIndex) => onEvent({ type: 'speech', state: 'progress', text: message.text, charIndex }),
+                onStart: () => progress('start'),
+                onBoundary: ({ charIndex, charLength, name }) => progress(name === 'sentence' ? 'sentence' : 'word', charIndex, charLength),
                 onEnd: () => speaking?.kind === 'device' && finishSpeaking(false),
               });
             } else awaitingAudio = message.text;
@@ -117,7 +129,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (spoken.length > 4) spoken.shift();
         turns.clear(); // nothing half-heard before B0SS spoke is a new turn
         detector.reset();
-        onEvent({ type: 'speech', state: 'start', text, durationMs: estimateSpeechMs(text) });
+        onEvent({ type: 'speech', state: 'start', text, durationMs: estimateSpeechMs(text), rate: SPEECH_RATE });
       }
 
       function finishSpeaking(interrupted) {
@@ -328,22 +340,49 @@ function createLevelMeter(stream, onLevel) {
 /* Device voice (speechSynthesis) for replies without server audio          */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * The device's voice list, waiting briefly for it when it is still loading
+ * (Chrome fills getVoices() only after a `voiceschanged` event).
+ */
+function loadVoices(timeoutMs = VOICES_WAIT_MS) {
+  const now = synth?.getVoices() ?? [];
+  if (!synth || now.length) return Promise.resolve(now);
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      synth.removeEventListener?.('voiceschanged', done);
+      resolve(synth.getVoices());
+    };
+    const timer = setTimeout(done, timeoutMs);
+    synth.addEventListener?.('voiceschanged', done);
+  });
+}
+
+/*
+  Speaks B0SS's replies with a device voice. Voice choice (user's pick, else
+  "Microsoft Mark" and other male voices) is in features/call/voiceChoice.js.
+  Callbacks: onStart (audio began), onBoundary({ charIndex, charLength, name })
+  per word/sentence when the voice reports them, onEnd (finished, failed or
+  stuck: a watchdog ends a line that never reports `end`).
+*/
 function createDeviceVoice(voiceId) {
   const preferredUri = String(voiceId ?? '').startsWith('device:') ? String(voiceId).slice(7) : null;
   let muted = false;
   let current = null;
   let fallbackTimer = null;
+  let watchdog = null;
   const idleWaiters = [];
   const notifyIdle = () => {
     while (idleWaiters.length) idleWaiters.shift()();
   };
 
   return {
-    speak(text, language, { onBoundary, onEnd } = {}) {
+    speak(text, language, { onStart, onBoundary, onEnd } = {}) {
       if (!synth || !text) {
         // No device voice: the reply still shows; timing follows its length
         current = { text };
         const marker = current;
+        onStart?.();
         fallbackTimer = setTimeout(() => {
           if (current !== marker) return;
           current = null;
@@ -354,18 +393,16 @@ function createDeviceVoice(voiceId) {
       }
       synth.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
-      const v = pickDeviceVoice(synth.getVoices(), language, preferredUri);
-      if (v) {
-        utterance.voice = v;
-        utterance.lang = v.lang;
-      }
+      utterance.rate = SPEECH_RATE;
       utterance.volume = muted ? 0 : 1;
+      utterance.onstart = () => onStart?.();
       utterance.onboundary = (event) => {
-        onBoundary?.(event.charIndex ?? 0);
+        onBoundary?.({ charIndex: event.charIndex ?? 0, charLength: event.charLength ?? 0, name: event.name ?? 'word' });
         pulseSpeech(0.9);
       };
       const done = () => {
         if (current !== utterance) return;
+        clearTimeout(watchdog);
         current = null;
         onEnd?.();
         notifyIdle();
@@ -373,7 +410,18 @@ function createDeviceVoice(voiceId) {
       utterance.onend = done;
       utterance.onerror = done;
       current = utterance;
-      synth.speak(utterance);
+      // Voices may still be loading on the first reply of a session
+      loadVoices().then((voices) => {
+        if (current !== utterance) return; // stopped meanwhile
+        const v = pickDeviceVoice(voices, language, preferredUri);
+        if (v) {
+          utterance.voice = v;
+          utterance.lang = v.lang;
+        }
+        // Some browsers drop an utterance silently; never leave the call "speaking"
+        watchdog = setTimeout(done, estimateSpeechMs(text) * 3 + 5000);
+        synth.speak(utterance);
+      });
     },
     whenIdle(timeoutMs = 8000) {
       if (!current) return Promise.resolve();
@@ -389,6 +437,7 @@ function createDeviceVoice(voiceId) {
       const was = current;
       current = null;
       clearTimeout(fallbackTimer);
+      clearTimeout(watchdog);
       if (was) synth?.cancel();
       notifyIdle();
     },

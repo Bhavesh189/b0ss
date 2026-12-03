@@ -22,13 +22,14 @@ import { searchMessages, setAgentReaction, allMessages, REACTION_EMOJI } from '.
 import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
 import { listJobs } from './jobs.js';
-import { readFile, writeFile, listDir, deletePath } from '../storage/workspace.js';
+import { readFile, writeFile } from '../storage/workspace.js';
+import { listWorkspace } from './workspaceBrowser.js';
 import { shareWorkspaceFile, shouldAutoSave } from './files.js';
 import { listPrograms, getProgram } from './armory.js';
 import * as platform from './platform.js';
 import { requestPlatformConnect, isPlatformConnected, notConnectedResult, availablePlatformIds } from './connectCards.js';
 import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore.js';
-import { getStore } from '../storage/userData.js';
+import { getStore, userData } from '../storage/userData.js';
 import * as recon from './recon.js';
 
 const execFileAsync = promisify(execFile);
@@ -305,6 +306,40 @@ export function buildTools(ctx) {
     ),
 
     tool(
+      'list_hunts',
+      'List the user\'s hunts (chats), newest first: id, title, a short preview and when it was last active. Use it to find a past hunt, then read_hunt or hunt_steps on it.',
+      obj({ query: str('Only hunts whose title or preview contains this (optional)'), limit: { type: 'number', description: 'How many (default 20, max 50)' } }),
+      async ({ query, limit }) => {
+        const { listChats } = await import('./chats.js');
+        const n = Math.min(50, Math.max(1, Number(limit) || 20));
+        // Filtered locally over the whole index (one small JSON file per user).
+        let items = (await listChats(userId, { limit: '100' })).items;
+        if (query) {
+          const q = String(query).toLowerCase();
+          items = items.filter((c) => `${c.title} ${c.preview}`.toLowerCase().includes(q));
+        }
+        return { ok: true, hunts: items.slice(0, n).map((c) => ({ id: c.id, title: c.title || '(untitled)', preview: c.preview, updatedAt: c.updatedAt, current: c.id === chatId })) };
+      },
+    ),
+
+    tool(
+      'read_hunt',
+      'Read the messages of one of the user\'s hunts (the newest ones by default), e.g. to recall what was asked and answered there. Long messages are shortened.',
+      obj({ chatId: str('Hunt id from list_hunts'), last: { type: 'number', description: 'How many of the newest messages (default 30, max 100)' } }, ['chatId']),
+      async ({ chatId: target, last }) => {
+        const { getChatRecord } = await import('./chats.js');
+        const chat = await getChatRecord(userId, String(target)); // another user's id → not found
+        const n = Math.min(100, Math.max(1, Number(last) || 30));
+        const msgs = (await allMessages(userId, chat.id)).slice(-n);
+        return {
+          ok: true,
+          hunt: { id: chat.id, title: chat.title || '(untitled)', updatedAt: chat.updatedAt },
+          messages: msgs.map((m) => ({ role: m.role, at: m.createdAt, content: String(m.content ?? '').slice(0, 2000), ...(m.attachments?.length && { attachments: m.attachments.map((a) => a.name) }) })),
+        };
+      },
+    ),
+
+    tool(
       'task_list',
       'List the user\'s tracked tasks (open / in progress / done / blocked) so work is never repeated or contradicted.',
       obj({ status: str('Filter by status (optional)') }),
@@ -344,9 +379,25 @@ export function buildTools(ctx) {
 
     tool(
       'list_dir',
-      'List the agent workspace directory.',
-      obj({ path: str('Workspace-relative path, default "."') }),
-      async ({ path: p = '.' }) => ({ ok: true, entries: await listDir(userId, p) }),
+      'List one folder of your workspace (everything you downloaded, wrote or were given, incl. the user\'s uploads under files/). Shows sizes and dates; the user sees the same tree in Library -> All files.',
+      obj({ path: str('Workspace-relative folder, default the root'), cursor: str('From nextCursor, for the next page (optional)') }),
+      async ({ path: p = '', cursor }) => {
+        const res = await listWorkspace(userId, { path: p === '.' ? '' : p, cursor, limit: 100 });
+        return { ok: true, path: res.path || '.', entries: res.items.map((e) => ({ name: e.name, ...(e.label && { libraryName: e.label }), type: e.type, size: e.size, updatedAt: e.updatedAt })), total: res.total, nextCursor: res.nextCursor };
+      },
+    ),
+
+    tool(
+      'list_library',
+      'List the user\'s Library: files you shared or wrote to reports/, logs/, screenshots/… and files the user uploaded. Filter by category or name. Returns ids, names, sizes, the hunt each came from and its workspace path (open with file_read).',
+      obj({ query: str('Name contains (optional)'), category: { type: 'string', enum: ['report', 'log', 'screenshot', 'image', 'export', 'evidence', 'note', 'file'] }, chatId: str('Only files from this hunt (optional)') }),
+      async ({ query, category, chatId: fromHunt }) => {
+        const { listFiles } = await import('./files.js');
+        const all = await userData(userId).files.all();
+        const page = await listFiles(userId, { q: query, category, chatId: fromHunt, limit: '50' });
+        const pathOf = new Map(all.map((f) => [f.id, f.workspacePath]));
+        return { ok: true, files: page.items.map((f) => ({ id: f.id, name: f.name, category: f.category, source: f.source, size: f.size, chatId: f.chatId, updatedAt: f.updatedAt, path: pathOf.get(f.id) ?? null })), more: Boolean(page.nextCursor) };
+      },
     ),
 
     tool(
@@ -385,6 +436,20 @@ export function buildTools(ctx) {
       'Full scope (in-scope and out-of-scope assets, rules, max severity) for one program. Read this before testing anything.',
       obj({ programId: str('Program id from list_programs') }, ['programId']),
       async ({ programId }) => ({ ok: true, program: await getProgram(userId, programId) }),
+    ),
+
+    tool(
+      'armory_status',
+      'Which bug bounty platforms the user has linked in Armory: status, account handle, when it was connected/synced, last error and program/report counts. Never returns tokens.',
+      obj({}),
+      async () => {
+        const { listPlatforms } = await import('./armory.js');
+        const { items } = await listPlatforms(userId);
+        return {
+          ok: true,
+          platforms: items.map((p) => ({ id: p.id, name: p.name, status: p.status, availability: p.availability, account: p.account?.handle ?? null, connectedAt: p.connectedAt, lastSyncedAt: p.lastSyncedAt, lastError: p.lastError, counts: p.counts ?? null })),
+        };
+      },
     ),
 
     // ---- platform autopilot (HackerOne / Bugcrowd) ----
@@ -640,6 +705,89 @@ export function buildTools(ctx) {
         const goals = await import('./goals.js');
         return { ok: true, goal: await goals.completeGoal(userId, goalId, { outcome }) };
       },
+    ),
+
+    // ---- Feed, settings, voice: the rest of the user's B0SS ----
+    tool(
+      'list_feed',
+      'Read the Feed: the user\'s own posts (digests you wrote), their reports that were publicly disclosed (and whether they opted out of showing them), how many filed reports still await disclosure, and the latest public disclosures.',
+      obj({ limit: { type: 'number', description: 'How many public items (default 10, max 30)' } }),
+      async ({ limit }) => {
+        const { listFeed } = await import('./content.js');
+        const showcase = await import('./showcase.js');
+        const n = Math.min(30, Math.max(1, Number(limit) || 10));
+        const [posts, feed] = await Promise.all([listFeed(userId, { limit: '20' }), showcase.listFeedForUser(userId, { limit: n })]);
+        const brief = (i) => ({ id: i.id, title: i.title, severity: i.severity, program: i.program ?? i.programName ?? null, disclosedAt: i.disclosedAt });
+        return {
+          ok: true,
+          posts: posts.items.map((p) => ({ id: p.id, tag: p.tag, title: p.title, publishedAt: p.publishedAt, body: String(p.body ?? '').slice(0, 600) })),
+          myDisclosed: feed.mine.map((i) => ({ ...brief(i), optedOut: i.optedOut, hiddenByAdmin: i.hiddenByAdmin })),
+          awaitingDisclosure: feed.awaitingDisclosure,
+          latestPublic: feed.items.map((i) => ({ ...brief(i), mine: i.mine })),
+        };
+      },
+    ),
+
+    tool(
+      'get_my_settings',
+      'The user\'s current B0SS settings: theme and colour, font size, reply language, speaking style, your name, the saved voice, notifications. Read it before answering what is set, or before suggesting a change (they change things in Settings).',
+      obj({}),
+      async () => {
+        const { getSettings } = await import('./settings.js');
+        const s = await getSettings(userId);
+        const { listDeviceVoices, matchVoice } = await import('./deviceVoices.js');
+        const voice = s.voiceId ? matchVoice(s.voiceId, await listDeviceVoices(userId)).match : null;
+        return {
+          ok: true,
+          settings: {
+            theme: s.theme, colorTheme: s.colorTheme, fontSize: s.fontSize, replyLanguage: s.replyLanguage, speakingStyle: s.speakingStyle,
+            assistantName: s.assistantName, assistantAvatar: s.assistantAvatar, notifications: s.notifications, proactiveTips: s.proactiveTips,
+            voice: s.voiceId ? { id: s.voiceId, name: voice?.name ?? null } : null,
+          },
+          whereToChange: { voice: 'Settings -> Voice & Avatar', theme: 'Settings -> General -> Appearance', language: 'Settings -> General -> Language' },
+        };
+      },
+    ),
+
+    tool(
+      'list_device_voices',
+      'Voices the user\'s own device(s) can speak with (reported by their browser), plus any server voices. Use when they ask to change or hear your voice: suggest a few that fit their language, and switch with set_voice once they pick one. Also tell them they can preview voices in Settings -> Voice & Avatar.',
+      obj({ lang: str('Only voices whose language starts with this, e.g. "en", "hi", "en-IN" (optional)') }),
+      async ({ lang }) => {
+        const { listDeviceVoices } = await import('./deviceVoices.js');
+        const { getSettings } = await import('./settings.js');
+        const { listVoices } = await import('./voice.js');
+        const [devices, s, server] = await Promise.all([listDeviceVoices(userId), getSettings(userId), listVoices().catch(() => ({ items: [] }))]);
+        const want = String(lang ?? '').toLowerCase();
+        const fits = (l) => !want || String(l ?? '').toLowerCase().startsWith(want);
+        return {
+          ok: true,
+          currentVoiceId: s.voiceId ?? null,
+          devices: devices.map((d) => ({ device: d.label, reportedAt: d.reportedAt, voices: d.voices.filter((v) => fits(v.lang)).map((v) => ({ id: `device:${v.uri}`, name: v.name, lang: v.lang, offline: v.local })) })),
+          serverVoices: (server.ttsAvailable ? server.items ?? [] : []).filter((v) => fits(v.locale ?? v.language)).map((v) => ({ id: v.id, name: v.name, lang: v.locale ?? v.language })),
+          ...(devices.length === 0 && { note: 'No device has reported its voices yet (the app sends them when it is open). Point the user to Settings -> Voice & Avatar.' }),
+        };
+      },
+    ),
+
+    tool(
+      'set_voice',
+      'Save the voice the user picked (from list_device_voices) as your voice. Only call it after they chose one. Their open app switches to it at once.',
+      obj({ voice: str('The voice id or exact name from list_device_voices') }, ['voice']),
+      async ({ voice }) => {
+        const { listDeviceVoices, matchVoice, saveVoiceChoice } = await import('./deviceVoices.js');
+        const { listVoices } = await import('./voice.js');
+        const server = await listVoices().catch(() => ({ items: [] }));
+        const { match, candidates } = matchVoice(voice, await listDeviceVoices(userId), server.ttsAvailable ? server.items ?? [] : []);
+        if (!match) {
+          return candidates.length
+            ? { ok: false, error: 'Several voices match; ask which one', candidates: candidates.map((c) => ({ id: c.id, name: c.name, lang: c.lang })) }
+            : { ok: false, error: 'That voice is not on the user\'s device. Call list_device_voices and pick one from it.' };
+        }
+        await saveVoiceChoice(userId, match.id);
+        return { ok: true, voice: { id: match.id, name: match.name, lang: match.lang }, note: 'Saved. The app uses it from the next thing it says (a running call picks it up on the next call).' };
+      },
+      { action: true },
     ),
 
     // ---- War Room: the attack graph ----

@@ -69,6 +69,17 @@ export function useChat(chatId) {
       // Side panel step list: each real step from the server, live
       startAvatarRun(chatId);
 
+      // The bubble the reply streams into. It moves: when the user sends more
+      // messages (or a card pauses the hunt) the server closes the bubble
+      // (`segment`) and the reply continues in a new one below.
+      let currentReplyId = replyId;
+      const finishBubble = (message) =>
+        setMessages((current) => {
+          const exists = message && current.some((item) => item.id === message.id && item.id !== currentReplyId);
+          if (!message || exists || !message.content) return current.filter((item) => item.id !== currentReplyId);
+          return current.map((item) => (item.id === currentReplyId ? message : item));
+        });
+
       const onEvent = (event) => {
         // Every server event may carry a sequence number; remember it for resume
         if (typeof event.seq === 'number') lastSeq.current = Math.max(lastSeq.current, event.seq);
@@ -76,7 +87,15 @@ export function useChat(chatId) {
 
         switch (event.type) {
           case 'user_message':
-            if (userTempId) setMessages((current) => current.map((message) => (message.id === userTempId ? event.message : message)));
+            if (event.folded && event.message) {
+              // A message typed while this reply ran (here or on another device)
+              setMessages((current) => {
+                if (current.some((message) => message.id === event.message.id)) return current;
+                const local = current.findIndex((message) => message.isPending && message.isQueued && message.content === event.message.content);
+                if (local !== -1) return current.map((message, index) => (index === local ? event.message : message));
+                return [...current, event.message];
+              });
+            } else if (userTempId) setMessages((current) => current.map((message) => (message.id === userTempId ? event.message : message)));
             else if (event.message) {
               // Following a turn started on another device: show its message above the reply
               setMessages((current) => {
@@ -105,10 +124,25 @@ export function useChat(chatId) {
             break;
           case 'delta':
             setAvatarActivity({ state: 'writing', action: 'reply', label: 'Writing the reply…', streaming: true });
-            patchMessage(replyId, (message) => ({ content: message.content + event.text }));
+            patchMessage(currentReplyId, (message) => ({ content: message.content + event.text }));
+            break;
+          case 'segment': {
+            // This bubble is done; the reply goes on in a new one at the bottom
+            finishBubble(event.message);
+            const next = placeholderReply();
+            currentReplyId = next.id;
+            setMessages((current) => [...current, next]);
+            break;
+          }
+          case 'waiting':
+            // Paused on a card in the chat: the reply so far is saved, the stream
+            // ends and the composer is free. The hunt resumes by itself later.
+            finishBubble(event.message);
             break;
           case 'done':
-            setMessages((current) => current.map((message) => (message.id === replyId ? event.message : message)));
+            if (event.message && messagesRef.current.some((message) => message.id === event.message.id && message.id !== currentReplyId)) finishBubble(null);
+            else if (event.message) setMessages((current) => current.map((message) => (message.id === currentReplyId ? event.message : message)));
+            else finishBubble(null);
             if (event.chat) {
               upsert(event.chat);
               setChat(event.chat);
@@ -130,18 +164,18 @@ export function useChat(chatId) {
           // Keep whatever was streamed so far; drop the bubble if nothing arrived
           setMessages((current) =>
             current
-              .filter((message) => !(message.id === replyId && !message.content))
-              .map((message) => (message.id === replyId ? { ...message, isStreaming: false } : message)),
+              .filter((message) => !(message.id === currentReplyId && !message.content))
+              .map((message) => (message.id === currentReplyId ? { ...message, isStreaming: false } : message)),
           );
         } else if (error?.code === 'recharge_required') {
           // Not a failure: B0SS answers with the predefined recharge message (in the
           // user's language, zero AI tokens) and the composer becomes the recharge card.
           const details = error.details ?? {};
-          patchMessage(replyId, () => ({ isStreaming: false, content: details.text || error.message || '', notice: { kind: 'recharge', ...details } }));
+          patchMessage(currentReplyId, () => ({ isStreaming: false, content: details.text || error.message || '', notice: { kind: 'recharge', ...details } }));
           markNeedsRecharge(details);
         } else {
           failed = true;
-          patchMessage(replyId, () => ({ isStreaming: false, error }));
+          patchMessage(currentReplyId, () => ({ isStreaming: false, error }));
         }
       } finally {
         if (isGated) refreshUser();
@@ -203,7 +237,7 @@ export function useChat(chatId) {
     setJobs([]);
     setApprovals([]);
     api.approvals
-      .list({ chatId })
+      .list({ chatId, status: 'all' })
       .then((page) => isActive && setApprovals(page.items ?? []))
       .catch(() => {});
     setLoadError(null);
@@ -288,6 +322,10 @@ export function useChat(chatId) {
         case 'chat_status':
           if (event.running && !isLocalStream) resume();
           break;
+        case 'approval_updated':
+          // A card created / connected / ignored / cleaned up (any tab or device)
+          if (event.approval) setApprovals((current) => upsertById(current, event.approval));
+          break;
         case 'chat_updated':
           setChat((current) => ({ ...current, ...event.chat }));
           break;
@@ -303,7 +341,43 @@ export function useChat(chatId) {
     });
   }, [chatId, status, resume, reloadQuietly, patchMessage]);
 
-  const send = useCallback((payload) => sendInternal(payload), [sendInternal]);
+  // Typing while B0SS replies is fine (like chatting with a person): the
+  // message is shown at once and folded into the running turn on the server,
+  // which answers everything together. The gate still counts every message.
+  const queueWhileReplying = useCallback(
+    async ({ content, attachments = [] }) => {
+      const temp = { id: clientId('user'), role: 'user', content, attachments, createdAt: new Date().toISOString(), isPending: true, isQueued: true };
+      setMessages((current) => [...current, temp]);
+      try {
+        const { message, folded } = await api.chats.queueMessage(chatId, { content, attachmentIds: attachments.map((file) => file.id) });
+        setMessages((current) => {
+          if (current.some((item) => item.id === message.id)) return current.filter((item) => item.id !== temp.id);
+          return current.map((item) => (item.id === temp.id ? message : item));
+        });
+        // The reply ended in between: this message started a new turn; follow it
+        if (!folded && streamRef.current?.chatId !== chatId) resume();
+      } catch (error) {
+        if (error?.code === 'recharge_required') {
+          const details = error.details ?? {};
+          setMessages((current) => [
+            ...current.map((item) => (item.id === temp.id ? { ...item, isPending: false } : item)),
+            { id: clientId('reply'), role: 'assistant', content: details.text || error.message || '', createdAt: new Date().toISOString(), notice: { kind: 'recharge', ...details } },
+          ]);
+          markNeedsRecharge(details);
+        } else {
+          setMessages((current) => current.map((item) => (item.id === temp.id ? { ...item, isPending: false, error } : item)));
+        }
+      } finally {
+        if (isGated) refreshUser();
+      }
+    },
+    [chatId, resume, isGated, refreshUser, markNeedsRecharge],
+  );
+
+  const send = useCallback(
+    (payload) => (streamRef.current?.chatId === chatId && !payload.editOf ? queueWhileReplying(payload) : sendInternal(payload)),
+    [chatId, sendInternal, queueWhileReplying],
+  );
 
   // Explicit Stop: cancel the server job, then drop our stream
   const stop = useCallback(() => {
@@ -317,7 +391,8 @@ export function useChat(chatId) {
     return updated;
   }, []);
 
-  // A connect / vault card was completed: hide it now (the server event follows)
+  // A card in the thread was answered here: show its new state now (the server event follows)
+  const updateApproval = useCallback((approvalId, update = {}) => setApprovals((current) => current.map((item) => (item.id === approvalId ? { ...item, ...update } : item))), []);
   const dropApproval = useCallback((approvalId) => setApprovals((current) => current.filter((item) => item.id !== approvalId)), []);
 
   const editAndResend = useCallback(
@@ -392,6 +467,7 @@ export function useChat(chatId) {
     jobs,
     approvals,
     decideApproval,
+    updateApproval,
     dropApproval,
     hasEarlier: Boolean(historyCursor),
     send,

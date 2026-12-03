@@ -9,6 +9,19 @@ import pino from 'pino';
 import { config } from '../config/env.js';
 import { redactDeep, redactSecrets } from './redact.js';
 
+// Filled in by services/serverHealth.js (kept loose to avoid an import cycle).
+let errorSink = null;
+export function onErrorLine(fn) {
+  errorSink = fn;
+}
+function rememberErrorLine(text) {
+  try {
+    errorSink?.(redactSecrets(text));
+  } catch {
+    // never let health bookkeeping break logging
+  }
+}
+
 export const logger = pino({
   level: config.isTest ? 'silent' : config.LOG_LEVEL,
   redact: {
@@ -32,8 +45,14 @@ export const logger = pino({
     log: (obj) => redactDeep(obj),
   },
   hooks: {
-    logMethod(args, method) {
-      return method.apply(this, args.map((a) => (typeof a === 'string' ? redactSecrets(a) : a)));
+    logMethod(args, method, level) {
+      const clean = args.map((a) => (typeof a === 'string' ? redactSecrets(a) : a));
+      // Admin -> Health shows the last few error lines (already redacted).
+      if (level >= 50) {
+        const text = clean.filter((a) => typeof a === 'string').join(' ') || clean[0]?.err || clean[0]?.msg || 'error';
+        rememberErrorLine(String(text));
+      }
+      return method.apply(this, clean);
     },
   },
 });

@@ -2,9 +2,9 @@ import { SPEAKING_STYLES } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
-import Toggle from '../../components/Toggle';
 import AvatarStage from '../avatarPanel/AvatarStage';
 import VoicePicker from './VoicePicker';
+import VoiceSample from './VoiceSample';
 
 export default function VoiceSection() {
   const { settings, updateSetting } = useSettings();
@@ -29,12 +29,15 @@ export default function VoiceSection() {
       </SettingsGroup>
 
       <SettingsGroup title={t('voice.title')} description={t('voice.hint')}>
+        {/* What a call sounds like right now: the picked voice, or B0SS's default */}
+        <VoiceSample voiceId={settings.voiceId} language={settings.replyLanguage} />
         <VoicePicker value={settings.voiceId} onChange={(voiceId) => updateSetting('voiceId', voiceId)} />
       </SettingsGroup>
 
       <SettingsGroup title={t('voice.calls')}>
         <SettingsRow label={t('voice.autoHangup')} hint={t('voice.autoHangupHint')}>
-          <Toggle checked={settings.callAutoHangup !== false} onChange={(value) => updateSetting('callAutoHangup', value)} label={t('voice.autoHangup')} />
+          {/* Always on for everyone (saves server cost); the server enforces it too */}
+          <span className="tag">{t('voice.alwaysOn')}</span>
         </SettingsRow>
       </SettingsGroup>
     </>

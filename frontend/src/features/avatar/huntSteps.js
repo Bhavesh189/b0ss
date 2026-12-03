@@ -15,6 +15,9 @@
     place, so waiting in line is one card whose number counts down
     the first reply text of a turn adds "Writing the reply"
     `done` settles the open step as done, `error` as error (cancel: stopped)
+    a message typed while B0SS replies (`folded`) joins the running turn
+    `waiting` (paused on a card in the chat) ends the turn like `done`
+    a step repeating an earlier finished one moves to the end (no duplicates)
 */
 
 export const REPLY_STEP = 'Writing the reply';
@@ -66,7 +69,7 @@ export function reduceSteps(model, event) {
       // The line moved: same card, new position
       return { ...next, items: [...next.items.slice(0, -1), { ...last, text, queue }] };
     }
-    const items = settleOpen(next.items, 'done');
+    const items = settleOpen(next.items, 'done').filter((s) => !(s.text === text && s.status === 'done'));
     const id = typeof event.seq === 'number' ? `s${event.seq}` : `l${++localSeq}`;
     const added = [...items, { id, seq: event.seq ?? 0, turn: next.turn, text, state: state ?? 'thinking', status: 'active', action, queue }];
     return { ...next, items: added.length > MAX_STEPS ? added.slice(-MAX_STEPS) : added };
@@ -74,6 +77,7 @@ export function reduceSteps(model, event) {
 
   switch (event.type) {
     case 'user_message':
+      if (event.folded && !at.turnEnded) return at;
       return { ...at, items: settleOpen(at.items, 'done'), turn: at.turn + 1, turnEnded: false, wroteReply: false };
     case 'status': {
       const text = typeof event.label === 'string' ? event.label.replace(/\s+/g, ' ').trim() : '';
@@ -84,6 +88,7 @@ export function reduceSteps(model, event) {
       if (at.wroteReply || at.turnEnded) return at;
       return { ...start(REPLY_STEP, 'writing'), wroteReply: true };
     case 'done':
+    case 'waiting':
       return { ...at, items: settleOpen(at.items, 'done'), turnEnded: true };
     case 'error':
       return { ...at, items: settleOpen(at.items, event.error?.code === 'cancelled' ? 'stopped' : 'error'), turnEnded: true };

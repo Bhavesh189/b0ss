@@ -90,6 +90,13 @@ export const mockChatsApi = {
     return clone({ items: all.slice(start, end), nextCursor: start > 0 ? String(start) : null });
   },
 
+  // Mock: no running turn to fold into; just store the message.
+  async queueMessage(chatId, { content }) {
+    const message = { id: `msg_${Math.random().toString(36).slice(2, 10)}`, role: 'user', content, attachments: [], createdAt: new Date().toISOString() };
+    findChat(chatId).messages?.push?.(message);
+    return clone({ message, folded: true });
+  },
+
   async sendMessage(chatId, { content, attachmentIds = [], editOf }, { onEvent, signal }) {
     const chat = findChat(chatId);
     // Dev-only: preview the recharge card (VITE_MOCK_RECHARGE=ar|hi|en...).

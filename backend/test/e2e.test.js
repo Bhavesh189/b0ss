@@ -129,10 +129,15 @@ test('vault flow: agent asks, user fulfils, hunt resumes', async () => {
   const jobs = await request.get(`/v1/jobs?chatId=${chatId}`).set(auth(token));
   assert.ok(jobs.body.items.some((j) => j.status === 'running' || j.status === 'queued'));
 
+  const first = await streamPromise;
+  assert.ok(first.some((e) => e.type === 'waiting'), `paused on the card: ${first.map((e) => e.type)}`);
+  const pausedAt = (await request.get(`/v1/chats/${chatId}`).set(auth(token))).body.lastSeq;
   const fulfil = await request.post(`/v1/vault/requests/${vault.id}/fulfil`).set(auth(token)).send({ values: { username: 'tester', password: 's3cret' } });
   assert.equal(fulfil.status, 200);
 
-  const events = await streamPromise;
+  // The chat stream ended when the hunt paused on the card (`waiting`, so the
+  // composer is free); the resumed hunt is followed on the events stream.
+  const events = await readStream(`/v1/chats/${chatId}/events?after=${pausedAt}`, token, { method: 'GET' });
   const done = events.find((e) => e.type === 'done');
   assert.ok(done, `expected done after fulfilment, got ${events.map((e) => e.type)}`);
   assert.match(done.data.message.content, /Logged in.*profile found/i);
@@ -146,10 +151,13 @@ test('approval deny pauses the agent honestly', async () => {
     const res = await request.get(`/v1/approvals?status=pending&chatId=${chatId}`).set(auth(token));
     return res.body.items[0] ?? null;
   }, { label: 'second vault approval' });
+  const first = await streamPromise;
+  assert.ok(first.some((e) => e.type === 'waiting'));
+  const pausedAt = (await request.get(`/v1/chats/${chatId}`).set(auth(token))).body.lastSeq;
   const deny = await request.post(`/v1/approvals/${approval.id}/deny`).set(auth(token)).send({ reason: 'not now' });
   assert.equal(deny.status, 200);
   assert.equal(deny.body.status, 'denied');
-  const events = await streamPromise;
+  const events = await readStream(`/v1/chats/${chatId}/events?after=${pausedAt}`, token, { method: 'GET' });
   assert.ok(events.some((e) => e.type === 'done' || e.type === 'error'));
 });
 

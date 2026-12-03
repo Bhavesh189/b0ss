@@ -17,6 +17,12 @@
  *  - `done` settles the turn's open step as done, `error` as error
  *    (a cancelled hunt counts as stopped)
  *  - a turn with no end event yet is still running: its last step is active
+ *  - a message typed while B0SS was replying (`folded`) joins the running
+ *    turn: no new turn, no second "Thinking…"
+ *  - `waiting` (paused on a card in the chat) ends the turn like `done`
+ *  - no duplicates: a step whose text repeats an earlier finished one moves
+ *    to the end instead of stacking a second card (so two "hi"s don't show
+ *    "Thinking… / Writing the reply / Needs HackerOne connected" twice)
  */
 import { readEvents } from '../storage/eventLog.js';
 
@@ -51,6 +57,7 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
       return;
     }
     settle('done', event.at);
+    for (let i = steps.length - 1; i >= 0; i -= 1) if (steps[i].text === text && steps[i].status === 'done') steps.splice(i, 1);
     open = { id: `s${event.seq}`, seq: event.seq, turn, text, state: state ?? 'thinking', action: action ?? null, status: 'active', startedAt: event.at ?? null, endedAt: null, ...(queue ? { queue } : {}) };
     steps.push(open);
   };
@@ -59,6 +66,7 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
     const data = event.data ?? {};
     switch (event.type) {
       case 'user_message':
+        if (data.folded && !turnEnded) break;
         settle('done', event.at);
         turn += 1;
         turnEnded = false;
@@ -77,6 +85,7 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
         }
         break;
       case 'done':
+      case 'waiting':
         settle('done', event.at);
         turnEnded = true;
         break;

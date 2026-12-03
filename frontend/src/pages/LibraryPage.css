@@ -312,3 +312,8 @@ a.library-item__name:hover {
     flex-basis: 100%;
   }
 }
+
+/* Library | All files switch above the list */
+.library-views {
+  margin-bottom: var(--space-4);
+}

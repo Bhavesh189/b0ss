@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Button from '../../components/Button';
 import Skeleton from '../../components/Skeleton';
@@ -11,14 +12,16 @@ import HuntActivity from './HuntActivity';
 import MessageList from './MessageList';
 import ScrollToBottomButton from './ScrollToBottomButton';
 import { useChat } from './useChat';
+import { threadCards } from './threadCards';
 import './ChatPage.css';
 
 export default function ExistingChat({ chatId }) {
   const navigate = useNavigate();
   const chat = useChat(chatId);
+  const cards = useMemo(() => threadCards(chat.approvals), [chat.approvals]);
   const lastMessage = chat.messages[chat.messages.length - 1];
   const { containerRef, isAtBottom, scrollToBottom } = useStickToBottom(
-    `${chat.messages.length}:${lastMessage?.content.length ?? 0}:${chat.status}`,
+    `${chat.messages.length}:${lastMessage?.content.length ?? 0}:${chat.status}:${cards.length}`,
   );
 
   const send = (payload) => {
@@ -53,6 +56,8 @@ export default function ExistingChat({ chatId }) {
         {chat.status === 'ready' && (
           <MessageList
             messages={chat.messages}
+            cards={cards}
+            onCardResolved={chat.updateApproval}
             isReplying={chat.isReplying}
             hasEarlier={chat.hasEarlier}
             onLoadEarlier={chat.loadEarlier}
@@ -66,7 +71,7 @@ export default function ExistingChat({ chatId }) {
 
       <div className="chat-page__footer">
         <ScrollToBottomButton isVisible={!isAtBottom && chat.status === 'ready'} onClick={() => scrollToBottom()} />
-        <HuntActivity jobs={chat.jobs} approvals={chat.approvals} onDecide={chat.decideApproval} onResolved={chat.dropApproval} onLeaveQueue={chat.stop} />
+        <HuntActivity jobs={chat.jobs} approvals={chat.approvals} onDecide={chat.decideApproval} onLeaveQueue={chat.stop} />
         <Composer
           onSend={send}
           onStop={chat.stop}

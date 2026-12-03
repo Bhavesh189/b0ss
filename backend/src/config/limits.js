@@ -30,7 +30,10 @@ export const SETTINGS_DEFAULTS = Object.freeze({
   improveModels: false,
   sidebarWidth: 256,
   sidebarCollapsed: false,
-  callAutoHangup: true, // end a voice call by itself after a silent check-in
+  // Calls always end by themselves after a silent check-in (saves server cost).
+  // Not a user choice any more: getSettings() forces it on and the voice
+  // socket applies the idle rule regardless of this value.
+  callAutoHangup: true,
 });
 
 export const PERMISSION_DEFAULTS = Object.freeze({

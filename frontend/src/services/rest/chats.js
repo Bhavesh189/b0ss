@@ -18,6 +18,10 @@ export function createChatsApi(http) {
         signal,
       }),
 
+    // A message typed while B0SS is still replying: folded into the running turn
+    // (the open stream keeps showing the reply). Answers { message, folded }.
+    queueMessage: (chatId, { content, attachmentIds = [] }) => http.post(`/chats/${chatId}/inputs`, { content, attachmentIds }),
+
     regenerate: (chatId, messageId, { onEvent, signal }) =>
       http.stream(`/chats/${chatId}/messages/${messageId}/regenerate`, { body: {}, onEvent, signal }),
 

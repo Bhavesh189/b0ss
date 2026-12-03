@@ -42,3 +42,12 @@
     padding: var(--space-4) var(--space-4) var(--space-5);
   }
 }
+
+/* A Connect / Secure Vault card inside the thread, aligned with B0SS's replies */
+.message-list__card {
+  width: 100%;
+  max-width: var(--chat-max-width, 760px);
+  margin: var(--space-2, 8px) auto;
+  padding-inline: var(--space-1, 4px);
+  box-sizing: border-box;
+}

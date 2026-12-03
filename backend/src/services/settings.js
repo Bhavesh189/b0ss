@@ -24,19 +24,35 @@ export const settingsPatchSchema = z
     improveModels: z.boolean(),
     sidebarWidth: z.number().int().min(220).max(380),
     sidebarCollapsed: z.boolean(),
+    // Accepted so older clients don't get a 400, but ignored: auto hang-up is
+    // always on for everyone (see LOCKED_SETTINGS below).
     callAutoHangup: z.boolean(),
   })
   .partial()
   .strict();
 
+/**
+ * Settings a user can't change: always applied on read and dropped from
+ * patches, whatever the client sends.
+ *  - callAutoHangup: a silent call checks in once, then ends (server cost).
+ */
+export const LOCKED_SETTINGS = Object.freeze({ callAutoHangup: true });
+
+/** Removes locked keys from a client patch. */
+export function withoutLocked(changes = {}) {
+  const out = { ...changes };
+  for (const key of Object.keys(LOCKED_SETTINGS)) delete out[key];
+  return out;
+}
+
 export async function getSettings(userId) {
   const doc = await Settings.findOne({ userId }).lean();
-  return { ...SETTINGS_DEFAULTS, ...(doc?.values ?? {}) };
+  return { ...SETTINGS_DEFAULTS, ...(doc?.values ?? {}), ...LOCKED_SETTINGS };
 }
 
 export async function patchSettings(userId, changes) {
   const current = await getSettings(userId);
-  const next = { ...current, ...changes };
+  const next = { ...current, ...withoutLocked(changes), ...LOCKED_SETTINGS };
   await Settings.updateOne({ userId }, { $set: { values: next } }, { upsert: true });
   return next;
 }

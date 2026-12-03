@@ -39,6 +39,7 @@ All of it is removed by Reset (`wipeUserStorage`).
 - `goals`, `feed`, `spaces`, `tasks`, `notifications`, `approvals` (approval / vault / connect cards), `owned-assets` (assets the user verified they own), `files.json` (upload metadata).
 - `calls.json` — voice calls: voice id, start/end, end reason and **the full call transcript** (both sides, as text). Audio is not stored.
 - Uploaded files and attachments; `profile/` uploaded avatar; `workspace/` files the agent wrote (notes, reports, PDFs); `exports/` data-export bundles (download link valid 1 h, file kept until Reset).
+- `device-voices.json` — per browser (up to 5, keyed by a SHA-256 of the browser's random device id): a coarse label ("Chrome on Android") and the names/languages of the text-to-speech voices that browser offers (max 60), so the agent can suggest voices that exist on the user's device. Replaced on each report.
 - `activity/<yyyy-mm>.jsonl` — per-user tool audit log: tool name, arguments (secret-looking keys redacted), duration, ok/error.
 
 ## Server logs (stdout → hosting provider's log viewer)

@@ -6,13 +6,16 @@ import { t } from '../../i18n';
 import { formatRelativeDate } from '../../utils/date';
 import { groupMessages } from './groupMessages';
 import MessageBubble from './MessageBubble';
+import SecureCard from '../cards/SecureCard';
+import { placeCards } from './threadCards';
 import './MessageList.css';
 
-export default function MessageList({ messages, isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact }) {
+export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onCardResolved }) {
   const { settings } = useSettings();
   const speech = useSpeechSynthesis();
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
-  const rows = useMemo(() => groupMessages(messages), [messages]);
+  // Connect / Secure Vault cards are part of the conversation, placed by time.
+  const rows = useMemo(() => placeCards(groupMessages(messages), cards), [messages, cards]);
 
   const lastAssistantId = [...messages].reverse().find((message) => message.role === 'assistant')?.id;
   const lastUserId = [...messages].reverse().find((message) => message.role === 'user')?.id;
@@ -40,6 +43,10 @@ export default function MessageList({ messages, isReplying, hasEarlier, onLoadEa
         row.type === 'day' ? (
           <div key={row.key} className="message-list__day" role="separator">
             <span>{formatRelativeDate(row.date)}</span>
+          </div>
+        ) : row.type === 'card' ? (
+          <div key={row.key} className="message-list__card">
+            <SecureCard card={{ ...row.card, approvalId: row.card.id }} onResolved={(update) => onCardResolved?.(row.card.id, update)} />
           </div>
         ) : (
           <MessageBubble

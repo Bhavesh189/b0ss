@@ -120,3 +120,16 @@
     flex: 1;
   }
 }
+
+/* Done (Connected / saved) and ignored states keep the card in the history, quietly */
+.secure-card--done {
+  opacity: 0.9;
+}
+
+.secure-card--done .secure-card__icon {
+  color: var(--success, #16a34a);
+}
+
+.secure-card--muted {
+  opacity: 0.75;
+}

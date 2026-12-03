@@ -54,9 +54,21 @@ export async function requestPlatformConnect(userId, { platform, reason = '', ch
   const user = await User.findById(userId, { isGuest: 1 }).lean();
   const needsGoogle = Boolean(user?.isGuest);
 
-  // One open card per platform per hunt is enough.
-  const existing = (await userData(userId).approvals.find((a) => a.action === CONNECT_ACTION && a.platform === platform && a.status === 'pending' && (a.chatId ?? null) === (chatId ?? null)))[0];
-  if (existing && !jobId) return { ok: true, waiting: false, approvalId: existing.id, card: toCard(existing, needsGoogle) };
+  // ONE open card per platform per hunt. Asked again (the user said "hi"
+  // twice, or the agent forgot), the card already in the chat is reused: no
+  // second card, and the hunt now waits on that one.
+  const existing = await dedupeConnectCards(userId, chatId, platform);
+  if (existing) {
+    if (jobId) await waitOn(userId, existing, jobId);
+    return {
+      ok: true,
+      waiting: Boolean(jobId),
+      reused: true,
+      approvalId: existing.id,
+      card: toCard(existing, needsGoogle),
+      note: `The "Connect ${def.name}" card is ALREADY in this chat (sent earlier). Do not send another one. Tell the user in one short line, in their language, that the card is already above: they can Connect (with their ${def.name} API token) or Ignore it.${jobId ? ' The hunt continues by itself once they pick.' : ''}`,
+    };
+  }
 
   const { createApproval } = await import('./agentCore.js');
   const approval = await createApproval(userId, {
@@ -74,8 +86,55 @@ export async function requestPlatformConnect(userId, { platform, reason = '', ch
     card: toCard(approval, needsGoogle),
     note: needsGoogle
       ? 'The user is a guest. A card asks them to continue with Google first, then link the platform. Tell them briefly.'
-      : `A secure "Connect ${def.name}" card is on screen. ${jobId ? 'The hunt resumes by itself once the token is verified.' : 'Tell the user it is on screen.'}`,
+      : `A secure "Connect ${def.name}" card is now in the chat. Tell the user in one short line, in their language, that you sent it: open it and connect with their ${def.name} API token (or Ignore it), and you continue by yourself once it is linked.${jobId ? ' The hunt resumes by itself once the token is verified.' : ''}`,
   };
+}
+
+/** Points an existing card at the turn that asked again, and pauses that turn on it. */
+async function waitOn(userId, approval, jobId) {
+  const { Job } = await import('../db/models/ops.js');
+  await userData(userId).approvals.patch(approval.id, { jobId: String(jobId), stopped: false });
+  await Job.updateOne({ _id: jobId }, { $set: { status: 'waiting', waitingFor: { approvalId: approval.id } } });
+}
+
+/**
+ * The open connect card for this platform in this hunt (newest), after
+ * removing any duplicates that slipped in: extras are closed as `superseded`
+ * and every open tab is told, so they disappear from the thread.
+ */
+export async function dedupeConnectCards(userId, chatId, platform) {
+  const open = (await userData(userId).approvals.find((a) => a.action === CONNECT_ACTION && a.platform === platform && a.status === 'pending' && (a.chatId ?? null) === (chatId ?? null)))
+    // Keep the FIRST card (it is the one already up in the conversation).
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  if (open.length <= 1) return open[0] ?? null;
+  const [keep, ...extras] = open;
+  const { toApproval } = await import('./agentCore.js');
+  const { appendEvent } = await import('../storage/eventLog.js');
+  const { publishUserEvent } = await import('./userEvents.js');
+  for (const extra of extras) {
+    const closed = await userData(userId).approvals.patch(extra.id, { status: 'superseded', decidedAt: new Date().toISOString(), reason: 'duplicate' });
+    if (chatId) await appendEvent(userId, chatId, 'approval', { approval: toApproval(closed) });
+    await publishUserEvent(userId, 'approval_updated', { chatId, approval: toApproval(closed) });
+    // A turn waiting on the duplicate now waits on the card that stays.
+    if (extra.jobId && !keep.jobId) {
+      await waitOn(userId, keep, extra.jobId);
+      keep.jobId = extra.jobId;
+    }
+  }
+  return keep;
+}
+
+/** Every platform with more than one open card in a hunt gets cleaned up (run when a hunt is opened). */
+export async function dedupeChatCards(userId, chatId) {
+  const open = await userData(userId).approvals.find((a) => a.action === CONNECT_ACTION && a.status === 'pending' && a.chatId === chatId);
+  const platforms = [...new Set(open.map((a) => a.platform))].filter((p) => open.filter((a) => a.platform === p).length > 1);
+  for (const platform of platforms) await dedupeConnectCards(userId, chatId, platform);
+}
+
+/** The user stopped the hunt: its cards stay in the chat but no longer resume anything. */
+export async function detachCardsFromStoppedHunt(userId, chatId) {
+  const open = await userData(userId).approvals.find((a) => a.action === CONNECT_ACTION && a.status === 'pending' && a.chatId === chatId && a.jobId);
+  for (const card of open) await userData(userId).approvals.patch(card.id, { jobId: null, stopped: true });
 }
 
 function toCard(approval, needsGoogle) {

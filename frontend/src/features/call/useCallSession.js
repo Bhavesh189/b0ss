@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services';
+import { createSpeechSync } from './speechSync';
 
 /*
   State for the voice screen, driven by events from api.call.connect():
@@ -28,7 +29,8 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [seconds, setSeconds] = useState(0);
   const [endedByAgent, setEndedByAgent] = useState(false);
-  // B0SS's line being spoken now, for the typewriter: { text, startedAt, durationMs, charIndex, done }
+  // B0SS's line being spoken now, for the typewriter:
+  //   { text, startedAt, sync (speechSync.js, follows the voice), tick, done }
   const [speech, setSpeech] = useState(null);
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
@@ -53,9 +55,23 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
         }
       }
       else if (event.type === 'speech') {
-        if (event.state === 'start') setSpeech({ text: event.text, startedAt: performance.now(), durationMs: event.durationMs, charIndex: null, done: false });
-        else if (event.state === 'progress') setSpeech((s) => (s && s.text === event.text ? { ...s, charIndex: event.charIndex } : s));
-        else if (event.state === 'end') setSpeech((s) => (s && s.text === event.text ? { ...s, done: true, interrupted: Boolean(event.interrupted) } : s));
+        const now = performance.now();
+        if (event.state === 'start') {
+          setSpeech({ text: event.text, startedAt: now, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now }), tick: 0, done: false });
+        } else if (event.state === 'progress') {
+          setSpeech((s) => {
+            if (!s || s.text !== event.text) return s;
+            if (event.boundary === 'start') s.sync.onStart(now);
+            else s.sync.onBoundary({ charIndex: event.charIndex, charLength: event.charLength, name: event.boundary }, now);
+            return { ...s, tick: s.tick + 1 };
+          });
+        } else if (event.state === 'end') {
+          setSpeech((s) => {
+            if (!s || s.text !== event.text) return s;
+            s.sync.onEnd(); // finished, failed or cut off: the whole line shows
+            return { ...s, done: true, interrupted: Boolean(event.interrupted) };
+          });
+        }
       } else if (event.type === 'chat' && event.chatId) setCreatedChatId(event.chatId);
       else if (event.type === 'barge_in') setPhase('listening'); // the user talked over B0SS: it stops and listens
       else if (event.type === 'card' && event.card) setCards((current) => [...current.filter((c) => c.approvalId !== event.card.approvalId), event.card]);

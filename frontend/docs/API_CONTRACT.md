@@ -710,6 +710,9 @@ browser can open (a signed URL is fine); `null` hides the link.
 | POST | `/files` | `multipart/form-data` with a single `file` field. Returns `201` File. The UI shows upload progress. |
 | GET | `/files/:fileId/download` | `{ "url": "https://…signed…", "expiresAt": "…" }`. A short-lived (≤ 5 min) signed URL, created per click, with `Content-Disposition: attachment`. Must be `https:` (or same origin). |
 | DELETE | `/files/:fileId` | `204` |
+| GET | `/workspace/files?path=&cursor=&limit=` | Library -> All files: one folder of the agent's workspace. `{ path, breadcrumbs: [{ name, path }], items: [{ name, label?, path, type: "dir"\|"file", size, updatedAt, kind?, mimeType?, previewable? }], total, nextCursor }`. Folders first. `label` = the Library name of an upload. `..`, absolute, hidden (`.x`) and symlinked paths answer `400`/`404`. |
+| GET | `/workspace/download?path=` | `{ url, expiresAt }`, a ≤ 5 min signed link (`/workspace-files/:userId/:base64urlPath`). |
+| GET | `/workspace/preview?path=` | `{ path, name, mimeType, text, truncated }` for text files. |
 
 The chat composer uploads attachments through the same `POST /files` before
 sending, then passes the IDs as `attachmentIds`.
@@ -1483,6 +1486,8 @@ Every user-owned collection has a `userId` and every query filters on it.
 | PUT | `/chats/:id/messages/:mid/feedback` | Thumbs up/down |
 | GET | `/voices` | Settings → Voice & Avatar, call screen |
 | POST | `/tts` | Settings → Voice & Avatar, read aloud |
+| PUT | `/voice/device-voices` | App shell: `{ deviceId, label, voices: [{ name, lang, voiceURI, localService, default }] }` (max 60) so the agent can suggest and set (`set_voice`) voices this device has |
+| GET | `/workspace/files`, `/workspace/download`, `/workspace/preview` | Library → All files |
 | POST | `/calls` | Start call |
 | WS | `{socketUrl}?callId=` | Call audio and events (token sent in the first `auth` frame, never in the URL) |
 | POST | `/calls/:id/end` | Hang up |

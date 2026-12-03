@@ -146,7 +146,7 @@ test('idle call: check-in in the caller\'s language, then bye + end_call {reason
   }
 });
 
-test('idle call: no hang-up while muted, and auto-hangup can be turned off', async () => {
+test('idle call: no hang-up while muted; auto hang-up is always on (a client cannot turn it off)', async () => {
   const { config } = await import('../src/config/env.js');
   const saved = [config.CALL_IDLE_PROMPT_SEC, config.CALL_IDLE_HANGUP_SEC];
   config.CALL_IDLE_PROMPT_SEC = 0.3;
@@ -156,15 +156,27 @@ test('idle call: no hang-up while muted, and auto-hangup can be turned off', asy
     const muted = await callSession(alice.token, [], { untilClose: true, timeoutMs: 1500, onOpen: (ws) => ws.send(JSON.stringify({ type: 'mute', muted: true })) });
     assert.equal(muted.closed, null);
     assert.ok(!muted.frames.some((f) => f.type === 'end_call'));
-    // Setting off: nothing happens either.
+    // Trying to switch it off: the request is accepted (old clients) but ignored.
     const u = await signup('No Hangup');
-    await request.patch('/v1/settings').set(auth(u.token)).send({ callAutoHangup: false });
-    const off = await callSession(u.token, [], { untilClose: true, timeoutMs: 1500 });
-    assert.equal(off.closed, null);
-    assert.ok(!off.frames.some((f) => f.type === 'caption'));
+    const patched = await request.patch('/v1/settings').set(auth(u.token)).send({ callAutoHangup: false, speakingStyle: 'concise' });
+    assert.equal(patched.status, 200);
+    const read = await request.get('/v1/settings').set(auth(u.token));
+    const values = read.body;
+    assert.equal(values.callAutoHangup, true);
+    assert.equal(values.speakingStyle, 'concise'); // the rest of the patch still applies
+    // ...and the call still checks in, then hangs up by itself.
+    const off = await callSession(u.token, [], { untilClose: true, timeoutMs: 4000 });
+    assert.equal(off.frames.find((f) => f.type === 'end_call')?.reason, 'idle');
+    assert.equal(off.closed?.code, 1000);
   } finally {
     [config.CALL_IDLE_PROMPT_SEC, config.CALL_IDLE_HANGUP_SEC] = saved;
   }
+});
+
+test('locked settings: withoutLocked() drops callAutoHangup from any patch', async () => {
+  const { withoutLocked, LOCKED_SETTINGS } = await import('../src/services/settings.js');
+  assert.deepEqual(withoutLocked({ callAutoHangup: false, theme: 'dark' }), { theme: 'dark' });
+  assert.equal(LOCKED_SETTINGS.callAutoHangup, true);
 });
 
 // ---- language follows the speaker ----

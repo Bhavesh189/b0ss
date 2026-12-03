@@ -36,7 +36,9 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
   });
 
   const isTooLong = text.length > LIMITS.messageMaxLength;
-  const canSend = text.trim().length > 0 && !isReplying && !isBusy && !attachments.isUploading && !isTooLong;
+  // Sending never waits for the reply: while B0SS is replying, a new message
+  // is folded into the running turn (useChat), so the user can keep typing.
+  const canSend = text.trim().length > 0 && !isBusy && !attachments.isUploading && !isTooLong;
 
   useHotkeys([[SHORTCUTS.focusComposer, () => textareaRef.current?.focus()]]);
 
@@ -178,11 +180,12 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
 
           <div className="composer__send-area">
             {isTooLong && <span className="composer__counter">{t('chat.tooLong', { max: LIMITS.messageMaxLength })}</span>}
-            {isReplying ? (
+            {isReplying && (
               <button className="composer__send composer__send--stop" onClick={onStop} aria-label={t('chat.stop')} title={t('chat.stop')}>
                 <Icon name="stop" size={14} strokeWidth={2.4} />
               </button>
-            ) : (
+            )}
+            {(!isReplying || text.trim()) && (
               <button className="composer__send" onClick={submit} disabled={!canSend} aria-label={t('chat.send')} title={t('chat.send')}>
                 <Icon name="send" size={18} strokeWidth={2.2} />
               </button>

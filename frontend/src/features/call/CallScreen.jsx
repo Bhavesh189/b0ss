@@ -20,7 +20,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import RechargeCard from '../recharge/RechargeCard';
 import SecureCard from '../cards/SecureCard';
-import { useVoices } from '../../hooks/useVoices';
+import { useCallVoice, useVoices } from '../../hooks/useVoices';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { t } from '../../i18n';
 import { formatDuration } from '../../utils/date';
@@ -29,7 +29,6 @@ import MessageList from '../chat/MessageList';
 import { useChat } from '../chat/useChat';
 import { useCallSession } from './useCallSession';
 import { setCallNotice } from './callNotice';
-import { typedLength } from './turnTaking';
 import Waveform from './Waveform';
 import './CallScreen.css';
 
@@ -157,7 +156,8 @@ function useCallMotion() {
 function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
   const call = useCallSession({ voiceId, chatId, language });
   const voices = useVoices();
-  const voice = voices.items.find((item) => item.id === voiceId);
+  // The voice this call speaks with (the user's pick, else B0SS's default male voice)
+  const { voice } = useCallVoice(voices.items, voiceId, language);
   const { markNeedsRecharge } = useAuth();
   const { chatRef, stageRef, flyBack } = useCallMotion();
   const leavingRef = useRef(false);
@@ -334,7 +334,7 @@ function liveLines(call, assistantName) {
       {speech && <TypedLine key={`${speech.startedAt}`} speech={speech} who={assistantName} />}
     </ol>
   );
-  return { nodes, key: `${partial ?? ''}|${speech?.text ?? ''}|${speech?.charIndex ?? ''}` };
+  return { nodes, key: `${partial ?? ''}|${speech?.text ?? ''}|${speech?.tick ?? ''}` };
 }
 
 function CallLine({ role, who, text, isPartial = false }) {
@@ -346,7 +346,12 @@ function CallLine({ role, who, text, isPartial = false }) {
   );
 }
 
-/** B0SS's reply typing itself out with its voice (word by word when the voice reports words). */
+/**
+ * B0SS's reply typing itself out in step with its voice: each word appears
+ * as it is spoken (speech boundary events, else estimated word timing; see
+ * speechSync.js). The sync object is updated by useCallSession; this just
+ * reads it every frame.
+ */
 function TypedLine({ speech, who }) {
   const [shown, setShown] = useState(() => (prefersReducedMotion() ? speech.text.length : 0));
   useEffect(() => {
@@ -356,7 +361,8 @@ function TypedLine({ speech, who }) {
     }
     let frame = 0;
     const tick = () => {
-      setShown(typedLength(speech.text, performance.now() - speech.startedAt, { spokenChars: speech.charIndex, durationMs: speech.durationMs }));
+      const next = speech.sync.shownAt(performance.now());
+      setShown((current) => (current === next ? current : next));
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);

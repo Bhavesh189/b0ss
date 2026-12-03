@@ -188,6 +188,25 @@ export function PlatformTab() {
           ))}
         </ul>
       </section>
+      {data && (
+        <section className="admin-card" aria-labelledby="ap-errors-title">
+          <h2 id="ap-errors-title" className="ap__title">Last errors</h2>
+          {data.recentErrors?.length ? (
+            <ul className="ap-list">
+              {data.recentErrors.map((e) => (
+                <li key={`${e.at}-${e.message}`} className="ap-row">
+                  <span className="ap-row__who">
+                    <span className="ap-row__email ap-row__mono">{e.message}</span>
+                    <span className="ap-row__meta">{new Date(e.at).toLocaleString('en-IN')}</span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="ap__sub">No errors since the last start.</p>
+          )}
+        </section>
+      )}
     </div>
   );
 }
@@ -259,16 +278,21 @@ export function HealthTab() {
 
   const memUsed = data?.container?.usedBytes;
   const memLimit = data?.container?.limitBytes;
+  const host = data?.host;
+  const swapUsed = host?.swapTotalBytes != null ? host.swapTotalBytes - host.swapFreeBytes : null;
+  const AI_TEXT = { reachable: 'Reachable', error: 'Answering with errors', unreachable: 'Not reachable', not_configured: 'Not configured', unknown: 'Unknown' };
   const rows = data
     ? [
         ['API', data.api.ok ? 'Running' : 'Down', `up ${duration(data.api.uptimeSec)} · Node ${data.api.node}`, data.api.ok ? 'ok' : 'bad'],
         ['Database', data.db === 'up' ? 'Connected' : 'Not connected', 'MongoDB Atlas', data.db === 'up' ? 'ok' : 'bad'],
-        ['AI', data.ai === 'configured' ? 'Configured' : 'Not configured', '', data.ai === 'configured' ? 'ok' : 'bad'],
-        ['App memory', memLimit ? `${mb(memUsed)} of ${mb(memLimit)}` : mb(data.api.rssBytes), 'container', memLimit && memUsed / memLimit > 0.85 ? 'warn' : 'ok'],
-        ['Server memory', `${mb(data.host.totalMemBytes - data.host.freeMemBytes)} of ${mb(data.host.totalMemBytes)} used`, `${data.host.cpus} CPU · load ${data.host.load.join(' / ')}`, 'ok'],
+        ['AI provider', AI_TEXT[data.ai?.state] ?? '—', data.ai?.ms != null ? `answered in ${data.ai.ms} ms` : '', data.ai?.state === 'reachable' ? 'ok' : 'bad'],
+        ['CPU', `${host.cpus} CPU`, `load ${host.load.join(' / ')}`, host.load[0] > host.cpus * 1.5 ? 'warn' : 'ok'],
+        ['RAM', `${mb(host.totalBytes - host.availableBytes)} of ${mb(host.totalBytes)} used`, memLimit ? `app ${mb(memUsed)} of ${mb(memLimit)}` : `app ${mb(data.api.rssBytes)}`, host.availableBytes / host.totalBytes < 0.1 ? 'warn' : 'ok'],
+        ['Swap', swapUsed != null ? `${mb(swapUsed)} of ${mb(host.swapTotalBytes)} used` : '—', '', swapUsed != null && host.swapTotalBytes && swapUsed / host.swapTotalBytes > 0.8 ? 'warn' : 'ok'],
         ['Disk', data.disk ? `${gb(data.disk.freeBytes)} free of ${gb(data.disk.totalBytes)}` : '—', 'hunts, files, memory', data.disk && data.disk.freeBytes / data.disk.totalBytes < 0.1 ? 'warn' : 'ok'],
         ['Hunts', data.queue ? `${data.queue.huntsRunning} running · ${data.queue.huntsQueued} waiting` : '—', data.queue ? `max ${data.queue.maxConcurrentHunts} at a time · ${data.queue.huntsFailed24h} failed in 24 h` : '', 'ok'],
-        ['Server up for', duration(data.host.uptimeSec), 'Oracle VM, runs non-stop', 'ok'],
+        ['API restarts', `${data.restarts?.last24h ?? 0} in 24 h`, data.restarts?.lastStartAt ? `last start ${new Date(data.restarts.lastStartAt).toLocaleString('en-IN')}` : '', (data.restarts?.last24h ?? 0) > 5 ? 'warn' : 'ok'],
+        ['Server up for', duration(host.uptimeSec), 'Oracle VM, runs non-stop', 'ok'],
       ]
     : [];
 
@@ -293,6 +317,25 @@ export function HealthTab() {
           ))}
         </ul>
       </section>
+      {data && (
+        <section className="admin-card" aria-labelledby="ap-errors-title">
+          <h2 id="ap-errors-title" className="ap__title">Last errors</h2>
+          {data.recentErrors?.length ? (
+            <ul className="ap-list">
+              {data.recentErrors.map((e) => (
+                <li key={`${e.at}-${e.message}`} className="ap-row">
+                  <span className="ap-row__who">
+                    <span className="ap-row__email ap-row__mono">{e.message}</span>
+                    <span className="ap-row__meta">{new Date(e.at).toLocaleString('en-IN')}</span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="ap__sub">No errors since the last start.</p>
+          )}
+        </section>
+      )}
     </div>
   );
 }
