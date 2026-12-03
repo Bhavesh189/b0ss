@@ -9,6 +9,7 @@
 }
 
 .chat-page__body {
+  position: relative; /* keeps absolutely placed bits inside the list */
   flex: 1;
   min-height: 0;
   overflow-y: auto;

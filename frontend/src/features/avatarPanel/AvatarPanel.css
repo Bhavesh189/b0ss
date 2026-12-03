@@ -71,6 +71,9 @@
 }
 
 .step-log {
+  /* Positioned so nothing inside (e.g. hidden labels) can escape the list
+     and stretch the page */
+  position: relative;
   list-style: none;
   margin: 0 calc(-1 * var(--space-2));
   padding: 2px var(--space-2) var(--space-2);

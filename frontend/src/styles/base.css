@@ -122,8 +122,14 @@ pre {
   scrollbar-color: var(--border-strong) transparent;
 }
 
+/* Screen-reader-only text. Pinned to the top-left of its positioned parent:
+   left at its normal spot, a hidden label deep inside a long scrolling list
+   (e.g. the hunt step log) sat far below the window and made the whole page
+   taller, so the page itself could scroll. */
 .visually-hidden {
   position: absolute !important;
+  top: 0;
+  left: 0;
   width: 1px;
   height: 1px;
   overflow: hidden;
