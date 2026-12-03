@@ -149,10 +149,11 @@ const en = {
     skipToContent: 'Skip to content',
   },
   greeting: {
-    morning: 'Good morning',
-    afternoon: 'Good afternoon',
-    evening: 'Good evening',
-    night: 'Good night',
+    // "The night is yours, Bhavesh." — the name (if any) is added by the Home screen
+    morning: 'The morning is yours',
+    afternoon: 'The afternoon is yours',
+    evening: 'The evening is yours',
+    night: 'The night is yours',
   },
   home: {
     subtitle: 'What are we hunting today?',

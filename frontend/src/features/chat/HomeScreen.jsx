@@ -24,9 +24,9 @@ export default function HomeScreen({ onStarter }) {
         <h1 className="home__title">
           <span className="home__greet">
             {getGreeting()}
-            {firstName && ','}
+            {firstName ? ',' : '.'}
           </span>
-          {firstName && <span className="home__name">{firstName}</span>}
+          {firstName && <span className="home__name">{firstName}.</span>}
         </h1>
         <p className="home__subtitle">{t('home.subtitle')}</p>
       </div>
