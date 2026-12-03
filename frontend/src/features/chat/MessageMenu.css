@@ -87,7 +87,7 @@
   width: 40px;
   height: 40px;
   border-radius: 50%;
-  font-size: 21px;
+  font-size: calc(21px * var(--type-scale));
   transition: transform 0.12s ease, background-color 0.12s ease;
 }
 

@@ -23,6 +23,8 @@ export default function VoicePicker({ value, onChange }) {
 
   const regions = useMemo(() => regionsOf(voices.items), [voices.items]);
   const visible = useMemo(() => filterVoices(voices.items, filters), [voices.items, filters]);
+  // Nothing picked yet: B0SS's own default voice (when the server has it) shows as chosen
+  const selectedId = value ?? voices.items.find((voice) => voice.isDefault)?.id ?? null;
   const hasOpenSource = voices.items.some((voice) => voice.source === 'open-source');
 
   const preview = async (voice) => {
@@ -76,8 +78,8 @@ export default function VoicePicker({ value, onChange }) {
       ) : (
         <ul className="voice-list" role="radiogroup" aria-label={t('voice.title')}>
           {visible.map((voice) => (
-            <li key={voice.id} className={`voice-row ${value === voice.id ? 'voice-row--selected' : ''}`}>
-              <button type="button" role="radio" aria-checked={value === voice.id} className="voice-row__pick" onClick={() => onChange(voice.id)}>
+            <li key={voice.id} className={`voice-row ${selectedId === voice.id ? 'voice-row--selected' : ''}`}>
+              <button type="button" role="radio" aria-checked={selectedId === voice.id} className="voice-row__pick" onClick={() => onChange(voice.id)}>
                 <span className="voice-row__radio" aria-hidden="true" />
                 <span className="voice-row__text">
                   <span className="voice-row__name">{voice.name}</span>

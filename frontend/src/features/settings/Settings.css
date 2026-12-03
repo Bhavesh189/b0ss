@@ -819,7 +819,7 @@
 }
 
 .voice-sample__label {
-  font-size: 0.75rem;
+  font-size: calc(0.75rem * var(--type-scale));
   color: var(--text-muted);
 }
 
@@ -1150,13 +1150,13 @@ a.help-center:hover {
   align-items: center;
   gap: 6px;
   margin: 12px 0 0;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--type-scale));
   color: var(--text-muted, inherit);
 }
 
 /* "≈ $5.95" under the INR price for users outside India (approximate). */
 .topup__approx {
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--type-scale));
   color: var(--text-muted);
 }
 
@@ -1174,14 +1174,14 @@ a.help-center:hover {
 }
 
 .upi-pay__amount {
-  font-size: 26px;
+  font-size: calc(26px * var(--type-scale));
   font-weight: 650;
   letter-spacing: -0.01em;
 }
 
 .upi-pay__muted {
   margin: 0;
-  font-size: 13px;
+  font-size: calc(13px * var(--type-scale));
   color: var(--text-muted);
 }
 
@@ -1190,7 +1190,7 @@ a.help-center:hover {
   padding-left: 20px;
   display: grid;
   gap: 6px;
-  font-size: 14px;
+  font-size: calc(14px * var(--type-scale));
   color: var(--text-muted);
 }
 
@@ -1226,7 +1226,7 @@ a.help-center:hover {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 6px;
-  font-size: 14px;
+  font-size: calc(14px * var(--type-scale));
 }
 
 .upi-pay__facts dt {
@@ -1242,7 +1242,7 @@ a.help-center:hover {
 }
 
 .upi-pay__copy {
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--type-scale));
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -1250,14 +1250,14 @@ a.help-center:hover {
 
 .upi-pay__thanks {
   margin: 0;
-  font-size: 15px;
+  font-size: calc(15px * var(--type-scale));
   line-height: 1.55;
 }
 
 /* Plain paragraph inside a settings group (Help: payments + contact, Legal: contact). */
 .settings-text {
   margin: 0 0 8px;
-  font-size: 14px;
+  font-size: calc(14px * var(--type-scale));
   line-height: 1.55;
   color: var(--text-muted);
 }
@@ -1290,7 +1290,7 @@ a.help-center:hover {
 
   .settings-nav__title {
     margin-bottom: var(--space-5);
-    font-size: 2rem;
+    font-size: calc(2rem * var(--type-scale));
   }
 
   .settings-nav nav {
@@ -1302,7 +1302,7 @@ a.help-center:hover {
     min-height: 50px;
     padding: 10px 16px;
     border-radius: var(--radius-lg);
-    font-size: 1.0625rem;
+    font-size: calc(1.0625rem * var(--type-scale));
   }
 
   .settings-nav__link svg:first-child {
@@ -1315,7 +1315,7 @@ a.help-center:hover {
   }
 
   .settings-section__header h2 {
-    font-size: 2rem;
+    font-size: calc(2rem * var(--type-scale));
   }
 
   .settings-section__header p {

@@ -85,7 +85,7 @@
   margin: 0;
   padding: var(--space-4);
   overflow-x: auto;
-  font-size: 0.8125rem;
+  font-size: calc(0.8125rem * var(--type-scale));
   line-height: 1.65;
 }
 

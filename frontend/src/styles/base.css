@@ -511,7 +511,7 @@ ol[class] {
 @media (min-width: 761px) {
   .shortcut-list__row {
     padding-block: 12px;
-    font-size: 16px;
+    font-size: calc(16px * var(--type-scale));
   }
 
   .shortcut-list__row dt {
@@ -523,7 +523,7 @@ ol[class] {
     padding: 0 10px;
     border-radius: var(--radius-sm, 6px);
     color: var(--text);
-    font-size: 14px;
+    font-size: calc(14px * var(--type-scale));
     border-color: var(--border-strong, var(--border));
   }
 }

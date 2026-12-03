@@ -275,11 +275,36 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP
       lastLoud = null;
       return spokeLongEnough;
     },
+    /** True while the user has been talking long enough to show a "listening" bubble. */
+    isTalking(now) {
+      return speechStart !== null && lastLoud !== null && lastLoud - speechStart >= minSpeechMs && now - lastLoud < silenceMs;
+    },
     reset() {
       speechStart = null;
       lastLoud = null;
     },
   };
+}
+
+/**
+ * One SpeechRecognition result event, read as a whole: the phrases that just
+ * became final, plus ALL still-unfinished phrases joined. (Chrome can hold
+ * several unfinished results at once; reading them one by one kept only the
+ * last, so the live caption lost the start of what the user was saying.)
+ * @param {ArrayLike<{isFinal:boolean, 0?:{transcript:string}}>} results
+ * @param {number} from  event.resultIndex
+ * @returns {{ finals: string[], interim: string }}
+ */
+export function readRecognitionResults(results, from = 0) {
+  const finals = [];
+  const interim = [];
+  for (let i = from; i < (results?.length ?? 0); i += 1) {
+    const result = results[i];
+    const text = String(result?.[0]?.transcript ?? '').trim();
+    if (!text) continue;
+    (result.isFinal ? finals : interim).push(text);
+  }
+  return { finals, interim: interim.join(' ').replace(/\s+/g, ' ').trim() };
 }
 
 /* ------------------------------------------------------------------------ */

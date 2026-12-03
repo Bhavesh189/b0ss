@@ -1,0 +1,73 @@
+/*
+  liveTurn.js — the user's own words, live, as a chat bubble on the call.
+  ---------------------------------------------------------------------------
+  Bhavesh, 2026-12-03: while you speak, what you are saying shows as YOUR
+  message (your bubble, your icon), faded, growing from the first word to the
+  current one. When the turn ends the same bubble turns solid like a sent
+  message, and once the hunt has saved that message the saved one simply
+  takes its place (no second bubble, no jump).
+
+  State: null, or { text, status: 'listening' | 'speaking' | 'sent', at }
+    listening  the mic hears you but no words are written yet ("…")
+    speaking   live words (browser recogniser, or Whisper's text just before
+               it is sent)
+    sent       the turn ended (server confirmed it); waiting for the saved copy
+  Pure functions (tested in test/liveTurn.test.mjs).
+*/
+
+export const LISTENING = '…';
+/** A "listening…" bubble that never gets words (noise, a cough) goes away. */
+export const LISTENING_TIMEOUT_MS = 12000;
+/** A sent bubble whose saved copy never shows up (no hunt) goes away. */
+export const SENT_TIMEOUT_MS = 15000;
+
+/**
+ * Next state for one user caption from the call.
+ * @param {object|null} state
+ * @param {{ text?: string, final?: boolean }} caption
+ * @param {number} now
+ */
+export function nextLiveTurn(state, caption, now) {
+  const text = String(caption?.text ?? '').trim();
+  if (caption?.final === false) {
+    if (!text) return state?.status === 'sent' ? state : null; // heard nothing usable
+    if (text === LISTENING) {
+      // Words already on screen stay; a new turn starts as "listening…"
+      if (state?.status === 'speaking') return state;
+      return { text: LISTENING, status: 'listening', at: now };
+    }
+    // Live words. A recogniser may revise its guess, but never drop to fewer
+    // words than an earlier, longer guess that it simply extends.
+    const previous = state?.status === 'speaking' ? state.text : '';
+    const grown = previous && text.length < previous.length && previous.startsWith(text) ? previous : text;
+    return { text: grown, status: 'speaking', at: now };
+  }
+  if (!text) return null;
+  return { text, status: 'sent', at: now };
+}
+
+/** Drops bubbles that timed out. */
+export function expireLiveTurn(state, now) {
+  if (!state) return null;
+  if (state.status === 'listening' && now - state.at > LISTENING_TIMEOUT_MS) return null;
+  if (state.status === 'sent' && now - state.at > SENT_TIMEOUT_MS) return null;
+  return state;
+}
+
+/**
+ * Should the live bubble still be drawn, given the messages already shown?
+ * A sent bubble hides once the last user message shown has the same words
+ * (that is its saved copy).
+ * @param {object|null} state
+ * @param {{ role: string, content?: string, text?: string }[]} shown
+ */
+export function showLiveTurn(state, shown = []) {
+  if (!state) return false;
+  if (state.status !== 'sent') return true;
+  const lastUser = [...shown].reverse().find((m) => m.role === 'user');
+  const words = (m) => String(m?.content ?? m?.text ?? '').trim();
+  // An older message with the same words ("haan" said twice) is not the copy
+  const at = Date.parse(lastUser?.createdAt ?? '');
+  const isRecent = Number.isNaN(at) || at >= state.at - 20000;
+  return !(lastUser && isRecent && words(lastUser) === state.text);
+}

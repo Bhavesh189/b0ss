@@ -33,10 +33,10 @@ export function filterVoices(voices, { language = 'all', gender = 'all', source 
   const needle = query.trim().toLowerCase();
   return voices.filter(
     (voice) =>
-      matchesLanguage(voice, language) &&
+      (voice.language === 'multi' || matchesLanguage(voice, language)) && // B0SS's multilingual voice speaks them all
       (gender === 'all' || voice.gender === gender) &&
       (source === 'all' || voice.source === source) &&
-      (region === 'all' || regionOf(voice.locale) === region) &&
+      (region === 'all' || voice.language === 'multi' || regionOf(voice.locale) === region) &&
       (!needle || [voice.name, voice.locale, voice.accent, voice.provider, ...(voice.tags ?? [])].some((field) => field?.toLowerCase().includes(needle))),
   );
 }

@@ -1,10 +1,11 @@
 import { Suspense } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Outlet, Route, Routes } from 'react-router-dom';
 import RequireAuth from './components/RequireAuth';
 import RouteMeta from './components/RouteMeta';
 import ChatPage from './features/chat/ChatPage';
 import AppLayout from './layouts/AppLayout';
 import NotFoundPage from './pages/NotFoundPage';
+import IncomingCall from './features/ring/IncomingCall';
 import { lazyWithReload as lazy } from './utils/lazyWithReload';
 
 /*
@@ -30,6 +31,15 @@ const UsagePage = lazy(() => import('./pages/UsagePage'));
 // A blank frame while a chunk loads: chunks are small, so a spinner would only flash
 const page = (element) => <Suspense fallback={<div className="route-loading" aria-busy="true" />}>{element}</Suspense>;
 
+function RingLayer() {
+  return (
+    <>
+      <Outlet />
+      <IncomingCall />
+    </>
+  );
+}
+
 // Paths here match ROUTES in src/config/app.js
 export default function App() {
   return (
@@ -44,6 +54,8 @@ export default function App() {
         <Route path="admin" element={page(<AdminPage />)} />
 
         <Route element={<RequireAuth />}>
+          {/* B0SS calling the user: the incoming-call screen can appear on any signed-in page */}
+          <Route element={<RingLayer />}>
           <Route element={<AppLayout />}>
             <Route index element={<ChatPage />} />
             <Route path="chat/:chatId" element={<ChatPage />} />
@@ -62,6 +74,7 @@ export default function App() {
 
           {/* The call screen is full-screen, so it sits outside the main layout */}
           <Route path="call" element={page(<CallScreen />)} />
+          </Route>
         </Route>
       </Routes>
     </>

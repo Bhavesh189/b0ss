@@ -158,7 +158,7 @@
   border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: calc(10px * var(--type-scale));
   font-weight: var(--weight-medium);
   line-height: 1.5;
   letter-spacing: 0.02em;

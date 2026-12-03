@@ -321,7 +321,7 @@
   box-shadow: var(--shadow-sm), var(--edge-hi, none);
   color: var(--text);
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px * var(--type-scale));
   font-weight: var(--weight-medium);
   line-height: 1;
   white-space: nowrap;

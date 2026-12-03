@@ -205,6 +205,21 @@ const schema = z.object({
   TTS_MODEL: str('tts-1'),
   TTS_VOICE: str('alloy'),
 
+  // B0SS's default voice for everyone: Edge "Read aloud" Andrew Multilingual,
+  // via the edge-tts sidecar (backend/edge-tts). Empty URL = off (client voices).
+  EDGE_TTS_URL: str(''),
+  EDGE_TTS_VOICE: str('en-US-AndrewMultilingualNeural'),
+  EDGE_TTS_TIMEOUT_MS: int(3000),
+
+  // --- B0SS calls the user (incoming-call screen) ---
+  // Seconds an incoming call rings before it counts as missed.
+  RING_TIMEOUT_SEC: int(30),
+  // Web Push (ring with the tab closed, where the browser supports it). Off
+  // until both VAPID keys are set (generate once: npx web-push generate-vapid-keys).
+  VAPID_PUBLIC_KEY: str(''),
+  VAPID_PRIVATE_KEY: str(''),
+  VAPID_SUBJECT: str('mailto:support@hackwithai.xyz'),
+
   // --- Payments (manual UPI, see PAYMENT_PROVIDER above) ---
   WALLET_CURRENCY: str('INR'),
 

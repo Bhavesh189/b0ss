@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { speakable } from '../features/voiceEngine/speakable';
 
 const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
 
@@ -14,7 +15,8 @@ export function useSpeechSynthesis() {
   const speak = useCallback((id, text) => {
     if (!synth) return;
     synth.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
+    // Speech only: "B0SS" is said "Boss", 0 is "zero"; links/code/markdown are not read out
+    const utterance = new SpeechSynthesisUtterance(speakable(text, /[\u0900-\u097F]/.test(text) ? 'hi' : 'en') || text);
     utterance.onend = () => setSpeakingId((current) => (current === id ? null : current));
     setSpeakingId(id);
     synth.speak(utterance);

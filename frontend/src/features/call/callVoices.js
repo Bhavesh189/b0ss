@@ -63,7 +63,9 @@ export function callVoiceOptions(items = [], { kokoroReady = false, language = '
   const picked = device.find((voice) => voice.id === selectedId);
   if (picked && !shown.includes(picked)) shown.push(picked);
 
-  return [...onDevice, ...server, ...shown];
+  // B0SS's own default voice (Andrew Multilingual, made on the server) always first
+  const defaults = server.filter((voice) => voice.isDefault);
+  return [...defaults, ...onDevice, ...server.filter((voice) => !voice.isDefault), ...shown];
 }
 
 // The user's language first (and English, which every reply can use), then quality
@@ -76,5 +78,7 @@ function deviceScore(voice, lang) {
 
 /** The option shown as current: the saved pick if listed, else the call's live voice. */
 export function currentOption(options, selectedId, fallback = null) {
+  // Nothing picked: the default for everyone is B0SS's own voice, when the server has it
+  if (!selectedId) return options.find((voice) => voice.isDefault) ?? fallback;
   return options.find((voice) => voice.id === selectedId) ?? fallback;
 }

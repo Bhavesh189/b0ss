@@ -24,6 +24,7 @@ import { PlatformSubmission } from '../db/models/billing.js';
 import { PermissionGrant, Settings } from '../db/models/account.js';
 import { Job, Schedule } from '../db/models/ops.js';
 import { deleteUserEvents } from './userEvents.js';
+import { deleteUserRings } from './ringing.js';
 import { deleteUserActivity } from './activity.js';
 import { userData, getStore, wipeUserStorage } from '../storage/userData.js';
 import { enqueueJob } from './jobs.js';
@@ -253,6 +254,7 @@ export async function resetData(userId) {
     Job.deleteMany({ userId }),
     Schedule.deleteMany({ userId }),
     deleteUserEvents(userId),
+    deleteUserRings(userId),
     deleteUserActivity(userId),
     VaultSecret.deleteMany({ userId }),
     PlatformSubmission.deleteMany({ userId }),

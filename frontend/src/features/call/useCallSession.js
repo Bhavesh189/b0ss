@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services';
 import { createSpeechSync } from './speechSync';
+import { loadOutputId, loadSpeakerOn, saveOutputId, saveSpeakerOn } from './callDevice';
+import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } from './liveTurn';
 
 /*
   State for the voice screen, driven by events from api.call.connect():
@@ -14,7 +16,7 @@ import { createSpeechSync } from './speechSync';
     { type: 'mute', muted }            B0SS muted the user's mic on request ("mute me")
   phase: connecting | listening | thinking | speaking | ended | failed
 */
-export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
+export function useCallSession({ voiceId, chatId = null, language = 'en', ringId = null }) {
   const [phase, setPhase] = useState('connecting');
   const [caption, setCaption] = useState('');
   // The conversation so far, shown beside the avatar on wide screens.
@@ -26,7 +28,10 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
   const [activity, setActivity] = useState(null); // { state, label } from `status` frames
   const [cards, setCards] = useState([]); // Connect / Secure Vault cards B0SS put on screen
   const [isMuted, setIsMuted] = useState(false);
-  const [isSpeakerOn, setIsSpeakerOn] = useState(true);
+  const [isSpeakerOn, setIsSpeakerOn] = useState(loadSpeakerOn); // remembered on this device
+  const speakerRef = useRef(isSpeakerOn);
+  const [outputId, setOutputIdState] = useState(loadOutputId);
+  const outputRef = useRef(outputId);
   const [seconds, setSeconds] = useState(0);
   const [endedByAgent, setEndedByAgent] = useState(false);
   // B0SS's line being spoken now, for the typewriter:
@@ -34,6 +39,13 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
   const [speech, setSpeech] = useState(null);
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
+  const [liveTurn, setLiveTurn] = useState(null);
+  // "listening…" that never got words, or a sent bubble never saved: let it go
+  useEffect(() => {
+    if (!liveTurn || liveTurn.status === 'speaking') return undefined;
+    const timer = setTimeout(() => setLiveTurn((state) => expireLiveTurn(state, Date.now())), (liveTurn.status === 'listening' ? LISTENING_TIMEOUT_MS : SENT_TIMEOUT_MS) + 50);
+    return () => clearTimeout(timer);
+  }, [liveTurn]);
   const sessionRef = useRef(null);
   const voiceIdRef = useRef(voiceId);
   const isMutedRef = useRef(false);
@@ -53,10 +65,12 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
       } else if (event.type === 'status') setActivity({ state: event.state, label: event.label });
       else if (event.type === 'caption') {
         if (event.role === 'assistant') setCaption(event.text);
+        // The user's own words: one live bubble, faded while talking, solid once sent
+        if (event.role === 'user') setLiveTurn((state) => nextLiveTurn(state, event, Date.now()));
         if (event.final === false) setPartial({ role: event.role, text: event.text });
         else if (event.text?.trim()) {
           setPartial(null);
-          setTranscript((lines) => [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text }]);
+          setTranscript((lines) => [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text, createdAt: new Date().toISOString() }]);
         }
       }
       else if (event.type === 'speech') {
@@ -99,9 +113,12 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
     };
 
     api.call
-      .connect({ voiceId: voiceIdRef.current, chatId, language, onEvent })
+      .connect({ voiceId: voiceIdRef.current, chatId, language, ringId, onEvent })
       .then((connected) => {
         session = connected;
+        // This device's remembered speaker / output choice applies from the first word
+        if (!speakerRef.current) connected.setSpeaker(false);
+        if (outputRef.current) connected.setOutput?.(outputRef.current);
         if (isActive) sessionRef.current = connected;
         else connected.end();
       })
@@ -149,10 +166,19 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
   }, []);
 
   const toggleSpeaker = useCallback(() => {
-    setIsSpeakerOn((on) => {
-      sessionRef.current?.setSpeaker(!on);
-      return !on;
-    });
+    const next = !speakerRef.current;
+    speakerRef.current = next;
+    saveSpeakerOn(next);
+    sessionRef.current?.setSpeaker(next);
+    setIsSpeakerOn(next);
+  }, []);
+
+  /** Audio output (only offered where the browser can switch it). */
+  const setOutput = useCallback((id) => {
+    outputRef.current = id || null;
+    saveOutputId(id || null);
+    sessionRef.current?.setOutput?.(id || null);
+    setOutputIdState(id || null);
   }, []);
 
   const endCall = useCallback(async () => {
@@ -164,5 +190,5 @@ export function useCallSession({ voiceId, chatId = null, language = 'en' }) {
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening };
+  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput };
 }

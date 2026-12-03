@@ -3,6 +3,7 @@ import { pickDeviceVoice } from '../features/call/voiceChoice';
 import { pulseSpeech, setAudioSource, setAvatarActivity } from '../features/avatar/avatarStore';
 import { api } from '../services';
 import * as engine from '../features/voiceEngine/voiceEngine';
+import { pronounce } from '../features/voiceEngine/speakable';
 
 const DEVICE_PREFIX = 'device:';
 const PREVIEW_TEXT = {
@@ -132,7 +133,8 @@ export function useVoicePlayer() {
     async (voice, { text, language = 'en' } = {}) => {
       stop();
       if (!voice) return;
-      const sample = text || PREVIEW_TEXT[voice.language] || PREVIEW_TEXT[language] || PREVIEW_TEXT.en;
+      // What the voice says ("B0SS" -> "Boss", 0 -> "zero"); the server applies the same rules
+      const sample = pronounce(text || PREVIEW_TEXT[voice.language] || PREVIEW_TEXT[language] || PREVIEW_TEXT.en, language);
       setPlayingId(voice.id);
       setAvatarActivity({ state: 'speaking' });
 

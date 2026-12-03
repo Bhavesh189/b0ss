@@ -512,3 +512,75 @@
     animation: none;
   }
 }
+
+/* --- The user's own words, live (faded while talking, solid once sent) --- */
+.call-lines__bubble {
+  list-style: none;
+  min-width: 0;
+}
+
+.call-lines__bubble .message {
+  margin: 0;
+}
+
+.message--call-live .message__bubble {
+  transition: opacity 160ms ease, background-color 160ms ease, color 160ms ease;
+}
+
+.message--call-listening .message__bubble,
+.message--call-speaking .message__bubble {
+  opacity: 0.55;
+}
+
+.message--call-sent .message__bubble {
+  opacity: 1;
+}
+
+.call-listening {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+}
+
+.call-listening__dots {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: 2px;
+}
+
+.call-listening__dots span {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: call-listening-dot 1.2s ease-in-out infinite;
+}
+
+.call-listening__dots span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.call-listening__dots span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes call-listening-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message--call-live .message__bubble {
+    transition: none;
+  }
+  .call-listening__dots span {
+    animation: none;
+    opacity: 0.6;
+  }
+}

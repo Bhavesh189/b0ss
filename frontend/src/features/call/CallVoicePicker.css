@@ -256,3 +256,60 @@
     animation: none;
   }
 }
+
+/* --- Audio output chip under the call controls (only where switchable) ---- */
+.call-output {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  margin-top: var(--space-2);
+}
+
+.call-output__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(280px, 80vw);
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.call-output__chip:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.call-output__chip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.call-output__label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.call-voice__panel.call-output__panel {
+  top: auto;
+  right: auto;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  width: 300px;
+  transform: translateX(-50%);
+  animation: none;
+}
+
+/* Phone at the ear (only where the browser reports proximity): black, no taps */
+.call-shield {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-modal) + 1);
+  background: #000;
+  touch-action: none;
+}

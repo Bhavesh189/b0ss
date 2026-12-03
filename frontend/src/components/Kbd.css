@@ -8,7 +8,7 @@
   background: var(--surface-muted);
   color: var(--text-faint);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: calc(10.5px * var(--type-scale));
   font-weight: var(--weight-medium);
   line-height: 1;
   white-space: nowrap;

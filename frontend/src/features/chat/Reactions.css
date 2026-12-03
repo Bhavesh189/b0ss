@@ -8,7 +8,7 @@
   border: 1px solid var(--border);
   background: var(--surface);
   box-shadow: var(--shadow-sm);
-  font-size: 14px;
+  font-size: calc(14px * var(--type-scale));
   line-height: 1;
   animation: reaction-pop 0.32s var(--ease-out);
 }
@@ -45,7 +45,7 @@ button.reaction-badge:hover {
   width: 36px;
   height: 36px;
   border-radius: 50%;
-  font-size: 19px;
+  font-size: calc(19px * var(--type-scale));
   transition: transform 0.12s ease, background-color 0.12s ease;
 }
 

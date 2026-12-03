@@ -299,7 +299,7 @@
   padding: var(--space-3) var(--space-4);
   background: var(--code-bg);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: calc(12px * var(--type-scale));
   line-height: 1.55;
 }
 

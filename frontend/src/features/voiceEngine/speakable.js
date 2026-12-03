@@ -18,6 +18,29 @@ const PHRASES = {
 
 const phrase = (kind, lang) => PHRASES[kind][lang] ?? PHRASES[kind][lang === 'hi' ? 'hi' : 'en'];
 
+/**
+ * Pronunciation rules for EVERY spoken line (any language, any voice).
+ * Captions and chat text never change; only what the voice says.
+ *   1. The name: B0SS / B-0-S-S / B 0 S S / BOSS -> "Boss" (never spelled out).
+ *   2. The digit 0 (and Devanagari ०) is always "zero", never "shunya"/"शून्य",
+ *      also inside numbers and IDs: "2026" -> "2 zero 26". In a Hindi
+ *      (Devanagari) line it is written "ज़ीरो" so the voice says zero.
+ * Rule 1 runs first, so the zero in "B0SS" never becomes "B zero SS".
+ */
+const NAME_RE = /(?<![\p{L}\p{N}])B[\s.-]?[0O\u0966][\s.-]?S[\s.-]?S(?![\p{L}\p{N}])/giu;
+const DEVANAGARI_RE = /[\u0900-\u097F]/;
+
+export function pronounce(text, lang = 'en') {
+  let s = String(text ?? '');
+  if (!s) return s;
+  s = s.replace(NAME_RE, 'Boss');
+  const zero = lang === 'hi' || DEVANAGARI_RE.test(s) ? 'ज़ीरो' : 'zero';
+  // A space only where the zero touches another digit or letter: "10.0.0.1" -> "1 zero.zero.zero.1"
+  const word = /[\p{L}\p{N}]/u;
+  s = s.replace(/[0\u0966]/g, (_, at, all) => `${at > 0 && word.test(all[at - 1]) ? ' ' : ''}${zero}${at + 1 < all.length && word.test(all[at + 1]) ? ' ' : ''}`);
+  return s.replace(/[ \t]{2,}/g, ' ').trim();
+}
+
 export function speakable(text, lang = 'en') {
   let s = String(text ?? '');
   if (!s.trim()) return '';
@@ -54,7 +77,7 @@ export function speakable(text, lang = 'en') {
     .replace(/\s+([,.!?।])/g, '$1')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  return s;
+  return pronounce(s, lang);
 }
 
 /**

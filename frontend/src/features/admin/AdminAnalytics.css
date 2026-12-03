@@ -27,7 +27,7 @@
 }
 
 .aa-stat__value {
-  font-size: 28px;
+  font-size: calc(28px * var(--type-scale));
   line-height: 1.15;
   font-weight: var(--weight-semibold);
   font-variant-numeric: tabular-nums;
@@ -76,7 +76,7 @@
 
 .aa-axis {
   fill: var(--text-faint);
-  font-size: 11px;
+  font-size: calc(11px * var(--type-scale));
   font-family: inherit;
 }
 
@@ -318,7 +318,7 @@
   display: inline-block;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
+  font-size: calc(11px * var(--type-scale));
   font-weight: var(--weight-medium);
   background: var(--surface-muted);
   color: var(--text-muted);
@@ -454,7 +454,7 @@
   }
 
   .aa-stat__value {
-    font-size: 24px;
+    font-size: calc(24px * var(--type-scale));
   }
 
   /* Table rows become cards */
@@ -513,7 +513,7 @@
   }
 
   .aa-stat__value {
-    font-size: 21px;
+    font-size: calc(21px * var(--type-scale));
   }
 }
 

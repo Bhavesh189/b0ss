@@ -10,7 +10,8 @@
  * Piper voice models carry their own licences — see docs/VOICES.md.
  */
 import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech } from './stt.js';
-import { speakable } from './speakable.js';
+import { speakable, pronounce } from './speakable.js';
+import { edgeConfigured, edgeSpeech, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -47,6 +48,10 @@ const KOKORO_VOICES = [
 ];
 
 let voicesCache = null;
+/** Tests / config changes: list the voices again. */
+export function clearVoicesCache() {
+  voicesCache = null;
+}
 let voicesCacheAt = 0;
 
 async function probeJson(url, timeoutMs = 3000) {
@@ -62,6 +67,23 @@ async function probeJson(url, timeoutMs = 3000) {
 export async function listVoices() {
   if (voicesCache && Date.now() - voicesCacheAt < 3600_000) return voicesCache;
   const items = [];
+  // B0SS's own voice, first: one multilingual voice (English, Hindi, ...)
+  if (edgeConfigured()) {
+    items.push({
+      id: `${EDGE_VOICE_PREFIX}${config.EDGE_TTS_VOICE}`,
+      name: 'B0SS (Andrew)',
+      provider: 'edge',
+      source: 'server',
+      gender: 'male',
+      language: 'multi',
+      locale: 'en-US',
+      accent: null,
+      tags: ['default', 'multilingual'],
+      hinglishCapable: true,
+      isDefault: true,
+      previewUrl: null,
+    });
+  }
   if (config.KOKORO_URL) {
     // Kokoro-FastAPI lists voices at /v1/audio/voices; fall back to the published list.
     const data = await probeJson(`${config.KOKORO_URL.replace(/\/$/, '')}/v1/audio/voices`);
@@ -115,6 +137,13 @@ export async function synthesize({ voiceId, text }) {
   if (!voiceId || typeof text !== 'string' || !text.trim()) throw errors.validation('voiceId and text are required', { field: 'text' });
   if (text.length > LIMITS.ttsChars) throw errors.validation(`Text must be at most ${LIMITS.ttsChars} characters`, { field: 'text' });
   const [provider, name] = voiceId.split(/:(.+)/).filter(Boolean);
+  text = pronounce(text, /[\u0900-\u097F]/.test(text) ? 'hi' : 'en'); // "zero", "Boss"
+  if (provider === 'edge') {
+    if (!edgeConfigured() || name !== config.EDGE_TTS_VOICE) throw errors.ttsUnavailable();
+    const audio = await edgeSpeech(text, { voice: name, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+    if (!audio) throw errors.ttsUnavailable();
+    return audio;
+  }
   if (provider === 'kokoro' && config.KOKORO_URL) {
     const res = await fetch(`${config.KOKORO_URL.replace(/\/$/, '')}/v1/audio/speech`, {
       method: 'POST',
@@ -206,7 +235,7 @@ async function callCard(userId, callId, toolCall) {
   return null;
 }
 
-export async function createCall(userId, { voiceId = null, chatId = null } = {}) {
+export async function createCall(userId, { voiceId = null, chatId = null, ringId = null } = {}) {
   // A call is a conversation: it needs the free message or a recharged balance.
   const user = await User.findById(userId).lean();
   if (accessMode(user) === 'blocked') throw rechargeRequiredError(user);
@@ -217,7 +246,17 @@ export async function createCall(userId, { voiceId = null, chatId = null } = {})
   }
   const callId = id('call');
   const now = new Date().toISOString();
-  await userData(userId).calls.insert({ id: callId, voiceId, chatId: chatId || null, status: 'active', startedAt: now, endedAt: null, transcript: [] });
+  // Answering B0SS's incoming call: this call is in that hunt and B0SS speaks first
+  let opening = null;
+  if (ringId) {
+    const { claimRingOpening } = await import('./ringing.js');
+    const claimed = await claimRingOpening(userId, ringId, callId);
+    if (claimed) {
+      opening = claimed.opening;
+      chatId = claimed.chatId ?? chatId;
+    }
+  }
+  await userData(userId).calls.insert({ id: callId, voiceId, chatId: chatId || null, status: 'active', startedAt: now, endedAt: null, transcript: [], ...(opening && { opening }) });
   // `stt`: the server transcribes uploaded audio; without it the client recognises speech on the device
   return { callId, socketUrl: voiceSocketUrl(), stt: sttConfigured() };
 }
@@ -513,6 +552,15 @@ export function attachVoiceServer(httpServer) {
             onPrompt: () => idleCheckIn().catch(() => {}),
             onHangup: () => idleHangup().catch(() => {}),
           });
+          if (call.opening && !call.openingSpoken) {
+            // B0SS called the user: it opens with the update (no AI call needed)
+            await userData(authed.userId).calls.patch(callId, { openingSpoken: true }).catch(() => {});
+            busy = true;
+            history.push({ role: 'assistant', text: call.opening, at: new Date().toISOString() });
+            await saveToChat('assistant', call.opening);
+            await speak(call.opening);
+            busy = false;
+          }
           send({ type: 'state', state: 'listening' });
           if (!muted) idle?.start();
         } catch {
@@ -521,6 +569,12 @@ export function attachVoiceServer(httpServer) {
         return;
       }
       // Mute is honoured even if it arrives while auth is still finishing.
+      // Voice picked on the call screen: from the next spoken reply on
+      if (msg.type === 'voice') {
+        const next = msg.voiceId == null ? null : String(msg.voiceId).slice(0, 200);
+        if (next === null || /^(device|kokoro|piper|edge):/.test(next)) voiceId = next;
+        return;
+      }
       if (msg.type === 'mute') {
         muted = Boolean(msg.muted);
         // Never hang up on a muted user; unmuting starts a fresh countdown.
@@ -601,7 +655,16 @@ export function attachVoiceServer(httpServer) {
         const v = voiceForLanguage(voiceId, lang.code);
         // Only the spoken version drops links, code and symbols; the caption keeps all.
         const say = speakable(text, lang.code).slice(0, LIMITS.ttsChars);
-        if (v && !v.startsWith('device:') && say) {
+        const edge = edgeVoiceFor(voiceId);
+        if (edge && say) {
+          // B0SS's default voice (Andrew Multilingual). Errors / >3 s: the client voice speaks instead.
+          const audio = await edgeSpeech(say, { voice: edge, lang: lang.code });
+          if (audio) {
+            send({ type: 'caption', role: 'assistant', text, final: true });
+            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
+            sentAudio = true;
+          }
+        } else if (v && !v.startsWith('device:') && say) {
           const audio = await synthesize({ voiceId: v, text: say });
           send({ type: 'caption', role: 'assistant', text, final: true });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });

@@ -616,6 +616,9 @@ export async function runTurn(job) {
     await publishUserEvent(userId, 'chat_status', { chatId, running: false });
     await logActivity(userId, { kind: 'turn_done', chatId, steps, tokensUsed });
     await notify(userId, { type: 'hunt_finished', title: `Hunt finished: ${title || 'Untitled hunt'}`, chatId });
+    // "Call me when this is done": ring with the start of the final reply
+    const { fireRingEvent } = await import('./ringing.js');
+    await fireRingEvent(userId, chatId, 'done', String(assistantMessage.content ?? '').replace(/[#*`>|_]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600));
     recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'done' } }); // never throws; don't delay the job's release
     // Memory extraction runs in the background; a failure must not fail the hunt.
     extractMemories(userId, chatId, await allMessages(userId, chatId)).catch((err) => logger.debug({ err: err.message }, 'memory extraction failed'));

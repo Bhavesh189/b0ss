@@ -615,6 +615,30 @@ export function buildTools(ctx) {
     ),
 
     tool(
+      'call_user',
+      'Ring the user like a phone call (full-screen incoming call on every open tab of B0SS; push notification if they allowed it). Use ONLY when the user asked to be called: "call me when you find a bug" -> when "on_event", event "finding"; "call me when this is done" -> when "on_event", event "done"; "call me at 7pm about X" -> when "at" with at/inMinutes; and when "now" when the moment they asked for has come. If they answer, your update is the first thing you say on the call; if they miss it, the update is left in this hunt. Keep the update short and spoken-style, in their language. Calls need balance; without it the update is sent as a message instead.',
+      obj({
+        reason: str('One short line shown on the incoming-call screen, e.g. "Found an IDOR on api.example.com"'),
+        update: str('What you will say first when they answer (1-3 short sentences). Needed for when "now".'),
+        when: { type: 'string', enum: ['now', 'at', 'on_event'], description: 'Default now' },
+        at: str('ISO date-time with timezone, for when "at"'),
+        inMinutes: { type: 'number', description: 'Minutes from now, for when "at"' },
+        event: { type: 'string', enum: ['finding', 'done'], description: 'For when "on_event": a finding added to the War Room in this hunt, or this hunt\'s work finishing' },
+      }, ['reason']),
+      async ({ reason, update, when = 'now', at, inMinutes, event }) => {
+        const { requestCall } = await import('./ringing.js');
+        const result = await requestCall(userId, { chatId, reason, update, when, at, inMinutes, event }, { createdByJobId: job?._id ?? null });
+        const notes = {
+          ringing: 'Ringing the user now. Do not repeat the update in chat; if they miss the call it is left in this hunt for them.',
+          message: result.note,
+          scheduled: 'Scheduled. At that time you wake up in this hunt and call them with a fresh update.',
+          waiting: 'Saved. They will be called automatically when that happens in this hunt (a War Room finding, or your work here finishing). Tell them briefly.',
+        };
+        return { ok: true, delivered: result.delivered, ...(result.at && { at: result.at }), note: notes[result.delivered] };
+      },
+    ),
+
+    tool(
       'list_schedules',
       'List active and paused schedules and pending reminders (with next run times).',
       obj({ kind: { type: 'string', enum: ['cron', 'reminder'], description: 'Filter (optional)' } }),
@@ -808,6 +832,12 @@ export function buildTools(ctx) {
         const wr = await import('./warroom.js');
         const { creatorFromJob } = await import('./goals.js');
         const { node, created } = await wr.addNode(userId, args, { chatId, createdBy: creatorFromJob(job) });
+        // "Call me when you find a bug": a finding in this hunt rings the user
+        if (args.type === 'finding' && chatId) {
+          const { fireRingEvent } = await import('./ringing.js');
+          const sev = args.severity ? ` (${args.severity})` : '';
+          await fireRingEvent(userId, chatId, 'finding', `I found something: ${args.label}${sev}. ${String(args.evidence ?? '').slice(0, 300)}`.trim());
+        }
         return { ok: true, created, node: { id: node.id, type: node.type, label: node.label, target: node.target, severity: node.severity } };
       },
     ),

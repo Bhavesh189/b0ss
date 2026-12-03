@@ -10,17 +10,22 @@
   --font-sans: 'Geist Variable', 'Geist', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
 
-  /* Type scale (px in comments) */
-  --text-2xs: 0.6875rem; /* 11 */
-  --text-xs: 0.75rem; /* 12 */
-  --text-sm: 0.8125rem; /* 13 */
-  --text-md: 0.875rem; /* 14 */
-  --text-base: 0.9375rem; /* 15 */
-  --text-lg: 1.0625rem; /* 17 */
-  --text-xl: 1.25rem; /* 20 */
-  --text-2xl: 1.625rem; /* 26 */
-  --text-3xl: 2.125rem; /* 34 */
-  --text-4xl: 2.75rem; /* 44 */
+  /* Type scale (px in comments = phones / small screens).
+     --type-scale grows the text on laptops and desktops (see the media
+     queries at the end of this file); below 1024px it is 1, so phones and
+     tablets keep exactly these sizes. Headings grow half as fast. */
+  --type-scale: 1;
+  --type-scale-heading: calc(0.5 + var(--type-scale) * 0.5);
+  --text-2xs: calc(0.6875rem * var(--type-scale)); /* 11 */
+  --text-xs: calc(0.75rem * var(--type-scale)); /* 12 */
+  --text-sm: calc(0.8125rem * var(--type-scale)); /* 13 */
+  --text-md: calc(0.875rem * var(--type-scale)); /* 14 */
+  --text-base: calc(0.9375rem * var(--type-scale)); /* 15 */
+  --text-lg: calc(1.0625rem * var(--type-scale)); /* 17 */
+  --text-xl: calc(1.25rem * var(--type-scale-heading)); /* 20 */
+  --text-2xl: calc(1.625rem * var(--type-scale-heading)); /* 26 */
+  --text-3xl: calc(2.125rem * var(--type-scale-heading)); /* 34 */
+  --text-4xl: calc(2.75rem * var(--type-scale-heading)); /* 44 */
 
   --weight-regular: 400;
   --weight-medium: 500;
@@ -183,4 +188,22 @@
   --file-image: #f472b6;
   --file-audio: #22d3ee;
   --file-other: #a1a1aa;
+}
+
+/* Bigger screens, bigger text (Bhavesh, 2026-12-03): chat text 15px becomes
+   ~17px at 1366px and ~19px at 1920px+. Phones and tablets (<1024px) stay 1. */
+@media (min-width: 1024px) {
+  :root { --type-scale: 1.08; }
+}
+@media (min-width: 1280px) {
+  :root { --type-scale: 1.12; }
+}
+@media (min-width: 1366px) {
+  :root { --type-scale: 1.15; }
+}
+@media (min-width: 1536px) {
+  :root { --type-scale: 1.19; }
+}
+@media (min-width: 1920px) {
+  :root { --type-scale: 1.25; }
 }

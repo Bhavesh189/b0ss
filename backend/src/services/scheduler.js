@@ -379,6 +379,13 @@ async function fire(row, ownerId, now) {
  * a backlog cannot starve the job worker). Returns what it did.
  */
 export async function schedulerTick({ now = new Date(), ownerId = `sched-${crypto.randomBytes(4).toString('hex')}`, max = 25 } = {}) {
+  // Incoming calls nobody answered in time become missed calls
+  try {
+    const { sweepRings } = await import('./ringing.js');
+    await sweepRings({ now });
+  } catch (err) {
+    logger.debug({ err: err.message }, 'ring sweep failed');
+  }
   const results = [];
   for (let i = 0; i < max; i += 1) {
     const row = await claimDue(ownerId, now);

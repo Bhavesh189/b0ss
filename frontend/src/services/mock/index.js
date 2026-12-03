@@ -30,6 +30,14 @@ export function createMockApi() {
     permissions: mockPermissionsApi,
     data: mockDataApi,
     support: mockSupportApi,
+    // Nobody calls in local dev (the incoming-call screen is driven by live events)
+    rings: {
+      list: async () => ({ items: [], push: { publicKey: null } }),
+      answer: async (id) => ({ id, status: 'answered' }),
+      decline: async (id, { replied = false } = {}) => ({ id, status: replied ? 'replied' : 'declined' }),
+      subscribePush: async () => {},
+      unsubscribePush: async () => {},
+    },
     // No TTS provider in local dev: the UI falls back to the browser's device voices
     voices: {
       list: async () => ({ items: [], ttsAvailable: false }),

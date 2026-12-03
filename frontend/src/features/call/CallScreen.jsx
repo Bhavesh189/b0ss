@@ -25,12 +25,15 @@ import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { t } from '../../i18n';
 import { formatDuration } from '../../utils/date';
 import Avatar from '../avatar';
+import UserAvatar from '../../components/Avatar';
 import MessageList from '../chat/MessageList';
 import { useChat } from '../chat/useChat';
 import { useCallSession } from './useCallSession';
 import { setCallNotice } from './callNotice';
 import Waveform from './Waveform';
 import CallVoicePicker from './CallVoicePicker';
+import { showLiveTurn } from './liveTurn';
+import { OutputPicker, ProximityShield, useCallDevice } from './CallDeviceControls';
 import './CallScreen.css';
 
 // Call phases the avatar can show directly; anything else (connecting, ended) is idle
@@ -43,6 +46,7 @@ export default function CallScreen() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const chatId = params.get('chat') || null;
+  const ringId = params.get('ring') || null; // answered B0SS's incoming call: it speaks first
   const { settings, isLoaded } = useSettings();
   const { needsRecharge, rechargeNotice } = useAuth();
 
@@ -62,7 +66,7 @@ export default function CallScreen() {
   // is recharged. Once it is, the gate flips and ActiveCall mounts (and connects) fresh.
   if (needsRecharge) return <RechargeCall assistantName={settings.assistantName} navigate={navigate} notice={rechargeNotice} chatId={chatId} />;
 
-  return <ActiveCall voiceId={settings.voiceId} language={settings.replyLanguage} assistantName={settings.assistantName} navigate={navigate} chatId={chatId} />;
+  return <ActiveCall voiceId={settings.voiceId} language={settings.replyLanguage} assistantName={settings.assistantName} navigate={navigate} chatId={chatId} ringId={ringId} />;
 }
 
 /** Back to the hunt the call came from (or wherever it was opened). */
@@ -154,8 +158,8 @@ function useCallMotion() {
   return { chatRef, stageRef, flyBack };
 }
 
-function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
-  const call = useCallSession({ voiceId, chatId, language });
+function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId }) {
+  const call = useCallSession({ voiceId, chatId, language, ringId });
   const voices = useVoices();
   // The voice this call speaks with (the user's pick, else B0SS's default male voice)
   const { voice } = useCallVoice(voices.items, voiceId, language);
@@ -169,6 +173,8 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
   }, [call.errorCode, call.errorDetails, markNeedsRecharge]);
 
   const isListening = call.phase === 'listening' && !call.isMuted;
+  // Screen stays on during the call; black-out near the ear where the browser can tell
+  const device = useCallDevice(!['connecting', 'ended', 'failed'].includes(call.phase));
   // Before launch there is no voice server; say so calmly instead of "failed"
   const isNotLive = call.errorCode === 'not_live';
   const statusText = isNotLive
@@ -199,6 +205,7 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
 
   return (
     <div className={`call-screen call-screen--${isNotLive ? 'standby' : call.phase}`}>
+      <ProximityShield isNear={device.isNear} />
       <header className="call-screen__header">
         <button className="call-screen__minimize" onClick={leave} aria-label={t('call.back')}>
           <Icon name="close" />
@@ -256,12 +263,13 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId }) {
               <Icon name="phone" size={26} strokeWidth={2} />
             </button>
             <CallControl
-              icon="speaker"
+              icon={call.isSpeakerOn ? 'speaker' : 'speakerOff'}
               label={call.isSpeakerOn ? t('call.speakerOn') : t('call.speakerOff')}
               isActive={!call.isSpeakerOn}
               onClick={call.toggleSpeaker}
             />
           </footer>
+          <OutputPicker value={call.outputId} onChange={call.setOutput} />
         </div>
 
         {/* The conversation itself, beside the avatar: no heading, just the words */}
@@ -282,7 +290,7 @@ function HuntOnCall({ chatId, call, assistantName }) {
   // The spoken reply is saved into the hunt at once; while it is still typing
   // out it is shown once, by the typewriter line at the end
   const messages = typing ? chat.messages.filter((m, i, all) => !(m.role === 'assistant' && m.content === typing && i >= all.length - 2)) : chat.messages;
-  const live = liveLines(call, assistantName);
+  const live = liveLines(call, assistantName, messages);
   const last = messages.at(-1);
   const { containerRef } = useStickToBottom(`${messages.length}:${last?.content?.length ?? 0}:${live.key}`);
 
@@ -308,17 +316,23 @@ function HuntOnCall({ chatId, call, assistantName }) {
 
 /** A call without a hunt: just this call's lines. */
 function CallLines({ lines, call, assistantName }) {
-  const live = liveLines(call, assistantName);
   const typing = typingText(call);
   const shown = typing ? lines.filter((line, i) => !(line.role === 'assistant' && line.text === typing && i === lines.length - 1)) : lines;
+  const live = liveLines(call, assistantName, shown);
   const { containerRef } = useStickToBottom(`${shown.length}:${live.key}`);
   return (
     <div className="call-chat__scroll" ref={containerRef}>
       {shown.length > 0 && (
         <ol className="call-lines">
-          {shown.map((line) => (
-            <CallLine key={line.id} role={line.role} who={line.role === 'user' ? t('call.you') : assistantName} text={line.text} />
-          ))}
+          {shown.map((line) =>
+            line.role === 'user' ? (
+              <li key={line.id} className="call-lines__bubble">
+                <UserBubble text={line.text} status="sent" />
+              </li>
+            ) : (
+              <CallLine key={line.id} role={line.role} who={assistantName} text={line.text} />
+            ),
+          )}
         </ol>
       )}
       {live.nodes}
@@ -326,17 +340,59 @@ function CallLines({ lines, call, assistantName }) {
   );
 }
 
-/** The user's live caption and B0SS's typing reply, at the end of the chat. */
-function liveLines(call, assistantName) {
-  const partial = call.partial?.role === 'user' && call.partial.text ? call.partial.text : null;
+/**
+ * What is being said right now, at the end of the chat: the user's own words
+ * as their message bubble (faded while talking, solid once sent, gone when the
+ * saved copy is in the list), then B0SS's reply typing out with its voice.
+ * @param shown  the messages / lines already drawn above (to spot the saved copy)
+ */
+function liveLines(call, assistantName, shown = []) {
+  const turn = showLiveTurn(call.liveTurn, shown) ? call.liveTurn : null;
   const speech = call.speech && !call.speech.done ? call.speech : null;
-  const nodes = (partial || speech) && (
+  const nodes = (turn || speech) && (
     <ol className="call-lines call-lines--live" aria-live="polite">
-      {partial && <CallLine role="user" who={t('call.you')} text={partial} isPartial />}
+      {turn && (
+        <li className="call-lines__bubble">
+          <UserBubble text={turn.text} status={turn.status} />
+        </li>
+      )}
       {speech && <TypedLine key={`${speech.startedAt}`} speech={speech} who={assistantName} />}
     </ol>
   );
-  return { nodes, key: `${partial ?? ''}|${speech?.text ?? ''}|${speech?.tick ?? ''}` };
+  return { nodes, key: `${turn?.status ?? ''}:${turn?.text ?? ''}|${speech?.text ?? ''}|${speech?.tick ?? ''}` };
+}
+
+/**
+ * The user's words on a call, drawn exactly like their chat message (same
+ * classes as MessageBubble's user message, same avatar). status:
+ * 'listening' (faded "Listening…"), 'speaking' (faded, growing), 'sent' (solid).
+ */
+function UserBubble({ text, status }) {
+  const { user } = useAuth();
+  const isLive = status !== 'sent';
+  return (
+    <div className={`message message--user message--first message--last message--call-live message--call-${status}`} aria-busy={isLive || undefined}>
+      <UserAvatar className="message__user-avatar" name={user?.name} src={user?.avatarUrl} size={26} />
+      <div className="message__stack">
+        <div className="message__bubble-wrap">
+          <div className="message__bubble">
+            {status === 'listening' ? (
+              <span className="call-listening">
+                {t('call.listeningBubble')}
+                <span className="call-listening__dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+              </span>
+            ) : (
+              text
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function CallLine({ role, who, text, isPartial = false }) {

@@ -1,7 +1,7 @@
 import { openSocket } from '../http/socket';
 import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
-import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, echoTrimSamples, estimateSpeechMs, isLikelyEcho, MIN_UTTERANCE_MS, recognitionLang, scriptLanguage, stripEcho } from '../../features/call/turnTaking';
+import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, echoTrimSamples, estimateSpeechMs, isLikelyEcho, MIN_UTTERANCE_MS, readRecognitionResults, recognitionLang, scriptLanguage, stripEcho } from '../../features/call/turnTaking';
 import { pickDeviceVoice } from '../../features/call/voiceChoice';
 import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
 import { createLatencyGuard, preferHindiOverUrdu } from '../../features/voiceEngine/deviceGate';
@@ -52,9 +52,9 @@ const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
 */
 export function createCallApi(http, { voiceSocketUrl }) {
   return {
-    async connect({ voiceId, chatId = null, language = 'en', onEvent }) {
+    async connect({ voiceId, chatId = null, language = 'en', ringId = null, onEvent }) {
       onEvent({ type: 'state', state: 'connecting' });
-      const { callId, socketUrl, stt: serverStt } = await http.post('/calls', { voiceId, ...(chatId && { chatId }) });
+      const { callId, socketUrl, stt: serverStt } = await http.post('/calls', { voiceId, ...(chatId && { chatId }), ...(ringId && { ringId }) });
 
       // The session token never goes in the URL (URLs end up in proxy and server
       // logs). It is the first frame instead, queued until the socket opens.
@@ -85,6 +85,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       const spoken = []; // recent B0SS lines (echo check)
       let lastSpokeEndedAt = -Infinity; // when B0SS last stopped talking (echo trim)
       let segmentStartAt = null; // VAD: when the current utterance started
+      let serverListeningShown = false; // server STT: the "listening…" bubble is up
       let discardRecording = false; // server STT: dropping a recording that held B0SS's voice
       const detector = createBargeInDetector();
       const endOfTurn = createEndOfTurnDetector();
@@ -224,7 +225,11 @@ export function createCallApi(http, { voiceSocketUrl }) {
             silenceMs: 1600,
             onSpeechStart: () => {
               segmentStartAt = Date.now();
-              if (!speaking && !muted) socket.send({ type: 'user_speaking' });
+              if (!speaking && !muted) {
+                socket.send({ type: 'user_speaking' });
+                // Whisper writes the words when the turn ends: show "listening…" now
+                onEvent({ type: 'caption', role: 'user', text: '…', final: false });
+              }
             },
             onSpeechEnd: (audio) => onModelUtterance(audio),
           });
@@ -302,6 +307,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       // Server STT: close this utterance as one complete recording (with its own
       // header), tell the server the turn ended, then start recording the next one.
       function endServerTurn() {
+        serverListeningShown = false;
         if (!recorder || recorder.state !== 'recording') return;
         recorder.onstop = () => {
           recorder.onstop = null;
@@ -346,7 +352,15 @@ export function createCallApi(http, { voiceSocketUrl }) {
         levelMeter = createLevelMeter(micStream, (level) => {
           if (!muted && detector.update(level, Date.now(), { assistantSpeaking: Boolean(speaking) })) bargeIn();
           // Server STT: tell the server the user finished, so it transcribes the whole turn
-          if (listenMode === 'server' && !muted && !speaking && endOfTurn.update(level, Date.now())) endServerTurn();
+          if (listenMode === 'server' && !muted && !speaking) {
+            const now = Date.now();
+            if (endOfTurn.update(level, now)) endServerTurn();
+            // The server writes the words after the turn: a "listening…" bubble meanwhile
+            else if (!serverListeningShown && endOfTurn.isTalking(now)) {
+              serverListeningShown = true;
+              onEvent({ type: 'caption', role: 'user', text: '…', final: false });
+            }
+          }
         });
         // Order: on-device Whisper (once loaded) -> server Whisper -> browser recogniser.
         // The call starts at once on the fallback and switches when the model is ready.
@@ -380,11 +394,17 @@ export function createCallApi(http, { voiceSocketUrl }) {
           userPickedVoice = String(nextId ?? '').startsWith('device:');
           voice.setVoiceId(nextId);
           modelVoice.setVoice(kokoroName(nextId));
+          socket.send({ type: 'voice', voiceId: nextId ?? null }); // the server voice follows too
         },
         setSpeaker(on) {
           player.setMuted(!on);
           voice.setMuted(!on);
           modelVoice.setMuted(!on);
+        },
+        /** Audio output for B0SS's own audio (the browser voice can't be routed). */
+        setOutput(id) {
+          player.setOutput(id);
+          modelVoice.setOutput(id);
         },
         async end() {
           ended = true;
@@ -426,10 +446,11 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
     r.maxAlternatives = 1;
     r.onresult = (event) => {
       if (r !== recognition) return;
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const result = event.results[i];
-        onHeard(result[0]?.transcript ?? '', result.isFinal);
-      }
+      // Finals first, then every unfinished phrase as ONE interim (the live
+      // caption must hold the whole utterance, not only the newest phrase)
+      const { finals, interim } = readRecognitionResults(event.results, event.resultIndex);
+      for (const phrase of finals) onHeard(phrase, true);
+      onHeard(interim, false);
     };
     r.onend = () => {
       if (r !== recognition) return; // an old session ending after restart()/setLanguage(): ignore
@@ -679,8 +700,12 @@ function createModelVoice(initialVoice = null) {
   const fallback = createDeviceVoice(null);
   const FIRST_CHUNK_MS = 2000;
 
+  let sinkId = null;
   function play(audio, sampleRate, line) {
-    ctx = ctx ?? new (window.AudioContext || window.webkitAudioContext)();
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      if (sinkId && ctx.setSinkId) ctx.setSinkId(sinkId).catch(() => {});
+    }
     const buffer = ctx.createBuffer(1, audio.length, sampleRate);
     buffer.copyToChannel(audio, 0);
     const src = ctx.createBufferSource();
@@ -744,6 +769,10 @@ function createModelVoice(initialVoice = null) {
     setVoice(name) {
       kokoroVoice = name ?? null;
     },
+    setOutput(id) {
+      sinkId = id || null;
+      if (ctx?.setSinkId) ctx.setSinkId(sinkId ?? '').catch(() => {});
+    },
     setMuted(value) {
       muted = value;
       fallback.setMuted(value);
@@ -770,11 +799,13 @@ function createAudioPlayer() {
   const queue = [];
   let current = null;
   let muted = false;
+  let sinkId = null; // chosen audio output (where the browser supports it)
 
   const playNext = () => {
     if (current || queue.length === 0) return;
     current = new Audio(queue.shift());
     current.muted = muted;
+    if (sinkId && current.setSinkId) current.setSinkId(sinkId).catch(() => {});
     current.onended = () => {
       current = null;
       playNext();
@@ -809,6 +840,10 @@ function createAudioPlayer() {
     setMuted(value) {
       muted = value;
       if (current) current.muted = value;
+    },
+    setOutput(id) {
+      sinkId = id || null;
+      if (current?.setSinkId) current.setSinkId(sinkId ?? '').catch(() => {});
     },
     stop() {
       queue.length = 0;

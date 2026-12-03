@@ -23,6 +23,7 @@ import { createAdminInboxApi } from './adminInbox';
 import { createAdminPlatformApi } from './adminPlatform';
 import { createAdminPaymentsApi } from './adminPayments';
 import { createPlatformApi } from './platform';
+import { createRingsApi } from './rings';
 
 export function createRestApi({ onUnauthorized } = {}) {
   const http = createHttpClient({
@@ -59,6 +60,7 @@ export function createRestApi({ onUnauthorized } = {}) {
     data: createDataApi(http),
     support: createSupportApi(http),
     voices: createVoicesApi(http),
+    rings: createRingsApi(http),
     ...createAgentApis(http),
   };
 }
