@@ -24,12 +24,26 @@ export function AuthProvider({ children }) {
       })
       .catch(() => isActive && setStatus('signed-out'));
 
+    // Coming back to the tab re-reads the account, so admin rights and the
+    // Test/Production mode never stay stale on an open page.
+    let lastCheck = Date.now();
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || Date.now() - lastCheck < 30_000) return;
+      lastCheck = Date.now();
+      api.auth
+        .getCurrentUser()
+        .then((current) => isActive && current && setUser(current))
+        .catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
     const unsubscribe = onUnauthorized(() => {
       setUser(null);
       setStatus('signed-out');
     });
     return () => {
       isActive = false;
+      document.removeEventListener('visibilitychange', onVisible);
       unsubscribe();
     };
   }, []);

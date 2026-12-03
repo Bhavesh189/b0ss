@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/env.js';
 import { jwtSecret } from '../middleware/auth.js';
+import { isAdminEmail } from '../services/platformState.js';
 
 export const CONTROL_AUDIENCE = 'b0ss-control';
 
@@ -19,9 +20,9 @@ export function controlSigningKey(secret = jwtSecret()) {
   return crypto.createHmac('sha256', secret).update('b0ss-control-token-v1').digest();
 }
 
-/** True only for a saved (non-guest) account whose email is in ADMIN_EMAILS. */
 /**
- * Admin = the account's *Google-verified* email is in ADMIN_EMAILS.
+ * Admin = the account's *Google-verified* email is an owner (ADMIN_EMAILS) or
+ * an admin granted from the Admin panel (services/platformState.js).
  * The plain account email is never trusted for this: email/password sign-up and
  * profile edits do not prove anyone owns an address, so without this check anyone
  * could register (or rename their account to) the admin's email and get the admin
@@ -30,7 +31,7 @@ export function controlSigningKey(secret = jwtSecret()) {
  */
 export function isAdminUser(user) {
   if (!user || user.isGuest || !user.googleSub || !user.googleEmail) return false;
-  return config.adminEmails.includes(String(user.googleEmail).toLowerCase());
+  return isAdminEmail(user.googleEmail);
 }
 
 export function signControlToken(user) {

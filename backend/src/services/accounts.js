@@ -11,6 +11,7 @@ import { signAccessToken } from '../middleware/auth.js';
 import { publicAvatarUrl } from './files.js';
 import { freeMessagesLeft, accessMode } from './messageGate.js';
 import { isAdminUser } from '../lib/controlToken.js';
+import { platformMode } from './platformState.js';
 import { recordActivity } from './activity.js';
 import { safePictureUrl } from '../lib/pictureUrl.js';
 
@@ -47,8 +48,10 @@ export function toUser(user) {
     needsRecharge: accessMode(user) === 'blocked',
     // Language detected locally from the user's messages (for zero-token notices).
     language: user.language ?? null,
-    // Only true for emails listed in ADMIN_EMAILS; shows the Admin page.
+    // Owners (ADMIN_EMAILS) and admins granted in the panel, Google-verified only.
     isAdmin: isAdminUser(user),
+    // 'test' | 'production' (Admin panel switch). The UI shows the testing notice.
+    platformMode: platformMode(),
   };
 }
 

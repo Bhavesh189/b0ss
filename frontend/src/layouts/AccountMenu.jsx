@@ -9,7 +9,6 @@ import { ROUTES } from '../config/app';
 import { useAuth } from '../context/AuthContext';
 import { env } from '../config/env';
 import { t } from '../i18n';
-import { clearControlToken } from '../features/admin/controlApi';
 import { useTokenUsage } from '../features/usage/useTokenUsage';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import './AccountMenu.css';
@@ -39,8 +38,8 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
     { icon: 'chart', label: t('account.seeUsage'), run: () => navigate(ROUTES.usage), meter: percent },
     { icon: 'wallet', label: t('settings.sections.wallet'), run: () => navigate(ROUTES.settingsSection('wallet')) },
     { icon: 'armory', label: t('nav.armory'), run: () => navigate(ROUTES.armory) },
-    // Only accounts listed in the server's ADMIN_EMAILS get isAdmin
-    ...(user?.isAdmin ? [{ icon: 'monitor', label: 'Admin', run: () => navigate(ROUTES.admin) }] : []),
+    // Admins only (Google-verified owner or granted admin; the server decides isAdmin)
+    ...(user?.isAdmin ? [{ icon: 'admin', label: 'Admin', run: () => navigate(ROUTES.admin) }] : []),
   ];
   const helpItems = [
     { icon: 'keyboard', label: t('account.shortcuts'), run: onOpenShortcuts, hint: '?' },
@@ -55,7 +54,7 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
     ...(isGuestAccount ? [{ icon: 'key', label: t('guest.save'), run: () => navigate(ROUTES.settingsSection('general')), tone: 'accent' }] : []),
   ];
   const endItems = !isPreview && status === 'signed-in'
-    ? [{ icon: 'logout', label: t('settings.signOut'), run: () => { clearControlToken(); logout(); }, tone: 'danger' }]
+    ? [{ icon: 'logout', label: t('settings.signOut'), run: () => logout(), tone: 'danger' }]
     : isPreview
       ? [{ icon: 'user', label: t('auth.signIn'), run: () => navigate(ROUTES.login) }]
       : [];
@@ -127,7 +126,7 @@ export default function AccountMenu({ collapsed = false, onOpenShortcuts }) {
           {!isPreview && status === 'signed-in' && (
             <>
               <Menu.Separator className="dropdown__separator" />
-              <MenuItem icon="logout" label={t('settings.signOut')} run={() => { clearControlToken(); logout(); }} tone="danger" />
+              <MenuItem icon="logout" label={t('settings.signOut')} run={() => logout()} tone="danger" />
             </>
           )}
           {isPreview && (

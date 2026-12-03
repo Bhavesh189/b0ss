@@ -194,11 +194,13 @@ const en = {
     yesterday: 'Yesterday',
   },
   recharge: {
-    freeTitle: 'Your free message is used. Recharge to keep hunting.',
+    freeTitle: 'Your free messages are used. Recharge to keep hunting.',
     balanceTitle: 'Your balance is used. Recharge to keep hunting.',
     body: 'Add a token pack in Wallet and carry on in this hunt.',
     guestBody: 'Sign in with Google first, then recharge your wallet. Your hunts stay right here.',
     cta: 'Recharge',
+    testingTitle: 'B0SS is in testing right now',
+    testingBody: 'Your test messages have been used. More messages will open at launch. Thank you for trying B0SS.',
   },
   gate: {
     title: 'Continue with Google',
@@ -548,6 +550,7 @@ const en = {
     secureCheckout: 'Payments are processed securely by Stripe. Card details never reach B0SS.',
     secureCheckoutBackup: 'Payments are processed securely by Razorpay. Card details never reach B0SS.',
     unavailable: 'Payments are not set up yet. Nothing will be charged.',
+    testMode: 'B0SS is in testing right now, so top-ups are closed. They open at launch. Nothing will be charged.',
     packs: 'Token packs',
     buy: 'Buy',
     waiting: 'Payment received by the provider. Adding your tokens…',
@@ -774,7 +777,7 @@ const en = {
     googleNotConfigured: 'Google sign-in is not available yet.',
     googleFailed: 'Google sign-in did not go through. Please try again.',
     googleRequired: 'Sign in with Google to keep chatting.',
-    rechargeRequired: 'Your free message is used. Recharge to keep hunting.',
+    rechargeRequired: 'Your free messages are used. Recharge to keep hunting.',
     title: 'Something went wrong',
   },
   legal: {

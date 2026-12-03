@@ -27,6 +27,8 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
 
+  // Test mode (Admin panel): one message per account, nothing to buy or link.
+  const isTesting = notice?.variant === 'testing' || (!notice?.variant && user?.platformMode === 'test' && !user?.isAdmin);
   const isBalance = (notice?.variant ?? (user?.rechargedAt ? 'balance' : 'free')) === 'balance';
   const needsAccount = Boolean(user?.isGuest);
   const localized = notice?.text && notice?.language && notice.language !== 'en' ? notice : null;
@@ -42,6 +44,22 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
       setIsSaving(false);
     }
   };
+
+  if (isTesting) {
+    const text = notice?.text && notice?.language && notice.language !== 'en' ? notice : null;
+    return (
+      <section className={`recharge-card recharge-card--${variant} recharge-card--testing ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
+        <div className="recharge-card__text">
+          <h2 id={`recharge-title-${variant}`} className="recharge-card__title">{t('recharge.testingTitle')}</h2>
+          {hideBody ? null : text ? (
+            <p className="recharge-card__body" dir={text.dir} lang={text.language === 'hinglish' ? 'hi-Latn' : text.language}>{text.text}</p>
+          ) : (
+            <p className="recharge-card__body">{t('recharge.testingBody')}</p>
+          )}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className={`recharge-card recharge-card--${variant} ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">

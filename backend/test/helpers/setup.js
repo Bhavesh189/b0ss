@@ -38,6 +38,8 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   // Most suites test hunting, not the wallet: new test accounts start with a balance.
   // The gate and billing suites set this to 0.
   process.env.TEST_SIGNUP_CREDITS ??= '100000000';
+  // The live default is TEST mode; most suites test production rules (own suite for test mode).
+  process.env.PLATFORM_MODE_DEFAULT ??= 'production';
   process.env.FREE_MESSAGE_TOKEN_BUDGET ??= '400000';
   process.env.FREE_MESSAGE_MAX_STEPS ??= '1000';
 

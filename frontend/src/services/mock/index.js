@@ -61,6 +61,14 @@ export function createMockApi() {
         throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
       },
     },
+    adminPlatform: Object.fromEntries(
+      ['get', 'health', 'setMode', 'setLimits', 'grant', 'revoke'].map((name) => [
+        name,
+        async () => {
+          throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
+        },
+      ]),
+    ),
     platform: { list: async () => ({ items: [] }), get: async () => null, refresh: async () => null, update: async () => null },
     ...mockAgentApis,
   };

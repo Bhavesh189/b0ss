@@ -25,6 +25,7 @@ import { integrationRoutes, publicIntegrationRoutes } from './routes/integration
 import { dataRoutes, exportDownloadRoutes } from './routes/data.js';
 import { voiceRoutes } from './routes/voice.js';
 import { adminRoutes } from './routes/admin.js';
+import { platformStateFresh } from './services/platformState.js';
 import { adminAnalyticsRoutes } from './routes/adminAnalytics.js';
 
 export function createApp() {
@@ -75,6 +76,7 @@ export function createApp() {
 
   const v1 = express.Router();
   v1.use(limits.global());
+  v1.use(platformStateFresh()); // admin list + Test/Production mode, cached ~15 s
   v1.use(signedRoutes()); // signature-checked downloads, no session
   v1.use(exportDownloadRoutes());
   v1.use(authRoutes()); // has its own per-route auth

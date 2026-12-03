@@ -8,7 +8,10 @@
  *    purchased token balance (User.credits) is above zero;
  *  - only one free message per device (browser device id) and per signup
  *    network (hashed IP), so new accounts can't farm free messages;
- *  - admins (Google-verified ADMIN_EMAILS) are never limited.
+ *  - admins (Google-verified ADMIN_EMAILS or granted from the panel) are never limited;
+ *  - TEST mode (Admin panel, services/platformState.js): a fixed number of
+ *    messages per account in total, ever (default 10, set in the panel). Balance, Google login and monthly allowance
+ *    don't open anything; the notice says B0SS is in testing.
  *
  * When the gate says no, the error carries a PREDEFINED message in the user's
  * language (config/rechargeMessages.js). No AI tokens are spent on it.
@@ -22,13 +25,16 @@ import { sha256 } from '../lib/crypto.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { User, FreeMessageClaim } from '../db/models/account.js';
 import { rechargeMessage } from './rechargeText.js';
+import { isTestMode, testMessageLimit, freeMessageLimit } from './platformState.js';
+import { testModeMessage } from '../config/testModeMessages.js';
 
 export const RECHARGE_REQUIRED_CODE = 'recharge_required';
 // Old code, still understood by older frontends.
 export const GOOGLE_REQUIRED_CODE = 'google_login_required';
 
 const FIELDS = { email: 1, isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1, freeMessagesUsed: 1, rechargedAt: 1, balanceMinor: 1, language: 1, guestDeviceHash: 1, signupIpHash: 1 };
-const limit = () => Math.max(0, Number(config.GUEST_MESSAGE_LIMIT ?? 1));
+// Test mode: the panel's test limit, whatever GUEST_MESSAGE_LIMIT says.
+const limit = () => (isTestMode() ? testMessageLimit() : freeMessageLimit());
 
 function variantFor(user) {
   return user?.rechargedAt || (user?.balanceMinor ?? 0) > 0 ? 'balance' : 'free';
@@ -36,6 +42,20 @@ function variantFor(user) {
 
 /** The 402 the gate throws. `details` has everything the UI needs to draw the card. */
 export function rechargeRequiredError(user, { language = null } = {}) {
+  if (isTestMode() && !isAdminUser(user)) {
+    // Nothing to buy and nothing to link: the test messages are all there is.
+    const msg = testModeMessage(language || user?.language);
+    return new AppError(402, RECHARGE_REQUIRED_CODE, msg.text, {
+      reason: 'test_mode',
+      variant: 'testing',
+      language: msg.language,
+      dir: msg.dir,
+      text: msg.text,
+      action: 'none',
+      needsGoogle: false,
+      needsAccount: false,
+    });
+  }
   const variant = variantFor(user);
   const msg = rechargeMessage(language || user?.language, variant);
   return new AppError(402, RECHARGE_REQUIRED_CODE, msg.text, {
@@ -55,7 +75,8 @@ export function rechargeRequiredError(user, { language = null } = {}) {
 export function accessMode(user) {
   if (!user) return 'blocked';
   if (isAdminUser(user)) return 'admin';
-  if ((user.credits ?? 0) > 0) return 'paid';
+  // Test mode: a balance doesn't count, only the one test message.
+  if (!isTestMode() && (user.credits ?? 0) > 0) return 'paid';
   if ((user.freeMessagesUsed ?? 0) < limit()) return 'free';
   return 'blocked';
 }
@@ -68,7 +89,7 @@ export function freeMessagesLeft(user) {
 
 /** Optional monthly free tokens (FREE_MONTHLY_TOKENS, 0 by default) also count as a balance. */
 async function hasMonthlyAllowance(userId) {
-  if (!(config.FREE_MONTHLY_TOKENS > 0)) return false;
+  if (isTestMode() || !(config.FREE_MONTHLY_TOKENS > 0)) return false;
   const { monthlyFreeLeft } = await import('./metering.js');
   return (await monthlyFreeLeft(userId)) > 0;
 }

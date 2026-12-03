@@ -198,6 +198,7 @@ const ICONS = {
   library: FolderOpen,
   link: Link2,
   lock: Lock,
+  admin: ShieldCheck,
   logout: LogOut,
   menu: Menu,
   mic: Mic,

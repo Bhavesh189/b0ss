@@ -9,7 +9,7 @@ import './AdminAnalytics.css';
 /*
   Admin → Overview / Users / Activity. All from the main B0SS API
   (GET /admin/stats, /admin/users, /admin/users/:id, /admin/activity,
-  /admin/export.csv), so these tabs work while the laptop is off.
+  /admin/export.csv).
   The activity log holds metadata only: what happened and when, never what
   anyone wrote. Charts are plain SVG drawn with the theme's colours.
 */
@@ -27,6 +27,9 @@ export const EVENT_LABEL = {
   hunt_started: 'Hunt started',
   hunt_finished: 'Hunt finished',
   settings_changed: 'Settings changed',
+  admin_granted: 'Made admin',
+  admin_revoked: 'Removed admin',
+  mode_changed: 'Mode changed',
 };
 
 const METHOD_LABEL = { email: 'email', google: 'Google', guest: 'guest' };
@@ -59,6 +62,8 @@ function describeEvent(e) {
   if (e.meta?.via === 'voice') bits.push('on a call');
   if (e.meta?.outcome && e.meta.outcome !== 'done') bits.push(`(${e.meta.outcome})`);
   if (e.meta?.keys?.length) bits.push(`· ${e.meta.keys.join(', ')}`);
+  if (e.meta?.email) bits.push(`· ${e.meta.email}`);
+  if (e.meta?.mode) bits.push(`· ${e.meta.mode === 'test' ? 'Test' : 'Production'}`);
   return [base, ...bits].join(' ');
 }
 

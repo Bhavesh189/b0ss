@@ -8,7 +8,9 @@
  */
 import express, { Router } from 'express';
 import { z } from 'zod';
-import { asyncHandler, errors } from '../lib/errors.js';
+import { asyncHandler, errors, AppError } from '../lib/errors.js';
+import { isAdminUser } from '../lib/controlToken.js';
+import { isTestMode, platformMode } from '../services/platformState.js';
 import { validate } from '../middleware/validate.js';
 import { requireFullAccount } from '../middleware/auth.js';
 import * as integrations from '../services/integrations.js';
@@ -54,11 +56,17 @@ export function integrationRoutes() {
 
   // ---- wallet ----
   r.get('/wallet', asyncHandler(async (req, res) => {
-    res.json(await integrations.getWallet(req.user));
+    const wallet = await integrations.getWallet(req.user);
+    // Test mode: no top-ups for normal users (nobody pays for messages that won't open).
+    const closed = isTestMode() && !isAdminUser(req.user);
+    res.json({ ...wallet, platformMode: platformMode(), topupsOpen: !closed && wallet.paymentsAvailable });
   }));
   r.post('/wallet/topups', requireFullAccount(), validate({
     body: z.object({ packId: z.string().max(40) }).strict(),
   }), asyncHandler(async (req, res) => {
+    if (isTestMode() && !isAdminUser(req.user)) {
+      throw new AppError(403, 'test_mode', 'B0SS is in testing right now. Top-ups open at launch.');
+    }
     res.status(201).json(await integrations.createTopup(req.userId, req.body));
   }));
   r.get('/wallet/topups/:topupId', validate({ params: z.object({ topupId: z.string().regex(/^[a-f0-9]{24}$/) }) }), asyncHandler(async (req, res) => {

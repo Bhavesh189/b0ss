@@ -26,6 +26,7 @@ import { costUsd, findPrice } from '../config/pricing.js';
 import { AppError } from '../lib/errors.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { rechargeRequiredError } from './messageGate.js';
+import { isTestMode } from './platformState.js';
 import { logger } from '../lib/logger.js';
 import { User } from '../db/models/account.js';
 import { UsageEvent, UsageCounter } from '../db/models/billing.js';
@@ -102,6 +103,8 @@ export async function assertWithinBudget(userId, { free = currentMeter()?.free ?
   }
   // The one free message: its own small cap is enforced by the agent loop.
   if (free) return;
+  // Test mode: the test messages are all a non-admin gets; a balance opens nothing.
+  if (isTestMode()) throw rechargeRequiredError(user);
   const available = (await freeRemaining(userId)) + Math.max(0, user.credits ?? 0);
   if (available <= 0) throw rechargeRequiredError(user);
 }

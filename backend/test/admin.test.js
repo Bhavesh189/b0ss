@@ -1,54 +1,132 @@
 /**
- * Admin flag + control tokens for the laptop controller.
+ * Admins: owners (ADMIN_EMAILS) + admins granted from the Admin panel.
+ * Only a Google-verified email counts. Normal users can't reach any admin
+ * route and can't make themselves admin. The old server On/Off control
+ * (control tokens) is gone.
  * ADMIN_EMAILS is set here only for the test; real values live in the host's env.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import jwt from 'jsonwebtoken';
 import { setup } from './helpers/setup.js';
 
 const ADMIN_EMAIL = `admin-${Date.now()}@example.com`;
 process.env.ADMIN_EMAILS = ` ${ADMIN_EMAIL.toUpperCase()} , other@example.com`;
 const t = await setup({ startWorker: false });
 const { request, auth, signup } = t;
+const { User } = await import('../src/db/models/account.js');
+const { ActivityEvent } = await import('../src/services/activity.js');
 
 let admin;
 let normal;
+const linkGoogle = (id, email) => User.updateOne({ _id: id }, { $set: { googleSub: `g-test-${crypto.randomUUID()}`, googleEmail: email.toLowerCase() } });
 
 test('setup users', async () => {
   admin = await t.signupAdmin('Admin', ADMIN_EMAIL);
   normal = await signup('Normal');
 });
 
-test('/me reports isAdmin only for ADMIN_EMAILS (case-insensitive)', async () => {
+test('/me reports isAdmin only for a Google-verified owner email (case-insensitive)', async () => {
   assert.equal((await request.get('/v1/me').set(auth(admin.token))).body.isAdmin, true);
   assert.equal((await request.get('/v1/me').set(auth(normal.token))).body.isAdmin, false);
 });
 
-test('control token: admins only, signed with the derived key, not usable as an access token', async () => {
-  assert.equal((await request.post('/v1/admin/control-token')).status, 401);
-  assert.equal((await request.post('/v1/admin/control-token').set(auth(normal.token))).status, 403);
+test('signing up with the owner address (no Google) is not admin', async () => {
+  const copy = await signup('Copycat', 'other@example.com');
+  assert.equal((await request.get('/v1/me').set(auth(copy.token))).body.isAdmin, false);
+  assert.equal((await request.get('/v1/admin/platform').set(auth(copy.token))).status, 403);
+});
 
-  const res = await request.post('/v1/admin/control-token').set(auth(admin.token));
-  assert.equal(res.status, 200);
-  const { token, expiresAt } = res.body;
-  assert.ok(Date.parse(expiresAt) > Date.now());
+test('normal users get 403 on every admin route, signed-out users 401', async () => {
+  const routes = [
+    ['get', '/v1/admin/platform'],
+    ['put', '/v1/admin/platform/mode', { mode: 'production' }],
+    ['post', '/v1/admin/platform/admins', { email: 'me@example.com' }],
+    ['delete', `/v1/admin/platform/admins/${encodeURIComponent(ADMIN_EMAIL)}`],
+    ['get', '/v1/admin/stats'],
+    ['get', '/v1/admin/users'],
+    ['get', '/v1/admin/usage'],
+    ['get', '/v1/admin/inbox'],
+  ];
+  for (const [method, url, body] of routes) {
+    const res = await request[method](url).set(auth(normal.token)).send(body);
+    assert.equal(res.status, 403, `${method} ${url}`);
+    assert.equal((await request[method](url).send(body)).status, 401, `${method} ${url} signed out`);
+  }
+});
 
-  const key = crypto.createHmac('sha256', process.env.JWT_SECRET).update('b0ss-control-token-v1').digest();
-  const claims = jwt.verify(token, key, { algorithms: ['HS256'], issuer: 'b0ss', audience: 'b0ss-control' });
-  assert.equal(claims.email, ADMIN_EMAIL.toLowerCase());
-  assert.equal(claims.typ, 'control');
-  assert.throws(() => jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] }));
+test('the server On/Off control token route is gone', async () => {
+  assert.equal((await request.post('/v1/admin/control-token').set(auth(admin.token))).status, 404);
+});
 
-  // A control token must never work against the API itself
-  assert.equal((await request.get('/v1/me').set(auth(token))).status, 401);
+test('owner grants admin; it counts only once that address is Google-verified', async () => {
+  const email = `helper-${Date.now()}@gmail.com`;
+  const helper = await signup('Helper', email);
+  const res = await request.post('/v1/admin/platform/admins').set(auth(admin.token)).send({ email: email.toUpperCase() });
+  assert.equal(res.status, 201);
+  const row = res.body.admins.find((a) => a.email === email);
+  assert.ok(row && !row.owner && row.grantedBy === ADMIN_EMAIL.toLowerCase());
+  assert.equal(row.active, false, 'not Google-verified yet');
+
+  // Same address, password account only: still not admin.
+  assert.equal((await request.get('/v1/me').set(auth(helper.token))).body.isAdmin, false);
+  await linkGoogle(helper.user.id, email);
+  assert.equal((await request.get('/v1/me').set(auth(helper.token))).body.isAdmin, true);
+  const list = await request.get('/v1/admin/platform').set(auth(helper.token));
+  assert.equal(list.status, 200);
+  assert.equal(list.body.admins.find((a) => a.email === email).active, true);
+
+  // Granting twice is a no-op (200, still listed once).
+  const again = await request.post('/v1/admin/platform/admins').set(auth(admin.token)).send({ email });
+  assert.equal(again.status, 200);
+  assert.equal(again.body.admins.filter((a) => a.email === email).length, 1);
+
+  // A granted admin can't remove an owner.
+  const kick = await request.delete(`/v1/admin/platform/admins/${encodeURIComponent(ADMIN_EMAIL)}`).set(auth(helper.token));
+  assert.equal(kick.status, 409);
+  assert.equal((await request.get('/v1/me').set(auth(admin.token))).body.isAdmin, true);
+
+  // Owner removes the helper: admin rights gone right away.
+  const removed = await request.delete(`/v1/admin/platform/admins/${encodeURIComponent(email)}`).set(auth(admin.token));
+  assert.equal(removed.status, 200);
+  assert.ok(!removed.body.admins.some((a) => a.email === email));
+  assert.equal((await request.get('/v1/me').set(auth(helper.token))).body.isAdmin, false);
+  assert.equal((await request.get('/v1/admin/platform').set(auth(helper.token))).status, 403);
+
+  // Both changes are in the activity log, with the email in meta.
+  const events = await ActivityEvent.find({ userId: admin.user.id, type: { $in: ['admin_granted', 'admin_revoked'] } }).lean();
+  assert.deepEqual(events.map((e) => e.type).sort(), ['admin_granted', 'admin_revoked']);
+  assert.ok(events.every((e) => e.meta?.email === email));
+});
+
+test('a normal user cannot grant themselves admin', async () => {
+  const me = (await request.get('/v1/me').set(auth(normal.token))).body;
+  const res = await request.post('/v1/admin/platform/admins').set(auth(normal.token)).send({ email: me.email });
+  assert.equal(res.status, 403);
+  // Nor via profile edits: changing your email to an owner address doesn't help.
+  await request.patch('/v1/me').set(auth(normal.token)).send({ email: 'other@example.com' });
+  assert.equal((await request.get('/v1/me').set(auth(normal.token))).body.isAdmin, false);
+});
+
+test('bad emails are rejected', async () => {
+  const res = await request.post('/v1/admin/platform/admins').set(auth(admin.token)).send({ email: 'not-an-email' });
+  assert.equal(res.status, 400);
 });
 
 test('guests are never admins', async () => {
   const guest = await request.post('/v1/auth/guest').send({ deviceId: crypto.randomBytes(16).toString('hex') });
   assert.equal(guest.body.user.isAdmin, false);
-  assert.equal((await request.post('/v1/admin/control-token').set(auth(guest.body.token))).status, 403);
+  assert.equal((await request.get('/v1/admin/platform').set(auth(guest.body.token))).status, 403);
+});
+
+test('server health is read-only and admin-only', async () => {
+  assert.equal((await request.get('/v1/admin/health').set(auth(normal.token))).status, 403);
+  const res = await request.get('/v1/admin/health').set(auth(admin.token));
+  assert.equal(res.status, 200);
+  assert.equal(res.body.api.ok, true);
+  assert.equal(res.body.db, 'up');
+  assert.ok(res.body.host.totalMemBytes > 0);
+  assert.equal(typeof res.body.queue.huntsRunning, 'number');
 });
 
 test('teardown', async () => {

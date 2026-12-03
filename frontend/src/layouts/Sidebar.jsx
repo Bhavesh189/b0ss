@@ -6,6 +6,7 @@ import Icon from '../components/Icon';
 import IconButton from '../components/IconButton';
 import Kbd from '../components/Kbd';
 import { APP, NAV_ITEMS, ROUTES, SHORTCUTS } from '../config/app';
+import { useAuth } from '../context/AuthContext';
 import { useChats } from '../context/ChatsContext';
 import { useSettings } from '../context/SettingsContext';
 import { shortcutLabel } from '../hooks/useHotkeys';
@@ -35,6 +36,7 @@ import './navIconMotion.css';
 */
 export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcuts, isFlyoutOpen, onToggleFlyout, onCloseFlyout }) {
   const { settings } = useSettings();
+  const { user } = useAuth();
   const chats = useChats();
   const asideRef = useRef(null);
   const flyoutRef = useRef(null);
@@ -116,6 +118,13 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
             <span className="sidebar__label">{t(item.labelKey)}</span>
           </NavLink>
         ))}
+        {/* Admins only (server says isAdmin). Every /admin API route checks again on the server. */}
+        {user?.isAdmin && (
+          <NavLink to={ROUTES.admin} className="sidebar__item sidebar__item--admin" onClick={onClose} data-tip="Admin" data-anim="admin">
+            <Icon name="admin" size={17} />
+            <span className="sidebar__label">Admin</span>
+          </NavLink>
+        )}
       </nav>
 
       {/* Mobile drawer: the hunt list lives inside the drawer */}

@@ -18,6 +18,10 @@ import { logger } from './lib/logger.js';
 
 async function main() {
   await connectMongo();
+  // Same admin list + Test/Production mode as the API (separate-worker deployments).
+  const { loadPlatformState } = await import('./services/platformState.js');
+  await loadPlatformState();
+  setInterval(() => loadPlatformState(), 15_000).unref();
   const worker = runWorkerLoop({ ...jobHandlers, export: runExport });
   const scheduler = runSchedulerLoop();
   startPlatformPoller(); // checks filed reports for new triage replies

@@ -206,9 +206,13 @@ const schema = z.object({
   // --- Guest accounts ---
   // New guest accounts one IP address may create per 24h (returning devices don't count).
   GUEST_MAX_NEW_PER_IP_PER_DAY: int(10),
-  // Free messages every non-admin account gets in its lifetime (one message, one
-  // reply). After that a recharged balance is needed. See services/messageGate.js.
-  GUEST_MESSAGE_LIMIT: int(1),
+  // Free messages every non-admin account gets in its lifetime in PRODUCTION mode.
+  // After that a recharged balance is needed. The Admin panel can override it
+  // (services/platformState.js). See services/messageGate.js.
+  GUEST_MESSAGE_LIMIT: int(5),
+  // Test / Production switch in the Admin panel (services/platformState.js).
+  // This is only the starting value until an admin flips it; the choice is saved in Mongo.
+  PLATFORM_MODE_DEFAULT: z.enum(['test', 'production']).default('test'),
   // Admin activity log: entries older than this are deleted automatically (Mongo TTL).
   ACTIVITY_RETENTION_DAYS: int(365),
   SLACK_CLIENT_ID: str(''),

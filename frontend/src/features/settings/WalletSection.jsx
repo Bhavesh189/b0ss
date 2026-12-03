@@ -32,7 +32,9 @@ export default function WalletSection() {
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
   const data = wallet.data;
-  const paymentsReady = Boolean(data?.paymentsAvailable);
+  // Test mode closes top-ups for normal users (server refuses them too).
+  const testClosed = data?.platformMode === 'test' && data?.topupsOpen === false;
+  const paymentsReady = Boolean(data?.paymentsAvailable) && !testClosed;
   const freeLeft = usage.data?.tokens?.free?.remaining;
 
   const refresh = () => {
@@ -81,7 +83,7 @@ export default function WalletSection() {
       </div>
 
       <SettingsGroup title={t('wallet.topUp')} description={t('wallet.topUpHint')}>
-        {!wallet.isLoading && !paymentsReady && <SettingsNote icon={<Icon name="lock" size={15} />}>{t('wallet.unavailable')}</SettingsNote>}
+        {!wallet.isLoading && !paymentsReady && <SettingsNote icon={<Icon name="lock" size={15} />}>{t(testClosed ? 'wallet.testMode' : 'wallet.unavailable')}</SettingsNote>}
         {data?.packs?.length > 0 && <PackGrid packs={data.packs} disabled={!paymentsReady} onPurchased={refresh} />}
         {paymentsReady && (
           <p className="wallet-secure-note">

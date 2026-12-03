@@ -1,0 +1,298 @@
+/*
+  Admin -> Platform
+  ---------------------------------------------------------------------------
+  1. Mode: Test or Production, plus the two message limits.
+       Test        every normal account gets N test messages in total, ever
+                   (default 10). Google login or a payment doesn't open more;
+                   top-ups are closed. Admins are unlimited.
+       Production  N free messages (default 5), then Google + a recharged
+                   wallet. Admins are unlimited.
+  2. Admins: owners come from the server settings (ADMIN_EMAILS) and can't be
+     removed here. Other admins can be added and removed. Someone becomes an
+     admin only when they sign in with Google using that exact address.
+  Server-side: GET/PUT/POST/DELETE /admin/platform*, admins only.
+*/
+import { useCallback, useEffect, useState } from 'react';
+import Button from '../../components/Button';
+import Icon from '../../components/Icon';
+import { api } from '../../services';
+import { useAuth } from '../../context/AuthContext';
+import { formatRelativeDate } from '../../utils/date';
+import { ErrorLine } from './AdminAnalytics';
+import './AdminPlatform.css';
+
+const MODES = [
+  {
+    id: 'test',
+    label: 'Test mode',
+    body: (n) => `Every normal account gets ${n} message${n === 1 ? '' : 's'} in total. Nothing more opens, not with Google sign-in and not with a payment. Wallet top-ups are closed.`,
+  },
+  {
+    id: 'production',
+    label: 'Production mode',
+    body: (n) => `Normal rules: ${n} free message${n === 1 ? '' : 's'}, then users sign in with Google and recharge their wallet to keep going.`,
+  },
+];
+
+export function PlatformTab() {
+  const { user, refreshUser } = useAuth();
+  const [state, setState] = useState(null);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(null); // 'mode' | 'grant' | email being removed
+  const [email, setEmail] = useState('');
+  const [confirmMode, setConfirmMode] = useState(null);
+
+  const load = useCallback(async () => {
+    try {
+      setState(await api.adminPlatform.get());
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  async function run(kind, fn) {
+    setBusy(kind);
+    setError(null);
+    try {
+      setState(await fn());
+      refreshUser?.();
+      return true;
+    } catch (err) {
+      setError(err);
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const switchMode = async (mode) => {
+    setConfirmMode(null);
+    await run('mode', () => api.adminPlatform.setMode(mode));
+  };
+  const grant = async () => {
+    const value = email.trim();
+    if (!value) return;
+    if (await run('grant', () => api.adminPlatform.grant(value))) setEmail('');
+  };
+  const myEmail = (user?.email || '').toLowerCase();
+
+  return (
+    <div className="ap">
+      {error && <ErrorLine error={error} />}
+
+      <section className="admin-card" aria-labelledby="ap-mode-title">
+        <div className="ap__head">
+          <h2 id="ap-mode-title" className="ap__title">Mode</h2>
+          {state && (
+            <span className={`ap-badge ap-badge--${state.mode}`}>
+              <span className="ap-badge__dot" aria-hidden="true" />
+              {state.mode === 'test' ? 'Test mode is on' : 'Production mode is on'}
+            </span>
+          )}
+        </div>
+        <div className="ap-modes" role="radiogroup" aria-label="Platform mode">
+          {MODES.map((m) => {
+            const active = state?.mode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`ap-mode ${active ? 'is-active' : ''}`}
+                disabled={!state || busy === 'mode'}
+                onClick={() => !active && setConfirmMode(m.id)}
+              >
+                <span className="ap-mode__top">
+                  <span className="ap-mode__radio" aria-hidden="true" />
+                  <span className="ap-mode__label">{m.label}</span>
+                </span>
+                <span className="ap-mode__body">{m.body(m.id === 'test' ? state?.testMessageLimit ?? 10 : state?.freeMessageLimit ?? 5)}</span>
+              </button>
+            );
+          })}
+        </div>
+        {confirmMode && (
+          <div className="ap-confirm" role="alertdialog" aria-label="Confirm mode change">
+            <p>
+              Switch to <strong>{confirmMode === 'test' ? 'Test mode' : 'Production mode'}</strong>? It applies to every user within a few seconds.
+            </p>
+            <div className="ap-confirm__actions">
+              <Button variant="ghost" size="sm" onClick={() => setConfirmMode(null)}>Cancel</Button>
+              <Button variant="primary" size="sm" isLoading={busy === 'mode'} onClick={() => switchMode(confirmMode)}>Switch</Button>
+            </div>
+          </div>
+        )}
+        {state && <LimitsEditor state={state} busy={busy === 'limits'} onSave={(body) => run('limits', () => api.adminPlatform.setLimits(body))} />}
+        {state?.modeChangedAt && (
+          <p className="ap__foot">
+            Last changed {formatRelativeDate(state.modeChangedAt)}
+            {state.modeChangedBy ? ` by ${state.modeChangedBy}` : ''}. Admins are unlimited in both modes.
+          </p>
+        )}
+      </section>
+
+      <section className="admin-card" aria-labelledby="ap-admins-title">
+        <div className="ap__head">
+          <h2 id="ap-admins-title" className="ap__title">Admins</h2>
+          {state && <span className="ap__count">{state.admins.length}</span>}
+        </div>
+        <p className="ap__sub">An address becomes an admin only after its owner signs in with Google using that exact address.</p>
+
+        <div className="ap-add">
+          <label className="ap-add__field">
+            <span className="visually-hidden">Google email address</span>
+            <input
+              type="email"
+              inputMode="email"
+              autoComplete="off"
+              placeholder="name@gmail.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && grant()}
+            />
+          </label>
+          <Button variant="primary" size="md" isLoading={busy === 'grant'} disabled={!email.trim()} onClick={grant}>Make admin</Button>
+        </div>
+
+        <ul className="ap-list">
+          {state?.admins.map((a) => (
+            <li key={a.email} className="ap-row">
+              <span className="ap-row__who">
+                <span className="ap-row__email">{a.email}</span>
+                <span className="ap-row__meta">
+                  {a.owner ? 'Owner, set on the server' : `Added${a.grantedBy ? ` by ${a.grantedBy}` : ''}${a.grantedAt ? ` ${formatRelativeDate(a.grantedAt)}` : ''}`}
+                  {' · '}
+                  {a.active ? `Signed in${a.name ? ` as ${a.name}` : ''}` : 'Not signed in with Google yet'}
+                </span>
+              </span>
+              {a.owner ? (
+                <span className="ap-row__tag"><Icon name="lock" size={13} /> Owner</span>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  isLoading={busy === a.email}
+                  onClick={() => run(a.email, () => api.adminPlatform.revoke(a.email))}
+                  aria-label={`Remove ${a.email} from admins`}
+                >
+                  {a.email === myEmail ? 'Remove me' : 'Remove'}
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  );
+}
+
+/** Two number fields: messages per account in Test mode, free messages in Production. */
+function LimitsEditor({ state, busy, onSave }) {
+  const [test, setTest] = useState(String(state.testMessageLimit));
+  const [free, setFree] = useState(String(state.freeMessageLimit));
+  useEffect(() => {
+    setTest(String(state.testMessageLimit));
+    setFree(String(state.freeMessageLimit));
+  }, [state.testMessageLimit, state.freeMessageLimit]);
+
+  const testN = Number(test);
+  const freeN = Number(free);
+  const valid = Number.isInteger(testN) && testN >= 1 && testN <= 1000 && Number.isInteger(freeN) && freeN >= 0 && freeN <= 1000;
+  const changed = testN !== state.testMessageLimit || freeN !== state.freeMessageLimit;
+
+  return (
+    <div className="ap-limits">
+      <label className="ap-limit">
+        <span className="ap-limit__label">Test mode messages</span>
+        <input type="number" min="1" max="1000" inputMode="numeric" value={test} onChange={(e) => setTest(e.target.value)} />
+        <span className="ap-limit__hint">per account, in total</span>
+      </label>
+      <label className="ap-limit">
+        <span className="ap-limit__label">Production free messages</span>
+        <input type="number" min="0" max="1000" inputMode="numeric" value={free} onChange={(e) => setFree(e.target.value)} />
+        <span className="ap-limit__hint">per account, before recharge</span>
+      </label>
+      <Button variant="secondary" size="md" isLoading={busy} disabled={!valid || !changed} onClick={() => onSave({ testMessageLimit: testN, freeMessageLimit: freeN })}>
+        Save limits
+      </Button>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ Health */
+
+const mb = (bytes) => (typeof bytes === 'number' ? `${Math.round(bytes / 1048576).toLocaleString('en-IN')} MB` : '—');
+const gb = (bytes) => (typeof bytes === 'number' ? `${(bytes / 1073741824).toFixed(1)} GB` : '—');
+function duration(sec) {
+  if (typeof sec !== 'number') return '—';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+}
+
+/** Read-only view of the Oracle server: API, database, memory, disk, hunt queue. Refreshes every 15 s. */
+export function HealthTab() {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    const load = () =>
+      api.adminPlatform
+        .health()
+        .then((d) => active && (setData(d), setError(null)))
+        .catch((err) => active && setError(err));
+    load();
+    const id = setInterval(load, 15000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  const memUsed = data?.container?.usedBytes;
+  const memLimit = data?.container?.limitBytes;
+  const rows = data
+    ? [
+        ['API', data.api.ok ? 'Running' : 'Down', `up ${duration(data.api.uptimeSec)} · Node ${data.api.node}`, data.api.ok ? 'ok' : 'bad'],
+        ['Database', data.db === 'up' ? 'Connected' : 'Not connected', 'MongoDB Atlas', data.db === 'up' ? 'ok' : 'bad'],
+        ['AI', data.ai === 'configured' ? 'Configured' : 'Not configured', '', data.ai === 'configured' ? 'ok' : 'bad'],
+        ['App memory', memLimit ? `${mb(memUsed)} of ${mb(memLimit)}` : mb(data.api.rssBytes), 'container', memLimit && memUsed / memLimit > 0.85 ? 'warn' : 'ok'],
+        ['Server memory', `${mb(data.host.totalMemBytes - data.host.freeMemBytes)} of ${mb(data.host.totalMemBytes)} used`, `${data.host.cpus} CPU · load ${data.host.load.join(' / ')}`, 'ok'],
+        ['Disk', data.disk ? `${gb(data.disk.freeBytes)} free of ${gb(data.disk.totalBytes)}` : '—', 'hunts, files, memory', data.disk && data.disk.freeBytes / data.disk.totalBytes < 0.1 ? 'warn' : 'ok'],
+        ['Hunts', data.queue ? `${data.queue.huntsRunning} running · ${data.queue.huntsQueued} waiting` : '—', data.queue ? `max ${data.queue.maxConcurrentHunts} at a time · ${data.queue.huntsFailed24h} failed in 24 h` : '', 'ok'],
+        ['Server up for', duration(data.host.uptimeSec), 'Oracle VM, runs non-stop', 'ok'],
+      ]
+    : [];
+
+  return (
+    <div className="ap">
+      {error && <ErrorLine error={error} />}
+      <section className="admin-card" aria-labelledby="ap-health-title" aria-live="polite">
+        <div className="ap__head">
+          <h2 id="ap-health-title" className="ap__title">Server health</h2>
+          {data && <span className="ap__sub">Checked {new Date(data.checkedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>}
+        </div>
+        {!data && !error && <p className="ap__sub">Checking…</p>}
+        <ul className="ap-list">
+          {rows.map(([label, value, hint, tone]) => (
+            <li key={label} className="ap-row">
+              <span className="ap-row__who">
+                <span className="ap-row__email">{label}</span>
+                {hint && <span className="ap-row__meta">{hint}</span>}
+              </span>
+              <span className={`ap-health ap-health--${tone}`}>{value}</span>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  );
+}

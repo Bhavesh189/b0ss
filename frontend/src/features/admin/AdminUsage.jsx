@@ -14,10 +14,9 @@ import './AdminUsage.css';
   response (prompt, cached, completion incl. reasoning) priced per model at
   the time of the call. Calls without usage are counted as "usage not
   reported", never guessed. The provider's billing page is the final word.
-  Needs the normal B0SS API (not the laptop controller), so it only loads
+  Needs the normal B0SS API, so it only loads
   while the server is up and you are signed in.
 */
-const RELAY_LABEL = { up: 'On — using the laptop key', down: 'Off — using this server\'s key', off: 'Not set up', unknown: 'Checking' };
 // Money: 4 decimals under $1 (small calls matter), 2 above, none from $100.
 const usd = (n) => {
   const v = Number(n ?? 0);
@@ -113,15 +112,6 @@ export default function AdminUsage() {
             )}
           </dl>
 
-          {data.routing && (
-            <p className="admin-usage__route">
-              <span className={`admin-dot admin-dot--${data.routing.relay.state === 'up' ? 'ok' : data.routing.relay.state === 'off' ? 'idle' : 'bad'}`} aria-hidden="true" />
-              <span>
-                Laptop AI relay: <strong>{RELAY_LABEL[data.routing.relay.state] ?? data.routing.relay.state}</strong>
-                {data.routing.relayPercent !== null && ` · ${data.routing.relayPercent}% of calls via laptop (${data.routing.relayCalls} relay / ${data.routing.directCalls} direct, ${days}d)`}
-              </span>
-            </p>
-          )}
 
           {data.budget.usd && (
             <div className="admin-usage__bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={data.budget.percentUsed} aria-label="Budget used">

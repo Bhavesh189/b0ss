@@ -329,3 +329,14 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
     },
   };
 }
+
+/** Read-only numbers for Admin -> Server health. */
+export async function queueHealth() {
+  const now = new Date();
+  const [running, queued, failedToday] = await Promise.all([
+    Job.countDocuments(slotHolderFilter()),
+    Job.countDocuments(dueHuntsFilter(now)),
+    Job.countDocuments({ ...HUNT, status: 'failed', updatedAt: { $gte: new Date(Date.now() - 86_400_000) } }),
+  ]);
+  return { huntsRunning: running, huntsQueued: queued, huntsFailed24h: failedToday, maxConcurrentHunts: huntLimit() };
+}
