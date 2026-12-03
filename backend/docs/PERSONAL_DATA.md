@@ -54,7 +54,7 @@ Used in memory by the rate limiters (express-rate-limit, not persisted) and once
 
 | Recipient | What | When |
 | --- | --- | --- |
-| **Google AI (Gemini API)** via `AI_BASE_URL` | the full prompt: system prompt with the user's learned profile, relevant memories, linked program scope, the hunt's messages, tool results (fetched pages, scan output), reaction notes; voice-call transcripts; text for titles, summaries and memory extraction | every agent turn / call turn |
+| **Meta Model API (Muse Spark)** via `AI_BASE_URL` (https://api.meta.ai/v1) | the full prompt: system prompt with the user's learned profile, relevant memories, linked program scope, the hunt's messages, tool results (fetched pages, scan output), reaction notes; voice-call transcripts; text for titles, summaries and memory extraction | every agent turn / call turn |
 | **Bhavesh's laptop AI relay** (`AI_RELAY_URL`, e.g. api.hackwithai.xyz via Cloudflare Tunnel) | the same AI requests, forwarded from there to the AI provider | when the relay is up |
 | **Google Sign-In** | backend only downloads Google's public keys; it receives from Google: sub, email, email_verified, name, picture | Google login / link |
 | **HackerOne / Bugcrowd** | the user's API token (as auth) and report contents B0SS submits after approval | platform tools, autopilot |
@@ -63,7 +63,7 @@ Used in memory by the rate limiters (express-rate-limit, not persisted) and once
 | **Hunt targets** | HTTP requests the agent makes, incl. secrets from Secure Vault for that host only | in-scope testing |
 | **OAuth connectors** (GitHub, Google Drive/Gmail/Calendar, Slack, Notion — only when configured and connected) | OAuth code/tokens; data read through them | if the user connects one |
 | **Voice services** (`KOKORO_URL`/`PIPER_URL` TTS, `STT_URL` speech-to-text — self-hosted, e.g. on the laptop) | text to speak; call audio chunks to transcribe | voice calls |
-| **Render** (API hosting) | everything above at rest on its disk + logs | always |
+| **Oracle Cloud VM** (ap-hyderabad-1, India; API hosting) | everything above at rest on its disk + logs | always |
 | **MongoDB Atlas** | all MongoDB collections above | always |
 
 Frontend-side recipients (GitHub Pages hosting, Cloudflare DNS for hackwithai.xyz, Google Identity Services script, any browser speech APIs, what is kept in `localStorage`) are outside this file — check the frontend.
@@ -71,5 +71,5 @@ Frontend-side recipients (GitHub Pages hosting, Cloudflare DNS for hackwithai.xy
 ## Gaps worth knowing
 
 - No self-service account deletion (DPDP erasure). Reset keeps the account, sessions, wallet/usage history and support tickets.
-- `settings.improveModels` is stored but nothing reads it: no data is used for training by B0SS itself (what the AI provider does is governed by its terms; check Google's Gemini API terms — the unpaid and paid tiers differ on whether prompts are used to improve Google's products).
+- `settings.improveModels` is stored but nothing reads it: no data is used for training by B0SS itself (what the AI provider does is governed by its terms; check the Meta Model API terms).
 - `guestDeviceHash` / `guestIpHash` are plain SHA-256 (no secret salt).

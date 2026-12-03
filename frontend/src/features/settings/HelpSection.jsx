@@ -9,6 +9,7 @@ import { env } from '../../config/env';
 import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { api } from '../../services';
+import { CONTACT_EMAIL } from '../../content/legal';
 import { errorMessage } from '../../utils/errors';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
 
@@ -37,6 +38,16 @@ export default function HelpSection() {
         ))}
       </div>
       {form === 'feedback' ? <FeedbackForm /> : <IssueForm />}
+
+      <SettingsGroup title={t('help.paymentsTitle')}>
+        <p className="settings-text">{t('help.paymentsBody')}</p>
+      </SettingsGroup>
+      <SettingsGroup title={t('help.contactTitle')}>
+        <p className="settings-text">
+          {t('help.contactEmail')} <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
+        </p>
+        <p className="settings-text">{t('help.contactBody')}</p>
+      </SettingsGroup>
     </>
   );
 }

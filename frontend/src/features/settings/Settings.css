@@ -1253,3 +1253,16 @@ a.help-center:hover {
   font-size: 15px;
   line-height: 1.55;
 }
+
+/* Plain paragraph inside a settings group (Help: payments + contact, Legal: contact). */
+.settings-text {
+  margin: 0 0 8px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.settings-text a {
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
