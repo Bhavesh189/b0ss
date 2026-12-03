@@ -9,6 +9,8 @@
  * Piper voices are enumerated from the sidecar when it is configured.
  * Piper voice models carry their own licences — see docs/VOICES.md.
  */
+import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech } from './stt.js';
+import { speakable } from './speakable.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -217,7 +219,7 @@ export async function createCall(userId, { voiceId = null, chatId = null } = {})
   const now = new Date().toISOString();
   await userData(userId).calls.insert({ id: callId, voiceId, chatId: chatId || null, status: 'active', startedAt: now, endedAt: null, transcript: [] });
   // `stt`: the server transcribes uploaded audio; without it the client recognises speech on the device
-  return { callId, socketUrl: voiceSocketUrl(), stt: Boolean(config.STT_URL) };
+  return { callId, socketUrl: voiceSocketUrl(), stt: sttConfigured() };
 }
 
 export async function endCall(userId, callId) {
@@ -234,7 +236,8 @@ export async function endCall(userId, callId) {
 // ---------------------------------------------------------------------------
 
 const VOICE_SYSTEM = [
-  'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational. Match the user\'s language (English, Hindi or Hinglish).',
+  'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational, like a person on the phone. Match the user\'s language and script exactly (English, Hindi in Devanagari, Hinglish in Latin letters, or any other language they speak).',
+  'Everything you say is spoken aloud: no markdown, lists, headings, emojis or symbols. Never spell out a URL, email, command or code; if one is needed, put it in your reply as-is (it is shown in the chat, not read out) and just say it is in the chat.',
   'If the user wants to end the call (e.g. "call kaat de", "call cut karo", "call end karo", "phone rakh", "hang up", "bye", "that\'s all, bye"), call the end_call tool with a short goodbye in their language. Do not end the call for anything else.',
   'If the user asks you to mute them or turn their mic off ("mute me", "mera mic band karo", "mute kar do"), call mute_user with a short confirmation. They can unmute with the button.',
 ].join('\n');
@@ -395,6 +398,7 @@ export function attachVoiceServer(httpServer) {
     let muted = false;
     let voiceId = null;
     let lang = { code: 'en', name: 'English' }; // follows the user's last utterance
+    let userLanguage = null; // the user's usual language (account), hint for STT
     let idle = null; // silence timer, created once the call is authenticated
     let busy = false;
     let audioBuf = [];
@@ -465,7 +469,7 @@ export function attachVoiceServer(httpServer) {
         // Clients that send {type:'eot'} get the whole turn transcribed at once.
         if (eotCap) return;
         // Older clients: transcribe roughly every 3 s of audio when STT is configured.
-        if (config.STT_URL && audioBytes > 48000 && Date.now() - lastTranscriptAt > 2500) {
+        if (sttConfigured() && audioBytes > 48000 && Date.now() - lastTranscriptAt > 2500) {
           lastTranscriptAt = Date.now();
           const chunk = Buffer.concat(audioBuf);
           audioBuf = [];
@@ -496,6 +500,9 @@ export function attachVoiceServer(httpServer) {
           const prefs = await getSettings(authed.userId).catch(() => ({}));
           voiceId = prefs.voiceId ?? null;
           lang = { code: prefs.replyLanguage || 'en', name: prefs.replyLanguage === 'hi' ? 'Hindi (Devanagari script)' : prefs.replyLanguage === 'hinglish' ? 'Hinglish' : 'English' };
+          userLanguage = user.language || prefs.replyLanguage || null;
+          // The client's on-device recogniser listens in this language first
+          send({ type: 'lang', code: userLanguage || lang.code });
           // Auto hang-up is always on, for every user: no setting or client
           // frame can turn it off. It still never fires while B0SS is
           // thinking/working or speaking, or while the user is muted (the
@@ -531,7 +538,7 @@ export function attachVoiceServer(httpServer) {
       }
       if (msg.type === 'eot') {
         // The user finished speaking: transcribe the whole utterance, then answer.
-        if (muted || !config.STT_URL || !audioBuf.length) return;
+        if (muted || !sttConfigured() || !audioBuf.length) return;
         const chunk = Buffer.concat(audioBuf);
         audioBuf = [];
         audioBytes = 0;
@@ -562,16 +569,10 @@ export function attachVoiceServer(httpServer) {
       }
     });
 
+    /** Whole-utterance STT: exactly what was said, in the language and script spoken. */
     async function transcribe(chunk) {
-      const res = await fetch(`${config.STT_URL.replace(/\/$/, '')}/transcribe`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'audio/webm' },
-        body: chunk,
-        signal: AbortSignal.timeout(30000),
-      }).catch(() => null);
-      if (!res?.ok) return null;
-      const data = await res.json().catch(() => null);
-      return data?.text?.trim() || null;
+      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: userLanguage ?? lang.code });
+      return out?.text || null;
     }
 
     /** Ends the current spoken line early (barge-in). */
@@ -598,16 +599,27 @@ export function attachVoiceServer(httpServer) {
       let sentAudio = false;
       try {
         const v = voiceForLanguage(voiceId, lang.code);
-        if (v && !v.startsWith('device:')) {
-          const audio = await synthesize({ voiceId: v, text: text.slice(0, LIMITS.ttsChars) });
+        // Only the spoken version drops links, code and symbols; the caption keeps all.
+        const say = speakable(text, lang.code).slice(0, LIMITS.ttsChars);
+        if (v && !v.startsWith('device:') && say) {
+          const audio = await synthesize({ voiceId: v, text: say });
           send({ type: 'caption', role: 'assistant', text, final: true });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
           sentAudio = true;
+        } else if (serverTtsConfigured() && !String(voiceId ?? '').startsWith('device:') && say) {
+          // Optional OpenAI-compatible server voice (off by default). A device
+          // voice the user picked always wins.
+          const audio = await serverSpeech(say);
+          if (audio) {
+            send({ type: 'caption', role: 'assistant', text, final: true });
+            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
+            sentAudio = true;
+          }
         }
       } catch {
         /* no TTS: the client voices the caption itself */
       }
-      if (!sentAudio) send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: lang.code });
+      if (!sentAudio) send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: lang.code, say: speakable(text, lang.code) });
       if (!playbackAcks) return { interrupted: false };
       // Wait for the client to say it finished (or a generous safety timeout).
       const result = await new Promise((resolve) => {
@@ -659,7 +671,9 @@ export function attachVoiceServer(httpServer) {
       const myTurn = ++turnSeq;
       idle?.userSpoke();
       idle?.pause();
+      const before = lang.code;
       lang = detectLanguage(text) ?? lang; // follow the language the user is speaking now
+      if (lang.code !== before) send({ type: 'lang', code: lang.code }); // recogniser follows too
       // Every spoken turn counts as a message for the message gate.
       let gate;
       try {

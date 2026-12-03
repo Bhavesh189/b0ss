@@ -11,9 +11,11 @@
   - createBargeInDetector(): while B0SS talks, the mic level has to stay
     clearly above the echo it hears of itself for a moment before it counts
     as the user talking over it. Then B0SS stops and listens.
-  - createTurnBuffer(): the recogniser reports a sentence at a time; people
-    pause mid-thought. Sentences are joined and sent only after a short quiet
-    gap, so B0SS lets the user finish.
+  - createTurnBuffer(): the recogniser reports a phrase at a time; people
+    pause mid-thought. Phrases (and words still being recognised) are joined
+    and sent only after ~1.7 s of quiet, so B0SS lets the user finish.
+  - recognitionLang() / scriptLanguage(): which language the browser
+    recogniser listens in, and switching it when the user changes language.
   (The typewriter's sync with the voice is in speechSync.js; the device
   voice choice is in voiceChoice.js.)
 */
@@ -110,38 +112,62 @@ export function createBargeInDetector({ minLevel = 0.06, ratio = 2.2, holdMs = 3
   };
 }
 
+/** How long the user may pause before their turn counts as finished. */
+export const TURN_GAP_MS = 1700;
+
 /**
  * Joins the user's sentences until a quiet gap, then flushes them as one turn.
+ * People pause mid-thought, and the browser recogniser restarts itself every
+ * so often (each restart can end a phrase without a "final" result). So:
+ *   - finals are joined; an interim result keeps the turn open and is
+ *     remembered as the turn's unfinished tail
+ *   - the tail is never dropped: a restart promotes it (promoteTail) and a
+ *     flush includes it, so nothing the user said goes missing
+ *   - the turn is sent only after `gapMs` with no new words at all
  * Pass a timer pair so tests can drive it without real time.
  */
-export function createTurnBuffer({ gapMs = 900, onTurn, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+export function createTurnBuffer({ gapMs = TURN_GAP_MS, onTurn, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   let parts = [];
+  let tail = ''; // latest interim words, not yet final
   let timer = null;
+  const text = () => [...parts, tail].join(' ').replace(/\s+/g, ' ').trim();
   const flush = () => {
     timer = null;
-    const text = parts.join(' ').replace(/\s+/g, ' ').trim();
+    const turn = text();
     parts = [];
-    if (text) onTurn?.(text);
+    tail = '';
+    if (turn) onTurn?.(turn);
   };
   const arm = () => {
     if (timer) clearTimer(timer);
     timer = setTimer(flush, gapMs);
   };
   return {
-    /** A finished sentence from the recogniser. */
-    add(text) {
-      if (String(text ?? '').trim()) parts.push(String(text).trim());
+    /** A finished phrase from the recogniser. */
+    add(phrase) {
+      if (String(phrase ?? '').trim()) parts.push(String(phrase).trim());
+      tail = '';
       arm();
     },
-    /** The user is still talking (interim result): wait longer. */
-    stillTalking() {
-      if (parts.length || timer) arm();
+    /** The user is still talking (interim result): wait longer, keep the words. */
+    stillTalking(interim) {
+      if (typeof interim === 'string') tail = interim.trim();
+      if (parts.length || timer || tail) arm();
     },
-    pending: () => parts.join(' '),
+    /** The recogniser restarted without finalising: keep its last words as final. */
+    promoteTail() {
+      if (!tail) return;
+      parts.push(tail);
+      tail = '';
+      arm();
+    },
+    /** Everything heard so far in this turn (finals + unfinished tail). */
+    pending: () => text(),
     clear() {
       if (timer) clearTimer(timer);
       timer = null;
       parts = [];
+      tail = '';
     },
     flushNow: flush,
   };
@@ -157,7 +183,7 @@ export { pickDeviceVoice } from './voiceChoice.js';
  * {type:'eot'} and the server transcribes the whole utterance at once, so
  * B0SS never answers half a sentence.
  */
-export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = 900, minSpeechMs = 250 } = {}) {
+export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP_MS, minSpeechMs = 250 } = {}) {
   let speechStart = null;
   let lastLoud = null;
   return {
@@ -180,4 +206,46 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = 900, min
       lastLoud = null;
     },
   };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Recogniser language                                                       */
+/* ------------------------------------------------------------------------ */
+
+/*
+  BCP-47 locale the browser recogniser listens in, per B0SS language code.
+  Hindi and Hinglish use hi-IN: Chrome's Hindi model understands mixed
+  Hindi-English speech far better than en-IN (which mangled Hindi words into
+  English), and writes Hindi words in Devanagari, the way they were spoken.
+*/
+export const RECOGNITION_LANG = {
+  en: 'en-IN', hi: 'hi-IN', hinglish: 'hi-IN', bn: 'bn-IN', ta: 'ta-IN', te: 'te-IN', mr: 'mr-IN', gu: 'gu-IN',
+  kn: 'kn-IN', ml: 'ml-IN', pa: 'pa-IN', ur: 'ur-IN', or: 'or-IN', ne: 'ne-NP', es: 'es-ES', fr: 'fr-FR',
+  de: 'de-DE', pt: 'pt-BR', it: 'it-IT', ru: 'ru-RU', ar: 'ar-SA', ja: 'ja-JP', ko: 'ko-KR', zh: 'zh-CN',
+  id: 'id-ID', tr: 'tr-TR', vi: 'vi-VN', th: 'th-TH', nl: 'nl-NL', pl: 'pl-PL',
+};
+
+export function recognitionLang(code) {
+  const c = String(code ?? 'en').toLowerCase();
+  if (RECOGNITION_LANG[c]) return RECOGNITION_LANG[c];
+  if (/^[a-z]{2,3}-[a-z]{2}$/i.test(c)) return c.slice(0, 2) + '-' + c.slice(-2).toUpperCase();
+  return RECOGNITION_LANG[c.slice(0, 2)] ?? 'en-IN';
+}
+
+const SCRIPTS = [
+  [/\p{Script=Devanagari}/u, 'hi'], [/\p{Script=Bengali}/u, 'bn'], [/\p{Script=Tamil}/u, 'ta'],
+  [/\p{Script=Telugu}/u, 'te'], [/\p{Script=Gujarati}/u, 'gu'], [/\p{Script=Kannada}/u, 'kn'],
+  [/\p{Script=Malayalam}/u, 'ml'], [/\p{Script=Gurmukhi}/u, 'pa'], [/\p{Script=Arabic}/u, 'ur'],
+  [/\p{Script=Han}/u, 'zh'], [/\p{Script=Hiragana}|\p{Script=Katakana}/u, 'ja'], [/\p{Script=Hangul}/u, 'ko'],
+  [/\p{Script=Cyrillic}/u, 'ru'], [/\p{Script=Thai}/u, 'th'],
+];
+
+/** The language a transcript's script points to, or null for Latin text. */
+export function scriptLanguage(text) {
+  const t = String(text ?? '');
+  for (const [re, code] of SCRIPTS) {
+    const count = (t.match(new RegExp(re.source, 'gu')) ?? []).length;
+    if (count >= 3) return code;
+  }
+  return null;
 }

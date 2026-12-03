@@ -701,6 +701,17 @@ const en = {
     sampleDefault: 'Default voice',
     sampleLoading: 'Loading voices…',
     sampleNone: 'No voice on this device',
+    natural: 'Natural',
+    edgeHint: 'Tip: Microsoft Edge has the most human-sounding voices (the ones marked Natural).',
+    engine: {
+      label: 'On-device voice',
+      idle: 'Loads when you start a call.',
+      loading: 'Setting up better listening… {progress}%',
+      ready: 'Ready on this device.',
+      cached: 'Downloaded. Starts with your next call.',
+      error: 'Not available on this device. Using the browser voice.',
+      off: 'Using the browser voice on this device.',
+    },
   },
   help: {
     center: 'B0SS Help Center',

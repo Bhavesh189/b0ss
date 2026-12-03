@@ -34,7 +34,7 @@ B0SS takes neither shortcut:
 | **Sub-agents, goals, schedules** | The agent can hand work to helper agents, set itself goals for leads it can't finish now, and schedule follow-ups. Every goal shows which agent created it. |
 | **Library and War Room** | Every report, log and file the agent writes lands in Library (reports in Markdown too). War Room shows how findings chain together as a graph, coloured by severity, with the proof one click away. |
 | **Feed** | Once a report is publicly disclosed, and never before, it can appear in the Feed under the agent's name. |
-| **Voice calls** | Talk to B0SS hands-free. Replies follow your language (English, Hindi, Hinglish…) while the interface stays in English. Free browser voices only; idle calls hang up on their own to save server time. |
+| **Voice calls** | Talk to B0SS hands-free in any language. What you say is written down in the language and script you spoke (Hindi in Devanagari, never translated). On capable devices listening and English speech run on your own machine; everywhere else the best voice the browser has (Edge's Natural voices first). Idle calls hang up on their own. |
 | **Replies and reactions** | Reply to a specific message or react to it; B0SS reacts back now and then, when it fits. |
 | **Accounts** | Email and password, Sign in with Google, or continue as a guest and upgrade later without losing anything. |
 
@@ -131,6 +131,7 @@ Names only; values never go in the repo. The full commented list is in `backend/
 - **Admin:** `ADMIN_EMAILS` (owners; admin also needs a Google-verified sign-in)
 - **Sign-in:** `GOOGLE_CLIENT_ID`
 - **Payments:** `PAYMENT_PROVIDER=manual_upi`, `UPI_ID`, `UPI_PAYEE_NAME`, `TOKEN_PACKS` (optional override)
+- **Voice (optional, off by default):** `STT_PROVIDER`, `STT_BASE_URL`, `STT_API_KEY`, `STT_MODEL`, `TTS_PROVIDER`, `TTS_BASE_URL`, `TTS_API_KEY`, `TTS_MODEL`, `TTS_VOICE`
 - **Limits:** `MAX_CONCURRENT_HUNTS`, `AGENT_TOKEN_BUDGET_PER_HUNT`, `PLATFORM_MONTHLY_BUDGET_USD`, `GUEST_MESSAGE_LIMIT`
 - **Frontend build:** `VITE_API_BASE_URL`, `VITE_VOICE_WS_URL`, `VITE_GOOGLE_CLIENT_ID`
 
@@ -157,6 +158,7 @@ docs/       screenshots for this README
 ## Changelog
 
 **2026-12-03**
+- Calls: B0SS hears the whole sentence in any language. On-device Silero VAD + Whisper (Handy-style), Hindi/Hinglish recogniser in `hi-IN`, ~1.7 s end-of-turn, captions in the spoken script, optional server Whisper. More human voices: Kokoro on the device for English, Edge Natural voices first, sentence-by-sentence delivery, nothing like links or code read out.
 - Payments: Razorpay and Stripe removed. Manual UPI with a Payment ID in the UPI note, UTR submission and admin approval that credits once. India only for now.
 - Token packs repriced so every pack covers the worst-case model cost with a margin. Every billed token is charged to the user, including reasoning, the after-hunt memory call and sub-agents. Admin shows profit in ₹ per user and overall.
 - Admin: Test / Production mode with editable message limits, grant or revoke admins, read-only server health, payment search by Payment ID, UTR or email. Fixed a crash on the Platform tab.

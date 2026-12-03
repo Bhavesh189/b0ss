@@ -5,23 +5,19 @@
   Settings sample. Pure functions, no browser APIs (unit-tested in
   test/voiceChoice.test.mjs); pass in `speechSynthesis.getVoices()`.
 
+  Human-sounding first (Bhavesh, 2026-12-03: the local voices sound robotic).
   Order (first match wins):
     0. The voice the user picked in Settings. Always used, with one safety
        exception: a Hindi (Devanagari) reply needs a voice that can read
        Hindi, so a non-Hindi pick falls through for that reply only.
-    1. B0SS's default male voice:
-         en / hinglish -> "Microsoft Mark - English (United States)"
-                          (any Microsoft voice named Mark, en-US)
-         hi            -> "Microsoft Madhur" (hi-IN)
-    2. Other Microsoft male natural voices:
-         en       -> Guy, Andrew (en-US)
-         hinglish -> Madhur (hi-IN), Prabhat (en-IN), Guy, Andrew
-         hi       -> Prabhat is en-IN and can't read Devanagari, so it comes
-                     only after every Hindi voice (step 4)
-    3. Any voice whose name suggests a man (David, Ravi, Hemant, "Male"...),
-       in the reply's language.
-    4. The best-sounding voice in the reply's language (Natural / Neural /
-       Google / Microsoft first), then the device default, then anything.
+    1. Neural "Online (Natural)" voices (Edge on Windows/macOS/Android):
+         en       -> Andrew, Brian, Guy (en-US), then any male Natural voice
+         hinglish -> Madhur (hi-IN), Prabhat (en-IN), Swara, then as en
+         hi       -> Madhur, Swara (hi-IN), then any Natural Hindi voice
+    2. Google network voices in the reply's language ("Google हिन्दी",
+       "Google UK English Male", "Google US English").
+    3. Local voices: Microsoft Mark (en), Madhur/Hemant (hi), any male name,
+       then the best voice in the language, then the device default.
 */
 
 /** Names that are (almost always) male voices across Windows, Edge, macOS, Android, Google. */
@@ -36,7 +32,7 @@ const MALE_RE = new RegExp(`\\b(${MALE_NAMES.join('|')})\\b`, 'i');
 const QUALITY = [/natural/i, /neural/i, /google/i, /premium|enhanced/i, /microsoft/i];
 
 // Locales that can say a reply in each language, best first
-const LOCALE_FOR = { en: ['en-IN', 'en-GB', 'en-US', 'en'], hi: ['hi-IN', 'hi'], hinglish: ['en-IN', 'hi-IN', 'en'] };
+const LOCALE_FOR = { en: ['en-US', 'en-GB', 'en-IN', 'en'], hi: ['hi-IN', 'hi'], hinglish: ['hi-IN', 'en-IN', 'en'] };
 
 const langOf = (voice) => String(voice?.lang ?? '').toLowerCase().replace('_', '-');
 const isMicrosoft = (voice) => /microsoft/i.test(voice?.name ?? '');
@@ -49,16 +45,21 @@ const microsoft = (name, locale) => (voice) => isMicrosoft(voice) && named(voice
 /** True when the voice's name suggests a male voice ("Female" doesn't count). */
 export const soundsMale = (voice) => MALE_RE.test(voice?.name ?? '');
 
-// Steps 1 + 2 per language: each entry is one tier, tried in order
-const PREFERRED = {
+const isNatural = (voice) => /\b(online|natural|neural)\b/i.test(voice?.name ?? '');
+const isGoogle = (voice) => /^google\b/i.test(voice?.name ?? '') || /google/i.test(voice?.voiceURI ?? '');
+const natural = (name, locale) => (voice) => isNatural(voice) && named(voice, name) && inLocale(voice, locale);
+
+// Step 1: named Natural voices, best first
+const NATURAL = {
+  en: [natural('Andrew', 'en-US'), natural('Brian', 'en-US'), natural('Guy', 'en-US'), natural('Mark', 'en-US')],
+  hinglish: [natural('Madhur', 'hi-IN'), natural('Prabhat', 'en-IN'), natural('Swara', 'hi-IN'), natural('Andrew', 'en-US'), natural('Brian', 'en-US'), natural('Guy', 'en-US')],
+  hi: [natural('Madhur', 'hi-IN'), natural('Swara', 'hi-IN')],
+};
+
+// Step 3: B0SS's local default voices
+const LOCAL = {
   en: [microsoft('Mark', 'en-US'), microsoft('Guy', 'en-US'), microsoft('Andrew', 'en-US')],
-  hinglish: [
-    microsoft('Mark', 'en-US'),
-    microsoft('Madhur', 'hi-IN'),
-    microsoft('Prabhat', 'en-IN'),
-    microsoft('Guy', 'en-US'),
-    microsoft('Andrew', 'en-US'),
-  ],
+  hinglish: [microsoft('Madhur', 'hi-IN'), microsoft('Mark', 'en-US'), microsoft('Prabhat', 'en-IN'), microsoft('Guy', 'en-US')],
   hi: [microsoft('Madhur', 'hi-IN')],
 };
 
@@ -70,14 +71,24 @@ const qualityScore = (voice) => {
   return index === -1 ? QUALITY.length : index;
 };
 
-/**
- * Among voices that pass one tier, prefer the plain local voice whose name
- * is exactly what Bhavesh picked ("Microsoft Mark - English (United States)"),
- * then Natural/Online ones, then the rest. Stable for equal scores.
- */
+/** Male-sounding first, then better quality. Stable for equal scores. */
 function bestOf(matches) {
-  const exactPick = (voice) => (/^microsoft mark\s*[-–]\s*english \(united states\)$/i.test(String(voice.name).trim()) ? 0 : 1);
-  return [...matches].sort((a, b) => exactPick(a) - exactPick(b) || qualityScore(a) - qualityScore(b))[0];
+  return [...matches].sort((a, b) => (soundsMale(b) ? 1 : 0) - (soundsMale(a) ? 1 : 0) || qualityScore(a) - qualityScore(b))[0];
+}
+
+const firstTier = (voices, tiers) => {
+  for (const tier of tiers) {
+    const m = voices.filter(tier);
+    if (m.length) return bestOf(m);
+  }
+  return null;
+};
+
+/** For Settings: a short quality label for a voice ("Natural", "Online" or null). */
+export function voiceQuality(voice) {
+  if (isNatural(voice)) return 'natural';
+  if (isGoogle(voice) && voice?.localService === false) return 'online';
+  return null;
 }
 
 /**
@@ -90,6 +101,7 @@ function bestOf(matches) {
 export function pickDeviceVoice(voices, language = 'en', preferredUri = null) {
   if (!voices?.length) return null;
   const lang = language || 'en';
+  const locales = LOCALE_FOR[lang] ?? [lang, 'en'];
 
   // 0. The user's own pick
   if (preferredUri) {
@@ -97,29 +109,32 @@ export function pickDeviceVoice(voices, language = 'en', preferredUri = null) {
     if (chosen && !(lang === 'hi' && !inLocale(chosen, 'hi'))) return chosen;
   }
 
-  // 1 + 2. B0SS's default male voices
-  for (const tier of PREFERRED[lang] ?? PREFERRED.en) {
-    const matches = voices.filter(tier);
-    if (matches.length) return bestOf(matches);
+  // 1. Neural (Natural) voices: named ones, then any Natural voice in the language
+  const named1 = firstTier(voices, NATURAL[lang] ?? []);
+  if (named1) return named1;
+  for (const locale of locales) {
+    const m = voices.filter((v) => isNatural(v) && inLocale(v, locale));
+    if (m.length) return bestOf(m);
   }
 
-  // 3. A male-sounding voice that can say this language (closest locale first)
-  const locales = LOCALE_FOR[lang] ?? [lang, 'en'];
+  // 2. Google network voices
+  for (const locale of locales) {
+    const m = voices.filter((v) => isGoogle(v) && inLocale(v, locale));
+    if (m.length) return bestOf(m);
+  }
+
+  // 3. Local voices: B0SS's defaults, a male voice, then the best in the language
+  const local = firstTier(voices, LOCAL[lang] ?? LOCAL.en);
+  if (local) return local;
   for (const locale of locales) {
     const male = voices.filter((v) => inLocale(v, locale) && soundsMale(v));
     if (male.length) return bestOf(male);
   }
-
-  // 4. Best-sounding voice in the language...
   for (const locale of locales) {
-    const matches = voices.filter((v) => inLocale(v, locale));
-    if (matches.length) return bestOf(matches);
+    const m = voices.filter((v) => inLocale(v, locale));
+    if (m.length) return bestOf(m);
   }
-  // ...a Hindi reply with no Hindi voice at all: an Indian-English / Mark voice
-  for (const tier of LAST_RESORT[lang] ?? []) {
-    const matches = voices.filter(tier);
-    if (matches.length) return bestOf(matches);
-  }
-  // ...then whatever the device says is its default
+  const last = firstTier(voices, LAST_RESORT[lang] ?? []);
+  if (last) return last;
   return voices.find((v) => v.default) ?? voices[0];
 }

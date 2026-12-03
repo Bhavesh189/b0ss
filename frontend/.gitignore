@@ -19,3 +19,4 @@ screenshots
 
 # render smoke-test bundles
 .render-test
+dist-voice-harness/

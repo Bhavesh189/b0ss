@@ -190,7 +190,20 @@ const schema = z.object({
   // --- Voice ---
   KOKORO_URL: str(''),
   PIPER_URL: str(''),
-  STT_URL: str(''),
+  STT_URL: str(''), // legacy self-hosted STT (POST <url>/transcribe)
+  // OpenAI-compatible speech-to-text (Whisper large-v3 on Groq / Cloudflare
+  // Workers AI / OpenAI ...). Off until STT_PROVIDER=openai + base URL + key.
+  STT_PROVIDER: z.enum(['', 'openai']).default(''),
+  STT_BASE_URL: str(''),
+  STT_API_KEY: str(''),
+  STT_MODEL: str('whisper-large-v3'),
+  // OpenAI-compatible text-to-speech (POST <base>/audio/speech). Off by default;
+  // calls then use the on-device / browser voice.
+  TTS_PROVIDER: z.enum(['', 'openai']).default(''),
+  TTS_BASE_URL: str(''),
+  TTS_API_KEY: str(''),
+  TTS_MODEL: str('tts-1'),
+  TTS_VOICE: str('alloy'),
 
   // --- Payments (manual UPI, see PAYMENT_PROVIDER above) ---
   WALLET_CURRENCY: str('INR'),

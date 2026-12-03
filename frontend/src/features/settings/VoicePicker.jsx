@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { subscribe as subscribeEngine } from '../voiceEngine/voiceEngine';
 import Icon from '../../components/Icon';
 import Skeleton from '../../components/Skeleton';
 import { EmptyState } from '../../components/StateMessage';
@@ -33,8 +34,22 @@ export default function VoicePicker({ value, onChange }) {
     }
   };
 
+  const engine = useEngineStatus();
+  const hasNatural = voices.items.some(isNaturalVoice);
+
   if (voices.isLoading) return <Skeleton count={4} height={56} />;
-  if (voices.items.length === 0) return <EmptyState icon="voice" title={t('voice.noneTitle')} description={t('voice.noneBody')} />;
+  const engineLine = (
+    <p className="settings-note voice-picker__engine" aria-live="polite">
+      {t('voice.engine.label')}: {t(`voice.engine.${engine.key}`, { progress: engine.progress })}
+    </p>
+  );
+  if (voices.items.length === 0)
+    return (
+      <>
+        <EmptyState icon="voice" title={t('voice.noneTitle')} description={t('voice.noneBody')} />
+        {engineLine}
+      </>
+    );
 
   return (
     <div className="voice-picker">
@@ -53,6 +68,8 @@ export default function VoicePicker({ value, onChange }) {
       )}
 
       <p className="voice-picker__count">{t('voice.count', { count: visible.length })}</p>
+      {!hasNatural && <p className="settings-note">{t('voice.edgeHint')}</p>}
+      {engineLine}
 
       {visible.length === 0 ? (
         <p className="settings-note">{t('voice.noMatch')}</p>
@@ -69,6 +86,7 @@ export default function VoicePicker({ value, onChange }) {
                   </span>
                 </span>
                 <span className="voice-row__tags">
+                  {isNaturalVoice(voice) && <span className="tag tag--accent">{t('voice.natural')}</span>}
                   {voice.hinglishCapable && <span className="tag">Hinglish</span>}
                   <span className={`tag ${voice.source === 'open-source' ? 'tag--accent' : ''}`}>{t(`voice.sources.${voice.source}`)}</span>
                 </span>
@@ -100,4 +118,15 @@ function ChipRow({ label, options, value, onChange, labelOf }) {
       ))}
     </div>
   );
+}
+
+/** Neural voices (Edge "Online (Natural)" and similar) sound the most human. */
+const isNaturalVoice = (voice) => /\b(online|natural|neural)\b/i.test(voice?.name ?? '');
+
+/** One small line about the on-device models; no buttons, no prompts. */
+function useEngineStatus() {
+  const [st, setSt] = useState({ listen: 'idle', progress: 0 });
+  useEffect(() => subscribeEngine(setSt), []);
+  const key = ['loading', 'ready', 'cached', 'error', 'off'].includes(st.listen) ? st.listen : 'idle';
+  return { key, progress: st.progress ?? 0 };
 }

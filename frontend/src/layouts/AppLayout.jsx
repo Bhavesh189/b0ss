@@ -6,6 +6,7 @@ import { useHotkeys } from '../hooks/useHotkeys';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { usePageScrollLock } from '../hooks/usePageScrollLock';
 import { useReportDeviceVoices } from '../hooks/useReportDeviceVoices';
+import { schedulePreload } from '../features/voiceEngine/voiceEngine';
 import { t } from '../i18n';
 import BottomNav from './BottomNav';
 import MobileTopBar from './MobileTopBar';
@@ -69,6 +70,11 @@ export default function AppLayout() {
   const closeFlyout = useCallback(() => setIsFlyoutOpen(false), []);
   const toggleFlyout = useCallback(() => setIsFlyoutOpen((open) => !open), []);
   useEffect(() => saveHuntsPanel(isFlyoutOpen), [isFlyoutOpen]);
+  // On-device voice models: desktops fill the cache in idle time (deviceGate decides)
+  useEffect(() => {
+    const timer = setTimeout(schedulePreload, 8000);
+    return () => clearTimeout(timer);
+  }, []);
   const openPalette = useCallback(() => setIsPaletteOpen(true), []);
   const openShortcuts = useCallback(() => setIsShortcutsOpen(true), []);
 

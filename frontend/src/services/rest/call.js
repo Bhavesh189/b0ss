@@ -1,12 +1,17 @@
 import { openSocket } from '../http/socket';
 import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
-import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho } from '../../features/call/turnTaking';
+import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, estimateSpeechMs, isLikelyEcho, recognitionLang, scriptLanguage } from '../../features/call/turnTaking';
 import { pickDeviceVoice } from '../../features/call/voiceChoice';
+import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
+import { createLatencyGuard, preferHindiOverUrdu } from '../../features/voiceEngine/deviceGate';
+import * as engine from '../../features/voiceEngine/voiceEngine';
 
 const AUDIO_CHUNK_MS = 250;
 const LEVEL_MS = 50;
-const SPEECH_RATE = 1; // speechSynthesis rate for call replies (the typewriter estimate uses it too)
+const SPEECH_RATE = 0.97; // a touch slower than default sounds calmer and more human (typewriter uses it too)
+const SPEECH_PITCH = 1; // natural pitch, never shifted
+const SENTENCE_PAUSE_MS = 250; // short breath between sentences
 const VOICES_WAIT_MS = 1200; // voices load asynchronously in Chrome; wait this long at most
 
 const Recognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
@@ -58,6 +63,15 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       const player = createAudioPlayer();
       const voice = createDeviceVoice(voiceId);
+      // On-device models (voiceEngine.js): start loading now, never wait for them
+      engine.prepareForCall();
+      const modelVoice = createModelVoice();
+      const userPickedVoice = String(voiceId ?? '').startsWith('device:');
+      const sttGuard = createLatencyGuard({ slowMs: 2000 });
+      const ttsGuard = createLatencyGuard({ slowMs: 2000 });
+      let listenMode = null; // 'model' | 'server' | 'device'
+      let vad = null;
+      let heardLang = language; // the language the user speaks now (recogniser follows it)
       let recorder = null;
       let micStream = null;
       let recognizer = null;
@@ -94,7 +108,12 @@ export function createCallApi(http, { voiceSocketUrl }) {
             if (message.speak) {
               startSpeaking(message.text, 'device');
               const progress = (boundary, charIndex = 0, charLength = 0) => onEvent({ type: 'speech', state: 'progress', text: message.text, boundary, charIndex, charLength });
-              voice.speak(message.text, message.lang ?? language, {
+              const lang = message.lang ?? language;
+              // The voice never reads links, code or markdown; the caption keeps them
+              const say = message.say ?? speakable(message.text, lang);
+              // Kokoro (on-device) speaks English replies unless the user picked a voice
+              const useModel = lang === 'en' && !userPickedVoice && engine.speakReady() && !ttsGuard.tripped && !engine.lowMemory();
+              (useModel ? modelVoice : voice).speak(say, lang, {
                 onStart: () => progress('start'),
                 onBoundary: ({ charIndex, charLength, name }) => progress(name === 'sentence' ? 'sentence' : 'word', charIndex, charLength),
                 onEnd: () => speaking?.kind === 'device' && finishSpeaking(false),
@@ -106,16 +125,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
             // playing (max a few seconds), then leave the call.
             endedByAgent = true;
             stopListening();
-            Promise.all([player.whenIdle(5000), voice.whenIdle(8000)]).then(() => {
+            Promise.all([player.whenIdle(5000), voice.whenIdle(8000), modelVoice.whenIdle(8000)]).then(() => {
               player.stop();
               voice.stop();
+              modelVoice.stop();
               onEvent({ type: 'end_call', reason: message.reason });
             });
+          } else if (message.type === 'lang') {
+            // The server noticed which language the user speaks: listen in it
+            setHeardLanguage(message.code);
           } else onEvent(message);
         },
         onClose: () => {
           ended = true;
           stopListening();
+          engine.releaseAfterCall();
           if (!endedByAgent) onEvent({ type: 'ended' });
         },
         onError: () => onEvent({ type: 'error', error: { code: 'network' } }),
@@ -147,6 +171,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (!speaking) return;
         player.stop();
         voice.stop();
+        modelVoice.stop();
         socket.send({ type: 'barge_in' });
         finishSpeaking(true);
         onEvent({ type: 'barge_in' });
@@ -164,12 +189,93 @@ export function createCallApi(http, { voiceSocketUrl }) {
         }
         if (isFinal) {
           turns.add(clean);
-          onEvent({ type: 'caption', role: 'user', text: turns.pending(), final: false });
+          const script = scriptLanguage(clean);
+          if (script && script !== 'hi' && script !== heardLang) setHeardLanguage(script);
         } else {
-          turns.stillTalking();
+          turns.stillTalking(clean);
           socket.send({ type: 'user_speaking' });
-          const sofar = turns.pending();
-          onEvent({ type: 'caption', role: 'user', text: sofar ? `${sofar} ${clean}` : clean, final: false });
+        }
+        // Live caption: exactly what was heard so far, in the script it was spoken
+        onEvent({ type: 'caption', role: 'user', text: turns.pending(), final: false });
+      }
+
+      /** Listen in another language from now on (Hindi + Hinglish share hi-IN). */
+      function setHeardLanguage(code) {
+        if (!code || code === heardLang) return;
+        heardLang = code;
+        recognizer?.setLanguage(code);
+      }
+
+      /* ---- On-device listening: Silero VAD cuts the turn, Whisper writes it ---- */
+      async function startModelListening() {
+        if (listenMode === 'model' || ended || sttGuard.tripped) return;
+        try {
+          const started = await engine.startVad(micStream, {
+            silenceMs: 1600,
+            onSpeechStart: () => !speaking && !muted && socket.send({ type: 'user_speaking' }),
+            onSpeechEnd: (audio) => onModelUtterance(audio),
+          });
+          if (ended) return started.destroy();
+          vad = started;
+          // Hand over from the fallback the call started on
+          if (recorder && recorder.state !== 'inactive') {
+            recorder.onstop = null;
+            recorder.ondataavailable = null;
+            recorder.stop();
+          }
+          recorder = null;
+          recognizer?.stop();
+          recognizer = null;
+          turns.clear();
+          listenMode = 'model';
+        } catch {
+          sttGuard.trip(); // VAD could not start here: stay on the fallback
+        }
+      }
+
+      async function onModelUtterance(audio) {
+        if (muted || ended || speaking) return; // B0SS talking: barge-in is the level detector's job
+        onEvent({ type: 'caption', role: 'user', text: '…', final: false });
+        const t0 = performance.now();
+        try {
+          const out = await engine.transcribeOnDevice(audio, { userLanguage: language });
+          const ms = performance.now() - t0;
+          const text = String(out.text ?? '').trim();
+          if (text && !isLikelyEcho(text, spoken, Date.now())) {
+            onEvent({ type: 'caption', role: 'user', text, final: false });
+            socket.send({ type: 'text', text });
+            const lang = preferHindiOverUrdu(out.language, language);
+            if (lang && lang !== heardLang) heardLang = lang;
+          } else onEvent({ type: 'caption', role: 'user', text: '', final: false });
+          if (sttGuard.record(ms) || engine.lowMemory()) fallBackFromModel();
+        } catch {
+          fallBackFromModel();
+        }
+      }
+
+      /** Whisper too slow or failed on this device: the rest of the call uses the fallback. */
+      function fallBackFromModel() {
+        sttGuard.trip();
+        if (listenMode !== 'model' || ended) return;
+        vad?.destroy?.();
+        vad = null;
+        startFallbackListening();
+      }
+
+      function startFallbackListening() {
+        if (serverStt) {
+          listenMode = 'server';
+          recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
+          // The server drops audio while B0SS speaks; don't even send it
+          recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && socket.sendBinary(event.data);
+          recorder.start(AUDIO_CHUNK_MS);
+        } else if (Recognition) {
+          listenMode = 'device';
+          recognizer = createRecognizer({ language: heardLang, onHeard, onRestart: () => turns.promoteTail(), isActive: () => !ended && !muted });
+          if (!muted) recognizer.start();
+        } else {
+          listenMode = null;
+          onEvent({ type: 'error', error: { code: 'no_speech_input' } });
         }
       }
 
@@ -190,9 +296,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (recorder && recorder.state !== 'inactive') recorder.stop();
         micStream?.getTracks().forEach((track) => track.stop());
         recognizer?.stop();
+        vad?.destroy?.();
+        vad = null;
         levelMeter?.stop();
         turns.clear();
+        unsubscribeEngine?.();
       }
+      let unsubscribeEngine = null;
 
       try {
         micStream = await navigator.mediaDevices.getUserMedia({
@@ -201,19 +311,14 @@ export function createCallApi(http, { voiceSocketUrl }) {
         levelMeter = createLevelMeter(micStream, (level) => {
           if (!muted && detector.update(level, Date.now(), { assistantSpeaking: Boolean(speaking) })) bargeIn();
           // Server STT: tell the server the user finished, so it transcribes the whole turn
-          if (serverStt && !muted && !speaking && endOfTurn.update(level, Date.now())) endServerTurn();
+          if (listenMode === 'server' && !muted && !speaking && endOfTurn.update(level, Date.now())) endServerTurn();
         });
-        if (serverStt) {
-          recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
-          // The server drops audio while B0SS speaks; don't even send it
-          recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && socket.sendBinary(event.data);
-          recorder.start(AUDIO_CHUNK_MS);
-        } else if (Recognition) {
-          recognizer = createRecognizer({ language, onHeard, isActive: () => !ended && !muted });
-          recognizer.start();
-        } else {
-          onEvent({ type: 'error', error: { code: 'no_speech_input' } });
-        }
+        // Order: on-device Whisper (once loaded) -> server Whisper -> browser recogniser.
+        // The call starts at once on the fallback and switches when the model is ready.
+        startFallbackListening();
+        unsubscribeEngine = engine.subscribe((st) => {
+          if (st.listen === 'ready' && listenMode !== 'model' && !ended) startModelListening();
+        });
       } catch {
         onEvent({ type: 'error', error: { code: 'mic_blocked' } });
       }
@@ -227,13 +332,18 @@ export function createCallApi(http, { voiceSocketUrl }) {
           }
           if (muted) {
             recognizer?.stop();
+            vad?.pause?.();
             turns.clear();
-          } else recognizer?.start();
+          } else {
+            recognizer?.start();
+            vad?.start?.();
+          }
           socket.send({ type: 'mute', muted });
         },
         setSpeaker(on) {
           player.setMuted(!on);
           voice.setMuted(!on);
+          modelVoice.setMuted(!on);
         },
         async end() {
           ended = true;
@@ -241,6 +351,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
           stopListening();
           player.stop();
           voice.stop();
+          modelVoice.stop();
+          engine.releaseAfterCall();
           socket.close();
           await http.post(`/calls/${callId}/end`).catch(() => {});
         },
@@ -253,18 +365,24 @@ export function createCallApi(http, { voiceSocketUrl }) {
 /* Device speech recognition (continuous, restarts itself)                  */
 /* ------------------------------------------------------------------------ */
 
-const RECOGNITION_LANG = { en: 'en-IN', hi: 'hi-IN', hinglish: 'en-IN' };
-
-function createRecognizer({ language, onHeard, isActive }) {
+/*
+  The browser recogniser stops by itself after a silence or ~60 s; it is
+  restarted for the whole call. A restart can end a phrase without a final
+  result, so onRestart lets the turn buffer keep those last words.
+  setLanguage() switches the locale (abort + restart in the new language).
+*/
+function createRecognizer({ language, onHeard, onRestart, isActive }) {
   let recognition = null;
   let running = false;
   let wanted = false;
+  let lang = recognitionLang(language);
 
   const make = () => {
     const r = new Recognition();
-    r.lang = RECOGNITION_LANG[language] ?? 'en-IN';
+    r.lang = lang;
     r.continuous = true;
     r.interimResults = true;
+    r.maxAlternatives = 1;
     r.onresult = (event) => {
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         const result = event.results[i];
@@ -273,8 +391,9 @@ function createRecognizer({ language, onHeard, isActive }) {
     };
     r.onend = () => {
       running = false;
+      onRestart?.();
       // Browsers stop after a silence; keep listening for the whole call
-      if (wanted && isActive()) setTimeout(() => wanted && isActive() && start(), 150);
+      if (wanted && isActive()) setTimeout(() => wanted && isActive() && start(), 120);
     };
     r.onerror = (event) => {
       if (event.error === 'not-allowed' || event.error === 'service-not-allowed') wanted = false;
@@ -296,6 +415,20 @@ function createRecognizer({ language, onHeard, isActive }) {
 
   return {
     start,
+    setLanguage(code) {
+      const next = recognitionLang(code);
+      if (next === lang) return;
+      lang = next;
+      const was = wanted;
+      try {
+        recognition?.abort();
+      } catch {
+        /* not started */
+      }
+      recognition = null; // the next start() builds one in the new language
+      running = false;
+      if (was && isActive()) setTimeout(() => isActive() && start(), 120);
+    },
     stop() {
       wanted = false;
       try {
@@ -359,8 +492,9 @@ function loadVoices(timeoutMs = VOICES_WAIT_MS) {
 }
 
 /*
-  Speaks B0SS's replies with a device voice. Voice choice (user's pick, else
-  "Microsoft Mark" and other male voices) is in features/call/voiceChoice.js.
+  Speaks B0SS's replies with a device voice, sentence by sentence (rate
+  0.97, pitch 1, short pauses). Voice choice (user's pick, else a Natural
+  neural voice, then Google, then local) is in features/call/voiceChoice.js.
   Callbacks: onStart (audio began), onBoundary({ charIndex, charLength, name })
   per word/sentence when the voice reports them, onEnd (finished, failed or
   stuck: a watchdog ends a line that never reports `end`).
@@ -392,35 +526,56 @@ function createDeviceVoice(voiceId) {
         return;
       }
       synth.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = SPEECH_RATE;
-      utterance.volume = muted ? 0 : 1;
-      utterance.onstart = () => onStart?.();
-      utterance.onboundary = (event) => {
-        onBoundary?.({ charIndex: event.charIndex ?? 0, charLength: event.charLength ?? 0, name: event.name ?? 'word' });
-        pulseSpeech(0.9);
-      };
+      // Sentence by sentence with a short breath in between: sounds like a
+      // person talking, not one long robotic run-on.
+      const chunks = speechChunks(text);
+      const offsets = [];
+      let at = 0;
+      for (const c of chunks) {
+        const i = text.indexOf(c, at);
+        offsets.push(i < 0 ? at : i);
+        at = (i < 0 ? at : i) + c.length;
+      }
+      const line = { text }; // identifies this reply while it plays
+      current = line;
       const done = () => {
-        if (current !== utterance) return;
+        if (current !== line) return;
         clearTimeout(watchdog);
+        clearTimeout(fallbackTimer);
         current = null;
         onEnd?.();
         notifyIdle();
       };
-      utterance.onend = done;
-      utterance.onerror = done;
-      current = utterance;
-      // Voices may still be loading on the first reply of a session
       loadVoices().then((voices) => {
-        if (current !== utterance) return; // stopped meanwhile
+        if (current !== line) return; // stopped meanwhile
         const v = pickDeviceVoice(voices, language, preferredUri);
-        if (v) {
-          utterance.voice = v;
-          utterance.lang = v.lang;
-        }
         // Some browsers drop an utterance silently; never leave the call "speaking"
-        watchdog = setTimeout(done, estimateSpeechMs(text) * 3 + 5000);
-        synth.speak(utterance);
+        watchdog = setTimeout(done, estimateSpeechMs(text) * 3 + 5000 + chunks.length * SENTENCE_PAUSE_MS);
+        const sayChunk = (index) => {
+          if (current !== line) return;
+          if (index >= chunks.length) return done();
+          const utterance = new SpeechSynthesisUtterance(chunks[index]);
+          utterance.rate = SPEECH_RATE;
+          utterance.pitch = SPEECH_PITCH;
+          utterance.volume = muted ? 0 : 1;
+          if (v) {
+            utterance.voice = v;
+            utterance.lang = v.lang;
+          }
+          if (index === 0) utterance.onstart = () => onStart?.();
+          utterance.onboundary = (event) => {
+            onBoundary?.({ charIndex: offsets[index] + (event.charIndex ?? 0), charLength: event.charLength ?? 0, name: event.name ?? 'word' });
+            pulseSpeech(0.9);
+          };
+          const next = () => {
+            if (current !== line) return;
+            fallbackTimer = setTimeout(() => sayChunk(index + 1), index + 1 < chunks.length ? SENTENCE_PAUSE_MS : 0);
+          };
+          utterance.onend = next;
+          utterance.onerror = next;
+          synth.speak(utterance);
+        };
+        sayChunk(0);
       });
     },
     whenIdle(timeoutMs = 8000) {
@@ -439,6 +594,106 @@ function createDeviceVoice(voiceId) {
       clearTimeout(fallbackTimer);
       clearTimeout(watchdog);
       if (was) synth?.cancel();
+      notifyIdle();
+    },
+  };
+}
+
+/*
+  Kokoro (on-device) voice, same interface as createDeviceVoice. Sentences
+  are generated in the worker one ahead of playback, so the next one is ready
+  when the current one ends. If the first sentence takes longer than ~2 s the
+  reply is handed to the browser voice instead (onSlow), so B0SS never sits
+  silent waiting for the model.
+*/
+function createModelVoice() {
+  let ctx = null;
+  let muted = false;
+  let current = null; // { text, sources: [] }
+  const idleWaiters = [];
+  const notifyIdle = () => {
+    while (idleWaiters.length) idleWaiters.shift()();
+  };
+  const fallback = createDeviceVoice(null);
+  const FIRST_CHUNK_MS = 2000;
+
+  function play(audio, sampleRate, line) {
+    ctx = ctx ?? new (window.AudioContext || window.webkitAudioContext)();
+    const buffer = ctx.createBuffer(1, audio.length, sampleRate);
+    buffer.copyToChannel(audio, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const gain = ctx.createGain();
+    gain.gain.value = muted ? 0 : 1;
+    src.connect(gain).connect(ctx.destination);
+    line.sources.push({ src, gain });
+    return new Promise((resolve) => {
+      src.onended = resolve;
+      src.start();
+    });
+  }
+
+  return {
+    speak(text, language, cbs = {}) {
+      const chunks = speechChunks(text);
+      const line = { text, sources: [] };
+      current = line;
+      const finish = () => {
+        if (current !== line) return;
+        current = null;
+        cbs.onEnd?.();
+        notifyIdle();
+      };
+      (async () => {
+        let next = chunks.length ? engine.synthesizeOnDevice(chunks[0]) : null;
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i += 1) {
+          let out;
+          try {
+            out = i === 0 ? await Promise.race([next, new Promise((_, rej) => setTimeout(() => rej(new Error('slow')), FIRST_CHUNK_MS))]) : await next;
+          } catch {
+            if (current !== line) return;
+            // Too slow / failed: the browser voice says the rest of this reply
+            current = null;
+            fallback.speak(chunks.slice(i).join(' '), language, { ...cbs, onStart: i === 0 ? cbs.onStart : undefined });
+            return;
+          }
+          if (current !== line) return;
+          next = i + 1 < chunks.length ? engine.synthesizeOnDevice(chunks[i + 1]) : null;
+          if (i === 0) cbs.onStart?.();
+          cbs.onBoundary?.({ charIndex: offset, charLength: chunks[i].length, name: 'sentence' });
+          pulseSpeech(0.9);
+          await play(out.audio, out.sampleRate, line);
+          offset += chunks[i].length + 1;
+          if (current !== line) return;
+          if (i + 1 < chunks.length) await new Promise((r) => setTimeout(r, SENTENCE_PAUSE_MS));
+        }
+        finish();
+      })();
+    },
+    whenIdle(timeoutMs = 8000) {
+      if (!current) return fallback.whenIdle(timeoutMs);
+      return new Promise((resolve) => {
+        idleWaiters.push(resolve);
+        setTimeout(resolve, timeoutMs);
+      });
+    },
+    setMuted(value) {
+      muted = value;
+      fallback.setMuted(value);
+      for (const s of current?.sources ?? []) s.gain.gain.value = value ? 0 : 1;
+    },
+    stop() {
+      const was = current;
+      current = null;
+      for (const s of was?.sources ?? []) {
+        try {
+          s.src.stop();
+        } catch {
+          /* already ended */
+        }
+      }
+      fallback.stop();
       notifyIdle();
     },
   };
