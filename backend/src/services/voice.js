@@ -530,24 +530,55 @@ export function attachVoiceServer(httpServer) {
       if (!authed) ws.close(4401, 'auth timeout');
     }, 5000);
 
-    /** Saves one spoken turn into the hunt the call was opened from. */
-    async function saveToChat(role, content) {
-      if (!content || !authed) return;
+    /**
+     * Saves one spoken turn into the hunt the call was opened from. Returns
+     * the saved message, or null when there was nothing to save — or when
+     * `isStale` says a newer turn arrived while this one was being written:
+     * a superseded reply is never saved (the ~1 ms window between the
+     * caller's staleness check and the write is closed here, at the write).
+     */
+    async function saveToChat(role, content, { isStale = null } = {}) {
+      if (!content || !authed) return null;
       try {
         const { addMessage, touchChat, createChat } = await import('./chats.js');
         if (!chatId) {
           // Call started from the home screen: the hunt is created on the first
           // spoken turn, exactly like typing the first message. Never a second one.
-          if (role !== 'user') return;
+          if (role !== 'user') return null;
           const chat = await createChat(authed.userId, { title: content.replace(/\s+/g, ' ').trim().slice(0, 60) || 'Voice call' });
           chatId = chat.id;
           await userData(authed.userId).calls.patch(callId, { chatId }).catch(() => {});
           send({ type: 'chat', chatId });
         }
-        await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId } });
+        // Last check before the write: a newer turn may have arrived while
+        // the imports above were loading. (A turn that arrives during the
+        // write itself is caught by the caller's post-save check + rollback.)
+        if (isStale?.()) return null;
+        const message = await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId } });
         if (role === 'assistant') await touchChat(authed.userId, chatId, { preview: content.replace(/\s+/g, ' ').trim().slice(0, 120) });
+        return message;
       } catch (err) {
         logger.debug({ err: err.message }, 'saving a call turn to the hunt failed');
+        return null;
+      }
+    }
+
+    /**
+     * Rolls back a reply a newer turn superseded before it was spoken: out
+     * of the call transcript and out of the hunt, so the user never sees a
+     * reply they never heard. The history entry is removed by identity (a
+     * newer turn may have pushed its own entries after it). The chat-list
+     * preview keeps the stale text until the next assistant message
+     * overwrites it — cosmetic, and it fixes itself.
+     */
+    async function rollbackUnspoken(entry, saved) {
+      const i = history.indexOf(entry);
+      if (i !== -1) history.splice(i, 1);
+      if (saved?.id) {
+        try {
+          const { deleteMessage } = await import('./chats.js');
+          await deleteMessage(authed.userId, chatId, saved.id);
+        } catch { /* already gone, or the chat vanished */ }
       }
     }
 
@@ -750,11 +781,14 @@ export function attachVoiceServer(httpServer) {
      * turn flipped the shared `lang` meanwhile) and an isStale check: when a
      * newer turn arrived, this line is never sent — the newer turn answers
      * both. Lines without a turn (hang-up, idle check-in, ring opening) use
-     * the current language and are never stale.
+     * the current language and are never stale. Returns `{ interrupted,
+     * sent }`: `sent` is false when no caption or audio went out at all, so
+     * the caller can tell a reply that was never spoken from one the user
+     * heard (partly) before barging in.
      */
     async function speak(text, { langCode = lang.code, isStale = null } = {}) {
       const stale = () => isStale?.() ?? false;
-      if (stale()) return { interrupted: true };
+      if (stale()) return { interrupted: true, sent: false };
       send({ type: 'state', state: 'speaking' });
       idle?.pause();
       audioBuf = []; // nothing heard before or during this line is the user
@@ -764,6 +798,7 @@ export function attachVoiceServer(httpServer) {
       spokenLines.push(line);
       if (spokenLines.length > 4) spokenLines.shift();
       let sentAudio = false;
+      let sent = false; // any caption or audio frame went out for this line
       try {
         const v = voiceForLanguage(voiceId, langCode);
         // Only the spoken version drops links, code and symbols; the caption keeps all.
@@ -776,8 +811,9 @@ export function attachVoiceServer(httpServer) {
           // voice speaks the reply instead.
           const [first, rest] = splitFirstSentence(say);
           const audio = await edgeSpeech(first, { voice: edge, lang: langCode });
-          if (stale()) return { interrupted: true };
+          if (stale()) return { interrupted: true, sent };
           if (audio) {
+            sent = true;
             send({ type: 'caption', role: 'assistant', text, final: true });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest });
             sentAudio = true;
@@ -790,7 +826,8 @@ export function attachVoiceServer(httpServer) {
           }
         } else if (v && !v.startsWith('device:') && say) {
           const audio = await synthesize({ voiceId: v, text: say });
-          if (stale()) return { interrupted: true };
+          if (stale()) return { interrupted: true, sent };
+          sent = true;
           send({ type: 'caption', role: 'assistant', text, final: true });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
           sentAudio = true;
@@ -798,8 +835,9 @@ export function attachVoiceServer(httpServer) {
           // Optional OpenAI-compatible server voice (off by default). A device
           // voice the user picked always wins.
           const audio = await serverSpeech(say);
-          if (stale()) return { interrupted: true };
+          if (stale()) return { interrupted: true, sent };
           if (audio) {
+            sent = true;
             send({ type: 'caption', role: 'assistant', text, final: true });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
             sentAudio = true;
@@ -809,17 +847,18 @@ export function attachVoiceServer(httpServer) {
         /* no TTS: the client voices the caption itself */
       }
       if (!sentAudio) {
-        if (stale()) return { interrupted: true };
+        if (stale()) return { interrupted: true, sent };
+        sent = true;
         send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode) });
       }
-      if (!playbackAcks) return { interrupted: false };
+      if (!playbackAcks) return { interrupted: false, sent };
       // Wait for the client to say it finished (or a generous safety timeout).
       const result = await new Promise((resolve) => {
         const timer = setTimeout(() => finish({ interrupted: false }), estimateSpeechMs(text) * 2 + 4000);
         function finish(out = { interrupted: false }) {
           clearTimeout(timer);
           if (speaking?.done === finish) speaking = null;
-          resolve(out);
+          resolve({ ...out, sent });
         }
         speaking = { done: finish };
       });
@@ -829,12 +868,16 @@ export function attachVoiceServer(httpServer) {
       return result;
     }
 
-    async function hangUp(reason, line) {
+    // The goodbye is spoken in the language of the turn that asked for it
+    // (passed in), not the shared `lang`: a newer turn may have flipped that
+    // while this call was hanging up. Idle hang-ups pass nothing and use the
+    // current language, which is the user's latest one.
+    async function hangUp(reason, line, langCode = lang.code) {
       idle?.stop();
       busy = true;
       if (line) {
         history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
-        await speak(line);
+        await speak(line, { langCode });
       }
       await userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason }).catch(() => {});
       await endCall(authed.userId, callId).catch(() => {});
@@ -913,15 +956,30 @@ export function attachVoiceServer(httpServer) {
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {
         await saveToChat('assistant', reply);
-        await hangUp('user_asked', reply);
+        await hangUp('user_asked', reply, turnLang.code);
         return;
       }
       // A newer turn may have arrived while the reply was being made or
       // saved: it answers both, so this one is never pushed, saved or spoken.
+      // The save and the speak are both guarded, and a reply that went stale
+      // in between — saved, but never spoken — is rolled back here, so the
+      // hunt never keeps a reply the user never heard.
       if (isStale()) return;
-      history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });
-      await saveToChat('assistant', reply);
-      await speak(reply, { langCode: turnLang.code, isStale });
+      const entry = { role: 'assistant', text: reply, at: new Date().toISOString() };
+      history.push(entry);
+      const saved = await saveToChat('assistant', reply, { isStale });
+      if (isStale()) {
+        await rollbackUnspoken(entry, saved);
+        return;
+      }
+      const said = await speak(reply, { langCode: turnLang.code, isStale });
+      if (isStale() && !said.sent) {
+        // Superseded while speaking, before a single caption or audio frame
+        // went out: same rollback. A reply the user heard (even partly,
+        // before barging in) stays in the hunt.
+        await rollbackUnspoken(entry, saved);
+        return;
+      }
       if (isStale()) return; // cut off and already answering something newer
       // Persist the transcript on the call record.
       await userData(authed.userId).calls.patch(callId, { transcript: history }).catch(() => {});

@@ -65,6 +65,35 @@ test('chat replies follow the user, switching per message', async () => {
   assert.equal(await send('Thanks, now summarise it in English'), 'Done. I looked into that and recorded what I found.');
 });
 
+test('a message folded mid-turn is answered in ITS language, not the turn\'s first one', async () => {
+  // Turn starts in English ("fold test one" takes a slow first step, so the
+  // fold can land mid-turn); a Hindi message folded in must retarget the
+  // reply language — before the fix the system prompt still said English.
+  const u = await signup('Fold Lang Tester');
+  const chat = await request.post('/v1/chats').set(auth(u.token)).send({});
+  const chatId = chat.body.id;
+  const stream = readStream(`/v1/chats/${chatId}/messages`, u.token, { body: { content: 'fold test one' }, timeoutMs: 30000 });
+  const { Job } = await import('../src/db/models/ops.js');
+  const waitFor = async (fn, { timeoutMs = 10000, label = 'condition' } = {}) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const v = await fn().catch(() => null);
+      if (v) return v;
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  };
+  await waitFor(() => Job.exists({ chatId, kind: 'turn', status: 'running' }), { timeoutMs: 10000, label: 'turn running' });
+  await new Promise((r) => setTimeout(r, 250));
+  const extra = await request.post(`/v1/chats/${chatId}/inputs`).set(auth(u.token)).send({ content: 'मुझे अब तक क्या मिला बताओ' });
+  assert.equal(extra.status, 202, JSON.stringify(extra.body));
+  assert.equal(extra.body.folded, true);
+  const events = await stream;
+  const done = events.find((e) => e.type === 'done');
+  assert.ok(done, 'turn finished');
+  assert.equal(done.data.message.content, 'हो गया। मैंने देख लिया और जो मिला वह नोट कर लिया।');
+});
+
 test('teardown', async () => {
   await t.teardown();
 });

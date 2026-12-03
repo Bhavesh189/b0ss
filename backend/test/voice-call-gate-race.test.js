@@ -106,6 +106,45 @@ test('Hindi message mid-turn gets a Hindi reply, not the stale English one', asy
   assert.ok(edgeCalls >= 1, 'the stubbed Edge TTS was used');
 });
 
+test('a superseded voice reply is neither spoken nor saved in the hunt', async () => {
+  // Same race as the test above, but the stale turn's reply was already
+  // saved in the hunt before speak() refused to send it: the user never
+  // heard it, so it must not stay in the chat history either.
+  const call = await request.post('/v1/calls').set(auth(admin.token)).send({ voiceId: null });
+  assert.equal(call.status, 201, JSON.stringify(call.body));
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);
+  const frames = [];
+  ws.on('message', (raw, isBinary) => { if (!isBinary) frames.push(JSON.parse(raw.toString())); });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'auth', token: admin.token, caps: ['playback'] }));
+  await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'listening'), { label: 'listening' });
+  const acker = setInterval(() => {
+    if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
+  }, 150);
+  // Turn A, in English. Wait for the 'speaking' state: that frame is sent
+  // from speak(), which runs only after the reply was saved — so B now
+  // lands while A is parked inside speak(), after the save, before a single
+  // caption or audio frame went out.
+  ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
+  await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'speaking'), { label: 'A speaking' });
+  assert.equal(replies(frames).length, 0, 'A is still inside speak(): no reply out yet');
+  // Turn B, in Hindi, supersedes A before anything of A was spoken.
+  ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
+  await waitFor(() => replies(frames).some((f) => f.text.includes('ज़रूर')), { label: 'Hindi reply' });
+  await new Promise((r) => setTimeout(r, 800));
+  clearInterval(acker);
+  ws.close();
+
+  const { userData } = await import('../src/storage/userData.js');
+  const record = await userData(admin.user.id).calls.get(call.body.callId);
+  assert.ok(record?.chatId, 'the call saved its hunt');
+  const list = await request.get(`/v1/chats/${record.chatId}/messages`).set(auth(admin.token));
+  const texts = list.body.items.map((m) => [m.role, m.content]);
+  assert.ok(!texts.some(([role, c]) => role === 'assistant' && c === 'Sure, I am on it.'), `the superseded reply must not be saved: ${JSON.stringify(texts)}`);
+  assert.ok(texts.some(([role, c]) => role === 'user' && c === 'hello'), 'the user turn itself stays');
+  assert.ok(texts.some(([role, c]) => role === 'assistant' && c.includes('ज़रूर')), 'the Hindi reply is saved');
+});
+
 test('teardown', async () => {
   setEdgeFetch(null);
   await t.teardown();

@@ -142,9 +142,13 @@ function decide(messages) {
     if (!r) return { content: '', toolCalls: [] };
     return { content: `Final: ${r.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
   }
-  // Typing while B0SS replies: every "fold" message is answered in ONE reply
+  // Typing while B0SS replies: every "fold" message is answered in ONE reply.
+  // A fold in another language (e.g. Hindi folded into an English turn) is
+  // NOT answered here: it falls through to the language rule below, which
+  // reads the system prompt the agent retargeted for the folded message.
   const folds = messages.filter((m) => m.role === 'user' && /^fold test/i.test(String(m.content)));
-  if (folds.length && /^fold test/i.test(String(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '')) || (folds.length && messages.at(-1)?.role === 'system' && /while you were working/.test(messages.at(-1).content))) {
+  const allUserAreFoldTest = messages.filter((m) => m.role === 'user').every((m) => /^fold test/i.test(String(m.content)));
+  if (allUserAreFoldTest && folds.length && /^fold test/i.test(String(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '')) || (allUserAreFoldTest && folds.length && messages.at(-1)?.role === 'system' && /while you were working/.test(messages.at(-1).content))) {
     const answered = messages.some((m) => m.role === 'assistant' && /^Together:/.test(String(m.content)));
     if (!answered) {
       if (!hasToolCall(messages, 'memory_search') && folds.length === 1) return { content: 'Looking…', toolCalls: [{ id: 'call_fold1', name: 'memory_search', arguments: JSON.stringify({ query: 'fold' }) }], delayMs: 1500 };

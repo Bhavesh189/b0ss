@@ -196,6 +196,24 @@ export async function deleteUserMessage(userId, chatId, messageId) {
 }
 
 /**
+ * Deletes exactly ONE message, any role: rolling back a voice reply that a
+ * newer turn superseded before it was ever spoken (voice.js). Only that
+ * message goes — never anything after it. Other devices drop it via the
+ * `message_deleted` live-sync event, same as deleteUserMessage.
+ */
+export async function deleteMessage(userId, chatId, messageId) {
+  await getChatRecord(userId, chatId);
+  await userData(userId)
+    .messages(chatId)
+    .update((items) => {
+      const i = items.findIndex((m) => m.id === messageId);
+      if (i === -1) throw errors.notFound('Message');
+      items.splice(i, 1);
+    });
+  await publishUserEvent(userId, 'message_deleted', { chatId, messageId });
+}
+
+/**
  * Puts the files B0SS wrote this turn on one of its replies (when the turn's
  * last bubble was already saved before the files were known). Only assistant
  * messages; the records come from buildMessageAttachments (already checked).

@@ -91,6 +91,23 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
   return lines.filter((l) => l !== '').join('\n');
 }
 
+/**
+ * Retargets the reply language mid-turn: rewrites the "latest message is in
+ * …" sentence in the system prompt (built once at turn start) to the
+ * language of the message just folded in. When compaction already replaced
+ * the prompt with a summary, the sentence is gone — then a short system note
+ * carries the language instead (the newest instruction wins).
+ */
+function retargetLanguage(transcript, name) {
+  const line = `Their latest message is in ${name}, so reply in ${name}.`;
+  const first = transcript[0];
+  if (first?.role === 'system' && /Their latest message is in .*?, so reply in .*?\./.test(first.content)) {
+    first.content = first.content.replace(/Their latest message is in .*?, so reply in .*?\./, line);
+    return;
+  }
+  transcript.push({ role: 'system', content: line });
+}
+
 /** The blocked message + B0SS's predefined recharge reply, both saved in the hunt. Exported for the voice gate: a blocked voice turn saves the same exchange. */
 export async function saveRechargeExchange(userId, chatId, { content, replyTo, details }) {
   const kind = details?.variant === 'blocked' ? 'blocked' : 'recharge';
@@ -624,6 +641,13 @@ export async function runTurn(job) {
     // Always close the bubble (even an empty one): the reply continues BELOW the new messages.
     await closeSegment('segment', { before: inputs[0].id });
     for (const m of inputs) transcript.push({ role: 'user', content: userTurnContent(m) });
+    // A folded message may be in another language than the turn started in:
+    // the reply must follow the message it answers. The system prompt's
+    // language line is built once at turn start, so retarget it here (or,
+    // when compaction already replaced the prompt, say it in the note below).
+    // Too short to tell ("ok"): keep the turn's language.
+    const foldedLang = detectLanguage(inputs.at(-1)?.content)?.name;
+    if (foldedLang) retargetLanguage(transcript, foldedLang);
     transcript.push({ role: 'system', content: 'The user sent the message(s) above while you were working. Take them into account together with the task and answer everything in one reply (do not answer each separately, do not repeat what you already said).' });
     await save();
     return true;
