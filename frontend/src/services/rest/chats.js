@@ -12,12 +12,16 @@ export function createChatsApi(http) {
     // Streams events: user_message, status, tool, approval, delta, done, error (see docs/API_CONTRACT.md).
     // Hunts run on the server: aborting this stream only detaches; use cancel() to stop the work.
     // `replyToId`: the message this one replies to (the server builds the quote itself).
-    sendMessage: (chatId, { content, attachmentIds = [], editOf, replyToId }, { onEvent, signal }) =>
+    // `nonStop`: the hunt keeps going after a final answer until Stop, the balance runs out, or the scope is exhausted.
+    sendMessage: (chatId, { content, attachmentIds = [], editOf, replyToId, nonStop }, { onEvent, signal }) =>
       http.stream(`/chats/${chatId}/messages`, {
-        body: { content, attachmentIds, editOf, replyToId },
+        body: { content, attachmentIds, editOf, replyToId, ...(nonStop ? { nonStop: true } : {}) },
         onEvent,
         signal,
       }),
+
+    // This hunt's spend so far (tokens + $), from the provider's usage events
+    spend: (chatId) => http.get(`/chats/${chatId}/spend`),
 
     // A message typed while B0SS is still replying: folded into the running turn
     // (the open stream keeps showing the reply). Answers { message, folded }.

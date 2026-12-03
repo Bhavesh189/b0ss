@@ -40,9 +40,18 @@ function splitCodeBlocks(text) {
 const BULLET = /^\s*[-*]\s+/;
 const NUMBERED = /^\s*\d+[.)]\s+/;
 const HEADING = /^(#{1,4})\s+(.*)$/;
+// A table row: "| a | b |" (pipes at the edges optional). The separator row
+// is cells of dashes/colons: "| --- | :---: |".
+const TABLE_ROW = /^\s*\|.*\|\s*$/;
+const TABLE_SEP = /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/;
 
-// Walks the lines once and groups them into headings, lists and paragraphs,
-// so a heading or list doesn't need a blank line before it.
+function tableCells(line) {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((c) => c.trim());
+}
+
+// Walks the lines once and groups them into headings, lists, tables and
+// paragraphs, so a heading or list doesn't need a blank line before it.
 function renderTextBlock(text) {
   const blocks = [];
   let current = null;
@@ -52,8 +61,23 @@ function renderTextBlock(text) {
     blocks.push(current);
   };
 
-  for (const line of text.split('\n')) {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     if (!line.trim()) {
+      current = null;
+      continue;
+    }
+    // GFM table: header row, separator row, then body rows.
+    if (TABLE_ROW.test(line) && TABLE_SEP.test(lines[i + 1] ?? '')) {
+      const rows = [tableCells(line)];
+      i += 2; // skip the separator
+      while (i < lines.length && TABLE_ROW.test(lines[i])) {
+        rows.push(tableCells(lines[i]));
+        i += 1;
+      }
+      i -= 1; // the for-loop's i += 1 lands on the first non-table line
+      blocks.push({ type: 'table', rows });
       current = null;
       continue;
     }
@@ -70,6 +94,31 @@ function renderTextBlock(text) {
 
   return blocks.map((block, index) => {
     if (block.type === 'heading') return <h4 key={index}>{renderInline(block.lines[0])}</h4>;
+    if (block.type === 'table') {
+      const [head, ...body] = block.rows;
+      return (
+        <div key={index} className="markdown-table__wrap">
+          <table className="markdown-table">
+            <thead>
+              <tr>
+                {head.map((cell, i) => (
+                  <th key={i}>{renderInline(cell)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {body.map((row, r) => (
+                <tr key={r}>
+                  {row.map((cell, i) => (
+                    <td key={i}>{renderInline(cell)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    }
     if (block.type === 'ul' || block.type === 'ol') {
       const List = block.type;
       return (

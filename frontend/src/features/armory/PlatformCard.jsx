@@ -91,7 +91,9 @@ export default function PlatformCard({ platform, onConnect, onDisconnect, onUpda
           {platform.counts && (
             <div>
               <dt>{t('armory.dataLabel')}</dt>
-              <dd>{t('armory.counts', platform.counts)}</dd>
+              <dd>
+                {t('armory.countsPrograms', { programs: platform.counts.programs })} · {t('armory.countsReports', { reports: platform.counts.reports })}
+              </dd>
             </div>
           )}
         </dl>

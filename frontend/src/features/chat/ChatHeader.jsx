@@ -27,7 +27,7 @@ const openAvatar = () => {
 // the avatar as a small DP (with the live step title), like an assistant's
 // profile picture. On the home screen (no chatId) there is no title row.
 // While the desktop side panel is open it shows the avatar, so the DP hides.
-export default function ChatHeader({ chatId, title, canManage = false }) {
+export default function ChatHeader({ chatId, title, canManage = false, spend = null }) {
   const { settings } = useSettings();
   const isPhone = useMediaQuery('(max-width: 760px)');
   const navigate = useNavigate();
@@ -68,6 +68,12 @@ export default function ChatHeader({ chatId, title, canManage = false }) {
       {chatId ? <h1 className="chat-header__title">{title}</h1> : <h1 className="visually-hidden">{title}</h1>}
 
       <div className="chat-header__actions">
+        {/* This hunt's spend so far (tokens + $), from the provider's usage events; only once a hunt has spent something */}
+        {spend?.current?.tokens > 0 && (
+          <span className="chat-header__spend" title={t('chat.huntSpend', { tokens: spend.current.tokens.toLocaleString('en-US'), cost: `$${spend.current.costUsd.toFixed(spend.current.costUsd < 0.01 ? 4 : 2)}` })}>
+            {t('chat.huntSpend', { tokens: spend.current.tokens.toLocaleString('en-US'), cost: `$${spend.current.costUsd.toFixed(spend.current.costUsd < 0.01 ? 4 : 2)}` })}
+          </span>
+        )}
         {/* Phones: no header Call button (it sat hidden behind the DP); Call lives in the avatar sheet */}
         {FEATURES.voiceCall && !isPhone && (
           <Link to={callPath(chatId)} className="chat-header__call">

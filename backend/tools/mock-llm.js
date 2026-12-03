@@ -88,6 +88,19 @@ function decide(messages) {
     }
     return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
   }
+  // Non-stop hunts: report a P1, give a progress reply, then end the hunt
+  // with hunt_complete (only when the loop keeps going after the reply).
+  if (/non-stop hunt/i.test(user)) {
+    if (!hasToolCall(messages, 'write_report')) {
+      return { content: 'Hunting…', toolCalls: [{ id: 'call_ns1', name: 'write_report', arguments: JSON.stringify({ title: 'XSS on search', markdown: '# XSS on search\n\nSeverity: P1\n\nReflected XSS in the search box.' }) }] };
+    }
+    if (!hasToolCall(messages, 'hunt_complete')) {
+      const saidProgress = messages.some((m) => m.role === 'assistant' && /Found a P1 XSS/.test(String(m.content)));
+      if (!saidProgress) return { content: 'Found a P1 XSS on the search box. Report written.', toolCalls: [] };
+      return { content: '', toolCalls: [{ id: 'call_ns2', name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Tested everything in scope: search, login, profile. One P1 found and reported.' }) }] };
+    }
+    return { content: 'Done.', toolCalls: [] };
+  }
   if (/thanks b0ss/i.test(user)) {
     if (!hasToolCall(messages, 'react_to_message')) {
       return { content: '', toolCalls: [{ id: 'call_react1', name: 'react_to_message', arguments: JSON.stringify({ emoji: '🙏' }) }] };
@@ -290,6 +303,9 @@ export function createMockLlmServer() {
             send({ tool_calls: [{ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } }] });
           });
           res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: decision.toolCalls.length ? 'tool_calls' : 'stop' }] })}\n\n`);
+          // The real providers report usage on the final chunk when
+          // stream_options.include_usage is set (llm.js asks for it).
+          res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } })}\n\n`);
           res.write('data: [DONE]\n\n');
           res.end();
         } else {

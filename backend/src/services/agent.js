@@ -38,6 +38,9 @@ import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { publishUserEvent } from './userEvents.js';
 import { detectLanguage } from './language.js';
+import { appendHuntLog, machineSnapshot } from './huntLog.js';
+import { huntSpendForJob } from './metering.js';
+import { userData } from '../storage/userData.js';
 
 const WAITING = Symbol('waiting-for-user');
 
@@ -114,7 +117,7 @@ export function accountNameLine(userName, { email = null, calledName = null } = 
 // Turn entry point (called from the chats route)
 // ---------------------------------------------------------------------------
 
-export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null, replyToId = null }, { deviceHash = null } = {}) {
+export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null, replyToId = null, nonStop = false }, { deviceHash = null } = {}) {
   const chat = await getChatRecord(userId, chatId);
   // Reply to a message: checked (400) before anything is used or written; the
   // quote is taken from the stored message, never from the client.
@@ -177,7 +180,7 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
       return { job: active, userMessage, folded: true };
     }
     // The turn finished in the meantime: this message starts the next one.
-    const job = await enqueueJob(userId, { kind: 'turn', chatId, title: `Hunt: ${chat.title || content.slice(0, 60)}`, payload: { chatId, userMessageId: userMessage.id, ...(gate.free ? { freeTurn: true } : {}) } });
+    const job = await enqueueJob(userId, { kind: 'turn', chatId, title: `Hunt: ${chat.title || content.slice(0, 60)}`, payload: { chatId, userMessageId: userMessage.id, ...(gate.free ? { freeTurn: true } : {}), ...(nonStop ? { nonStop: true } : {}) } });
     await publishUserEvent(userId, 'chat_status', { chatId, running: true });
     kickInlineWorker();
     return { job, userMessage, folded: false };
@@ -204,7 +207,7 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     kind: 'turn',
     chatId,
     title: `Hunt: ${chat.title || content.slice(0, 60)}`,
-    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf), ...(gate.free ? { freeTurn: true } : {}) },
+    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf), ...(gate.free ? { freeTurn: true } : {}), ...(nonStop ? { nonStop: true } : {}) },
   });
   await publishUserEvent(userId, 'chat_status', { chatId, running: true });
   kickInlineWorker();
@@ -440,6 +443,78 @@ function isProviderSideFailure(err) {
   return ['server', 'ai_not_configured', 'rate_limited'].includes(err?.code);
 }
 
+// ---------------------------------------------------------------------------
+// Non-stop hunts (Bhavesh, 2026-12-03)
+// ---------------------------------------------------------------------------
+
+/** What the agent is told after each final answer in a non-stop hunt. */
+const NONSTOP_CONTINUE = `This is a non-stop hunt: do NOT stop here. Pick the next untested in-scope surface and keep hunting with your tools. Only call hunt_complete when you have tested everything in scope and there is nothing left worth trying. If you have found a bug, write its report and add it to the War Room before moving on.`;
+
+/** Tools whose calls are scope-checked (the one guardrail). */
+const SCOPE_TOOLS = new Set(['http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan', 'tls_check', 'browser_open', 'run_command']);
+
+function scopeDecisionFor(name, args, result) {
+  if (result?.ok === false && /scope/i.test(String(result?.error ?? ''))) return 'refused (out of scope)';
+  if (SCOPE_TOOLS.has(name)) return 'allowed (in scope)';
+  return null;
+}
+
+/** A confirmed bug, from a tool result — or null when the call recorded none. */
+function findingFromToolCall(name, args, result) {
+  if (!result?.ok) return null;
+  if (name === 'add_graph_node' && args?.type === 'finding') {
+    return { label: String(args.label ?? '').slice(0, 200), severity: String(args.severity ?? 'info'), evidence: String(args.evidence ?? '').slice(0, 300) };
+  }
+  if (name === 'write_report') {
+    const md = String(args?.markdown ?? '');
+    const sev = (md.match(/\b(P[1-4]|critical|high|medium|low)\b/i) ?? [])[0] ?? 'unrated';
+    return { label: String(args?.title ?? 'Report').slice(0, 200), severity: sev.toLowerCase(), reportPath: result.markdownPath ?? null };
+  }
+  return null;
+}
+
+const formatTokens = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
+
+/**
+ * Final summary of a non-stop hunt: every confirmed bug (War Room findings
+ * for this hunt first, then reports written this turn), plus what it cost.
+ * Spend comes from the provider's own usage events for this hunt's jobs.
+ */
+async function buildHuntSummary(userId, chatId, job, { outcome, reason, findings, tokensUsed, steps, phase }) {
+  const spend = await huntSpendForJob(job).catch(() => null);
+  const nodes = await userData(userId).graphNodes.find((n) => n.chatId === chatId && n.type === 'finding').catch(() => []);
+  const seen = new Set();
+  const lines = [];
+  for (const n of nodes) {
+    const key = `${n.severity}:${n.label}`.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lines.push(`- **${n.severity ?? 'info'}** — ${n.label}${n.evidence ? ` (${String(n.evidence).slice(0, 200)})` : ''}`);
+  }
+  for (const f of findings ?? []) {
+    const key = `${f.severity}:${f.label}`.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lines.push(`- **${f.severity}** — ${f.label}${f.reportPath ? ` (report: ${f.reportPath})` : ''}`);
+  }
+  const outcomeText =
+    {
+      completed: 'Hunt finished',
+      phase_cap: 'Hunt paused at the phase limit',
+      budget: 'Hunt stopped — balance ran out',
+      stopped: 'Hunt stopped',
+    }[outcome] ?? 'Hunt finished';
+  const tokens = spend?.tokens ?? tokensUsed;
+  const usd = spend?.costUsd ?? null;
+  const parts = [
+    `## ${outcomeText}`,
+    reason ? String(reason).slice(0, 300) : '',
+    lines.length ? `**Findings (${lines.length}):**\n${lines.join('\n')}` : 'No confirmed bugs found.',
+    `Spent: ${formatTokens(tokens)} tokens${usd != null ? ` · $${usd.toFixed(2)}` : ''} · ${steps} steps · ${phase + 1} phase${phase === 0 ? '' : 's'}.`,
+  ];
+  return parts.filter((p) => p !== '').join('\n\n');
+}
+
 export async function runTurn(job) {
   const userId = String(job.userId);
   const chatId = job.chatId;
@@ -452,6 +527,11 @@ export async function runTurn(job) {
   let transcript = checkpoint.messages ?? null; // LLM messages (system + history), restored on resume
   let steps = checkpoint.steps ?? 0;
   let tokensUsed = checkpoint.tokensUsed ?? 0;
+  // Prompt/completion split (the provider reports both): kept apart so the
+  // per-hunt spend view prices them right instead of folding everything
+  // into promptTokens. tokensUsed stays the sum, for the budget check.
+  let promptTokens = checkpoint.promptTokens ?? 0;
+  let completionTokens = checkpoint.completionTokens ?? 0;
   let replyText = checkpoint.replyText ?? '';
   // Workspace files written / shared this turn: attached to the final reply as file chips
   let turnFiles = checkpoint.turnFiles ?? [];
@@ -459,7 +539,18 @@ export async function runTurn(job) {
   const owner = await User.findById(userId, { isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
   const budget = job.payload?.freeTurn ? config.FREE_MESSAGE_TOKEN_BUDGET : isAdminUser(owner) ? Infinity : config.AGENT_TOKEN_BUDGET_PER_HUNT;
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, replyText, turnFiles });
+  // Non-stop hunts (Bhavesh, 2026-12-03): the turn keeps going in phases
+  // until the user stops it, the balance runs out, or the scope is exhausted.
+  // The one free message never goes non-stop (its small cap is the point).
+  const nonStop = Boolean(job.payload?.nonStop) && !job.payload?.freeTurn;
+  let phase = checkpoint.phase ?? 0; // phases used so far in this hunt
+  let phaseTokens = checkpoint.phaseTokens ?? 0; // tokens in the current phase
+  let findings = checkpoint.findings ?? []; // confirmed bugs, announced as found
+  let huntDoneReason = checkpoint.huntDoneReason ?? null;
+  let stalls = 0; // final answers in a row with no tool call (non-stop only)
+  let huntOutcome = null; // completed | phase_cap | budget | stopped — for the final summary
+
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles });
   let lastSegment = null; // the newest reply bubble already saved in this turn
 
   // Text written so far becomes its own bubble, so what comes next (after a card,
@@ -566,11 +657,29 @@ export async function runTurn(job) {
       deltaBuffer = '';
     };
 
-    for (; steps < config.AGENT_MAX_STEPS; steps += 1) {
+    for (;; steps += 1) {
       const freshJob = await Job.findById(job._id).lean();
       if (freshJob?.cancelRequested || freshJob?.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
       await takeNewInputs();
-      if (tokensUsed > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
+      if (!nonStop) {
+        if (steps >= config.AGENT_MAX_STEPS) break;
+        if (tokensUsed > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
+      } else if (steps >= config.AGENT_MAX_STEPS || phaseTokens > budget) {
+        // Phase boundary, NOT a stop: compact the history, start a fresh
+        // phase and keep hunting. The 400K cap is a compaction point here.
+        if (phase + 1 >= config.NONSTOP_MAX_PHASES) {
+          huntOutcome = 'phase_cap';
+          break;
+        }
+        phase += 1;
+        steps = 0;
+        phaseTokens = 0;
+        transcript = await compactHistory(transcript);
+        transcript.push({ role: 'system', content: NONSTOP_CONTINUE });
+        await appendHuntLog(userId, chatId, { kind: 'phase', jobId: String(job._id), phase, steps, tokensUsed, ...machineSnapshot() });
+        await save();
+        continue;
+      }
       // The one free message: once 60% of its small budget (or 6 steps) is used,
       // the model gets no more tools and must answer, so the reply always lands.
       const wrapUp = Boolean(job.payload?.freeTurn) && (tokensUsed > budget * 0.6 || steps >= config.FREE_MESSAGE_MAX_STEPS);
@@ -598,7 +707,18 @@ export async function runTurn(job) {
         },
       });
       tokensUsed += (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0);
+      promptTokens += res.usage?.prompt_tokens ?? 0;
+      completionTokens += res.usage?.completion_tokens ?? 0;
+      phaseTokens += (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0);
       await flushDelta();
+      await appendHuntLog(userId, chatId, {
+        kind: 'llm', jobId: String(job._id), phase, step: steps,
+        model: res.model, tokens: (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0),
+        promptTokens: res.usage?.prompt_tokens ?? 0, completionTokens: res.usage?.completion_tokens ?? 0,
+        toolCalls: (res.toolCalls ?? []).map((tc) => tc.name),
+        reason: String(res.content ?? '').slice(0, 300),
+        ...machineSnapshot(),
+      });
       await save();
 
       if (!res.toolCalls?.length) {
@@ -607,19 +727,33 @@ export async function runTurn(job) {
         transcript.push({ role: 'assistant', content: res.content || '' });
         if (await takeNewInputs()) continue;
         transcript.pop();
-        break;
+        if (!nonStop) break;
+        // Non-stop: a final answer is a progress update, not the end. Keep
+        // hunting — unless the model has nothing left to add twice in a row,
+        // in which case the scope is, for it, exhausted.
+        stalls += 1;
+        if (stalls >= 2) {
+          huntOutcome = 'completed';
+          huntDoneReason = huntDoneReason ?? 'The agent had nothing more to add.';
+          break;
+        }
+        transcript.push({ role: 'system', content: NONSTOP_CONTINUE });
+        await save();
+        continue;
       }
+      stalls = 0; // a tool call means the hunt is still moving
 
       // Tool calls run ONE AT A TIME (the server has 1 GB RAM): each starts as soon as the
       // previous one finishes, then all results are fed back together.
       const results = [];
       const settled = [];
+      const newFindings = []; // confirmed bugs from this round of tool calls
       for (const tc of res.toolCalls) {
         const toolDef = tools.find((t) => t.name === tc.name);
         const args = JSON.parse(tc.arguments || '{}');
         if (toolDef && ACTION_TOOLS.has(tc.name)) {
-          const findings = await checkBeforeAct(userId, chatId, tc.name, args);
-          if (findings) transcript.push({ role: 'system', content: findings });
+          const lookback = await checkBeforeAct(userId, chatId, tc.name, args);
+          if (lookback) transcript.push({ role: 'system', content: lookback });
         }
         // Live step title ("Scanning ports on api.example.com"), secrets redacted.
         // Quiet tools (an emoji reaction) are not shown as a step.
@@ -627,9 +761,27 @@ export async function runTurn(job) {
           const step = toolStatus(tc.name, args);
           await emitStatus(userId, chatId, step.state, step.label, step.action);
         }
+        const toolStarted = Date.now();
         const result = await runTool(ctx, tools, tc);
+        const toolMs = Date.now() - toolStarted;
         turnFiles = addTurnFiles(turnFiles, filesFromToolCall(tc.name, args, result));
         settled.push({ tc, result });
+        // A confirmed bug: record it, and tell the agent to announce it in
+        // its reply text right now (the final summary lists it again).
+        const finding = findingFromToolCall(tc.name, args, result);
+        if (finding) {
+          findings.push(finding);
+          newFindings.push(finding);
+        }
+        await appendHuntLog(userId, chatId, {
+          kind: 'tool', jobId: String(job._id), phase, step: steps, tool: tc.name, args,
+          ms: toolMs, ok: result?.ok !== false,
+          ...(result?.error ? { error: String(result.error).slice(0, 300) } : {}),
+          result: JSON.stringify(result ?? {}).slice(0, 500),
+          scopeDecision: scopeDecisionFor(tc.name, args, result),
+          reason: String(res.content ?? '').slice(0, 300),
+          ...machineSnapshot(),
+        });
       }
       // The assistant message with the tool calls comes before the tool results.
       transcript.push({
@@ -641,6 +793,11 @@ export async function runTurn(job) {
         results.push({ tc, result });
         transcript.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 8000) });
         if (!isQuietTool(tc.name)) await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: `${tc.name}`, status: 'done', progress: 1 } });
+      }
+      // Announce each confirmed bug at once: the agent says so in its reply
+      // text now, instead of saving it up for the end of the hunt.
+      for (const f of newFindings) {
+        transcript.push({ role: 'system', content: `[system] A finding was just recorded: ${f.severity} — ${f.label}. Announce it to the user in your reply text now, with its severity, the proof, and the report link if there is one. Do not wait until the end of the hunt.` });
       }
       await save();
 
@@ -655,13 +812,28 @@ export async function runTurn(job) {
         await save();
         throw new WaitingError();
       }
+      // Non-stop only: the agent itself says the scope is exhausted.
+      const done = results.find((r) => r.result?.huntComplete);
+      if (done) {
+        huntOutcome = 'completed';
+        huntDoneReason = done.result.reason ?? 'Scope exhausted.';
+        await save();
+        break;
+      }
       if (!res.toolCalls.every((tc) => isQuietTool(tc.name))) {
         await emitStatus(userId, chatId, 'thinking', turn.label === 'Thinking…' ? 'Reviewing results…' : turn.label, 'think');
       }
     }
 
-    if (steps >= config.AGENT_MAX_STEPS) {
+    if (!nonStop && steps >= config.AGENT_MAX_STEPS) {
       replyText += '\n\nI hit the step limit for this hunt, so I stopped here. Ask me to continue and I will pick up where I left off.';
+    }
+    if (nonStop) {
+      // The hunt ended (scope exhausted, phase cap, or the model ran dry):
+      // finish with a summary of everything found and spent.
+      const summary = await buildHuntSummary(userId, chatId, job, { outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings, tokensUsed, promptTokens, completionTokens, steps, phase });
+      if (summary) replyText += `\n\n${summary}`;
+      await appendHuntLog(userId, chatId, { kind: 'end', jobId: String(job._id), phase, outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings: findings.length, tokensUsed, ...machineSnapshot() });
     }
 
     // Save the reply, update the hunt, extract memories, notify.
@@ -705,11 +877,23 @@ export async function runTurn(job) {
     recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'done' } }); // never throws; don't delay the job's release
     // Memory extraction runs in the background; a failure must not fail the hunt.
     extractMemories(userId, chatId, await allMessages(userId, chatId)).catch((err) => logger.debug({ err: err.message }, 'memory extraction failed'));
-    await Job.updateOne({ _id: job._id }, { $set: { usage: { promptTokens: tokensUsed, completionTokens: 0, steps } } });
+    await Job.updateOne({ _id: job._id }, { $set: { usage: { promptTokens, completionTokens, steps } } });
     return { messageId: assistantMessage.id };
   } catch (err) {
     if (err.waiting) throw err; // re-thrown so the worker leaves the job `waiting`
     const code = err.code === 'cancelled' ? 'cancelled' : err.code ?? 'server';
+    // Non-stop hunts end with a summary even when they stop early (the user
+    // pressed Stop, or the balance ran out): the partial reply carries it.
+    if (nonStop && ['budget_exceeded', 'recharge_required', 'cancelled'].includes(code)) {
+      huntOutcome = code === 'cancelled' ? 'stopped' : 'budget';
+      const summary = await buildHuntSummary(userId, chatId, job, {
+        outcome: huntOutcome,
+        reason: code === 'cancelled' ? 'You stopped the hunt.' : 'The balance ran out.',
+        findings, tokensUsed, promptTokens, completionTokens, steps, phase,
+      }).catch(() => '');
+      if (summary) replyText += `\n\n${summary}`;
+      await appendHuntLog(userId, chatId, { kind: 'end', jobId: String(job._id), phase, outcome: huntOutcome, reason: code, findings: findings.length, tokensUsed, ...machineSnapshot() }).catch(() => {});
+    }
     // The one free message failed before any reply reached the user (AI
     // provider error, AI not configured, rate limit): give it back, and don't
     // retry this job (a retry would run on a message that is no longer spent).

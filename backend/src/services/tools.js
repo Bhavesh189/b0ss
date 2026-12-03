@@ -917,6 +917,19 @@ export function buildTools(ctx) {
         return { ok: true, chain: { id: chain.id, severity: chain.severity, steps: chain.steps.length } };
       },
     ),
+    // Non-stop hunts only (see services/agent.js): the agent's own signal
+    // that the scope is truly exhausted and the hunt may end with a summary.
+    // Offered only when the turn runs in non-stop mode.
+    ...(job?.payload?.nonStop
+      ? [
+          tool(
+            'hunt_complete',
+            'End a non-stop hunt: call this ONLY when you have tested everything in scope and there is nothing left worth trying, or when you have found and reported everything worth reporting. The hunt then ends with a final summary of all findings.',
+            obj({ reason: str('Why the hunt is done: what was tested, what is left (nothing), and how many findings were confirmed') }, ['reason']),
+            async ({ reason }) => ({ ok: true, huntComplete: true, reason: String(reason ?? '').slice(0, 500) }),
+          ),
+        ]
+      : []),
   ];
 }
 

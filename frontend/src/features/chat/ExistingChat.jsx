@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Button from '../../components/Button';
 import Skeleton from '../../components/Skeleton';
 import { EmptyState, ErrorState } from '../../components/StateMessage';
 import { ROUTES } from '../../config/app';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
+import { api } from '../../services';
 import { t } from '../../i18n';
 import ChatHeader from './ChatHeader';
 import DockedCards from './DockedCards';
@@ -53,6 +54,20 @@ export default function ExistingChat({ chatId }) {
   const startReply = useCallback((message) => setReplyTo(quoteOf(message)), []);
   const cancelReply = useCallback(() => setReplyTo(null), []);
 
+  // This hunt's spend (tokens + $), refreshed when a reply finishes
+  const [spend, setSpend] = useState(null);
+  const refreshSpend = useCallback(() => {
+    api.chats.spend(chatId).then(setSpend).catch(() => {});
+  }, [chatId]);
+  useEffect(() => {
+    if (chat.status === 'ready') refreshSpend();
+  }, [chat.status, refreshSpend]);
+  const wasReplying = useRef(false);
+  useEffect(() => {
+    if (wasReplying.current && !chat.isReplying) refreshSpend();
+    wasReplying.current = chat.isReplying;
+  }, [chat.isReplying, refreshSpend]);
+
   const send = (payload) => {
     chat.send({ ...payload, replyTo });
     setReplyTo(null);
@@ -61,7 +76,7 @@ export default function ExistingChat({ chatId }) {
 
   return (
     <section className="chat-page">
-      <ChatHeader chatId={chatId} title={chat.chat?.title || t('chat.untitled')} canManage={chat.status === 'ready'} />
+      <ChatHeader chatId={chatId} title={chat.chat?.title || t('chat.untitled')} canManage={chat.status === 'ready'} spend={spend} />
 
       <div className="chat-page__body" ref={containerRef}>
         {chat.status === 'loading' && (

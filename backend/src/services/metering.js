@@ -30,6 +30,7 @@ import { isTestMode } from './platformState.js';
 import { logger } from '../lib/logger.js';
 import { User } from '../db/models/account.js';
 import { UsageEvent, UsageCounter } from '../db/models/billing.js';
+import { Job } from '../db/models/ops.js';
 
 const als = new AsyncLocalStorage();
 
@@ -215,6 +216,42 @@ function fillDays(rows, days) {
     out.push({ date: d, tokens: map.get(d) ?? 0 });
   }
   return out;
+}
+
+/**
+ * Per-hunt spend (non-stop hunts, Bhavesh 2026-12-03): tokens and $ for one
+ * turn job plus its sub-agents, from the provider's own usage events.
+ * The usage rows are written by recordUsage right after each AI call, so a
+ * hunt that just ended may lag by a moment; the caller falls back to the
+ * turn's own counted tokens when the events total is still 0.
+ */
+export async function huntSpendForJob(job) {
+  if (!dbReady()) return { tokens: 0, costUsd: 0, calls: 0, promptTokens: 0, completionTokens: 0 };
+  const ids = [String(job._id)];
+  // Sub-agents of this hunt (one level; nesting is capped at depth 2).
+  const children = await Job.find({ parentJobId: job._id }, { _id: 1 }).lean().catch(() => []);
+  for (const c of children) ids.push(String(c._id));
+  const rows = await UsageEvent.aggregate([
+    { $match: { jobId: { $in: ids } } },
+    { $group: { _id: null, tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' }, calls: { $sum: 1 }, promptTokens: { $sum: '$promptTokens' }, completionTokens: { $sum: '$completionTokens' } } },
+  ]);
+  const r = rows[0] ?? { tokens: 0, costUsd: 0, calls: 0, promptTokens: 0, completionTokens: 0 };
+  return { tokens: r.tokens, costUsd: round(r.costUsd), calls: r.calls, promptTokens: r.promptTokens, completionTokens: r.completionTokens };
+}
+
+/** Spend for one chat: the latest hunt (turn job + sub-agents) and the all-time total. */
+export async function chatSpend(userId, chatId) {
+  if (!dbReady()) return { current: null, total: { tokens: 0, costUsd: 0, calls: 0 } };
+  const latest = await Job.findOne({ userId, chatId, kind: 'turn' }).sort({ createdAt: -1 }).lean();
+  const totalRows = await UsageEvent.aggregate([
+    { $match: { userId: oid(userId), chatId: String(chatId) } },
+    { $group: { _id: null, tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' }, calls: { $sum: 1 } } },
+  ]);
+  const t = totalRows[0] ?? { tokens: 0, costUsd: 0, calls: 0 };
+  return {
+    current: latest ? { ...(await huntSpendForJob(latest)), jobId: String(latest._id), status: latest.status } : null,
+    total: { tokens: t.tokens, costUsd: round(t.costUsd), calls: t.calls },
+  };
 }
 
 /** Admin "Usage" tab: spend, revenue and top spenders. */

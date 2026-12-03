@@ -218,14 +218,14 @@ export function useChat(chatId) {
   });
 
   const sendInternal = useCallback(
-    ({ content, attachments = [], editOf, replyTo = null }) => {
+    ({ content, attachments = [], editOf, replyTo = null, nonStop = false }) => {
       // `replyTo` is only shown locally until the server's copy (with its own quote) arrives
       const userMessage = { id: clientId('user'), role: 'user', content, attachments, createdAt: new Date().toISOString(), isPending: true, ...(replyTo ? { replyTo } : {}) };
       const reply = placeholderReply();
       setMessages((current) => [...current, userMessage, reply]);
 
       return streamReply(
-        (options) => api.chats.sendMessage(chatId, { content, attachmentIds: attachments.map((file) => file.id), editOf, replyToId: replyTo?.messageId }, options),
+        (options) => api.chats.sendMessage(chatId, { content, attachmentIds: attachments.map((file) => file.id), editOf, replyToId: replyTo?.messageId, nonStop }, options),
         { replyId: reply.id, userTempId: userMessage.id },
       );
     },

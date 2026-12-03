@@ -94,6 +94,12 @@ const schema = z.object({
   AGENT_MAX_CONCURRENT_JOBS_PER_USER: int(3),
   // Hard cap for one hunt turn (prompt + completion tokens across all steps).
   AGENT_TOKEN_BUDGET_PER_HUNT: int(400_000),
+  // Non-stop hunts (Bhavesh, 2026-12-03): a hunt keeps going in phases until
+  // the user stops it, the balance runs out, or the scope is exhausted. Each
+  // phase is at most AGENT_MAX_STEPS steps / AGENT_TOKEN_BUDGET_PER_HUNT
+  // tokens (the cap becomes a compaction point, not a stop). This is the
+  // runaway guard: after this many phases the hunt ends with a summary.
+  NONSTOP_MAX_PHASES: int(20),
 
   // --- Spending control (tokens are prompt + completion as reported by the provider) ---
   // Free tokens every account gets per calendar month (UTC), used before the purchased

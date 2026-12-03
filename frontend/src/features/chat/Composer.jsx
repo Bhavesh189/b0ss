@@ -34,6 +34,10 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
     onText: (spoken) => setText((current) => (current ? `${current} ${spoken}` : spoken)),
   });
 
+  // Non-stop hunt: the turn keeps going after a final answer until Stop, the
+  // balance runs out, or the scope is exhausted. Per message, off by default.
+  const [nonStop, setNonStop] = useState(false);
+
   const isTooLong = text.length > LIMITS.messageMaxLength;
   // Sending never waits for the reply: while B0SS is replying, a new message
   // is folded into the running turn (useChat), so the user can keep typing.
@@ -97,7 +101,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
 
   const submit = () => {
     if (!canSend) return;
-    onSend({ content: text.trim(), attachments: attachments.uploaded });
+    onSend({ content: text.trim(), attachments: attachments.uploaded, nonStop });
     setText('');
     attachments.clear();
     if (dictation.isListening) dictation.stop();
@@ -212,6 +216,22 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
             )}
           </div>
         </div>
+      </div>
+
+      {/* Below the box on purpose: the input row (attach / mic / send) is untouched on PC and phone */}
+      <div className="composer__nonstop">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={nonStop}
+          aria-label={t('chat.nonStop')}
+          className={`composer__switch${nonStop ? ' composer__switch--on' : ''}`}
+          onClick={() => setNonStop((value) => !value)}
+        >
+          <span className="composer__switch-knob" />
+        </button>
+        <span className="composer__nonstop-label">{t('chat.nonStop')}</span>
+        <span className="composer__nonstop-hint">{t('chat.nonStopHint')}</span>
       </div>
 
       {showHint && (

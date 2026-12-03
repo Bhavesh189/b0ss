@@ -1,5 +1,6 @@
 /**
  * /admin/platform — the owner's switches in the Admin panel:
+ *   GET    /admin/hunt-logs/:userId/:chatId  structured hunt log + spend for one hunt
  *   GET    /admin/platform                 mode + owners + granted admins
  *   PUT    /admin/platform/mode            { mode: 'test' | 'production' }
  *   PUT    /admin/platform/limits          { testMessageLimit?: 1..1000, freeMessageLimit?: 0..1000 }
@@ -32,6 +33,8 @@ import { User } from '../db/models/account.js';
 import { queueHealth } from '../services/jobs.js';
 import { serverHealth } from '../services/serverHealth.js';
 import { adminListPayments, reviewPayment } from '../services/payments.js';
+import { readHuntLog } from '../services/huntLog.js';
+import { chatSpend } from '../services/metering.js';
 
 export function adminRoutes() {
   const r = Router();
@@ -63,6 +66,24 @@ export function adminRoutes() {
   // Read-only: nothing here can stop or restart the server (it runs non-stop).
   r.get('/admin/health', adminOnly, asyncHandler(async (_req, res) => {
     res.json(await serverHealth({ queue: await queueHealth().catch(() => null) }));
+  }));
+
+  // Structured hunt log (Bhavesh, 2026-12-03): one JSONL line per agent step
+  // for a hunt, plus what that hunt spent. Admin-only; the log never holds
+  // message text or secrets (args are redacted at write time).
+  r.get('/admin/hunt-logs/:userId/:chatId', adminOnly, validate({
+    params: z.object({
+      userId: z.string().regex(/^[0-9a-fA-F]{24}$/),
+      chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/),
+    }),
+    query: z.object({ limit: z.string().max(4).optional() }),
+  }), asyncHandler(async (req, res) => {
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+    const [entries, spend] = await Promise.all([
+      readHuntLog(req.params.userId, req.params.chatId, { limit }),
+      chatSpend(req.params.userId, req.params.chatId),
+    ]);
+    res.json({ entries, spend });
   }));
 
   r.get('/admin/platform', adminOnly, asyncHandler(async (_req, res) => {

@@ -109,3 +109,17 @@
     color: var(--text-muted);
   }
 }
+
+/* This hunt's spend (tokens + $): quiet, one line, hides on narrow screens
+   so the title and the avatar DP keep their room. */
+.chat-header__spend {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+@media (max-width: 760px) {
+  .chat-header__spend {
+    display: none;
+  }
+}

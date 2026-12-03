@@ -16,6 +16,7 @@ import { deviceHashFromReq } from '../services/messageGate.js';
 import { chatRunning, chatBusy, listJobs } from '../services/jobs.js';
 import { lastSeq } from '../storage/eventLog.js';
 import { huntSteps } from '../services/huntSteps.js';
+import { chatSpend } from '../services/metering.js';
 
 const idParam = z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
 const pageQuery = z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() });
@@ -43,6 +44,13 @@ export function chatRoutes() {
     res.json(await withStatus(req.userId, await chats.getChatRecord(req.userId, req.params.chatId).then((c) => chats.toChat(c))));
   }));
 
+  // What this hunt has spent so far (latest hunt + all-time for the chat),
+  // from the provider's own usage events. The user sees it in the chat header.
+  r.get('/chats/:chatId/spend', validate({ params: idParam }), asyncHandler(async (req, res) => {
+    await chats.getChatRecord(req.userId, req.params.chatId);
+    res.json(await chatSpend(req.userId, req.params.chatId));
+  }));
+
   r.patch('/chats/:chatId', validate({ params: idParam, body: z.object({ title: z.string().trim().min(1).max(LIMITS.titleChars) }).strict() }), asyncHandler(async (req, res) => {
     res.json(await withStatus(req.userId, await chats.renameChat(req.userId, req.params.chatId, req.body.title)));
   }));
@@ -66,6 +74,9 @@ export function chatRoutes() {
       attachmentIds: z.array(z.string().regex(/^file_[A-Za-z0-9_-]+$/)).max(LIMITS.attachmentsPerMessage).optional(),
       editOf: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
       replyToId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
+      // Non-stop hunt: keep hunting in phases until Stop, the balance runs
+      // out, or the scope is exhausted (never for the one free message).
+      nonStop: z.boolean().optional(),
     }).strict(),
   }), asyncHandler(async (req, res) => {
     // Stream only this turn's events (replay from just before the new user message).
