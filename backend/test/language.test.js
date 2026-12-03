@@ -28,6 +28,20 @@ test('detectLanguage', () => {
   assert.equal(callLine('checkIn', 'ta'), 'Anything else? Otherwise I will hang up.');
 });
 
+test('when the client sees done, the turn job is already released', async () => {
+  // Race (flaky under load): 'done' used to be emitted while the job was
+  // still 'running', so a message posted right after the reply folded into
+  // the finished turn and was never answered — the stream handed back the
+  // old reply as the new message's answer.
+  const { Job } = await import('../src/db/models/ops.js');
+  const u = await signup('Release Tester');
+  const chat = await request.post('/v1/chats').set(auth(u.token)).send({});
+  const events = await readStream(`/v1/chats/${chat.body.id}/messages`, u.token, { body: { content: 'Please check what we have so far' } });
+  assert.ok(events.find((e) => e.type === 'done'), 'turn finished');
+  const job = await Job.findOne({ userId: u.user.id, chatId: chat.body.id, kind: 'turn' }).sort({ createdAt: -1 }).lean();
+  assert.equal(job?.status, 'done', 'job released by the time done is seen');
+});
+
 test('chat replies follow the user, switching per message', async () => {
   const u = await signup('Lang Tester');
   const chat = await request.post('/v1/chats').set(auth(u.token)).send({});

@@ -13,6 +13,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import WebSocket from 'ws';
 
 process.env.ADMIN_EMAILS = 'r18-admin@example.com,r18-admin2@example.com';
 process.env.TEST_SIGNUP_CREDITS = '0';
@@ -225,6 +226,87 @@ test('platform limits accept the new caps and reject bad values', async () => {
   const plain = await signup();
   const denied = await request.put('/v1/admin/platform/limits').set(auth(plain.token)).send({ guestTokenCap: 1 });
   assert.equal(denied.status, 403);
+});
+
+async function waitFor(fn, { timeoutMs = 10000, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await Promise.resolve().then(fn).catch(() => null);
+    if (v) return v;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+/** Opens a voice call over the WS and waits until it is listening. */
+async function openCall(token) {
+  const call = await request.post('/v1/calls').set(auth(token)).send({ voiceId: null });
+  assert.equal(call.status, 201, JSON.stringify(call.body));
+  const ws = new WebSocket(`${t.base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);
+  const frames = [];
+  ws.on('message', (raw, isBinary) => { if (!isBinary) frames.push(JSON.parse(raw.toString())); });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'auth', token, caps: ['playback'] }));
+  await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'listening'), { label: 'listening' });
+  return { call: call.body, ws, frames };
+}
+
+test('blocked user: a voice turn gets the 403 AND the exchange is saved in the hunt', async () => {
+  const victim = await signup();
+  // The call is opened while the account is fine, then it is blocked mid-call
+  // (an admin blocks it, or the device-abuse rule fires): the next spoken turn
+  // is refused over the socket, exactly like the chat gate refuses it.
+  const { ws, frames } = await openCall(victim.token);
+  await User.updateOne({ _id: victim.user.id }, { $set: { blockedAt: new Date(), blockedReason: 'admin' } });
+  ws.send(JSON.stringify({ type: 'text', text: 'hunt example.com' }));
+  const err = await waitFor(() => frames.find((f) => f.type === 'error'), { label: 'blocked error frame' });
+  assert.equal(err.error.code, 'account_blocked');
+  assert.equal(err.error.details.variant, 'blocked');
+  assert.ok(err.error.details.savedUserMessageId, 'saved user message id in the error details');
+  assert.ok(err.error.details.savedReplyId, 'saved reply id in the error details');
+  const chatFrame = frames.find((f) => f.type === 'chat');
+  assert.ok(chatFrame?.chatId, 'the hunt the exchange was saved in');
+  ws.close();
+  // Same as the chat gate: the spoken turn and the predefined blocked notice
+  // are in the hunt, so a reload shows the same exchange.
+  const messages = await waitFor(async () => {
+    const r = await request.get(`/v1/chats/${chatFrame.chatId}/messages`).set(auth(victim.token));
+    return r.body.items?.some((m) => m.role === 'assistant' && m.notice?.kind === 'blocked') ? r : null;
+  }, { label: 'blocked exchange saved' });
+  assert.deepEqual(messages.body.items.filter((m) => m.role === 'user').map((m) => m.content), ['hunt example.com']);
+  const reply = messages.body.items.find((m) => m.role === 'assistant');
+  assert.equal(reply.notice.kind, 'blocked');
+  assert.match(reply.content, /Support/);
+});
+
+test('GET /me/usage carries the token-cap fields', async () => {
+  // Guest: 15K lifetime cap, 25K per message.
+  const guest = await request.post('/v1/auth/guest').send({ deviceId: newDevice() });
+  await seedFreeTokens(guest.body.user.id, 6_000);
+  const guestUsage = await request.get('/v1/me/usage').set(auth(guest.body.token));
+  assert.equal(guestUsage.status, 200);
+  assert.deepEqual(guestUsage.body.tokens.caps, {
+    lifetime: { cap: 15_000, used: 6_000, remaining: 9_000 },
+    perMessage: 25_000,
+  });
+  // Free email user: 50K lifetime cap.
+  const free = await signup();
+  await seedFreeTokens(free.user.id, 50_000);
+  const freeUsage = await request.get('/v1/me/usage').set(auth(free.token));
+  assert.equal(freeUsage.body.tokens.caps.lifetime.cap, 50_000);
+  assert.equal(freeUsage.body.tokens.caps.lifetime.used, 50_000);
+  assert.equal(freeUsage.body.tokens.caps.lifetime.remaining, 0);
+  assert.equal(freeUsage.body.tokens.caps.perMessage, 25_000);
+  // Paid user: no cap at all.
+  const paid = await signup();
+  await User.updateOne({ _id: paid.user.id }, { $set: { credits: 100_000 } });
+  await seedFreeTokens(paid.user.id, 60_000);
+  const paidUsage = await request.get('/v1/me/usage').set(auth(paid.token));
+  assert.deepEqual(paidUsage.body.tokens.caps, { lifetime: null, perMessage: null });
+  // Admin: unlimited, no cap.
+  const adminUsage = await request.get('/v1/me/usage').set(auth(admin.token));
+  assert.equal(adminUsage.body.tokens.unlimited, true);
+  assert.deepEqual(adminUsage.body.tokens.caps, { lifetime: null, perMessage: null });
 });
 
 test('token caps do not apply in test mode (message count rules instead)', async () => {

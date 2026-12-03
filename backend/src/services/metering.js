@@ -185,7 +185,7 @@ export async function recordUsage({
 
 /** What Settings → Usage and the "See usage" view show for one user. */
 export async function getTokenUsage(userId, { days = 30 } = {}) {
-  const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1 }).lean();
+  const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
   const month = await counter(userId, monthKey());
   const today = await counter(userId, dayKey());
   const freeUsed = month?.freeTokens ?? 0;
@@ -196,6 +196,18 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
   // Percent of what this user had this month (used + still available).
   const pool = usedThisMonth + available;
   const percentUsed = pool > 0 ? Math.min(100, Math.round((usedThisMonth / pool) * 1000) / 10) : 0;
+
+  // Lifetime free-token cap (round 18, Admin → Platform): what applies to this
+  // user and how much of it is left. Admins and paid users have no cap, and
+  // test mode keeps its message-count limit instead, so all three report null.
+  const { tokenCapFor } = await import('./abuse.js');
+  const { perMessageTokenCap } = await import('./platformState.js');
+  const lifetimeCap = isTestMode() ? null : tokenCapFor(user);
+  const lifetimeUsed = lifetimeCap === null ? 0 : await freeTokensUsedAllTime(userId);
+  const caps = {
+    lifetime: lifetimeCap === null ? null : { cap: lifetimeCap, used: lifetimeUsed, remaining: Math.max(0, lifetimeCap - lifetimeUsed) },
+    perMessage: lifetimeCap === null ? null : perMessageTokenCap(),
+  };
 
   const since = new Date(Date.now() - days * 24 * 3600 * 1000);
   const uid = oid(userId);
@@ -221,6 +233,7 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
     dailyCap: config.USER_DAILY_TOKEN_CAP || null,
     available,
     percentUsed,
+    caps,
     unlimited: isAdminUser(user),
     daily: fillDays(daily, days),
     hunts: hunts.map((h) => ({ chatId: h._id, tokens: h.tokens, lastAt: h.lastAt.toISOString() })),

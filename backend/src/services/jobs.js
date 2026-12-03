@@ -295,6 +295,7 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       );
     } catch (err) {
       const fresh = await Job.findById(job._id).lean();
+      if (fresh?.status === 'done') return; // the handler finished and already released the job; a throw in its post-done bookkeeping must not resurrect it as failed or queued
       if (err?.waiting) {
         // Paused for a user decision (approval/vault) or for a sub-agent.
         // This is never a failure: leave the job alone — except when every

@@ -14,7 +14,7 @@ import './UsageView.css';
 */
 export default function UsageView({ tokens, compact = false }) {
   if (!tokens) return null;
-  const { percentUsed, usedThisMonth, available, balance, free, unlimited, daily = [], hunts = [], dailyCap, usedToday } = tokens;
+  const { percentUsed, usedThisMonth, available, balance, free, unlimited, daily = [], hunts = [], dailyCap, usedToday, caps } = tokens;
   const tone = unlimited ? 'ok' : percentUsed >= 90 ? 'danger' : percentUsed >= 70 ? 'warn' : 'ok';
 
   return (
@@ -53,6 +53,14 @@ export default function UsageView({ tokens, compact = false }) {
             <dt>{t('usage.bought')}</dt>
             <dd>{formatTokens(balance)}</dd>
           </div>
+          {caps?.lifetime && (
+            <div>
+              <dt>{t('usage.freeCap')}</dt>
+              <dd>
+                {formatTokens(caps.lifetime.used)} <small>/ {formatTokens(caps.lifetime.cap)}</small>
+              </dd>
+            </div>
+          )}
         </dl>
         {dailyCap && !unlimited && usedToday > dailyCap * 0.8 && <p className="usage-view__note">{t('usage.nearDailyCap', { cap: formatTokens(dailyCap) })}</p>}
         {!unlimited && (

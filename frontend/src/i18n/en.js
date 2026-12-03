@@ -869,6 +869,7 @@ const en = {
     remaining: 'Remaining',
     free: 'Free left',
     bought: 'Bought left',
+    freeCap: 'Free cap',
     buy: 'Buy tokens',
     perDay: 'Per day (last 30 days)',
     chartLabel: '{total} tokens in the last 30 days',

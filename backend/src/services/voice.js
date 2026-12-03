@@ -857,6 +857,24 @@ export function attachVoiceServer(httpServer) {
         gate = await consumeMessage(authed.userId, { language: spoken });
         await recordActivity(authed.userId, 'message_sent', { meta: { via: 'voice' } });
       } catch (err) {
+        if ((err?.code === RECHARGE_REQUIRED_CODE || err?.code === 'account_blocked') && String(text ?? '').trim()) {
+          // Same as the chat gate (agent.js startTurn): the spoken turn and
+          // B0SS's predefined reply are saved in the hunt, so a reload shows
+          // the same exchange instead of the turn vanishing.
+          try {
+            const { saveRechargeExchange } = await import('./agent.js');
+            if (!chatId) {
+              const { createChat } = await import('./chats.js');
+              const chat = await createChat(authed.userId, { title: text.replace(/\s+/g, ' ').trim().slice(0, 60) || 'Voice call' });
+              chatId = chat.id;
+              await userData(authed.userId).calls.patch(callId, { chatId }).catch(() => {});
+              send({ type: 'chat', chatId });
+            }
+            const saved = await saveRechargeExchange(authed.userId, chatId, { content: text, details: err.details ?? {} });
+            err.details = { ...(err.details ?? {}), ...saved };
+            history.push({ role: 'assistant', text: err.details.text ?? err.message, at: new Date().toISOString() });
+          } catch { /* saving must never lose the error frame */ }
+        }
         send({ type: 'error', error: { code: err.code || RECHARGE_REQUIRED_CODE, message: err.message, ...(err.details && { details: err.details }) } });
         send({ type: 'state', state: 'listening' });
         return;

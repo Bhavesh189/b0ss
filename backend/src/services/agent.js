@@ -91,8 +91,8 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
   return lines.filter((l) => l !== '').join('\n');
 }
 
-/** The blocked message + B0SS's predefined recharge reply, both saved in the hunt. */
-async function saveRechargeExchange(userId, chatId, { content, replyTo, details }) {
+/** The blocked message + B0SS's predefined recharge reply, both saved in the hunt. Exported for the voice gate: a blocked voice turn saves the same exchange. */
+export async function saveRechargeExchange(userId, chatId, { content, replyTo, details }) {
   const kind = details?.variant === 'blocked' ? 'blocked' : 'recharge';
   const userMessage = await addMessage(userId, chatId, { role: 'user', content, replyTo });
   const reply = await addMessage(userId, chatId, { role: 'assistant', content: details.text || 'Your recharge has finished.', notice: { kind, ...details } });
@@ -888,6 +888,14 @@ export async function runTurn(job) {
     const updatedChat = await touchChat(userId, chatId, { title, preview });
     await emitStatus(userId, chatId, 'idle');
     const seq = await lastSeq(userId, chatId);
+    // Release the job BEFORE the client sees 'done': a message posted after
+    // the reply arrives must start a new turn, never fold into this finished
+    // one. The fold would never be answered (the loop already broke) and the
+    // stream would hand back this turn's reply as the new message's answer —
+    // the flaky language.test.js failure under load (a Hindi message answered
+    // in English). The worker's own update after the handler returns only
+    // adds the result; it is idempotent with this one.
+    await Job.updateOne({ _id: job._id }, { $set: { status: 'done', finishedAt: new Date(), leaseOwner: null, leaseUntil: null } });
     await emit(userId, chatId, 'done', { message: assistantMessage, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
     await publishUserEvent(userId, 'chat_status', { chatId, running: false });
     await logActivity(userId, { kind: 'turn_done', chatId, steps, tokensUsed });
