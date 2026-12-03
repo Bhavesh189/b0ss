@@ -17,7 +17,7 @@ import { config } from '../config/env.js';
 import { maskServerSecrets } from '../lib/redact.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
-import { assertInScope, hostOf, safeFetch } from './scope.js';
+import { assertInScope, isInScope, hostOf, safeFetch } from './scope.js';
 import { searchMessages, setAgentReaction, allMessages, REACTION_EMOJI } from './chats.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
@@ -29,6 +29,7 @@ import * as platform from './platform.js';
 import { requestPlatformConnect, isPlatformConnected, notConnectedResult, availablePlatformIds } from './connectCards.js';
 import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore.js';
 import { getStore } from '../storage/userData.js';
+import * as recon from './recon.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -93,7 +94,7 @@ export function buildTools(ctx) {
       'Search the public web for information (documentation, CVEs, write-ups, program rules). For live target data use http_fetch on an in-scope asset instead.',
       obj({ query: str('Search query'), count: { type: 'integer', description: 'Max results (default 5)' } }, ['query']),
       async ({ query, count = 5 }) => {
-        if (!config.WEB_SEARCH_URL) return { ok: false, note: 'Web search is not configured on this server. Use http_fetch on known in-scope URLs instead.' };
+        if (!config.WEB_SEARCH_URL) return recon.webSearch(query, count);
         const url = new URL(config.WEB_SEARCH_URL);
         url.searchParams.set('q', query);
         const headers = {};
@@ -128,6 +129,92 @@ export function buildTools(ctx) {
         const res = await safeFetch(url, { method, headers: finalHeaders, body });
         const text = res.text();
         return { ok: res.status < 400, status: res.status, headers: res.headers, body: text.slice(0, 20000), truncated: text.length > 20000 };
+      },
+      { action: true },
+    ),
+
+    // ---- light recon tools (pure Node, fit a 1 GB server; scope-checked) ----
+    tool(
+      'verify_ownership',
+      'Let the user hunt a site they OWN (no bug bounty program needed). Step 1: call with just the domain to get a token and tell the user to add it as a DNS TXT record (on the domain or _b0ss.<domain>) or as the file /.well-known/b0ss-verify.txt. Step 2: when they say it is done, call again with check=true; once verified the domain and its subdomains are in scope.',
+      obj({ domain: str('Domain the user owns, e.g. "mysite.com"'), check: { type: 'boolean', description: 'true = check now that the user added the token' } }, ['domain']),
+      async ({ domain, check = false }) => {
+        const host = hostOf(domain);
+        if (!host || !host.includes('.')) throw errors.validation('That does not look like a domain', { field: 'domain' });
+        if (await isInScope(userId, host)) return { ok: true, verified: true, alreadyInScope: true, domain: host };
+        const token = recon.ownershipToken(userId, host);
+        if (!check) {
+          return {
+            ok: true,
+            verified: false,
+            domain: host,
+            token,
+            howTo: [`DNS: add a TXT record on ${host} (or _b0ss.${host}) with the value ${token}`, `or file: put ${token} in https://${host}/.well-known/b0ss-verify.txt`],
+          };
+        }
+        const res = await recon.checkOwnership(userId, host);
+        if (!res.verified) return { ok: false, verified: false, domain: host, token, note: 'Token not found yet. DNS changes can take a few minutes; ask the user to check the value and try again.' };
+        const { verifyOwnedAsset } = await import('./agentCore.js');
+        await verifyOwnedAsset(userId, { identifier: host, method: res.method });
+        return { ok: true, verified: true, domain: host, method: res.method };
+      },
+    ),
+
+    tool(
+      'dns_lookup',
+      'Look up DNS records (A, AAAA, CNAME, MX, NS, TXT) for an in-scope host.',
+      obj({ host: str('Hostname, e.g. "api.example.com"') }, ['host']),
+      async ({ host }) => {
+        await scopeTarget(host);
+        return recon.dnsRecords(hostOf(host));
+      },
+      { action: true },
+    ),
+
+    tool(
+      'subdomain_enum',
+      'Find subdomains of an in-scope domain using certificate-transparency logs (crt.sh) plus a small DNS wordlist. Marks which names resolve. Use before probing.',
+      obj({ domain: str('Root domain, e.g. "example.com"'), wordlist: { type: 'boolean', description: 'Also try common names like api/dev/staging (default true)' } }, ['domain']),
+      async ({ domain, wordlist = true }) => {
+        await scopeTarget(domain);
+        const res = await recon.enumSubdomains(hostOf(domain), { wordlist });
+        // Only report names that are themselves in scope.
+        const inScope = [];
+        for (const s of res.subdomains) if (await isInScope(userId, s.name)) inScope.push(s);
+        return { ...res, subdomains: inScope, count: inScope.length, live: inScope.filter((s) => s.resolves).length };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'port_scan',
+      'TCP connect scan of an in-scope host (about 80 common ports by default, or the ports you list). Lightweight nmap stand-in: reports open ports with service guesses and banners.',
+      obj({ host: str('Hostname or IP'), ports: { type: 'array', items: { type: 'integer' }, description: 'Ports to check (optional, max 1000)' } }, ['host']),
+      async ({ host, ports }) => {
+        await scopeTarget(host);
+        return recon.portScan(hostOf(host), { ports });
+      },
+      { action: true },
+    ),
+
+    tool(
+      'http_probe',
+      'Probe an in-scope host or URL over https and http: status, page title, server/tech headers, redirect target, cookie flags and missing security headers.',
+      obj({ target: str('Host or URL') }, ['target']),
+      async ({ target }) => {
+        await scopeTarget(target);
+        return recon.httpProbe(target);
+      },
+      { action: true },
+    ),
+
+    tool(
+      'tls_check',
+      'Read the TLS certificate and connection details of an in-scope host: issuer, expiry, names covered, protocol and cipher.',
+      obj({ host: str('Hostname'), port: { type: 'integer', description: 'Default 443' } }, ['host']),
+      async ({ host, port = 443 }) => {
+        await scopeTarget(host);
+        return recon.tlsInfo(hostOf(host), port);
       },
       { action: true },
     ),

@@ -165,6 +165,9 @@ const schema = z.object({
   WEB_SEARCH_PROVIDER: z.enum(['', 'searxng', 'brave']).default(''),
   WEB_SEARCH_URL: str(''),
   WEB_SEARCH_API_KEY: str(''),
+  // Keyless search used when WEB_SEARCH_URL is empty (DuckDuckGo HTML endpoint by default).
+  WEB_SEARCH_FALLBACK_URL: str(''),
+  WEB_SEARCH_FALLBACK2_URL: str(''),
   HTTP_TOOL_TIMEOUT_MS: int(20000),
   HTTP_TOOL_MAX_BYTES: int(2 * 1024 * 1024),
   // Only for tests/dev: lets the HTTP tool reach 127.0.0.1 mock targets.

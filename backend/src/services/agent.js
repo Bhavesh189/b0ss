@@ -62,7 +62,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `AUTHORISATION (the one hard rule): only test targets that are in scope of a program the user is enrolled in, or assets they verified they own. Never test anything else, and never help test anything else. Respect each program's rules and rate limits. If a target is not in scope, say so and stop — do not work around it.`,
     scope.assets.length
       ? `In-scope assets right now:\n${scope.assets.map((a) => `- ${a.identifier} (${a.assetType}${a.programName ? `, ${a.programName}` : ''}${a.maxSeverity ? `, max severity ${a.maxSeverity}` : ''}${a.instruction ? ` — ${a.instruction}` : ''})`).join('\n')}`
-      : `No programs are linked yet and no assets are verified. Ask the user to link a program in Armory (or verify an asset they own) before testing anything. You can still answer questions and plan.`,
+      : `No programs are linked yet and no assets are verified. Ask the user to link a program in Armory, or run verify_ownership for a site they own, before testing anything. You can still answer questions and plan.`,
     ``,
     memories ? `${memories}\n` : '',
     profile && Object.keys(profile).length ? `What you know about this user: ${JSON.stringify(profile)}\n` : '',
@@ -250,7 +250,7 @@ export function kickInlineWorker() {
 // The loop
 // ---------------------------------------------------------------------------
 
-const ACTION_TOOLS = new Set(['http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'create_schedule', 'create_goal', 'submit_platform_report']);
+const ACTION_TOOLS = new Set(['dns_lookup', 'subdomain_enum', 'port_scan', 'http_probe', 'tls_check', 'http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'create_schedule', 'create_goal', 'submit_platform_report']);
 
 /** "Look back before acting": what memory/activity says about this target/task. */
 async function checkBeforeAct(userId, chatId, toolName, args) {
@@ -378,11 +378,19 @@ export async function runTurn(job) {
       const wrapUp = Boolean(job.payload?.freeTurn) && (tokensUsed > budget * 0.6 || steps >= config.FREE_MESSAGE_MAX_STEPS);
 
       transcript = await compactHistory(transcript);
+      // Text from an earlier step (said before a tool call) and this step's text
+      // are separate paragraphs, never glued together ("…now.HTTPS 404").
+      let stepStarted = false;
       const res = await chatCompletions({
         messages: transcript,
         tools: wrapUp ? null : toolSchemas(tools),
         stream: true,
-        onDelta: async (text) => {
+        onDelta: async (raw) => {
+          let text = raw;
+          if (!stepStarted && text) {
+            stepStarted = true;
+            if (replyText && !/\s$/.test(replyText)) text = `\n\n${text.replace(/^\s+/, '')}`;
+          }
           replyText += text;
           deltaBuffer += text;
           if (Date.now() - lastDeltaAt > 250) {
@@ -400,9 +408,10 @@ export async function runTurn(job) {
         break;
       }
 
-      // Tool calls: run them in parallel (independent calls), then feed results back.
+      // Tool calls run ONE AT A TIME (the server has 1 GB RAM): each starts as soon as the
+      // previous one finishes, then all results are fed back together.
       const results = [];
-      const parallel = [];
+      const settled = [];
       for (const tc of res.toolCalls) {
         const toolDef = tools.find((t) => t.name === tc.name);
         const args = JSON.parse(tc.arguments || '{}');
@@ -416,9 +425,8 @@ export async function runTurn(job) {
           const step = toolStatus(tc.name, args);
           await emitStatus(userId, chatId, step.state, step.label, step.action);
         }
-        parallel.push(runTool(ctx, tools, tc).then((r) => ({ tc, result: r })));
+        settled.push({ tc, result: await runTool(ctx, tools, tc) });
       }
-      const settled = await Promise.all(parallel);
       // The assistant message with the tool calls comes before the tool results.
       transcript.push({
         role: 'assistant',

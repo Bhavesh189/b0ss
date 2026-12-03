@@ -177,7 +177,7 @@ export async function assertPublicHost(hostname) {
  * size and time caps. Tests may allow 127.0.0.1 mock targets via
  * ALLOW_PRIVATE_NETWORK_TARGETS (never in production).
  */
-export async function safeFetch(rawUrl, { method = 'GET', headers = {}, body, timeoutMs = config.HTTP_TOOL_TIMEOUT_MS, maxBytes = config.HTTP_TOOL_MAX_BYTES, maxRedirects = 5 } = {}) {
+export async function safeFetch(rawUrl, { method = 'GET', headers = {}, body, timeoutMs = config.HTTP_TOOL_TIMEOUT_MS, maxBytes = config.HTTP_TOOL_MAX_BYTES, maxRedirects = 5, returnRedirects = false } = {}) {
   let url;
   try {
     url = new URL(rawUrl);
@@ -201,7 +201,7 @@ export async function safeFetch(rawUrl, { method = 'GET', headers = {}, body, ti
     } finally {
       clearTimeout(timer);
     }
-    if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.get('location')) {
+    if (!returnRedirects && [301, 302, 303, 307, 308].includes(res.status) && res.headers.get('location')) {
       if (++hops > maxRedirects) throw errors.validation('Too many redirects', { field: 'url' });
       url = new URL(res.headers.get('location'), url);
       if (!['http:', 'https:'].includes(url.protocol)) throw errors.validation('Redirect to a non-http URL was refused', { field: 'url' });

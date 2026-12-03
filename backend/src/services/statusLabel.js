@@ -110,6 +110,12 @@ const platformName = (p) => ({ hackerone: 'HackerOne', bugcrowd: 'Bugcrowd' })[S
 const TOOLS = {
   web_search: ['searching', (a) => `Searching ${redact(a.query)}`],
   http_fetch: ['searching', (a) => `${a.method && a.method !== 'GET' ? `Sending ${a.method} to` : 'Fetching'} ${pageOf(a.url)}`],
+  verify_ownership: ['thinking', (a) => (a.check ? `Checking ownership of ${hostOf(a.domain)}` : `Setting up ownership check for ${hostOf(a.domain)}`)],
+  dns_lookup: ['recon', (a) => `Looking up DNS for ${hostOf(a.host)}`],
+  subdomain_enum: ['recon', (a) => `Finding subdomains of ${hostOf(a.domain)}`],
+  port_scan: ['scanning', (a) => `Scanning ports on ${hostOf(a.host)}`],
+  http_probe: ['scanning', (a) => `Probing ${hostOf(a.target)}`],
+  tls_check: ['scanning', (a) => `Checking TLS on ${hostOf(a.host)}`],
   browser_open: ['searching', (a) => `Browsing ${pageOf(a.url)}`],
   run_command: ['scanning', (a) => commandTitle(a.command ?? a.cmd ?? '')],
   memory_search: ['thinking', (a) => (a.query ? `Recalling ${redact(a.query)}` : 'Recalling past notes')],

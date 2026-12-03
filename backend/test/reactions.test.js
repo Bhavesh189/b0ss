@@ -68,8 +68,8 @@ async function send(content) {
   }
 }
 
-const mockRequests = async () => (await fetch('http://127.0.0.1:11434/__requests')).json();
-const resetMock = () => fetch('http://127.0.0.1:11434/__reset', { method: 'POST' });
+const mockRequests = async () => (await fetch(`http://127.0.0.1:${Number(process.env.TEST_PORT_BASE || 11434)}/__requests`)).json();
+const resetMock = () => fetch(`http://127.0.0.1:${Number(process.env.TEST_PORT_BASE || 11434)}/__reset`, { method: 'POST' });
 const NOTE = /The user reacted (\S+) to your earlier message: "([^"]*)"\./;
 
 let alice;

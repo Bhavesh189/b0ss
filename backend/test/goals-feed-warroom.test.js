@@ -7,7 +7,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
-process.env.BUGCROWD_PUBLIC_ORIGIN = 'http://127.0.0.1:11436';
+const BC = `http://127.0.0.1:${Number(process.env.TEST_PORT_BASE || 11434) + 2}`;
+process.env.BUGCROWD_PUBLIC_ORIGIN = BC;
 process.env.ADMIN_EMAILS = 'feed-admin@gmail.com';
 const { setup } = await import('./helpers/setup.js');
 const t = await setup();
@@ -159,17 +160,17 @@ test('feed: Bugcrowd needs a real public disclosure page that names the report',
   const sub = await PlatformSubmission.create({ userId: alice.user.id, chatId, platform: 'bugcrowd', programName: 'Bugcrowd Example', title: 'Open redirect on login', severity: 'medium', body: 'x', status: 'submitted', platformReportId: 'bc-77' });
   const uuid = crypto.randomUUID();
   // Wrong host, wrong path, page missing: all refused.
-  for (const url of ['https://evil.example/disclosures/' + uuid, 'http://127.0.0.1:11436/submissions/' + uuid, `http://127.0.0.1:11436/disclosures/${uuid}/x`]) {
+  for (const url of ['https://evil.example/disclosures/' + uuid, `${BC}/submissions/` + uuid, `${BC}/disclosures/${uuid}/x`]) {
     const r = await request.post(`/v1/platform/submissions/${sub._id}/disclosure`).set(auth(alice.token)).send({ url });
     assert.equal(r.status, 400, url);
   }
   // A page that is public but is about another report: refused.
   mocks.BC_DISCLOSURES.set(uuid, 'Something else entirely');
-  assert.equal((await request.post(`/v1/platform/submissions/${sub._id}/disclosure`).set(auth(alice.token)).send({ url: `http://127.0.0.1:11436/disclosures/${uuid}/x` })).status, 400);
+  assert.equal((await request.post(`/v1/platform/submissions/${sub._id}/disclosure`).set(auth(alice.token)).send({ url: `${BC}/disclosures/${uuid}/x` })).status, 400);
   mocks.BC_DISCLOSURES.set(uuid, 'Open redirect on login');
   // Bob can't publish Alice's report.
-  assert.equal((await request.post(`/v1/platform/submissions/${sub._id}/disclosure`).set(auth(bob.token)).send({ url: `http://127.0.0.1:11436/disclosures/${uuid}/x` })).status, 404);
-  const ok = await request.post(`/v1/platform/submissions/${sub._id}/disclosure`).set(auth(alice.token)).send({ url: `http://127.0.0.1:11436/disclosures/${uuid}/x` });
+  assert.equal((await request.post(`/v1/platform/submissions/${sub._id}/disclosure`).set(auth(bob.token)).send({ url: `${BC}/disclosures/${uuid}/x` })).status, 404);
+  const ok = await request.post(`/v1/platform/submissions/${sub._id}/disclosure`).set(auth(alice.token)).send({ url: `${BC}/disclosures/${uuid}/x` });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
   assert.equal(ok.body.priority, 'P3');
   assert.equal(ok.body.credit, 'B0SS');
