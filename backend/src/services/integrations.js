@@ -17,7 +17,7 @@ import { errors } from '../lib/errors.js';
 import { id, encryptJson, decryptJson, randomToken } from '../lib/crypto.js';
 import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
 import { ConnectorToken, OAuthState } from '../db/models/secrets.js';
-import { WalletTransaction, Topup } from '../db/models/ops.js';
+import { WalletTransaction } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
 import { ArmoryCredential, ArmoryProgram, ArmoryReport, VaultSecret } from '../db/models/secrets.js';
 import { PlatformSubmission } from '../db/models/billing.js';
@@ -160,8 +160,8 @@ export async function disconnectConnector(userId, connectorId) {
 // Wallet
 // ---------------------------------------------------------------------------
 
-// Implemented in services/payments.js (provider interface: Stripe | Razorpay).
-export { gatewayConfigured, getWallet, createTopup, getTopup, listTransactions, handlePaymentWebhook } from './payments.js';
+// Implemented in services/payments.js (manual UPI, no gateway).
+export { gatewayConfigured, getWallet, createTopup, getTopup, submitPayment, listTransactions } from './payments.js';
 
 // ---------------------------------------------------------------------------
 // Data controls

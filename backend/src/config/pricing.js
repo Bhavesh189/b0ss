@@ -4,7 +4,7 @@
  * - Model prices (USD per 1M tokens) are only used to estimate what B0SS
  *   spends at the AI provider, so the platform budget and the Admin "Usage"
  *   tab can show real money. Override with AI_PRICE_TABLE (JSON).
- * - Token packs are what users buy with Stripe: "pay ₹X, get Y tokens".
+ * - Token packs are what users buy (manual UPI, see services/payments.js): "pay ₹X, get Y tokens".
  *   The amounts below are placeholders; set the real ones with TOKEN_PACKS (JSON).
  * - Users spend raw tokens (prompt + completion) from their balance.
  */

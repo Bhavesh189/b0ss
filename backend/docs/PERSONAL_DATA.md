@@ -26,7 +26,7 @@ manual admin job today (see `SECURITY.md` → Data controls).
 | `connectortokens`, `oauthstates` | OAuth tokens for GitHub/Google/Slack/Notion connectors (encrypted), account label, scopes; OAuth state | tokens until disconnect/Reset; state TTL 10 min | yes |
 | `platformsubmissions` | reports B0SS drafted/submitted: program, title, severity, CVSS, asset, body/PoC, impact, platform ids/URL, triage messages from the program, reply drafts | until Reset | yes |
 | `feedbacks`, `issues` (support) | userId; feedback message + rating; issue title + description + optional diagnostics (user agent, page URL, app version — only if the user ticked it); `status` open/read/resolved; created/updated time. Admins see them with the user's name, email and photo | until deleted by admin / account deletion | no (kept with the account) |
-| `topups`, `wallettransactions` | pack, amount, currency, credits, provider (`stripe`/`razorpay`), provider order/session id, webhook event id, status. **No card/UPI/bank data** (collected by Stripe/Razorpay on their pages) | until deletion (financial records) | no |
+| `topups`, `wallettransactions` | pack, amount (INR), credits, provider `manual_upi`, order ref, the 12-digit UPI transaction ID (UTR) the user typed, status, submitted/reviewed time, reviewing admin, review note. **No bank/card/UPI-app data** | until deletion (financial records) | no |
 | `usageevents`, `usagecounters` | per AI call: userId, chatId, jobId, route (relay/direct), kind, model, token counts, estimated USD; daily/monthly totals. No prompt/reply text | events TTL 400 days; counters until deletion | no |
 
 ## Filesystem (`DATA_DIR/users/<userId>/`, a disk on the API host)
@@ -57,8 +57,6 @@ Used in memory by the rate limiters (express-rate-limit, not persisted) and once
 | **Google AI (Gemini API)** via `AI_BASE_URL` | the full prompt: system prompt with the user's learned profile, relevant memories, linked program scope, the hunt's messages, tool results (fetched pages, scan output), reaction notes; voice-call transcripts; text for titles, summaries and memory extraction | every agent turn / call turn |
 | **Bhavesh's laptop AI relay** (`AI_RELAY_URL`, e.g. api.hackwithai.xyz via Cloudflare Tunnel) | the same AI requests, forwarded from there to the AI provider | when the relay is up |
 | **Google Sign-In** | backend only downloads Google's public keys; it receives from Google: sub, email, email_verified, name, picture | Google login / link |
-| **Stripe** | top-up id, **userId** (checkout metadata), pack price; the user enters card/email on Stripe's page | wallet top-up |
-| **Razorpay** (fallback) | top-up id, pack id, amount | wallet top-up when Stripe isn't set |
 | **HackerOne / Bugcrowd** | the user's API token (as auth) and report contents B0SS submits after approval | platform tools, autopilot |
 | **Resend** (email, optional — only if `RESEND_API_KEY` is set) | user's email, name, report title and the program's triage reply | triage-reply alert |
 | **Web search provider** (optional `WEB_SEARCH_URL`: SearXNG or Brave) | search queries the agent writes | `web_search` tool |

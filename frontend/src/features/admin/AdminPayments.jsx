@@ -1,0 +1,125 @@
+/*
+  Admin -> Payments (manual UPI, no gateway)
+  ---------------------------------------------------------------------------
+  Users pay B0SS's UPI ID by QR and submit the 12-digit UPI transaction ID
+  (UTR). Each one waits here as Pending. Open your bank / UPI app, find a
+  credit with that UTR and amount, then:
+    Approve -> the pack's tokens are added once and the user is told
+    Reject  -> nothing is added; the user is asked to contact Support
+  Every decision is saved with who made it and when (Approved / Rejected tabs).
+*/
+import { useCallback, useEffect, useState } from 'react';
+import Avatar from '../../components/Avatar';
+import Button from '../../components/Button';
+import { api } from '../../services';
+import { formatRelativeDate } from '../../utils/date';
+import { formatMoney, formatTokens } from '../../utils/tokens';
+import { ErrorLine } from './AdminAnalytics';
+import './AdminInbox.css';
+import './AdminPayments.css';
+
+const STATUSES = [
+  { id: 'pending', label: 'Pending' },
+  { id: 'approved', label: 'Approved' },
+  { id: 'rejected', label: 'Rejected' },
+  { id: 'all', label: 'All' },
+];
+const STATUS_LABEL = { pending_review: 'Pending', succeeded: 'Approved', rejected: 'Rejected' };
+
+export function PaymentsTab() {
+  const [status, setStatus] = useState('pending');
+  const [state, setState] = useState({ items: [], nextCursor: null, counts: null, loading: true, error: null });
+  const [busy, setBusy] = useState(null);
+
+  const load = useCallback(
+    async (cursor) => {
+      setState((s) => ({ ...s, loading: true, error: null }));
+      try {
+        const page = await api.adminPayments.list({ status, cursor, limit: 30 });
+        setState((s) => ({ items: cursor ? [...s.items, ...page.items] : page.items, nextCursor: page.nextCursor ?? null, counts: page.counts ?? s.counts, loading: false, error: null }));
+      } catch (error) {
+        setState((s) => ({ ...s, loading: false, error }));
+      }
+    },
+    [status],
+  );
+
+  useEffect(() => {
+    load(null);
+  }, [load]);
+
+  const decide = async (item, decision) => {
+    if (decision === 'reject' && !window.confirm(`Reject ${formatMoney(item.amount)} from ${item.user?.name || 'this user'}? No tokens will be added.`)) return;
+    setBusy(item.id);
+    try {
+      if (decision === 'approve') await api.adminPayments.approve(item.id);
+      else await api.adminPayments.reject(item.id);
+      await load(null);
+    } catch (error) {
+      setState((s) => ({ ...s, error }));
+      load(null);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section className="admin-card inbox payments" aria-label="Payments">
+      <p className="payments__hint">Check your bank or UPI app for a credit with the same UTR and amount before approving. Approving adds the tokens immediately.</p>
+      <div className="inbox__filters">
+        <div className="admin-seg" role="tablist" aria-label="Status">
+          {STATUSES.map((s) => (
+            <button key={s.id} type="button" role="tab" aria-selected={status === s.id} className={status === s.id ? 'is-active' : ''} onClick={() => setStatus(s.id)}>
+              {s.label}
+              {state.counts && s.id !== 'all' && <span className="inbox__count">{state.counts[s.id] ?? 0}</span>}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {state.error && <ErrorLine error={state.error} />}
+      {!state.loading && state.items.length === 0 && !state.error && (
+        <p className="inbox__empty">{status === 'pending' ? 'No payments waiting. New ones show up here after a user submits their UPI transaction ID.' : 'Nothing here yet.'}</p>
+      )}
+
+      <ul className="inbox__list">
+        {state.items.map((item) => (
+          <li key={item.id} className="payment-row">
+            <Avatar name={item.user?.name || '?'} src={item.user?.avatarUrl} size={32} />
+            <div className="payment-row__main">
+              <div className="payment-row__top">
+                <span className="payment-row__who">{item.user?.name || 'Deleted account'}</span>
+                {item.user?.email && <span className="payment-row__email">{item.user.email}</span>}
+                <span className={`payment-tag payment-tag--${item.status}`}>{STATUS_LABEL[item.status] ?? item.status}</span>
+              </div>
+              <dl className="payment-row__facts">
+                <div><dt>Amount</dt><dd className="payment-row__amount">{formatMoney(item.amount)}</dd></div>
+                <div><dt>Pack</dt><dd>{item.packName} · {formatTokens(item.tokens)} tokens</dd></div>
+                <div><dt>UTR</dt><dd><code>{item.utr || '—'}</code></dd></div>
+                <div><dt>Order</dt><dd><code>{item.orderRef}</code></dd></div>
+                <div><dt>Submitted</dt><dd>{item.submittedAt ? formatRelativeDate(item.submittedAt) : '—'}</dd></div>
+                {item.reviewedBy && <div><dt>Reviewed</dt><dd>{item.reviewedBy}{item.reviewedAt ? `, ${formatRelativeDate(item.reviewedAt)}` : ''}</dd></div>}
+              </dl>
+            </div>
+            {item.status === 'pending_review' && (
+              <div className="payment-row__actions">
+                <Button size="sm" variant="primary" onClick={() => decide(item, 'approve')} isLoading={busy === item.id} disabled={Boolean(busy)}>
+                  Approve
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => decide(item, 'reject')} disabled={Boolean(busy)}>
+                  Reject
+                </Button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+
+      {state.nextCursor && (
+        <Button variant="secondary" onClick={() => load(state.nextCursor)} disabled={state.loading}>
+          Load more
+        </Button>
+      )}
+    </section>
+  );
+}

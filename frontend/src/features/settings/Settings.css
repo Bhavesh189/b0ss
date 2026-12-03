@@ -1144,7 +1144,7 @@ a.help-center:hover {
   max-width: 400px;
 }
 
-/* Small trust line under the token packs ("processed securely by Stripe"). */
+/* Small note under the token packs (UPI / approximate-currency line). */
 .wallet-secure-note {
   display: flex;
   align-items: center;
@@ -1152,4 +1152,104 @@ a.help-center:hover {
   margin: 12px 0 0;
   font-size: 12.5px;
   color: var(--text-muted, inherit);
+}
+
+/* "≈ $5.95" under the INR price for users outside India (approximate). */
+.topup__approx {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+/* Pay with UPI dialog */
+.upi-pay {
+  display: grid;
+  gap: var(--space-4, 16px);
+}
+
+.upi-pay__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.upi-pay__amount {
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.upi-pay__muted {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.upi-pay__steps {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+.upi-pay__qr-wrap {
+  display: flex;
+  justify-content: center;
+}
+
+/* QR stays black-on-white in every theme so all UPI apps can scan it. */
+.upi-pay__qr {
+  width: min(232px, 70vw);
+  height: auto;
+  padding: 6px;
+  border-radius: var(--radius-md, 12px);
+  background: #fff;
+  border: 1px solid var(--border);
+}
+
+.upi-pay__app {
+  justify-self: stretch;
+  text-align: center;
+  text-decoration: none;
+}
+
+.upi-pay__facts {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.upi-pay__facts > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.upi-pay__facts dt {
+  color: var(--text-muted);
+}
+
+.upi-pay__facts dd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.upi-pay__copy {
+  font-size: 12.5px;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.upi-pay__thanks {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.55;
 }

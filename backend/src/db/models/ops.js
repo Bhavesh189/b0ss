@@ -21,20 +21,38 @@ transactionSchema.index({ userId: 1, createdAt: -1 });
 export const WalletTransaction =
   mongoose.models.WalletTransaction || mongoose.model('WalletTransaction', transactionSchema);
 
+/**
+ * One token-pack purchase. Payment is manual UPI (no gateway):
+ *   awaiting_payment  order created, QR shown, user hasn't sent a UTR yet
+ *   pending_review    user submitted their 12-digit UPI transaction id (UTR)
+ *   succeeded         an admin checked the bank and approved -> tokens credited once
+ *   rejected          an admin could not find the payment
+ * Older rows from the removed Razorpay/Stripe test integration keep their
+ * provider value and old 'pending'/'failed' statuses; they are read-only history.
+ */
 const topupSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, required: true },
     packId: { type: String, default: null },
     amount: { type: new Schema(money, { _id: false }), required: true },
     credits: { type: Number, required: true },
-    provider: { type: String, enum: ['razorpay', 'stripe'], required: true },
+    provider: { type: String, default: 'manual_upi' },
+    // Order reference shown to the user and put in the UPI note, e.g. "B0SS-7KQ2M9XA".
     providerOrderId: { type: String, required: true },
-    status: { type: String, enum: ['pending', 'succeeded', 'failed'], default: 'pending' },
+    status: { type: String, enum: ['awaiting_payment', 'pending_review', 'succeeded', 'rejected', 'pending', 'failed'], default: 'awaiting_payment' },
+    utr: { type: String, default: undefined },
+    submittedAt: { type: Date, default: null },
+    reviewedBy: { type: String, default: null },
+    reviewedAt: { type: Date, default: null },
+    reviewNote: { type: String, default: null, maxlength: 300 },
     webhookEventId: { type: String, default: null },
   },
   { timestamps: true },
 );
 topupSchema.index({ provider: 1, providerOrderId: 1 }, { unique: true });
+// The same UPI transaction can only ever be claimed once.
+topupSchema.index({ utr: 1 }, { unique: true, partialFilterExpression: { utr: { $type: 'string' } } });
+topupSchema.index({ status: 1, submittedAt: -1 });
 export const Topup = mongoose.models.Topup || mongoose.model('Topup', topupSchema);
 
 /**

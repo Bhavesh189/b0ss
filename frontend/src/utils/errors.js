@@ -35,6 +35,11 @@ export function errorMessage(error) {
     'not_connected',
     'budget_exceeded',
     'platform_not_connected',
+    'duplicate_utr',
+    'already_submitted',
+    'already_reviewed',
+    'region_unavailable',
+    'test_mode',
   ];
   return showsServerMessage.includes(error.code) && error.message ? error.message : t('errors.generic');
 }

@@ -35,35 +35,27 @@ signature-verified webhook (amount and currency re-checked, credited once).
  {"id":"pro","tokens":5000000,"price":149900},{"id":"elite","tokens":15000000,"price":399900,"badge":"Best value"}]
 ```
 
-### Stripe (primary)
+### Manual UPI (no payment gateway)
 
-Stripe is B0SS's payment provider. With `PAYMENT_PROVIDER` left empty the server
-uses Stripe whenever it is configured; Razorpay is only picked when Stripe is not.
+There is no Stripe/Razorpay/webhook. `PAYMENT_PROVIDER=manual_upi` (the default;
+`off` hides buying). `UPI_ID` (default `6376417976@ibl`) and `UPI_PAYEE_NAME`
+(`B0SS`) build the UPI link `upi://pay?pa=…&pn=B0SS&am=<amount>&cu=INR&tn=<order ref>`.
+Only the UPI ID is ever shown — never bank details.
 
-1. Stripe Dashboard → stay in **Test mode** first → Developers → API keys → copy the secret key (`sk_test_…`).
-2. Developers → Webhooks → Add endpoint `https://b0ss.onrender.com/v1/payments/webhook/stripe`,
-   events `checkout.session.completed` and `checkout.session.async_payment_succeeded`.
-   Copy the endpoint's signing secret (`whsec_…`).
-3. Render → b0ss → Environment: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`
-   (optionally `PAYMENT_PROVIDER=stripe` to pin it). Save; Render redeploys.
-4. Buy the smallest pack with test card `4242 4242 4242 4242` and check the tokens arrive.
-   Then repeat steps 1–3 with live keys and a live-mode webhook.
+1. User picks a pack → `POST /v1/wallet/topups {packId, region}` → order `B0SS-XXXXXXXX`,
+   status `awaiting_payment`, QR / "Open UPI app" link with the exact amount.
+   India only for now: any other `region` → `403 region_unavailable` (the Wallet shows
+   prices converted to the user's currency, marked approximate, and "payments from outside
+   India are coming soon"). Rates: `FX_RATES_URL`, refreshed every 12 h, fallback table built in.
+2. User pays, then `POST /v1/wallet/topups/:id/submit {utr}` with the 12-digit UPI
+   transaction ID → `pending_review`. Bad format → 400, UTR already used → `409 duplicate_utr`.
+   The user gets a notification in their saved language (fixed text, zero AI tokens).
+3. Admin → Payments: check the bank for that UTR + amount, then Approve (tokens credited
+   exactly once, atomic) or Reject (polite notice, ask Support). Each decision is logged
+   with the admin and time (`payment_approved` / `payment_rejected` in the activity log).
+4. Refunds are manual (send the money back by UPI, then Reject/adjust).
 
-Card details are entered on Stripe's hosted Checkout page and never reach B0SS.
-Tokens are credited only after the signed webhook arrives.
-
-### Razorpay (optional backup)
-
-Kept as a fallback, not required. Used only when Stripe is not configured, or when
-`PAYMENT_PROVIDER=razorpay` is set explicitly.
-
-1. Razorpay Dashboard → **Test mode** → Settings → API Keys → Generate.
-2. Settings → Webhooks → Add: URL `https://b0ss.onrender.com/v1/payments/webhook/razorpay`,
-   events `payment.captured` and `order.paid`, set a webhook secret.
-3. Render env: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`.
-
-`FRONTEND_URL` (default `https://hackwithai.xyz`) is where Stripe sends people back.
-With neither provider set, the Wallet shows "Payments are not set up yet".
+Test mode still closes top-ups for non-admins (`403 test_mode`).
 
 ## 3. Platform autopilot (HackerOne + Bugcrowd)
 

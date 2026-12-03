@@ -21,6 +21,7 @@ import { createAdminUsageApi } from './adminUsage';
 import { createAdminAnalyticsApi } from './adminAnalytics';
 import { createAdminInboxApi } from './adminInbox';
 import { createAdminPlatformApi } from './adminPlatform';
+import { createAdminPaymentsApi } from './adminPayments';
 import { createPlatformApi } from './platform';
 
 export function createRestApi({ onUnauthorized } = {}) {
@@ -52,6 +53,7 @@ export function createRestApi({ onUnauthorized } = {}) {
     adminAnalytics: createAdminAnalyticsApi(http),
     adminInbox: createAdminInboxApi(http),
     adminPlatform: createAdminPlatformApi(http),
+    adminPayments: createAdminPaymentsApi(http),
     platform: createPlatformApi(http),
     permissions: createPermissionsApi(http),
     data: createDataApi(http),

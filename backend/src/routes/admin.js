@@ -7,6 +7,9 @@
  *   GET    /admin/health                   read-only server health (Oracle VM)
  *   POST   /admin/platform/admins          { email }  grant admin
  *   DELETE /admin/platform/admins/:email   revoke a granted admin
+ *   GET    /admin/payments?status=pending|approved|rejected|all   manual UPI payments
+ *   POST   /admin/payments/:id/approve     credit the pack's tokens (exactly once)
+ *   POST   /admin/payments/:id/reject      { note? } payment not found in the bank
  *
  * Mounted after requireAuth(). Every route re-checks isAdminUser on the
  * server (Google-verified email): the frontend hiding a button is never the
@@ -27,6 +30,7 @@ import { publicState, setMode, setLimits, grantAdmin, revokeAdmin, validAdminEma
 import { User } from '../db/models/account.js';
 import { queueHealth } from '../services/jobs.js';
 import { serverHealth } from '../services/serverHealth.js';
+import { adminListPayments, reviewPayment } from '../services/payments.js';
 
 export function adminRoutes() {
   const r = Router();
@@ -101,6 +105,23 @@ export function adminRoutes() {
     if (out.owner) throw new AppError(409, 'owner_admin', 'Owner admins come from the server settings and cannot be removed here.');
     if (out.removed) await recordActivity(req.user._id, 'admin_revoked', { meta: { email } });
     res.json(await stateWithAccounts());
+  }));
+
+  // ---- Payments (manual UPI): check the bank app, then approve or reject ----
+  r.get('/admin/payments', adminOnly, validate({
+    query: z.object({ status: z.enum(['pending', 'approved', 'rejected', 'all']).optional(), cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }),
+  }), asyncHandler(async (req, res) => {
+    res.json(await adminListPayments(req.query));
+  }));
+  const paymentId = z.object({ id: z.string().regex(/^[a-f0-9]{24}$/) });
+  r.post('/admin/payments/:id/approve', adminOnly, validate({ params: paymentId }), asyncHandler(async (req, res) => {
+    res.json(await reviewPayment(req.user, req.params.id, { decision: 'approve' }));
+  }));
+  r.post('/admin/payments/:id/reject', adminOnly, validate({
+    params: paymentId,
+    body: z.object({ note: z.string().max(300).optional() }).strict(),
+  }), asyncHandler(async (req, res) => {
+    res.json(await reviewPayment(req.user, req.params.id, { decision: 'reject', note: req.body?.note }));
   }));
 
   return r;

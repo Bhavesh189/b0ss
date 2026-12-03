@@ -243,13 +243,15 @@ test('files: upload, list, signed download, delete', async () => {
   assert.equal(del.status, 204);
 });
 
-test('wallet: no gateway means honest 503, never a fake payment', async () => {
+test('wallet: no gateway; manual UPI, India-only, never a fake payment', async () => {
   const wallet = await request.get('/v1/wallet').set(auth(token));
   assert.equal(wallet.status, 200);
-  assert.equal(wallet.body.paymentsAvailable, false);
-  const topup = await request.post('/v1/wallet/topups').set(auth(token)).send({ packId: 'pack_small' });
-  assert.equal(topup.status, 503);
-  assert.equal(topup.body.error.code, 'payments_unavailable');
+  assert.equal(wallet.body.provider, 'manual_upi');
+  const unknown = await request.post('/v1/wallet/topups').set(auth(token)).send({ packId: 'pack_small', region: 'IN' });
+  assert.equal(unknown.status, 400);
+  const abroad = await request.post('/v1/wallet/topups').set(auth(token)).send({ packId: wallet.body.packs[0].id });
+  assert.equal(abroad.status, 403);
+  assert.equal(abroad.body.error.code, 'region_unavailable');
 });
 
 test('voices: no TTS configured means an honest empty list', async () => {

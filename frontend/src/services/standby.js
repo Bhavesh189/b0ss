@@ -98,7 +98,7 @@ export function createStandbyApi() {
       connect: notLive,
       disconnect: notLive,
     },
-    wallet: { get: async () => null, createTopup: notLive, listTransactions: emptyPage },
+    wallet: { get: async () => null, createTopup: notLive, submitPayment: notLive, listTransactions: emptyPage },
     permissions: { get: async () => ({ toggles: { ...DEFAULT_PERMISSIONS }, grants: [] }), update: notLive, revokeGrant: notLive },
     data: { requestExport: notLive, getExport: notLive, importMemory: notLive, reset: notLive },
     support: { sendFeedback: notLive, reportIssue: notLive },

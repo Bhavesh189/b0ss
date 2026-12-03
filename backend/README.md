@@ -66,7 +66,7 @@ most:
 | `AI_BASE_URL`, `AI_MODEL`, `AI_API_KEY` | Any OpenAI-compatible chat completions API |
 | `AI_FAST_MODEL` | Cheaper model for titles/memory extraction (defaults to `AI_MODEL`) |
 | `KOKORO_URL` / `PIPER_URL` | Free TTS sidecars (see `docker-compose.yml`) |
-| `RAZORPAY_*` / `STRIPE_*` | Payment gateway; unset = honest 503, never a fake payment |
+| `PAYMENT_PROVIDER` / `UPI_ID` | Manual UPI top-ups (`manual_upi`, or `off`); an admin approves each UTR — no gateway |
 | `SANDBOX_DRIVER` | Set to `docker` to enable `run_command` (needs the hunter image) |
 | `DATA_DIR` | Per-user storage root. **Must be a persistent volume in prod** |
 
@@ -139,7 +139,7 @@ WebSocket `{socketUrl}?callId=` (auth in first frame, bad auth closes 4401).
    supplies a strong model after testing).
 3. A host with a persistent disk for `DATA_DIR` (Railway/Render/VPS — not
    Vercel; hunts run server-side).
-4. Optionally: Kokoro/Piper TTS sidecars, a Razorpay/Stripe gateway, OAuth
+4. Optionally: Kokoro/Piper TTS sidecars, your UPI ID for manual top-ups, OAuth
    client ids for connectors.
 
 Secrets are collected via secure links only — never pasted in chat.

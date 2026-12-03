@@ -110,7 +110,7 @@ a persistent disk on the host; ephemeral filesystems lose data.
 
 ## Payments, limits, autopilot, hybrid AI
 
-Token packs (Stripe; Razorpay as optional backup), per-user and platform spending limits, HackerOne/Bugcrowd
+Token packs (manual UPI with admin approval, no gateway), per-user and platform spending limits, HackerOne/Bugcrowd
 autopilot with approval cards, in-chat Connect / Secure Vault cards, and the laptop AI relay
 are described in [`backend/docs/PAYMENTS_AND_LIMITS.md`](backend/docs/PAYMENTS_AND_LIMITS.md).
 `relay/` is the laptop AI relay (`npm test`).
@@ -121,4 +121,4 @@ are described in [`backend/docs/PAYMENTS_AND_LIMITS.md`](backend/docs/PAYMENTS_A
 - [ ] AI API key + provider/model — any OpenAI-compatible API (via secure link)
 - [ ] Host with a persistent disk for the backend (Railway / Render / VPS — not Vercel)
 - [ ] Set `VITE_API_BASE_URL` (and `VITE_VOICE_WS_URL`) as repository variables
-- [ ] Optional: Kokoro / Piper TTS sidecars, Stripe for wallet top-ups (Razorpay optional backup)
+- [ ] Optional: Kokoro / Piper TTS sidecars

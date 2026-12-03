@@ -160,10 +160,11 @@ synced into MongoDB with caching + backoff (Bugcrowd: 60 reads/min, 429 with
 
 ## Wallet
 
-Top-up only. Razorpay or Stripe, configured via env. `POST /v1/wallet/topups`
-creates a checkout; crediting happens **only** from a signature-verified
-webhook (`POST /v1/payments/webhook/:provider`). With no gateway configured
-the endpoint answers `503 payments_not_configured` — a payment is never faked.
+Top-up only, manual UPI (no gateway). `POST /v1/wallet/topups` creates a UPI
+order (QR / link with the exact INR amount, India only); the user submits the
+UTR (`POST /v1/wallet/topups/:id/submit`); crediting happens **only** when an
+admin approves it in Admin → Payments (atomic, exactly once). With
+`PAYMENT_PROVIDER=off` the endpoint answers `503 payments_unavailable`.
 
 ## Testing
 

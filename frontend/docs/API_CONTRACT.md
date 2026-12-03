@@ -1109,23 +1109,25 @@ Amounts are in minor units (paise). `badge` is optional. `minCustomAmount` is th
 ### `POST /wallet/topups`
 
 ```json
-// request: either a pack or a custom amount (minor units)
-{ "packId": "pack_small" }
-{ "amount": 25000 }
+// request
+{ "packId": "starter", "region": "IN" }
 
-// 201
-{ "topupId": "top_1", "provider": "razorpay", "providerOrderId": "order_…", "keyId": "rzp_live_…" }
-{ "topupId": "top_2", "provider": "stripe", "checkoutUrl": "https://checkout.stripe.com/…" }
+// 201 — a UPI order (no gateway)
+{ "topupId": "…", "orderRef": "B0SS-AB12CD34", "status": "awaiting_payment",
+  "amount": { "amount": 9900, "currency": "INR" }, "tokens": 250000,
+  "upiId": "6376417976@ibl", "payeeName": "B0SS",
+  "upiLink": "upi://pay?pa=6376417976@ibl&pn=B0SS&am=99.00&cu=INR&tn=B0SS-AB12CD34" }
 ```
 
-`provider` is `"razorpay"` or `"stripe"`; `checkoutUrl`, `providerOrderId` and `keyId` are
-optional and depend on the provider (`keyId` is the gateway's public key, never a secret).
-Errors: `503 payments_unavailable` when no gateway is configured (the client shows
-"Payments are not available yet"), `400 validation` (unknown pack, amount below `minCustomAmount`).
+Errors: `403 region_unavailable` (payments are India-only for now), `403 test_mode`,
+`503 payments_unavailable` (`PAYMENT_PROVIDER=off`), `400 validation` (unknown pack).
 
-**The balance only changes after the gateway confirms the payment** through its webhook,
-`POST /payments/webhook/:provider`, with the provider's signature verified. Never credit
-the wallet from anything the client sends.
+### `POST /wallet/topups/:topupId/submit`
+
+`{ "utr": "123456789012" }` (12 digits, spaces ignored) → `{ status: "pending_review", message }`.
+`409 duplicate_utr`, `409 already_submitted`. **The balance only changes when an admin
+approves the payment** (`POST /admin/payments/:id/approve`; `…/reject {note?}`;
+`GET /admin/payments?status=pending|approved|rejected|all`). Never from the client.
 
 ### `GET /wallet/transactions?cursor=&limit=`
 
@@ -1416,7 +1418,7 @@ Every user-owned collection has a `userId` and every query filters on it.
 {
   _id, userId: ObjectId,
   packId: String | null, amount: { amount: Number, currency: String }, credits: Number,
-  provider: 'razorpay' | 'stripe', providerOrderId: String,
+  provider: 'manual_upi', orderRef: String, utr: String,
   status: 'pending' | 'succeeded' | 'failed',
   webhookEventId: String | null,   // for idempotency
   createdAt: Date, updatedAt: Date,

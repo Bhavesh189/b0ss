@@ -30,7 +30,7 @@ export const LEGAL_CONTENT = {
         'Settings: theme, language, voice and the other choices you make in Settings.',
         'Your work: hunts and chats, reactions, voice-call transcripts (text only, never audio), the files you upload or B0SS creates for you, reports and platform submissions, schedules, and the memory B0SS keeps about you and your preferences so it can remember context.',
         'Linked platforms and keys: API tokens for HackerOne, Bugcrowd and other services you connect, and secrets you save in the secure vault. They are encrypted (AES-256) before they are stored and are never shown back to you.',
-        'Usage and payments: tokens used per hunt, your balance, and records of token packs you buy (pack, amount, time, payment status). Card and UPI details go straight to the payment provider; B0SS never sees or stores them.',
+        'Usage and payments: tokens used per hunt, your balance, and records of token packs you buy (pack, amount, time, payment status). For UPI payments B0SS also stores the 12-digit UPI transaction ID (UTR) you enter, so the payment can be matched in our bank records. Your UPI app details, bank account and card details are never collected.',
         'Support: what you send through Help & Support or Report an issue, plus the optional technical details (browser, page, app version) you choose to attach.',
         'Activity log: what happened and when (sign up, sign in or out and how, a message sent, a hunt started or finished, a setting changed), with a rough device label such as "Chrome on Android". It never holds message contents, passwords, tokens or IP addresses.',
         'Sign-in sessions: which devices are signed in, so you can sign them out from Settings.',
@@ -53,7 +53,7 @@ export const LEGAL_CONTENT = {
         'MongoDB Atlas: the database for account data (account, Google sign-in, settings, encrypted keys, usage, payments, support, activity log, sessions).',
         'Render: hosts the B0SS server, where hunts, chats, files and memory are kept.',
         'GitHub Pages and Cloudflare: serve the website and its domain. Like any web host, they see normal web traffic such as your IP address.',
-        'Stripe or Razorpay: process payments for token packs. They receive an order reference, not your hunts or chats.',
+        'Your UPI app and bank: token packs are paid by UPI directly to B0SS (no payment gateway). Your UPI app and bank handle the transfer under their own terms; B0SS only receives the money and the transaction ID you share.',
         'HackerOne, Bugcrowd and other services you link: receive what you approve B0SS to send them, such as reports.',
         'Web search and email providers, when enabled: the agent\'s search queries, and the email address and text of notifications we send you.',
         'Hunt targets: the systems you ask B0SS to test see its requests, like any security test.',
@@ -130,7 +130,7 @@ export const LEGAL_CONTENT = {
     },
     {
       heading: 'Tokens and payments',
-      body: 'Each account gets a free monthly allowance of AI tokens. Beyond that you can buy token packs; the price and number of tokens are shown before you pay. Tokens are used up by the work B0SS does for you; they are not money and cannot be transferred. Payments are processed by Stripe or Razorpay. If a payment goes through but tokens are not added, contact us and we will add them or refund you. Unused tokens are otherwise refunded only where Indian consumer law requires it.',
+      body: 'Each account gets a free monthly allowance of AI tokens. Beyond that you can buy token packs; the price and number of tokens are shown before you pay. Tokens are used up by the work B0SS does for you; they are not money and cannot be transferred. Payments are made by UPI, in Indian rupees, directly to the B0SS UPI ID shown at checkout; there is no payment gateway. Payments are checked by hand, and tokens are added after the payment is verified, normally within 24 hours. Payments from outside India are not accepted yet; prices shown in other currencies are approximate. If your payment went through but tokens were not added, or a payment could not be verified, contact Support with your UPI transaction ID and we will add the tokens or refund the payment to the same UPI account. Refunds are made manually. Unused tokens are otherwise refunded only where Indian consumer law requires it.',
     },
     {
       heading: 'Bounties',

@@ -1,12 +1,10 @@
 /**
- * /connectors, /wallet, /payments/webhook/* and /permissions (toggles live in
+ * /connectors, /wallet and /permissions (toggles live in
  * settings.js; the grants list is here with the connectors they belong to).
  *
- * The webhook routes are public (the gateway calls them) and are mounted
- * BEFORE express.json() in app.js so the raw body is available for signature
- * checks. They verify the signature and never trust the client.
+ * Payments are manual UPI (no gateway, no webhooks): see services/payments.js.
  */
-import express, { Router } from 'express';
+import { Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler, errors, AppError } from '../lib/errors.js';
 import { isAdminUser } from '../lib/controlToken.js';
@@ -15,20 +13,10 @@ import { validate } from '../middleware/validate.js';
 import { requireFullAccount } from '../middleware/auth.js';
 import * as integrations from '../services/integrations.js';
 
-/** Public routes: webhooks (raw body) + OAuth callbacks (browser redirects). */
+/** Public routes: OAuth callbacks (browser redirects). */
 export function publicIntegrationRoutes() {
   const r = Router();
-  // Raw body for webhooks: signatures are computed over the exact bytes the gateway sent.
-  r.use('/payments/webhook/:provider', express.raw({ type: '*/*', limit: '1mb' }));
-  r.post('/payments/webhook/:provider', asyncHandler(async (req, res) => {
-    const provider = req.params.provider;
-    if (!['razorpay', 'stripe'].includes(provider)) throw errors.notFound('Provider');
-    const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body ?? {}));
-    const signature = req.get(provider === 'razorpay' ? 'x-razorpay-signature' : 'stripe-signature');
-    // Answers 4xx on a bad signature so the gateway shows the failure in its dashboard.
-    await integrations.handlePaymentWebhook(provider, raw, signature);
-    res.json({ received: true });
-  }));
+  // There are no payment webhooks any more: payments are manual UPI, approved in Admin.
   r.get('/connectors/:id/callback', asyncHandler(async (req, res) => {
     const url = await integrations.handleOAuthCallback(req.params.id, req.query);
     res.redirect(url);
@@ -62,7 +50,7 @@ export function integrationRoutes() {
     res.json({ ...wallet, platformMode: platformMode(), topupsOpen: !closed && wallet.paymentsAvailable });
   }));
   r.post('/wallet/topups', requireFullAccount(), validate({
-    body: z.object({ packId: z.string().max(40) }).strict(),
+    body: z.object({ packId: z.string().max(40), region: z.string().max(4).optional() }).strict(),
   }), asyncHandler(async (req, res) => {
     if (isTestMode() && !isAdminUser(req.user)) {
       throw new AppError(403, 'test_mode', 'B0SS is in testing right now. Top-ups open at launch.');
@@ -71,6 +59,13 @@ export function integrationRoutes() {
   }));
   r.get('/wallet/topups/:topupId', validate({ params: z.object({ topupId: z.string().regex(/^[a-f0-9]{24}$/) }) }), asyncHandler(async (req, res) => {
     res.json(await integrations.getTopup(req.userId, req.params.topupId));
+  }));
+  // After paying by UPI: the 12-digit UPI transaction id (UTR). -> pending_review.
+  r.post('/wallet/topups/:topupId/submit', requireFullAccount(), validate({
+    params: z.object({ topupId: z.string().regex(/^[a-f0-9]{24}$/) }),
+    body: z.object({ utr: z.string().max(40) }).strict(),
+  }), asyncHandler(async (req, res) => {
+    res.json(await integrations.submitPayment(req.userId, req.params.topupId, req.body));
   }));
   r.get('/wallet/transactions', validate({ query: z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() }) }), asyncHandler(async (req, res) => {
     res.json(await integrations.listTransactions(req.userId, req.query));

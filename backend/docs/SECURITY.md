@@ -101,8 +101,9 @@ the platform, or is it limiting the hunt? Only the former belongs here.
 
 - Theme contrast in the frontend was checked by eye only, not measured
   against WCAG AA.
-- Payments are a stub until a Razorpay/Stripe gateway is configured; the API
-  honestly returns 503 until then.
+- Payments are manual UPI: tokens are credited only by an admin approving a
+  submitted UTR (unique index stops a UTR being reused). The admin must check
+  the bank before approving — the UTR itself is not proof of payment.
 - The FS storage driver needs a persistent volume (see `README.md`).
 - The Docker sandbox image (`b0ss/hunter-tools`) is referenced but not yet
   built in this repo — `run_command` stays disabled until it exists.

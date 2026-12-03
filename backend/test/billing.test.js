@@ -3,48 +3,15 @@
  *  - every AI call is metered from the provider's own token counts
  *  - free allowance first, then purchased tokens; out of tokens -> 402 budget_exceeded (not a logout)
  *  - daily cap and platform USD budget stop spending
- *  - Stripe and Razorpay: checkout creation against local mocks, tokens credited ONLY by a
- *    signature-verified webhook, exactly once, with the amount checked
+ *  - manual UPI: order + UPI link (only the UPI ID, exact amount), UTR submit -> pending,
+ *    duplicate UTRs refused, India-only, admin approve credits exactly once, reject notifies
  *  - admin usage API is admin-only
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import crypto from 'node:crypto';
-
-// Local Stripe + Razorpay API mocks (Checkout Session / Orders).
-const calls = { stripe: [], razorpay: [] };
-const gateway = http.createServer((req, res) => {
-  let raw = '';
-  req.on('data', (c) => { raw += c; });
-  req.on('end', () => {
-    res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/stripe/v1/checkout/sessions' && req.method === 'POST') {
-      if (req.headers.authorization !== 'Bearer sk_test_mock') return res.writeHead(401).end('{}');
-      const form = new URLSearchParams(raw);
-      calls.stripe.push(form);
-      const id = `cs_test_${calls.stripe.length}`;
-      return res.end(JSON.stringify({ id, url: `https://checkout.stripe.com/c/pay/${id}` }));
-    }
-    if (req.url === '/razorpay/v1/orders' && req.method === 'POST') {
-      const body = JSON.parse(raw);
-      calls.razorpay.push(body);
-      return res.end(JSON.stringify({ id: `order_${calls.razorpay.length}`, amount: body.amount, currency: body.currency, status: 'created' }));
-    }
-    res.writeHead(404).end('{}');
-  });
-});
-await new Promise((r) => gateway.listen(0, r));
-const gw = `http://127.0.0.1:${gateway.address().port}`;
-
-process.env.STRIPE_SECRET_KEY = 'sk_test_mock';
-process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_mock';
-process.env.STRIPE_API_BASE = `${gw}/stripe/v1`;
-process.env.RAZORPAY_KEY_ID = 'rzp_test_mock';
-process.env.RAZORPAY_KEY_SECRET = 'rzp_secret_mock';
-process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp_whsec_mock';
-process.env.RAZORPAY_API_BASE = `${gw}/razorpay/v1`;
-process.env.PAYMENT_PROVIDER = 'stripe';
+// No payment gateway: payments are manual UPI approved by an admin.
+process.env.PAYMENT_PROVIDER = 'manual_upi';
+process.env.UPI_ID = 'boss-test@ibl';
 process.env.FREE_MONTHLY_TOKENS = '1000';
 // The wallet itself is under test: no free message, no starting balance.
 process.env.GUEST_MESSAGE_LIMIT = '0';
@@ -59,13 +26,7 @@ const { User } = await import('../src/db/models/account.js');
 const { UsageEvent, UsageCounter } = await import('../src/db/models/billing.js');
 const { recordUsage, assertWithinBudget, monthKey } = await import('../src/services/metering.js');
 
-function stripeSig(body, secret = 'whsec_test_mock', ts = Math.floor(Date.now() / 1000)) {
-  return `t=${ts},v1=${crypto.createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex')}`;
-}
-const rzpSig = (body, secret = 'rzp_whsec_mock') => crypto.createHmac('sha256', secret).update(body).digest('hex');
-
 let alice;
-test.after(() => gateway.close());
 
 test('setup', async () => {
   alice = await signup('Alice');
@@ -127,116 +88,134 @@ test('daily cap and platform budget are hard stops', async () => {
   await assertWithinBudget(carol.user.id);
 });
 
-test('wallet lists packs; Stripe checkout is created server-side with the pack price', async () => {
+test('wallet lists packs with manual UPI and approximate FX rates', async () => {
   const wallet = await request.get('/v1/wallet').set(auth(alice.token));
   assert.equal(wallet.status, 200);
   assert.equal(wallet.body.paymentsAvailable, true);
-  assert.equal(wallet.body.provider, 'stripe');
+  assert.equal(wallet.body.provider, 'manual_upi');
+  assert.deepEqual(wallet.body.paymentRegions, ['IN']);
   assert.ok(wallet.body.packs.length >= 3);
-  const pack = wallet.body.packs[0];
+  assert.equal(wallet.body.fx.base, 'INR');
+  assert.ok(wallet.body.fx.rates.USD > 0);
+  assert.ok(!JSON.stringify(wallet.body).includes('boss-test@ibl'), 'UPI ID only appears on an order');
+});
+
+test('manual UPI: India-only order, UTR -> pending, duplicate refused, admin approve credits once', async () => {
+  const wallet = await request.get('/v1/wallet').set(auth(alice.token));
+  const pack = wallet.body.packs[1];
   // Client can't pick its own amount.
-  const forged = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id, amount: 1 });
+  const forged = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id, region: 'IN', amount: 1 });
   assert.equal(forged.status, 400);
-  const res = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id });
-  assert.equal(res.status, 201);
-  assert.equal(res.body.provider, 'stripe');
-  assert.match(res.body.checkoutUrl, /^https:\/\/checkout\.stripe\.com\//);
-  const sent = calls.stripe.at(-1);
-  assert.equal(sent.get('mode'), 'payment');
-  assert.equal(sent.get('line_items[0][price_data][unit_amount]'), String(pack.price.amount));
-  assert.equal(sent.get('line_items[0][price_data][currency]'), 'inr');
+  // Outside India: polite "coming soon", no order.
+  const abroad = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id, region: 'US' });
+  assert.equal(abroad.status, 403);
+  assert.equal(abroad.body.error.code, 'region_unavailable');
+
+  const res = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id, region: 'IN' });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  assert.equal(res.body.provider, 'manual_upi');
+  assert.equal(res.body.status, 'awaiting_payment');
+  assert.equal(res.body.upiId, 'boss-test@ibl');
+  assert.match(res.body.orderRef, /^B0SS-[A-Z2-9]{8}$/);
+  const link = new URL(res.body.upiLink.replace('upi://pay?', 'https://x/?'));
+  assert.ok(res.body.upiLink.startsWith('upi://pay?pa=boss-test@ibl&'), res.body.upiLink);
+  assert.equal(link.searchParams.get('am'), (pack.price.amount / 100).toFixed(2));
+  assert.equal(link.searchParams.get('cu'), 'INR');
+  assert.equal(link.searchParams.get('pn'), 'B0SS');
+  assert.ok(link.searchParams.get('tn').includes(res.body.orderRef));
+  // Buy tapped twice -> same open order.
+  const again = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id, region: 'IN' });
+  assert.equal(again.body.topupId, res.body.topupId);
 
   const before = (await User.findById(alice.user.id).lean()).credits;
-  const event = (type = 'checkout.session.completed', extra = {}) => JSON.stringify({ id: `evt_${crypto.randomUUID()}`, type, data: { object: { id: res.body.providerOrderId, payment_status: 'paid', amount_total: pack.price.amount, currency: 'inr', ...extra } } });
+  const bad = await request.post(`/v1/wallet/topups/${res.body.topupId}/submit`).set(auth(alice.token)).send({ utr: '12345' });
+  assert.equal(bad.status, 400);
+  const sent = await request.post(`/v1/wallet/topups/${res.body.topupId}/submit`).set(auth(alice.token)).send({ utr: '4321 0987 6543' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.status, 'pending_review');
+  assert.equal(sent.body.utr, '432109876543');
+  assert.match(sent.body.message, /verified within 24 hours/);
+  assert.equal((await User.findById(alice.user.id).lean()).credits, before, 'nothing credited before an admin approves');
+  const twice = await request.post(`/v1/wallet/topups/${res.body.topupId}/submit`).set(auth(alice.token)).send({ utr: '432109876544' });
+  assert.equal(twice.status, 409);
 
-  // Bad signature -> 403, nothing credited.
-  const body = event();
-  const bad = await request.post('/v1/payments/webhook/stripe').set('Stripe-Signature', stripeSig(body, 'wrong')).set('Content-Type', 'application/json').send(body);
-  assert.equal(bad.status, 403);
-  // Stale timestamp -> 403.
-  const stale = await request.post('/v1/payments/webhook/stripe').set('Stripe-Signature', stripeSig(body, undefined, Math.floor(Date.now() / 1000) - 3600)).set('Content-Type', 'application/json').send(body);
-  assert.equal(stale.status, 403);
-  // Wrong amount -> ignored.
-  const cheap = event('checkout.session.completed', { amount_total: 1 });
-  await request.post('/v1/payments/webhook/stripe').set('Stripe-Signature', stripeSig(cheap)).set('Content-Type', 'application/json').send(cheap);
-  assert.equal((await User.findById(alice.user.id).lean()).credits, before);
-  // Good -> credited once, even if Stripe retries.
-  for (let i = 0; i < 2; i += 1) {
-    const ok = await request.post('/v1/payments/webhook/stripe').set('Stripe-Signature', stripeSig(body)).set('Content-Type', 'application/json').send(body);
-    assert.equal(ok.status, 200);
-  }
-  assert.equal((await User.findById(alice.user.id).lean()).credits, before + pack.tokens);
+  // Another user can't reuse the same UTR.
+  const eve = await signup('Eve');
+  const eveOrder = await request.post('/v1/wallet/topups').set(auth(eve.token)).send({ packId: pack.id, region: 'IN' });
+  const dup = await request.post(`/v1/wallet/topups/${eveOrder.body.topupId}/submit`).set(auth(eve.token)).send({ utr: '432109876543' });
+  assert.equal(dup.status, 409);
+  assert.equal(dup.body.error.code, 'duplicate_utr');
+  // ...and can't submit someone else's order.
+  const foreign = await request.post(`/v1/wallet/topups/${res.body.topupId}/submit`).set(auth(eve.token)).send({ utr: '111122223333' });
+  assert.equal(foreign.status, 404);
+
+  // Non-admins can't see or approve payments.
+  assert.equal((await request.get('/v1/admin/payments').set(auth(alice.token))).status, 403);
+  assert.equal((await request.post(`/v1/admin/payments/${res.body.topupId}/approve`).set(auth(alice.token))).status, 403);
+
+  const admin = await t.signupAdmin('Pay Admin', 'boss-admin@example.com');
+  const list = await request.get('/v1/admin/payments?status=pending').set(auth(admin.token));
+  assert.equal(list.status, 200);
+  const row = list.body.items.find((i) => i.id === res.body.topupId);
+  assert.equal(row.utr, '432109876543');
+  assert.equal(row.amount.amount, pack.price.amount);
+  assert.equal(row.user.id, alice.user.id);
+  assert.ok(list.body.counts.pending >= 1);
+
+  const [a1, a2] = await Promise.all([
+    request.post(`/v1/admin/payments/${res.body.topupId}/approve`).set(auth(admin.token)),
+    request.post(`/v1/admin/payments/${res.body.topupId}/approve`).set(auth(admin.token)),
+  ]);
+  assert.deepEqual([a1.status, a2.status].sort(), [200, 409]);
+  assert.equal((await User.findById(alice.user.id).lean()).credits, before + pack.tokens, 'credited exactly once');
   const status = await request.get(`/v1/wallet/topups/${res.body.topupId}`).set(auth(alice.token));
   assert.equal(status.body.status, 'succeeded');
   const tx = await request.get('/v1/wallet/transactions').set(auth(alice.token));
   assert.equal(tx.body.items[0].tokens, pack.tokens);
+  assert.equal(tx.body.items[0].status, 'succeeded');
+  const notes = await request.get('/v1/notifications').set(auth(alice.token));
+  assert.ok(notes.body.items.some((n) => /tokens have been added/.test(n.title)), JSON.stringify(notes.body.items.map((n) => n.title)));
+
+  // Reject: user told politely, nothing credited.
+  const evePending = await request.post(`/v1/wallet/topups/${eveOrder.body.topupId}/submit`).set(auth(eve.token)).send({ utr: '999988887777' });
+  assert.equal(evePending.status, 200);
+  const rej = await request.post(`/v1/admin/payments/${eveOrder.body.topupId}/reject`).set(auth(admin.token)).send({ note: 'not in bank' });
+  assert.equal(rej.status, 200);
+  assert.equal(rej.body.status, 'rejected');
+  assert.equal((await User.findById(eve.user.id).lean()).credits, 0);
+  const history = await request.get('/v1/admin/payments?status=all').set(auth(admin.token));
+  assert.ok(history.body.items.some((i) => i.status === 'rejected') && history.body.items.some((i) => i.status === 'succeeded'));
 });
 
-test('Razorpay: order + checkout params, signature-verified webhook credits once', async () => {
-  process.env.PAYMENT_PROVIDER = 'razorpay';
-  reloadConfig();
-  const wallet = await request.get('/v1/wallet').set(auth(alice.token));
-  assert.equal(wallet.body.provider, 'razorpay');
-  const pack = wallet.body.packs[1];
-  const res = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: pack.id });
-  assert.equal(res.status, 201);
-  assert.equal(res.body.provider, 'razorpay');
-  assert.equal(res.body.keyId, 'rzp_test_mock');
-  assert.equal(res.body.amount, pack.price.amount);
-  assert.equal(calls.razorpay.at(-1).amount, pack.price.amount);
-  assert.ok(!JSON.stringify(res.body).includes('rzp_secret_mock'), 'secret never sent to the browser');
-
-  const before = (await User.findById(alice.user.id).lean()).credits;
-  const body = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_1', order_id: res.body.orderId, amount: pack.price.amount, currency: 'INR' } } } });
-  const bad = await request.post('/v1/payments/webhook/razorpay').set('X-Razorpay-Signature', rzpSig(body, 'nope')).set('Content-Type', 'application/json').send(body);
-  assert.equal(bad.status, 403);
-  const ok = await request.post('/v1/payments/webhook/razorpay').set('X-Razorpay-Signature', rzpSig(body)).set('Content-Type', 'application/json').send(body);
-  assert.equal(ok.status, 200);
-  // order.paid for the same order must not double-credit.
-  const paid = JSON.stringify({ event: 'order.paid', payload: { order: { entity: { id: res.body.orderId, amount_paid: pack.price.amount, currency: 'INR' } } } });
-  await request.post('/v1/payments/webhook/razorpay').set('X-Razorpay-Signature', rzpSig(paid)).set('Content-Type', 'application/json').send(paid);
-  assert.equal((await User.findById(alice.user.id).lean()).credits, before + pack.tokens);
+test('Hindi speaker gets the payment notice in Hindi', async () => {
+  const hindi = await signup('Hindi User');
+  await User.updateOne({ _id: hindi.user.id }, { $set: { language: 'hi' } });
+  const wallet = await request.get('/v1/wallet').set(auth(hindi.token));
+  const order = await request.post('/v1/wallet/topups').set(auth(hindi.token)).send({ packId: wallet.body.packs[0].id, region: 'in' });
+  const sent = await request.post(`/v1/wallet/topups/${order.body.topupId}/submit`).set(auth(hindi.token)).send({ utr: '555566667777' });
+  assert.match(sent.body.message, /24 घंटे/);
 });
 
-test('PAYMENT_PROVIDER unset: Stripe is the default, Razorpay only a fallback', async () => {
-  const savedStripe = process.env.STRIPE_SECRET_KEY;
-  process.env.PAYMENT_PROVIDER = '';
-  reloadConfig();
-  // Both configured -> Stripe wins.
-  let wallet = await request.get('/v1/wallet').set(auth(alice.token));
-  assert.equal(wallet.body.provider, 'stripe');
-  const res = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: wallet.body.packs[0].id });
-  assert.equal(res.status, 201, JSON.stringify(res.body));
-  assert.equal(res.body.provider, 'stripe');
-  // Stripe missing -> Razorpay backup takes over.
-  process.env.STRIPE_SECRET_KEY = '';
-  reloadConfig();
-  wallet = await request.get('/v1/wallet').set(auth(alice.token));
-  assert.equal(wallet.body.provider, 'razorpay');
-  assert.equal(wallet.body.paymentsAvailable, true);
-  process.env.STRIPE_SECRET_KEY = savedStripe;
-  process.env.PAYMENT_PROVIDER = 'razorpay';
-  reloadConfig();
-});
-
-test('no provider configured -> honest "not set up" state', async () => {
-  const saved = process.env.RAZORPAY_KEY_ID;
-  process.env.RAZORPAY_KEY_ID = '';
+test('PAYMENT_PROVIDER=off -> honest "not set up" state', async () => {
+  process.env.PAYMENT_PROVIDER = 'off';
   reloadConfig();
   const wallet = await request.get('/v1/wallet').set(auth(alice.token));
   assert.equal(wallet.body.paymentsAvailable, false);
-  const res = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: wallet.body.packs[0].id });
+  const res = await request.post('/v1/wallet/topups').set(auth(alice.token)).send({ packId: wallet.body.packs[0].id, region: 'IN' });
   assert.equal(res.status, 503);
   assert.equal(res.body.error.code, 'payments_unavailable');
-  process.env.RAZORPAY_KEY_ID = saved;
-  process.env.PAYMENT_PROVIDER = 'stripe';
+  // Old gateway values left in a host .env still mean manual UPI.
+  process.env.PAYMENT_PROVIDER = 'razorpay';
   reloadConfig();
+  assert.equal((await request.get('/v1/wallet').set(auth(alice.token))).body.provider, 'manual_upi');
+  assert.ok([401, 404].includes((await request.post('/v1/payments/webhook/razorpay').send('{}')).status), 'no public gateway webhooks');
 });
 
 test('admin usage: admins only, with spend, budget, revenue and top users', async () => {
   const denied = await request.get('/v1/admin/usage').set(auth(alice.token));
   assert.equal(denied.status, 403);
-  const admin = await t.signupAdmin('Admin', 'boss-admin@example.com');
+  const login = await request.post('/v1/auth/login').send({ email: 'boss-admin@example.com', password: 'correct-horse-battery' });
+  const admin = { token: login.body.token };
   const res = await request.get('/v1/admin/usage').set(auth(admin.token));
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.ok(res.body.spend.tokens > 0);

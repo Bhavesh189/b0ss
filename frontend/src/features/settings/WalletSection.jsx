@@ -1,37 +1,36 @@
-import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useMemo, useState } from 'react';
 import Button from '../../components/Button';
 import GuestNotice from '../../components/GuestNotice';
 import Icon from '../../components/Icon';
 import Skeleton from '../../components/Skeleton';
-import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useAsync } from '../../hooks/useAsync';
 import { t } from '../../i18n';
 import { api } from '../../services';
-import { openRazorpayCheckout } from '../../services/payments/razorpayCheckout';
 import { formatShortDate } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
 import { formatMoney, formatTokens } from '../../utils/tokens';
-import { goToSafeUrl } from '../../utils/url';
+import { approxInCurrency, detectRegion, localCurrency } from '../../utils/region';
 import { announceUsageChanged } from '../usage/useTokenUsage';
 import { SettingsGroup, SettingsNote, SettingsSectionHeader } from './SettingsBlocks';
+import UpiPayDialog from './UpiPayDialog';
 
 /*
   Token wallet: "pay ₹X, get Y tokens". One-time payments, no subscription.
-  Buying asks the server for a checkout (Stripe hosted page, primary; Razorpay popup only as a backup,
-  whichever the server has set up). Tokens are added ONLY when the payment
-  provider's signed webhook reaches the server; the browser just waits for
-  the purchase to show as succeeded. Without a provider the server says so
-  and Buy stays disabled.
+  No payment gateway: in India, Buy shows a UPI QR with the exact amount; the
+  user pays from any UPI app, types the UPI transaction ID, and an admin
+  approves it (tokens within 24 hours). Outside India the packs still show,
+  converted into the user's currency (approximate), with "payments from your
+  country are coming soon" instead of Buy. B0SS itself works everywhere.
 */
 export default function WalletSection() {
   const wallet = useAsync(() => api.wallet.get().catch(() => null), []);
   const transactions = useAsync(() => api.wallet.listTransactions({ limit: 20 }), []);
   const usage = useAsync(() => api.auth.getUsage().catch(() => null), []);
-  const [searchParams, setSearchParams] = useSearchParams();
-  const toast = useToast();
   const data = wallet.data;
+  const region = useMemo(() => detectRegion(), []);
+  const inIndia = (data?.paymentRegions ?? ['IN']).includes(region);
+  const currency = useMemo(() => localCurrency(region), [region]);
   // Test mode closes top-ups for normal users (server refuses them too).
   const testClosed = data?.platformMode === 'test' && data?.topupsOpen === false;
   const paymentsReady = Boolean(data?.paymentsAvailable) && !testClosed;
@@ -43,21 +42,6 @@ export default function WalletSection() {
     usage.reload();
     announceUsageChanged();
   };
-
-  // Back from Stripe Checkout (?payment=success|cancelled): the webhook may land a moment later.
-  useEffect(() => {
-    const result = searchParams.get('payment');
-    if (!result) return;
-    setSearchParams({}, { replace: true });
-    if (result === 'cancelled') toast.show(t('wallet.cancelled'));
-    if (result === 'success') {
-      toast.show(t('wallet.waiting'));
-      const timers = [2000, 6000, 15000].map((ms) => setTimeout(refresh, ms));
-      return () => timers.forEach(clearTimeout);
-    }
-    return undefined;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   return (
     <>
@@ -84,13 +68,21 @@ export default function WalletSection() {
 
       <SettingsGroup title={t('wallet.topUp')} description={t('wallet.topUpHint')}>
         {!wallet.isLoading && !paymentsReady && <SettingsNote icon={<Icon name="lock" size={15} />}>{t(testClosed ? 'wallet.testMode' : 'wallet.unavailable')}</SettingsNote>}
-        {data?.packs?.length > 0 && <PackGrid packs={data.packs} disabled={!paymentsReady} onPurchased={refresh} />}
-        {paymentsReady && (
+        {!wallet.isLoading && paymentsReady && !inIndia && (
+          <SettingsNote icon={<Icon name="globe" size={15} />}>
+            <strong>{t('wallet.abroad.title')}</strong> {t('wallet.abroad.body')}
+          </SettingsNote>
+        )}
+        {data?.packs?.length > 0 && (
+          <PackGrid packs={data.packs} disabled={!paymentsReady} abroad={!inIndia} region={region} currency={currency} fx={data.fx} onPurchased={refresh} />
+        )}
+        {paymentsReady && inIndia && (
           <p className="wallet-secure-note">
             <Icon name="lock" size={13} />
-            {t(data?.provider === 'razorpay' ? 'wallet.secureCheckoutBackup' : 'wallet.secureCheckout')}
+            {t('wallet.upiNote')}
           </p>
         )}
+        {!inIndia && data?.fx && <p className="wallet-secure-note">{t('wallet.approxNote', { currency })}</p>}
       </SettingsGroup>
 
       <SettingsGroup title={t('wallet.history')}>
@@ -130,39 +122,15 @@ export default function WalletSection() {
   );
 }
 
-function PackGrid({ packs, disabled, onPurchased }) {
-  const { user } = useAuth();
+function PackGrid({ packs, disabled, abroad, region, currency, fx, onPurchased }) {
   const toast = useToast();
   const [busyId, setBusyId] = useState(null);
-
-  // After the Razorpay popup: wait for the server (webhook) to confirm, then refresh.
-  const waitForCredit = async (topupId) => {
-    for (const ms of [1500, 3000, 5000, 8000, 12000]) {
-      await new Promise((resolve) => setTimeout(resolve, ms));
-      const purchase = await api.wallet.getTopup(topupId).catch(() => null);
-      if (purchase?.status === 'succeeded') {
-        toast.success(t('wallet.added', { tokens: formatTokens(purchase.tokens) }));
-        onPurchased();
-        return;
-      }
-    }
-    toast.show(t('wallet.stillPending'));
-    onPurchased();
-  };
+  const [order, setOrder] = useState(null);
 
   const buy = async (pack) => {
     setBusyId(pack.id);
     try {
-      const intent = await api.wallet.createTopup({ packId: pack.id });
-      if (intent?.provider === 'razorpay') {
-        const outcome = await openRazorpayCheckout(intent, { name: user?.name, email: user?.email });
-        if (outcome === 'paid') {
-          toast.show(t('wallet.waiting'));
-          await waitForCredit(intent.topupId);
-        }
-      } else if (intent?.checkoutUrl) {
-        goToSafeUrl(intent.checkoutUrl); // Stripe hosted page; comes back to ?payment=success
-      }
+      setOrder(await api.wallet.createTopup({ packId: pack.id, region }));
     } catch (failure) {
       toast.error(errorMessage(failure));
     } finally {
@@ -171,20 +139,33 @@ function PackGrid({ packs, disabled, onPurchased }) {
   };
 
   return (
-    <div className="topup__packs">
-      {packs.map((pack) => (
-        <div key={pack.id} className="topup__pack">
-          {pack.badge && <span className="tag tag--accent">{pack.badge}</span>}
-          <span className="topup__name">{pack.name}</span>
-          <span className="topup__credits">{formatTokens(pack.tokens)}</span>
-          <span className="topup__unit">{t('wallet.tokens')}</span>
-          <span className="topup__price">{formatMoney(pack.price)}</span>
-          <span className="topup__rate">{t('wallet.perToken', { price: formatMoney({ amount: Math.round((pack.price.amount / pack.tokens) * 1_000_000), currency: pack.price.currency }) })}</span>
-          <Button variant={pack.badge ? 'primary' : 'secondary'} onClick={() => buy(pack)} isLoading={busyId === pack.id} disabled={disabled || (busyId && busyId !== pack.id)}>
-            {t('wallet.buy')}
-          </Button>
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="topup__packs">
+        {packs.map((pack) => {
+          const approx = currency !== 'INR' ? approxInCurrency(pack.price.amount, currency, fx) : null;
+          return (
+            <div key={pack.id} className="topup__pack">
+              {pack.badge && <span className="tag tag--accent">{pack.badge}</span>}
+              <span className="topup__name">{pack.name}</span>
+              <span className="topup__credits">{formatTokens(pack.tokens)}</span>
+              <span className="topup__unit">{t('wallet.tokens')}</span>
+              <span className="topup__price">{formatMoney(pack.price)}</span>
+              {approx && <span className="topup__approx">≈ {approx}</span>}
+              <span className="topup__rate">{t('wallet.perToken', { price: formatMoney({ amount: Math.round((pack.price.amount / pack.tokens) * 1_000_000), currency: pack.price.currency }) })}</span>
+              {abroad ? (
+                <Button variant="secondary" disabled>
+                  {t('wallet.abroad.button')}
+                </Button>
+              ) : (
+                <Button variant={pack.badge ? 'primary' : 'secondary'} onClick={() => buy(pack)} isLoading={busyId === pack.id} disabled={disabled || (busyId && busyId !== pack.id)}>
+                  {t('wallet.buy')}
+                </Button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {order && <UpiPayDialog order={order} onClose={() => setOrder(null)} onSubmitted={onPurchased} />}
+    </>
   );
 }

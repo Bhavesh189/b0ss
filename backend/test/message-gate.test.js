@@ -164,7 +164,7 @@ test('gate: recharge unlocks; running out mid-use shows the balance variant', as
   await waitIdle(u.token, chatId);
   assert.equal((await sendRaw(u.token, chatId, 'blocked now')).status, 402);
 
-  // A verified top-up (what the payment webhook does).
+  // A verified top-up (what an admin approving a UPI payment does).
   await User.updateOne({ _id: u.user.id }, { $inc: { credits: 1_000_000, balanceMinor: 9900 }, $set: { rechargedAt: new Date() } });
   const ok = await readStream(`/v1/chats/${chatId}/messages`, u.token, { body: { content: 'after recharge' } });
   assert.ok(ok.some((e) => e.type === 'done'));

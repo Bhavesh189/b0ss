@@ -119,13 +119,18 @@ const schema = z.object({
   AI_PRICE_TABLE: str(''),
   // Optional JSON list of token packs: [{"id":"starter","name":"Starter","tokens":250000,"price":9900}] (price in paise).
   TOKEN_PACKS: str(''),
-  // Where Stripe sends the browser back after checkout.
+  // Public site address (links in notifications and docs).
   FRONTEND_URL: str('https://hackwithai.xyz'),
-  // Override for tests (local Stripe mock).
-  STRIPE_API_BASE: str('https://api.stripe.com/v1'),
-  RAZORPAY_API_BASE: str('https://api.razorpay.com/v1'),
-  // stripe | razorpay. Empty = whichever is fully configured (Razorpay first).
-  PAYMENT_PROVIDER: z.enum(['', 'stripe', 'razorpay']).optional().default(''),
+  // Payments: there is NO payment gateway. Users pay the owner's UPI ID
+  // directly (QR / UPI app link) and the owner approves each payment by hand in
+  // Admin -> Payments. 'off' hides buying completely. Any other value (including
+  // old 'razorpay' / 'stripe' values left in a host .env) means manual UPI.
+  PAYMENT_PROVIDER: str('manual_upi'),
+  // The UPI ID payments go to. Only this is ever shown to users (never bank details).
+  UPI_ID: str('6376417976@ibl'),
+  UPI_PAYEE_NAME: str('B0SS'),
+  // Live exchange rates for the "≈ your currency" price hint ('' = built-in approximate table only).
+  FX_RATES_URL: str('https://open.er-api.com/v6/latest/INR'),
 
   // --- Platform autopilot ---
   // How often submitted reports are checked for new triage activity (minutes). 0 = off.
@@ -187,12 +192,7 @@ const schema = z.object({
   PIPER_URL: str(''),
   STT_URL: str(''),
 
-  // --- Payments ---
-  RAZORPAY_KEY_ID: str(''),
-  RAZORPAY_KEY_SECRET: str(''),
-  RAZORPAY_WEBHOOK_SECRET: str(''),
-  STRIPE_SECRET_KEY: str(''),
-  STRIPE_WEBHOOK_SECRET: str(''),
+  // --- Payments (manual UPI, see PAYMENT_PROVIDER above) ---
   WALLET_CURRENCY: str('INR'),
 
   // --- OAuth connectors (each becomes "available" once its client id/secret are set) ---

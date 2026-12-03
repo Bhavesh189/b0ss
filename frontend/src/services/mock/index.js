@@ -70,6 +70,14 @@ export function createMockApi() {
         },
       ]),
     ),
+    adminPayments: Object.fromEntries(
+      ['list', 'approve', 'reject'].map((name) => [
+        name,
+        async () => {
+          throw new ApiError({ code: 'forbidden', status: 403, message: 'Admins only' });
+        },
+      ]),
+    ),
     platform: { list: async () => ({ items: [] }), get: async () => null, refresh: async () => null, update: async () => null },
     ...mockAgentApis,
   };

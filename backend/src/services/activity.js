@@ -35,6 +35,9 @@ export const ACTIVITY_TYPES = [
   'admin_granted',
   'admin_revoked',
   'mode_changed',
+  'payment_submitted',
+  'payment_approved',
+  'payment_rejected',
 ];
 
 export const LOGIN_METHODS = ['email', 'google', 'guest'];

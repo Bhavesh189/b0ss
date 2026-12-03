@@ -6,14 +6,16 @@ import { ROUTES } from '../../config/app';
 import { useAuth } from '../../context/AuthContext';
 import { ActivityTab, OverviewTab, UsersTab } from './AdminAnalytics';
 import { InboxTab } from './AdminInbox';
+import { PaymentsTab } from './AdminPayments';
 import { FeedTab } from './AdminFeed';
 import { HealthTab, PlatformTab } from './AdminPlatform';
 import './AdminPage.css';
 
 /*
-  /admin — the owner's dashboard. Six tabs:
+  /admin — the owner's dashboard. Tabs:
     Overview | Users | Activity   user analytics + usage
     Inbox                         feedback + "Report an issue" from users
+    Payments                      manual UPI payments: check the bank, Approve / Reject
     Feed                          hide / show public Feed items
     Platform                      Test / Production mode, limits, who is an admin
     Health                        read-only Oracle server health
@@ -29,6 +31,7 @@ const TABS = [
   { id: 'users', label: 'Users' },
   { id: 'activity', label: 'Activity' },
   { id: 'inbox', label: 'Inbox' },
+  { id: 'payments', label: 'Payments' },
   { id: 'feed', label: 'Feed' },
   { id: 'platform', label: 'Platform' },
   { id: 'health', label: 'Health' },
@@ -114,6 +117,7 @@ function AdminShell({ onBack }) {
           {tab === 'users' && <UsersTab />}
           {tab === 'activity' && <ActivityTab />}
           {tab === 'inbox' && <InboxTab />}
+          {tab === 'payments' && <PaymentsTab />}
           {tab === 'feed' && <FeedTab />}
           {tab === 'platform' && <PlatformTab />}
           {tab === 'health' && <HealthTab />}

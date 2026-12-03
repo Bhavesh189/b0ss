@@ -60,7 +60,7 @@ export function createApp() {
     }),
   );
 
-  // Payment webhooks need the raw body for signature checks, so they are mounted before express.json().
+  // Public OAuth callbacks (no payment webhooks any more: payments are manual UPI).
   app.use('/v1', publicIntegrationRoutes());
   app.use(express.json({ limit: '1mb' }));
 

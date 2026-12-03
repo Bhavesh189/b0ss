@@ -83,6 +83,10 @@ export const mockWalletApi = {
     // Mirrors the server when no payment gateway is configured. Never pretends a payment worked.
     throw new ApiError({ code: 'payments_unavailable', status: 503, message: 'Payments are not available yet.' });
   },
+  async submitPayment() {
+    await delay(200);
+    throw new ApiError({ code: 'payments_unavailable', status: 503, message: 'Payments are not available yet.' });
+  },
   async getTopup() {
     await delay(100);
     throw new ApiError({ code: 'not_found', status: 404, message: 'Purchase not found' });

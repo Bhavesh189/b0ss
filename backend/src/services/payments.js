@@ -1,148 +1,66 @@
 /**
- * Token packs and payments ("pay ₹X, get Y tokens").
+ * Token packs and payments ("pay ₹X, get Y tokens") — manual UPI, no gateway.
  *
- * One small provider interface, two real implementations:
- *   - stripe    PRIMARY. Checkout Session (one-time payment) + `Stripe-Signature` webhook
- *   - razorpay  optional backup. Orders API + Checkout popup + `X-Razorpay-Signature` webhook
+ * Flow:
+ *   1. createTopup     user picks a pack -> order with a reference (B0SS-XXXXXXXX)
+ *                      and a UPI link: upi://pay?pa=<UPI_ID>&pn=B0SS&am=<amount>&cu=INR&tn=<ref>.
+ *                      The frontend shows it as a QR (and an "open UPI app" button on phones).
+ *                      Only the UPI ID is ever sent; no bank details exist on the server.
+ *   2. submitPayment   user types the 12-digit UPI transaction id (UTR) from their UPI app.
+ *                      Format checked; a UTR can be claimed only once (unique index).
+ *                      -> pending_review + "verified within 24 hours" notice (user's language).
+ *   3. reviewPayment   an admin checks the bank app and approves or rejects in
+ *                      Admin -> Payments. Approve credits the pack's tokens EXACTLY ONCE
+ *                      (atomic status switch); both outcomes notify the user. Audited.
  *
- * Force one with PAYMENT_PROVIDER=stripe|razorpay. If unset, Stripe is used when
- * it is fully configured; Razorpay is only a fallback when Stripe is not. If neither
- * is configured the wallet says "Payments not set up yet" and Buy is disabled.
+ * Payments are India-only for now (UPI is rupees from Indian accounts). Users
+ * elsewhere can use B0SS normally but see "payments from your country are
+ * coming soon" instead of a QR; the region comes from the browser (timezone /
+ * locale) and createTopup refuses anything but IN.
  *
- * Tokens are ONLY credited by a signature-verified webhook, exactly once per
- * order, after checking the paid amount matches the pack. The browser's
- * "payment done" redirect/handler is never trusted.
+ * PAYMENT_PROVIDER=off hides buying. Any other value = manual UPI.
  */
 import crypto from 'node:crypto';
 import { config } from '../config/env.js';
 import { tokenPacks } from '../config/pricing.js';
-import { errors } from '../lib/errors.js';
-import { id } from '../lib/crypto.js';
-import { logger } from '../lib/logger.js';
+import { paymentMessage } from '../config/paymentMessages.js';
+import { AppError, errors } from '../lib/errors.js';
 import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
 import { WalletTransaction, Topup } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
+import { fxRates } from './fx.js';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+export const PAYMENT_REGIONS = Object.freeze(['IN']);
+const UTR_RE = /^\d{12}$/;
+const REF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 
-function safeEqual(a, b) {
-  const x = Buffer.from(String(a));
-  const y = Buffer.from(String(b));
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
+const manualEnabled = () => String(config.PAYMENT_PROVIDER ?? '').toLowerCase() !== 'off' && Boolean(config.UPI_ID);
+export const gatewayConfigured = () => (manualEnabled() ? 'manual_upi' : null);
+
+function orderRef() {
+  const bytes = crypto.randomBytes(8);
+  return `B0SS-${[...bytes].map((b) => REF_ALPHABET[b % REF_ALPHABET.length]).join('')}`;
 }
 
-const hmacHex = (secret, data) => crypto.createHmac('sha256', secret).update(data).digest('hex');
-const trimSlash = (s) => String(s).replace(/\/$/, '');
+/** 49900 paise -> "499.00" (what UPI's am= wants). */
+const rupees = (minor) => (minor / 100).toFixed(2);
 
-// ---------------------------------------------------------------------------
-// Providers. Each one: configured(), createCheckout(topup, pack, user),
-// verifyWebhook(rawBody, headers) -> bool, parseWebhook(event) -> paid order | null
-// ---------------------------------------------------------------------------
-
-const stripe = {
-  id: 'stripe',
-  signatureHeader: 'stripe-signature',
-  configured: () => Boolean(config.STRIPE_SECRET_KEY && config.STRIPE_WEBHOOK_SECRET),
-
-  async createCheckout(topup, pack, userId) {
-    const front = trimSlash(config.FRONTEND_URL);
-    const params = new URLSearchParams({
-      'line_items[0][price_data][currency]': pack.price.currency.toLowerCase(),
-      'line_items[0][price_data][product_data][name]': `B0SS ${pack.name}: ${pack.tokens.toLocaleString('en-IN')} tokens`,
-      'line_items[0][price_data][unit_amount]': String(pack.price.amount),
-      'line_items[0][quantity]': '1',
-      mode: 'payment',
-      client_reference_id: String(topup._id),
-      'metadata[topupId]': String(topup._id),
-      'metadata[userId]': String(userId),
-      success_url: `${front}/settings/wallet?payment=success`,
-      cancel_url: `${front}/settings/wallet?payment=cancelled`,
-    });
-    const res = await fetch(`${trimSlash(config.STRIPE_API_BASE)}/checkout/sessions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${config.STRIPE_SECRET_KEY}`, 'Content-Type': 'application/x-www-form-urlencoded', 'Idempotency-Key': String(topup._id) },
-      body: params,
-    }).catch(() => null);
-    const session = res ? await res.json().catch(() => ({})) : {};
-    if (!res?.ok || !session.id || !session.url) return null;
-    return { providerOrderId: session.id, client: { provider: 'stripe', checkoutUrl: session.url } };
-  },
-
-  // "t=<ts>,v1=<hmac(t.payload)>[,v1=…]", 5-minute tolerance.
-  verifyWebhook(rawBody, signature) {
-    const pairs = String(signature ?? '').split(',').map((p) => p.trim().split('='));
-    const t = pairs.find(([k]) => k === 't')?.[1];
-    const v1s = pairs.filter(([k]) => k === 'v1').map(([, v]) => v);
-    if (!t || !v1s.length || Math.abs(Date.now() / 1000 - Number(t)) > 300) return false;
-    const expected = hmacHex(config.STRIPE_WEBHOOK_SECRET, `${t}.${rawBody}`);
-    return v1s.some((v) => safeEqual(expected, v));
-  },
-
-  parseWebhook(event) {
-    if (!['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(event.type)) return null;
-    const s = event.data?.object ?? {};
-    if (s.payment_status && s.payment_status !== 'paid') return null; // delayed methods arrive later
-    return { orderId: s.id, amount: s.amount_total ?? null, currency: s.currency ?? null };
-  },
-};
-
-const razorpay = {
-  id: 'razorpay',
-  signatureHeader: 'x-razorpay-signature',
-  configured: () => Boolean(config.RAZORPAY_KEY_ID && config.RAZORPAY_KEY_SECRET && config.RAZORPAY_WEBHOOK_SECRET),
-
-  async createCheckout(topup, pack) {
-    const res = await fetch(`${trimSlash(config.RAZORPAY_API_BASE)}/orders`, {
-      method: 'POST',
-      headers: { Authorization: `Basic ${Buffer.from(`${config.RAZORPAY_KEY_ID}:${config.RAZORPAY_KEY_SECRET}`).toString('base64')}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ amount: pack.price.amount, currency: pack.price.currency, receipt: String(topup._id), notes: { topupId: String(topup._id), packId: pack.id } }),
-    }).catch(() => null);
-    const order = res ? await res.json().catch(() => ({})) : {};
-    if (!res?.ok || !order.id) return null;
-    // The frontend opens Razorpay Checkout with these public values (key_id is not a secret).
-    return {
-      providerOrderId: order.id,
-      client: { provider: 'razorpay', keyId: config.RAZORPAY_KEY_ID, orderId: order.id, amount: pack.price.amount, currency: pack.price.currency, name: 'B0SS', description: `${pack.name}: ${pack.tokens.toLocaleString('en-IN')} tokens` },
-    };
-  },
-
-  // X-Razorpay-Signature = hex HMAC-SHA256(raw body, webhook secret).
-  verifyWebhook(rawBody, signature) {
-    if (!signature) return false;
-    return safeEqual(hmacHex(config.RAZORPAY_WEBHOOK_SECRET, rawBody), signature);
-  },
-
-  parseWebhook(event) {
-    if (event.event === 'order.paid') {
-      const o = event.payload?.order?.entity ?? {};
-      return { orderId: o.id, amount: o.amount_paid ?? o.amount ?? null, currency: o.currency ?? null };
-    }
-    if (event.event === 'payment.captured') {
-      const p = event.payload?.payment?.entity ?? {};
-      return { orderId: p.order_id, amount: p.amount ?? null, currency: p.currency ?? null };
-    }
-    return null;
-  },
-};
-
-const PROVIDERS = { stripe, razorpay };
-
-/** Auto-pick order when PAYMENT_PROVIDER is unset: Stripe first, Razorpay as fallback. */
-export const PROVIDER_ORDER = Object.freeze(['stripe', 'razorpay']);
-
-/** The active provider, or null when payments are not set up. */
-export function activeProvider() {
-  const wanted = String(config.PAYMENT_PROVIDER ?? '').toLowerCase();
-  if (wanted) return PROVIDERS[wanted]?.configured() ? PROVIDERS[wanted] : null;
-  return PROVIDER_ORDER.map((key) => PROVIDERS[key]).find((p) => p.configured()) ?? null;
+export function upiLink({ amountMinor, ref }) {
+  const q = new URLSearchParams({ pa: config.UPI_ID, pn: config.UPI_PAYEE_NAME || 'B0SS', am: rupees(amountMinor), cu: 'INR', tn: `B0SS ${ref}` });
+  // URLSearchParams encodes "@" as %40; UPI apps accept both, keep the ID readable.
+  return `upi://pay?${q.toString().replace(/%40/g, '@')}`;
 }
 
-export const gatewayConfigured = () => activeProvider()?.id ?? null;
+async function notifyUser(userId, kind, vars) {
+  const user = await User.findById(userId, { language: 1 }).lean().catch(() => null);
+  const title = paymentMessage(user?.language, kind, vars);
+  const { notify } = await import('./agentCore.js');
+  await notify(String(userId), { type: 'payment', title }).catch(() => {});
+  return title;
+}
 
 // ---------------------------------------------------------------------------
-// Wallet API
+// Wallet API (user)
 // ---------------------------------------------------------------------------
 
 export async function getWallet(user) {
@@ -154,34 +72,94 @@ export async function getWallet(user) {
     balance: { amount: user.balanceMinor ?? 0, currency: config.WALLET_CURRENCY }, // total paid, informational
     paymentsAvailable: Boolean(provider),
     provider,
+    paymentRegions: PAYMENT_REGIONS,
     packs: tokenPacks().map((p) => ({ ...p, credits: p.tokens })),
+    fx: fxRates(),
     minCustomAmount: null,
   };
 }
 
-export async function createTopup(userId, { packId }) {
-  const provider = activeProvider();
-  if (!provider) throw errors.paymentsUnavailable();
+const iso = (d) => (d ? new Date(d).toISOString() : null);
+const toPurchase = (t) => ({
+  id: String(t._id),
+  topupId: String(t._id),
+  orderRef: t.providerOrderId,
+  status: t.status,
+  tokens: t.credits,
+  amount: t.amount,
+  packId: t.packId,
+  provider: t.provider,
+  utr: t.utr ?? null,
+  submittedAt: iso(t.submittedAt),
+  reviewedAt: iso(t.reviewedAt),
+  createdAt: iso(t.createdAt),
+});
+
+export async function createTopup(userId, { packId, region }) {
+  if (!manualEnabled()) throw errors.paymentsUnavailable();
+  if (!PAYMENT_REGIONS.includes(String(region ?? '').toUpperCase())) {
+    throw new AppError(403, 'region_unavailable', 'Payments from your country are not accepted yet. They are coming soon.');
+  }
   const pack = tokenPacks().find((p) => p.id === packId);
   if (!pack) throw errors.validation('Unknown pack', { field: 'packId' });
 
-  const topup = await Topup.create({ userId, packId: pack.id, amount: pack.price, credits: pack.tokens, provider: provider.id, providerOrderId: `pending_${id('top')}`, status: 'pending' });
-  const out = await provider.createCheckout(topup, pack, userId);
-  if (!out) {
-    topup.status = 'failed';
-    await topup.save();
-    throw errors.paymentsUnavailable();
+  // Reuse the user's open order for the same pack, so tapping Buy twice never makes two.
+  let topup = await Topup.findOne({ userId, packId: pack.id, provider: 'manual_upi', status: 'awaiting_payment', 'amount.amount': pack.price.amount });
+  if (!topup) {
+    topup = await Topup.create({ userId, packId: pack.id, amount: pack.price, credits: pack.tokens, provider: 'manual_upi', providerOrderId: orderRef(), status: 'awaiting_payment' });
   }
-  topup.providerOrderId = out.providerOrderId;
-  await topup.save();
-  return { topupId: String(topup._id), providerOrderId: out.providerOrderId, ...out.client };
+  return {
+    ...toPurchase(topup.toObject()),
+    provider: 'manual_upi',
+    upiId: config.UPI_ID,
+    payeeName: config.UPI_PAYEE_NAME || 'B0SS',
+    upiLink: upiLink({ amountMinor: topup.amount.amount, ref: topup.providerOrderId }),
+  };
 }
 
-/** Status of one of the user's own purchases (the UI polls this after checkout). */
+const duplicateUtr = () => errors.conflict('This UPI transaction ID has already been used.', 'duplicate_utr');
+const alreadySubmitted = () => errors.conflict('This payment was already submitted.', 'already_submitted');
+
+/** The user sends the UPI transaction id (UTR) after paying. */
+export async function submitPayment(userId, topupId, { utr }) {
+  const clean = String(utr ?? '').replace(/\s+/g, '');
+  if (!UTR_RE.test(clean)) throw errors.validation('Enter the 12-digit UPI transaction ID (UTR) from your UPI app.', { field: 'utr' });
+  const topup = await Topup.findOne({ _id: topupId, userId }).catch(() => null);
+  if (!topup) throw errors.notFound('Purchase');
+  if (topup.status !== 'awaiting_payment') throw alreadySubmitted();
+  if (await Topup.exists({ utr: clean })) throw duplicateUtr();
+  let updated;
+  try {
+    updated = await Topup.findOneAndUpdate(
+      { _id: topup._id, status: 'awaiting_payment' },
+      { $set: { status: 'pending_review', utr: clean, submittedAt: new Date() } },
+      { returnDocument: 'after' },
+    );
+  } catch (err) {
+    if (err?.code === 11000) throw duplicateUtr();
+    throw err;
+  }
+  if (!updated) throw alreadySubmitted();
+  await WalletTransaction.create({
+    userId: topup.userId,
+    type: 'topup',
+    description: `${packName(topup.packId)}: ${topup.credits.toLocaleString('en-IN')} tokens (awaiting verification)`,
+    amount: topup.amount,
+    credits: 0,
+    status: 'pending',
+    topupId: topup._id,
+  });
+  const message = await notifyUser(userId, 'submitted');
+  const { recordActivity } = await import('./activity.js');
+  await recordActivity(userId, 'payment_submitted', { meta: { outcome: 'pending_review' } });
+  return { ...toPurchase(updated.toObject()), message };
+}
+
+/** Status of one of the user's own purchases. */
 export async function getTopup(userId, topupId) {
   const t = await Topup.findOne({ _id: topupId, userId }).lean().catch(() => null);
   if (!t) throw errors.notFound('Purchase');
-  return { id: String(t._id), status: t.status, tokens: t.credits, amount: t.amount, packId: t.packId, provider: t.provider, createdAt: t.createdAt.toISOString() };
+  return toPurchase(t);
 }
 
 function packName(packId) {
@@ -197,51 +175,75 @@ export async function listTransactions(userId, { cursor, limit }) {
   };
 }
 
-/**
- * Gateway webhook. Verifies the signature, then credits the pack's tokens
- * exactly once. Any provider's webhook is accepted if that provider is
- * configured (so switching PAYMENT_PROVIDER never strands a paid order).
- */
-export async function handlePaymentWebhook(providerId, rawBody, signature) {
-  const provider = PROVIDERS[providerId];
-  if (!provider) throw errors.notFound('Unknown payment provider');
-  if (!provider.configured()) throw errors.paymentsUnavailable();
-  if (!provider.verifyWebhook(rawBody, signature)) throw errors.forbidden('Invalid webhook signature');
+// ---------------------------------------------------------------------------
+// Admin -> Payments
+// ---------------------------------------------------------------------------
 
-  let event;
-  try {
-    event = JSON.parse(rawBody.toString('utf8'));
-  } catch {
-    throw errors.validation('Bad webhook body');
-  }
-  const paid = provider.parseWebhook(event);
-  if (!paid?.orderId) return { ignored: true };
+const ADMIN_FILTERS = {
+  pending: { status: 'pending_review' },
+  approved: { status: 'succeeded', provider: 'manual_upi' },
+  rejected: { status: 'rejected' },
+  all: { provider: 'manual_upi', status: { $in: ['pending_review', 'succeeded', 'rejected'] } },
+};
 
-  const topup = await Topup.findOne({ provider: provider.id, providerOrderId: paid.orderId });
-  if (!topup) return { ignored: true };
-  if (paid.amount != null && (paid.amount !== topup.amount.amount || String(paid.currency ?? '').toUpperCase() !== topup.amount.currency.toUpperCase())) {
-    logger.warn({ topupId: String(topup._id), provider: provider.id }, 'paid amount does not match pack; not crediting');
-    return { ignored: true, mismatch: true };
-  }
-  // Atomic pending -> succeeded: a replayed or duplicate event can never credit twice.
-  const claimed = await Topup.findOneAndUpdate(
-    { _id: topup._id, status: { $ne: 'succeeded' } },
-    { $set: { status: 'succeeded', webhookEventId: String(event.id ?? `${provider.id}:${paid.orderId}`) } },
-    { returnDocument: 'after' },
+export async function adminListPayments({ status = 'pending', cursor, limit } = {}) {
+  const filter = ADMIN_FILTERS[status] ?? ADMIN_FILTERS.pending;
+  const rows = await Topup.find(filter).sort({ submittedAt: -1, createdAt: -1 }).limit(1000).lean();
+  const page = pageArray(rows, { cursor, limit: parseLimit(limit), keyOf: (t) => `${(t.submittedAt ?? t.createdAt).toISOString()}|${t._id}`, compare: newestFirst });
+  const users = await User.find({ _id: { $in: page.items.map((t) => t.userId) } }, { name: 1, email: 1, googleEmail: 1, avatarUrl: 1 }).lean();
+  const byId = new Map(users.map((u) => [String(u._id), u]));
+  const counts = Object.fromEntries(
+    await Promise.all(['pending', 'approved', 'rejected'].map(async (k) => [k, await Topup.countDocuments(ADMIN_FILTERS[k])])),
   );
-  if (!claimed) return { ignored: true, duplicate: true };
+  return {
+    items: page.items.map((t) => {
+      const u = byId.get(String(t.userId));
+      return {
+        ...toPurchase(t),
+        packName: packName(t.packId),
+        reviewedBy: t.reviewedBy ?? null,
+        reviewNote: t.reviewNote ?? null,
+        user: u ? { id: String(u._id), name: u.name ?? null, email: u.googleEmail || u.email || null, avatarUrl: u.avatarUrl ?? null } : null,
+      };
+    }),
+    nextCursor: page.nextCursor,
+    counts,
+  };
+}
 
-  await User.updateOne({ _id: topup.userId }, { $inc: { credits: topup.credits, balanceMinor: topup.amount.amount }, $set: { rechargedAt: new Date() } });
-  await WalletTransaction.create({
-    userId: topup.userId,
-    type: 'topup',
-    description: `${packName(topup.packId)}: ${topup.credits.toLocaleString('en-IN')} tokens`,
-    amount: topup.amount,
-    credits: topup.credits,
-    status: 'succeeded',
-    topupId: topup._id,
-  });
-  const { notify } = await import('./agentCore.js');
-  await notify(String(topup.userId), { type: 'payment', title: `${topup.credits.toLocaleString('en-IN')} tokens added to your wallet` }).catch(() => {});
-  return { credited: true, topupId: String(topup._id) };
+/**
+ * Approve or reject one submitted payment. Approve credits tokens exactly once:
+ * the pending_review -> succeeded switch is atomic, so a double click or two
+ * admins at once can never credit twice.
+ */
+export async function reviewPayment(admin, topupId, { decision, note }) {
+  const actorEmail = String(admin.googleEmail || admin.email || '').toLowerCase();
+  const next = decision === 'approve' ? 'succeeded' : 'rejected';
+  const claimed = await Topup.findOneAndUpdate(
+    { _id: topupId, status: 'pending_review' },
+    { $set: { status: next, reviewedBy: actorEmail, reviewedAt: new Date(), reviewNote: note ? String(note).slice(0, 300) : null } },
+    { returnDocument: 'after' },
+  ).catch(() => null);
+  if (!claimed) {
+    const exists = await Topup.exists({ _id: topupId }).catch(() => null);
+    if (!exists) throw errors.notFound('Payment');
+    throw errors.conflict('This payment was already reviewed.', 'already_reviewed');
+  }
+
+  const { recordActivity } = await import('./activity.js');
+  const desc = `${packName(claimed.packId)}: ${claimed.credits.toLocaleString('en-IN')} tokens`;
+  if (next === 'succeeded') {
+    await User.updateOne({ _id: claimed.userId }, { $inc: { credits: claimed.credits, balanceMinor: claimed.amount.amount }, $set: { rechargedAt: new Date() } });
+    const moved = await WalletTransaction.updateMany({ topupId: claimed._id, status: 'pending' }, { $set: { status: 'succeeded', credits: claimed.credits, description: desc } });
+    if (!moved.modifiedCount) {
+      await WalletTransaction.create({ userId: claimed.userId, type: 'topup', description: desc, amount: claimed.amount, credits: claimed.credits, status: 'succeeded', topupId: claimed._id });
+    }
+    await notifyUser(claimed.userId, 'approved', { tokens: claimed.credits.toLocaleString('en-IN') });
+    await recordActivity(admin._id, 'payment_approved', { meta: { email: actorEmail, outcome: String(claimed._id) } });
+  } else {
+    await WalletTransaction.updateMany({ topupId: claimed._id, status: 'pending' }, { $set: { status: 'failed', description: `${packName(claimed.packId)}: payment not verified` } });
+    await notifyUser(claimed.userId, 'rejected');
+    await recordActivity(admin._id, 'payment_rejected', { meta: { email: actorEmail, outcome: String(claimed._id) } });
+  }
+  return { ...toPurchase(claimed.toObject()), reviewedBy: actorEmail };
 }

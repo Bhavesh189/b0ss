@@ -1,0 +1,106 @@
+/* Admin -> Payments: one row per UPI payment, actions on the right (stacked on phones). */
+.payments__hint {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.payment-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-2);
+}
+
+.payment-row + .payment-row {
+  border-top: 1px solid var(--border);
+}
+
+.payment-row__main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.payment-row__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px var(--space-2);
+}
+
+.payment-row__who {
+  font-weight: 600;
+}
+
+.payment-row__email {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.payment-row__facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+}
+
+.payment-row__facts dt {
+  font-size: var(--text-2xs);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.payment-row__facts dd {
+  margin: 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.payment-row__amount {
+  font-weight: 600;
+}
+
+.payment-row__actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.payment-tag {
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-2xs);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.payment-tag--pending_review {
+  color: var(--warning, #b7791f);
+}
+
+.payment-tag--succeeded {
+  color: var(--success, #2f855a);
+}
+
+.payment-tag--rejected {
+  color: var(--danger, #c53030);
+}
+
+@media (max-width: 640px) {
+  .payment-row {
+    flex-wrap: wrap;
+  }
+
+  .payment-row__actions {
+    flex-direction: row;
+    width: 100%;
+  }
+
+  .payment-row__actions > * {
+    flex: 1;
+  }
+}
