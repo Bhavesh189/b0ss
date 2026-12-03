@@ -33,3 +33,22 @@ test('events without seq (local dev) still work; unlabeled statuses are ignored'
   const m = run([{ type: 'status', state: 'thinking', label: '' }, { type: 'status', state: 'thinking', label: 'Reading your message' }, { type: 'status', state: 'recon', label: 'Checking the scope' }]);
   assert.deepEqual(m.items.map((s) => s.text), ['Reading your message', 'Checking the scope']);
 });
+
+test('queue: "Queued — position N" is one card that counts down, then the hunt takes over', () => {
+  let m = emptySteps('c1');
+  m = reduceSteps(m, { seq: 1, type: 'user_message' });
+  m = reduceSteps(m, { seq: 2, type: 'status', state: 'queued', action: 'queue', label: 'Queued — position 3', queue: { position: 3, ahead: 2 } });
+  m = reduceSteps(m, { seq: 3, type: 'status', state: 'queued', action: 'queue', label: 'Queued — position 2', queue: { position: 2, ahead: 1 } });
+  assert.equal(m.items.length, 1);
+  assert.equal(m.items[0].text, 'Queued — position 2');
+  assert.deepEqual(m.items[0].queue, { position: 2, ahead: 1 });
+  assert.equal(m.items[0].status, 'active');
+  m = reduceSteps(m, { seq: 4, type: 'status', state: 'thinking', action: 'think', label: 'Hunting on example.com' });
+  assert.equal(m.items.length, 2);
+  assert.equal(m.items[0].status, 'done');
+  assert.equal(m.items[1].action, 'think');
+  // After a reload the server list keeps the queue card's action + position
+  const r = stepsFromServer('c1', { items: [{ id: 's2', seq: 2, turn: 1, text: 'Queued — position 1', state: 'queued', status: 'active', action: 'queue', queue: { position: 1, ahead: 0 } }], running: true }, 2);
+  assert.equal(r.items[0].action, 'queue');
+  assert.equal(r.items[0].queue.position, 1);
+});

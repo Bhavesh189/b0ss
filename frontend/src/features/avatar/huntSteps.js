@@ -11,6 +11,8 @@
 
     a labelled, non-idle `status` starts a step; the one before it is done
     the same label twice in a row is one step
+    "Queued — position N" (action `queue`) rewrites the open queue card in
+    place, so waiting in line is one card whose number counts down
     the first reply text of a turn adds "Writing the reply"
     `done` settles the open step as done, `error` as error (cancel: stopped)
 */
@@ -24,7 +26,7 @@ let localSeq = 0;
 
 /** Server steps → model (after a reload). */
 export function stepsFromServer(chatId, { items = [], running = false } = {}, lastSeq = 0) {
-  const list = items.map((s) => ({ id: s.id, seq: s.seq ?? 0, turn: s.turn ?? 0, text: s.text, state: s.state, status: s.status }));
+  const list = items.map((s) => ({ id: s.id, seq: s.seq ?? 0, turn: s.turn ?? 0, text: s.text, state: s.state, status: s.status, action: s.action ?? null, queue: s.queue ?? null }));
   const last = list.at(-1);
   return {
     chatId,
@@ -55,14 +57,18 @@ export function reduceSteps(model, event) {
   const seq = typeof event.seq === 'number' ? event.seq : model.seq;
   const at = { ...model, seq };
 
-  const start = (text, state) => {
+  const start = (text, state, action = null, queue = null) => {
     let next = at;
     if (next.turnEnded) next = { ...next, turn: next.turn + 1, turnEnded: false, wroteReply: false };
     const last = next.items.at(-1);
     if (last && last.status === 'active' && last.text === text) return next;
+    if (last && last.status === 'active' && last.action === 'queue' && action === 'queue') {
+      // The line moved: same card, new position
+      return { ...next, items: [...next.items.slice(0, -1), { ...last, text, queue }] };
+    }
     const items = settleOpen(next.items, 'done');
     const id = typeof event.seq === 'number' ? `s${event.seq}` : `l${++localSeq}`;
-    const added = [...items, { id, seq: event.seq ?? 0, turn: next.turn, text, state: state ?? 'thinking', status: 'active' }];
+    const added = [...items, { id, seq: event.seq ?? 0, turn: next.turn, text, state: state ?? 'thinking', status: 'active', action, queue }];
     return { ...next, items: added.length > MAX_STEPS ? added.slice(-MAX_STEPS) : added };
   };
 
@@ -72,7 +78,7 @@ export function reduceSteps(model, event) {
     case 'status': {
       const text = typeof event.label === 'string' ? event.label.replace(/\s+/g, ' ').trim() : '';
       if (!text || !event.state || event.state === 'idle') return at === model ? model : at;
-      return start(text, event.state);
+      return start(text, event.state, event.action ?? null, event.action === 'queue' ? event.queue ?? null : null);
     }
     case 'delta':
       if (at.wroteReply || at.turnEnded) return at;

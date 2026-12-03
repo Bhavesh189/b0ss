@@ -109,12 +109,19 @@ const jobSchema = new Schema(
     // Set on jobs fired by the scheduler ("<scheduleId>@<run time>"). Unique, so a
     // schedule whose run was interrupted mid-fire can never enqueue the same run twice.
     dedupeKey: { type: String, default: undefined },
+    // Place in the global hunt queue (first come, first served). Set once when
+    // the job is created and never moved by pauses, approvals or retries, so a
+    // hunt that already started never loses its turn to a newer one.
+    queuedAt: { type: Date, default: function queuedAtDefault() { return this.runAfter ?? new Date(); } },
+    // Last "Queued — position N" shown to the user (null once it runs).
+    queuePosition: { type: Number, default: null },
   },
   { timestamps: true, minimize: false, toJSON: publicJson(['leaseOwner', 'leaseUntil', 'payload']) },
 );
 jobSchema.index({ status: 1, runAfter: 1 });
 jobSchema.index({ userId: 1, createdAt: -1 });
 jobSchema.index({ parentJobId: 1 });
+jobSchema.index({ kind: 1, status: 1, queuedAt: 1 });
 jobSchema.index({ dedupeKey: 1 }, { unique: true, sparse: true });
 export const Job = mongoose.models.Job || mongoose.model('Job', jobSchema);
 

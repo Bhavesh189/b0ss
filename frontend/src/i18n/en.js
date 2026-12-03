@@ -107,6 +107,10 @@ const en = {
     approvalTitle: 'B0SS needs your approval',
     approve: 'Approve',
     deny: 'Deny',
+    queueTitle: 'In line — position {position}',
+    queueNext: 'You are next in line',
+    queueText: 'B0SS runs one hunt at a time. Yours starts by itself when the current one finishes. You can close this tab.',
+    queueStop: 'Leave the line',
   },
   starters: {
     hunt: { title: 'Start a new hunt on a target', prompt: 'Start a new hunt on ' },

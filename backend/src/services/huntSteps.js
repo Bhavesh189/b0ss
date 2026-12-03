@@ -11,6 +11,8 @@
  *  - a labelled, non-idle `status` event starts a step; the step before it
  *    in the same turn is then done
  *  - the same label twice in a row is one step
+ *  - "Queued — position N" updates (action `queue`) rewrite the open queue
+ *    card in place instead of stacking a card per position
  *  - the first reply text of a turn adds "Writing the reply"
  *  - `done` settles the turn's open step as done, `error` as error
  *    (a cancelled hunt counts as stopped)
@@ -35,7 +37,7 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
     open.endedAt = at ?? null;
     open = null;
   };
-  const start = (event, text, state, action) => {
+  const start = (event, text, state, action, queue = null) => {
     if (turnEnded) {
       // a status without a user_message before it (scheduled run, old log)
       turn += 1;
@@ -43,8 +45,13 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
       wroteReply = false;
     }
     if (open && open.text === text) return;
+    if (open && open.action === 'queue' && action === 'queue') {
+      open.text = text; // the line moved: same card, new position
+      open.queue = queue;
+      return;
+    }
     settle('done', event.at);
-    open = { id: `s${event.seq}`, seq: event.seq, turn, text, state: state ?? 'thinking', action: action ?? null, status: 'active', startedAt: event.at ?? null, endedAt: null };
+    open = { id: `s${event.seq}`, seq: event.seq, turn, text, state: state ?? 'thinking', action: action ?? null, status: 'active', startedAt: event.at ?? null, endedAt: null, ...(queue ? { queue } : {}) };
     steps.push(open);
   };
 
@@ -60,7 +67,7 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
       case 'status': {
         const text = typeof data.label === 'string' ? data.label.replace(/\s+/g, ' ').trim() : '';
         if (!text || !data.state || data.state === 'idle') break;
-        start(event, text, data.state, data.action);
+        start(event, text, data.state, data.action, data.action === 'queue' ? data.queue ?? null : null);
         break;
       }
       case 'delta':

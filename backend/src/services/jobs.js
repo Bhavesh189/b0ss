@@ -105,24 +105,119 @@ export async function loadCheckpoint(job) {
 
 // ---- claiming ---------------------------------------------------------------
 
+// ---- global hunt queue ------------------------------------------------------
+//
+// MAX_CONCURRENT_HUNTS caps how many HUNTS run at once on the whole server
+// (one by default). A hunt = a top-level agent turn (kind 'turn', depth 0).
+// Everything else — sub-agents of the running hunt, exports, deliveries — is
+// not limited, otherwise a hunt waiting on its own sub-agent would deadlock.
+//
+// A hunt holds its slot while it runs and while it waits for its own
+// sub-agents. A hunt waiting for the USER (approval card, Secure Vault card)
+// gives the slot back, so one unanswered card can never block everybody;
+// when the user answers, it goes back to the front of the line because its
+// place (`queuedAt`) never changes.
+
+const HUNT = { kind: 'turn', depth: { $in: [0, null] } };
+
+function huntLimit() {
+  return Math.max(0, Number(config.MAX_CONCURRENT_HUNTS) || 0);
+}
+
+/** Hunts currently holding a slot. */
+function slotHolderFilter() {
+  return {
+    ...HUNT,
+    $or: [{ status: 'running' }, { status: 'waiting', 'waitingFor.subagents.0': { $exists: true } }],
+  };
+}
+
+/** Queued hunts that are due, in line order (oldest first). */
+function dueHuntsFilter(now) {
+  return { ...HUNT, status: 'queued', runAfter: { $lte: now }, $or: [{ leaseUntil: null }, { leaseUntil: { $lt: now } }] };
+}
+
+/** Same as claim condition for unlimited jobs. */
+function claimSet(ownerId, now) {
+  return { $set: { status: 'running', leaseOwner: ownerId, leaseUntil: new Date(Date.now() + config.JOB_LEASE_MS), startedAt: now, queuePosition: null }, $inc: { attempts: 1 } };
+}
+
 /**
  * Atomically claims the next due job (lease = ownership).
  * Also re-claims a `running` job whose lease expired — that is how a crashed
  * worker's job is resumed by another worker, from its last checkpoint.
+ * Hunts only start while a hunt slot is free, oldest first (see above).
  */
 export async function claimNext(ownerId) {
   const now = new Date();
-  return Job.findOneAndUpdate(
+  const limit = huntLimit();
+  const queuedDue = [
+    { status: 'queued', runAfter: { $lte: now }, leaseUntil: null },
+    { status: 'queued', runAfter: { $lte: now }, leaseUntil: { $lt: now } },
+  ];
+
+  // 1. Crash recovery (already holds its slot) and every non-hunt job.
+  const other = await Job.findOneAndUpdate(
     {
       $or: [
-        { status: 'queued', runAfter: { $lte: now }, leaseUntil: null },
-        { status: 'queued', runAfter: { $lte: now }, leaseUntil: { $lt: now } },
         { status: 'running', leaseUntil: { $lt: now } },
+        ...queuedDue.map((q) => (limit ? { ...q, $nor: [{ kind: 'turn', depth: { $in: [0, null] } }] } : q)),
       ],
     },
-    { $set: { status: 'running', leaseOwner: ownerId, leaseUntil: new Date(Date.now() + config.JOB_LEASE_MS), startedAt: now }, $inc: { attempts: 1 } },
-    { sort: { runAfter: 1 }, new: true },
+    claimSet(ownerId, now),
+    { sort: { runAfter: 1 }, returnDocument: 'after' },
   );
+  if (other || !limit) return other;
+
+  // 2. The next hunt in line, if a slot is free.
+  if ((await Job.countDocuments(slotHolderFilter())) >= limit) return null;
+  const job = await Job.findOneAndUpdate(dueHuntsFilter(now), claimSet(ownerId, now), { sort: { queuedAt: 1, createdAt: 1 }, returnDocument: 'after' });
+  if (!job) return null;
+
+  // Two workers can both see a free slot at the same moment. Keep the claim
+  // only if this hunt is among the first `limit` holders in line order;
+  // otherwise hand it straight back (it keeps its place in the queue).
+  const holders = await Job.find(slotHolderFilter(), { _id: 1 }).sort({ queuedAt: 1, createdAt: 1 }).limit(limit).lean();
+  if (holders.some((h) => String(h._id) === String(job._id))) return job;
+  await Job.updateOne(
+    { _id: job._id, leaseOwner: ownerId, status: 'running' },
+    { $set: { status: 'queued', leaseOwner: null, leaseUntil: null, startedAt: null }, $inc: { attempts: -1 } },
+  );
+  return null;
+}
+
+/**
+ * Tells every waiting hunt where it stands: a `status` event
+ * "Queued — position N" in its event log (live SSE + step card), only when
+ * the number changes. Runs on every worker tick, so it also catches up after
+ * a restart, a cancel or a finished hunt. Positions count hunts in line
+ * ahead of you, so the next hunt to start is always position 1.
+ */
+export async function refreshQueuePositions() {
+  const limit = huntLimit();
+  if (!limit) return 0;
+  const now = new Date();
+  const line = await Job.find(dueHuntsFilter(now), { userId: 1, chatId: 1, queuePosition: 1 }).sort({ queuedAt: 1, createdAt: 1 }).limit(500).lean();
+  if (!line.length) return 0;
+  const free = Math.max(0, limit - (await Job.countDocuments(slotHolderFilter())));
+  let emitted = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const job = line[i];
+    if (i < free) continue; // starts on this tick; no point announcing a queue
+    const position = i + 1 - free;
+    if (job.queuePosition === position) continue;
+    const res = await Job.updateOne({ _id: job._id, status: 'queued' }, { $set: { queuePosition: position } });
+    if (!res.modifiedCount || !job.chatId) continue;
+    const { appendEvent } = await import('../storage/eventLog.js');
+    await appendEvent(String(job.userId), job.chatId, 'status', {
+      state: 'queued',
+      label: `Queued — position ${position}`,
+      action: 'queue',
+      queue: { position, ahead: position - 1 },
+    }).catch((err) => logger.warn({ err: err.message }, 'queue status failed'));
+    emitted += 1;
+  }
+  return emitted;
 }
 
 async function heartbeat(jobId, ownerId) {
@@ -140,18 +235,34 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
   let stopped = false;
   const active = new Set();
 
-  async function tick() {
-    if (stopped) return;
+  let filling = false;
+
+  /** Claims due jobs until the worker is full, then updates queue positions. */
+  async function fill() {
+    if (stopped || filling) return;
+    filling = true;
     try {
       while (active.size < concurrency) {
         const job = await claimNext(ownerId);
         if (!job) break;
         active.add(String(job._id));
-        runOne(job).finally(() => active.delete(String(job._id)));
+        runOne(job).finally(() => {
+          active.delete(String(job._id));
+          // A hunt finished: start the next one in line now, not on the next poll.
+          fill();
+        });
       }
+      await refreshQueuePositions();
     } catch (err) {
       logger.warn({ err: err.message }, 'worker tick failed');
+    } finally {
+      filling = false;
     }
+  }
+
+  async function tick() {
+    if (stopped) return;
+    await fill();
     if (!stopped) setTimeout(tick, pollMs);
   }
 
@@ -214,7 +325,7 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
     },
     /** Runs one claim cycle immediately (used right after a job is enqueued). */
     kick() {
-      if (!stopped) tick();
+      fill();
     },
   };
 }

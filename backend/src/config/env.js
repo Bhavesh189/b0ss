@@ -144,6 +144,11 @@ const schema = z.object({
   // "inline" runs the worker inside the API process (handy for dev / single box).
   WORKER_MODE: z.enum(['inline', 'separate']).default('inline'),
   WORKER_CONCURRENCY: int(4),
+  // Hunts (top-level agent turns) allowed to run at once across the WHOLE server.
+  // Extra hunts wait in a first-come-first-served queue and start by themselves
+  // when a slot frees up. Sub-agents of a running hunt are not limited by this.
+  // 0 = no limit. Default 1: the 1 GB Oracle box runs one hunt at a time.
+  MAX_CONCURRENT_HUNTS: int(1),
   JOB_LEASE_MS: int(60000),
 
   // --- Voice calls: idle auto-hangup (seconds of silence before the check-in, then before hanging up) ---
