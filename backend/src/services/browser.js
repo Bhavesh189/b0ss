@@ -65,14 +65,18 @@ export async function renderPage({ url, waitMs = 2000 } = {}) {
     if (!found) return { ok: false, note: 'The headless browser is not installed on this server. Use http_fetch instead.' };
     const { chromium } = found;
     const launched = chromium.launch(chromiumLaunchOptions());
-    // If the launch-timeout wins the race, the launch promise still resolves
-    // later with a live browser — close it then, or the Chromium leaks.
-    // (When the race wins, browser === the launched one and this is a no-op.)
-    launched.then((b) => { if (browser !== b) b.close().catch(() => {}); }).catch(() => {});
     const timeout = new Promise((_, reject) => {
       setTimeout(() => reject(new Error('Browser launch timed out')), LAUNCH_TIMEOUT_MS);
     });
-    browser = await Promise.race([launched, timeout]);
+    try {
+      browser = await Promise.race([launched, timeout]);
+    } catch (err) {
+      // The launch may still resolve later with a live browser — close it
+      // then, or the Chromium leaks. (Only attached on the failure path:
+      // attaching it up front would close a launch that wins the race.)
+      launched.then((b) => b.close().catch(() => {})).catch(() => {});
+      throw err;
+    }
     const context = await browser.newContext({ userAgent: 'B0SS-Hunter/1.0 (authorised security research)' });
     const page = await context.newPage();
     const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
