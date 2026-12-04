@@ -567,9 +567,9 @@ export function attachVoiceServer(httpServer) {
      * Rolls back a reply a newer turn superseded before it was spoken: out
      * of the call transcript and out of the hunt, so the user never sees a
      * reply they never heard. The history entry is removed by identity (a
-     * newer turn may have pushed its own entries after it). The chat-list
-     * preview keeps the stale text until the next assistant message
-     * overwrites it — cosmetic, and it fixes itself.
+     * newer turn may have pushed its own entries after it). deleteMessage
+     * re-derives the chat-list preview from the remaining messages, so the
+     * list never keeps showing the deleted reply.
      */
     async function rollbackUnspoken(entry, saved) {
       const i = history.indexOf(entry);

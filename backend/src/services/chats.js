@@ -195,11 +195,20 @@ export async function deleteUserMessage(userId, chatId, messageId) {
   await publishUserEvent(userId, 'message_deleted', { chatId, messageId });
 }
 
+/** The chat-list preview: the last message's text, either role — startTurn sets it from the user's message, the reply overwrites it. */
+export function previewOf(content) {
+  return String(content ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
 /**
  * Deletes exactly ONE message, any role: rolling back a voice reply that a
  * newer turn superseded before it was ever spoken (voice.js). Only that
  * message goes — never anything after it. Other devices drop it via the
  * `message_deleted` live-sync event, same as deleteUserMessage.
+ *
+ * The deleted reply may have been the chat-list preview: it is re-derived
+ * from the last remaining message, so the list never shows deleted text.
+ * touchChat emits the `chat_updated` event the list already handles.
  */
 export async function deleteMessage(userId, chatId, messageId) {
   await getChatRecord(userId, chatId);
@@ -211,6 +220,10 @@ export async function deleteMessage(userId, chatId, messageId) {
       items.splice(i, 1);
     });
   await publishUserEvent(userId, 'message_deleted', { chatId, messageId });
+  // Re-derive the preview from what is left (empty when nothing is left).
+  const remaining = await userData(userId).messages(chatId).all();
+  const last = remaining[remaining.length - 1];
+  await touchChat(userId, chatId, { preview: previewOf(last?.content) });
 }
 
 /**
