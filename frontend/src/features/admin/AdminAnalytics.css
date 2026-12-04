@@ -387,6 +387,14 @@
   color: var(--text-muted);
 }
 
+.aa-grant {
+  align-items: end;
+}
+
+.aa-grant__field {
+  min-width: 180px;
+}
+
 .aa-pager {
   display: flex;
   align-items: center;

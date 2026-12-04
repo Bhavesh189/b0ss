@@ -181,8 +181,40 @@ export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
   return { ok: true, markdownPath: rel, pdfPath: pdfRel, file, ...(md && { markdownFile: md }) };
 }
 
-/** A report title for a hunt, from its scope (first in-scope asset). */
-export function reportTitleFor(scopeAssets) {
-  const first = scopeAssets?.[0]?.identifier ?? scopeAssets?.[0];
-  return first ? `Hunt report — ${String(first).slice(0, 60)}` : 'Hunt report';
+/**
+ * What an end-of-hunt report is about, from the hunt's resolved scope.
+ *
+ * The hunt's verified public program wins: the report is about the program
+ * actually hunted (Shopify), not the first asset in the account's list.
+ * resolveScope() orders assets as Armory programs, then the user's OWNED
+ * assets, then the hunt's verified program — so the old `assets[0]` pick
+ * titled a Shopify hunt "api.hackwithai.xyz" (an owned asset) and listed
+ * every asset in the account as "scope tested".
+ * With no verified hunt program, fall back to the first in-scope asset.
+ * `scope` is resolveScope()'s return ({ assets, huntProgram }); a bare
+ * asset array still works (treated as "no hunt program").
+ */
+export function reportTargetFor(scope) {
+  const assets = Array.isArray(scope) ? scope : (scope?.assets ?? []);
+  const huntProgram = Array.isArray(scope) ? null : (scope?.huntProgram ?? null);
+  if (huntProgram?.name) {
+    const programAssets = assets.filter((a) => a?.huntProgram).map((a) => a.identifier);
+    const scopeList = programAssets.length ? programAssets : assets.map((a) => a?.identifier ?? a).filter(Boolean);
+    return {
+      title: `Hunt report — ${String(huntProgram.name).slice(0, 60)}`,
+      target: String(huntProgram.name),
+      scope: scopeList,
+    };
+  }
+  const first = assets?.[0]?.identifier ?? assets?.[0];
+  return {
+    title: first ? `Hunt report — ${String(first).slice(0, 60)}` : 'Hunt report',
+    target: first ? String(first) : null,
+    scope: assets.map((a) => a?.identifier ?? a).filter(Boolean),
+  };
+}
+
+/** A report title for a hunt, from its resolved scope (see reportTargetFor). */
+export function reportTitleFor(scope) {
+  return reportTargetFor(scope).title;
 }

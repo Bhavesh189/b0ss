@@ -48,13 +48,13 @@ test('setup: user, hunt, owned asset 127.0.0.1', async () => {
 });
 
 test('allowlist: only the checksum-verified hunter tools (+ nmap/curl/dig) are runnable', () => {
-  for (const bin of ['httpx', 'subfinder', 'nuclei', 'ffuf', 'nmap', 'curl', 'dig']) {
+  for (const bin of ['httpx', 'subfinder', 'nuclei', 'ffuf', 'katana', 'dalfox', 'nmap', 'curl', 'dig']) {
     assert.equal(validateSandboxArgs(bin, []).ok, true, bin);
   }
-  assert.deepEqual(SANDBOX_ALLOWED_BINARIES, ['httpx', 'subfinder', 'nuclei', 'ffuf', 'nmap', 'curl', 'dig']);
-  // katana / dalfox are NOT installed: their releases publish no verifiable
-  // checksums (see backend/tools/README.md), so they are refused here too.
-  for (const bad of ['bash', 'sh', 'python3', 'nc', 'burpsuite', '', 'subfinder;id', 'katana', 'dalfox']) {
+  assert.deepEqual(SANDBOX_ALLOWED_BINARIES, ['httpx', 'subfinder', 'nuclei', 'ffuf', 'katana', 'dalfox', 'nmap', 'curl', 'dig']);
+  // katana 1.9.0 + dalfox 3.3.0 joined in the infinity round (checksum-verified,
+  // see backend/tools/README.md), so they are allowed here now.
+  for (const bad of ['bash', 'sh', 'python3', 'nc', 'burpsuite', '', 'subfinder;id']) {
     assert.equal(validateSandboxArgs(bad, []).ok, false, bad);
   }
 });

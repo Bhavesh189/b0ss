@@ -137,6 +137,7 @@ export function userData(userId) {
     exports: c('exports'),
     ownedAssets: c('owned-assets'),
     huntScopes: c('hunt-scopes'), // verified public programs, one per hunt (publicPrograms.js)
+    pendingToolResults: c('hunts/pending-tool-results'), // tool results the agent never saw (budget-killed turn)
     huntLessons: c('hunt-lessons'), // self-tooling: technique -> outcome per target type
     messages: (chatId) => new Collection(userId, `hunts/${safeSegment(chatId)}/messages`),
   };

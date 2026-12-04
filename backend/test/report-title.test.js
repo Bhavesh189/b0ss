@@ -1,0 +1,95 @@
+/**
+ * Step 3 (infinity round): the end-of-hunt auto-report is about the hunt's
+ * actual program, not the account's first asset.
+ *
+ * Hunt 1 hunted Shopify (verified public program) but the report was titled
+ * "Hunt report — api.hackwithai.xyz" and targeted that owned asset, because
+ * resolveScope() orders assets as Armory programs, then owned assets, then
+ * the hunt's program — and the auto-report took assets[0]. Mock LLM only;
+ * no real hunt runs here.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+const { setup } = await import('./helpers/setup.js');
+const t = await setup({ startWorker: false });
+const { request, auth, signup } = t;
+const { reportTargetFor, reportTitleFor, writeHuntReport } = await import('../src/services/verification.js');
+const { resolveScope, addOwnedAsset } = await import('../src/services/scope.js');
+const { saveHuntScope } = await import('../src/services/publicPrograms.js');
+const { readFile } = await import('../src/storage/workspace.js');
+
+// Hunt 1's shape, as resolveScope() returns it: the owned asset first,
+// the verified Shopify program's assets last.
+const hunt1Scope = {
+  assets: [
+    { identifier: 'api.hackwithai.xyz', assetType: 'url', programId: null, platform: null, programName: 'Your assets' },
+    { identifier: '*.shopify.com', assetType: 'wildcard', programName: 'Shopify (public program)', huntProgram: true },
+    { identifier: 'shop.app', assetType: 'url', programName: 'Shopify (public program)', huntProgram: true },
+  ],
+  excluded: [],
+  huntProgram: { name: 'Shopify', url: 'https://hackerone.com/shopify', platform: 'hackerone' },
+  programs: [],
+};
+
+test('report title/target come from the hunt program, not the owned asset', () => {
+  const out = reportTargetFor(hunt1Scope);
+  assert.equal(out.title, 'Hunt report — Shopify');
+  assert.equal(out.target, 'Shopify');
+  assert.deepEqual(out.scope, ['*.shopify.com', 'shop.app']);
+  assert.equal(reportTitleFor(hunt1Scope), 'Hunt report — Shopify');
+});
+
+test('without a verified hunt program the first asset still wins (fallback)', () => {
+  const out = reportTargetFor({ assets: hunt1Scope.assets.slice(0, 1), huntProgram: null });
+  assert.equal(out.title, 'Hunt report — api.hackwithai.xyz');
+  assert.equal(out.target, 'api.hackwithai.xyz');
+  assert.deepEqual(out.scope, ['api.hackwithai.xyz']);
+});
+
+test('empty scope falls back to a plain title', () => {
+  assert.deepEqual(reportTargetFor({ assets: [], huntProgram: null }), { title: 'Hunt report', target: null, scope: [] });
+  assert.deepEqual(reportTargetFor(null), { title: 'Hunt report', target: null, scope: [] });
+  // A bare asset array (the old call shape) still works.
+  assert.equal(reportTitleFor([{ identifier: 'example.com' }]), 'Hunt report — example.com');
+});
+
+let user;
+let chatId;
+
+test('setup: user with an owned asset + a verified Shopify hunt scope', async () => {
+  user = await signup('Report Title');
+  const chat = await request.post('/v1/chats').set(auth(user.token)).send({ title: 'Shopify hunt' });
+  chatId = chat.body.id;
+  await addOwnedAsset(user.user.id, { identifier: 'api.hackwithai.xyz' });
+  await saveHuntScope(user.user.id, chatId, {
+    platform: 'hackerone', handle: 'shopify', name: 'Shopify', url: 'https://hackerone.com/shopify',
+    inScope: [{ identifier: '*.shopify.com', assetType: 'wildcard' }, { identifier: 'shop.app', assetType: 'url' }],
+    outOfScope: [],
+    rules: [],
+  });
+});
+
+test('end to end: resolveScope + reportTargetFor titles the real hunt report Shopify', async () => {
+  const scope = await resolveScope(user.user.id, { chatId });
+  assert.equal(scope.assets[0].identifier, 'api.hackwithai.xyz', 'owned asset still sorts first in resolveScope');
+  assert.equal(scope.huntProgram.name, 'Shopify');
+  const out = reportTargetFor(scope);
+  assert.equal(out.title, 'Hunt report — Shopify');
+  assert.equal(out.target, 'Shopify');
+  assert.ok(!out.scope.includes('api.hackwithai.xyz'));
+
+  // And the file the auto-report would write carries that title/target.
+  const report = await writeHuntReport(user.user.id, chatId, {
+    title: out.title, target: out.target, scope: out.scope, toolsUsed: ['http_probe'], spend: '1 tokens', phase: 0,
+  });
+  assert.equal(report.ok, true);
+  const md = (await readFile(user.user.id, report.markdownPath)).content;
+  assert.match(md, /^# Hunt report — Shopify/m);
+  assert.match(md, /^\*\*Target:\*\* Shopify$/m);
+  assert.doesNotMatch(md, /api\.hackwithai\.xyz/);
+});
+
+test('teardown', async () => {
+  await t.teardown();
+});

@@ -283,3 +283,35 @@ export async function reviewPayment(admin, topupId, { decision, note }) {
   }
   return { ...toPurchase(claimed.toObject()), reviewedBy: actorEmail };
 }
+
+/** Largest single admin token grant (10M tokens). */
+export const MAX_TOKEN_GRANT = 10_000_000;
+
+/**
+ * Grant tokens to any user, directly from the Admin panel (no payment).
+ * Same crediting shape as the top-up approve path: one atomic $inc on the
+ * user's balance + rechargedAt, a WalletTransaction row, and an audit event
+ * on the admin. Each call grants exactly once; the frontend disables the
+ * button while the request is in flight so a double click can't grant twice.
+ */
+export async function grantTokens(admin, userId, { amount }) {
+  const n = Number(amount);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_TOKEN_GRANT) {
+    throw errors.validation(`Amount must be a whole number of tokens between 1 and ${MAX_TOKEN_GRANT.toLocaleString('en-IN')}.`, { field: 'amount' });
+  }
+  const target = await User.findById(userId, { email: 1, googleEmail: 1 }).lean();
+  if (!target) throw errors.notFound('User');
+  const updated = await User.findOneAndUpdate(
+    { _id: userId },
+    { $inc: { credits: n }, $set: { rechargedAt: new Date() } },
+    { returnDocument: 'after', projection: { credits: 1 } },
+  ).lean();
+  await WalletTransaction.create({
+    userId, type: 'topup', description: `Admin grant: ${n.toLocaleString('en-IN')} tokens`,
+    credits: n, status: 'succeeded',
+  });
+  const { recordActivity } = await import('./activity.js');
+  const targetEmail = String(target.googleEmail || target.email || '').toLowerCase();
+  await recordActivity(admin._id, 'tokens_granted', { meta: { email: targetEmail, tokens: n } });
+  return { userId: String(userId), granted: n, credits: updated?.credits ?? null };
+}

@@ -474,6 +474,51 @@ async function compactHistory(messages) {
   }
 }
 
+/**
+ * Tool results the agent never saw (infinity round, step 5c). The turn's
+ * checkpoint lives on the JOB, so when a turn dies on budget the next turn
+ * (a new job) rebuilds its transcript from chat history — which has no tool
+ * results — and the last round (hunt 2: nuclei) is lost. So every completed
+ * tool round is persisted per hunt as soon as it lands; the next LLM call
+ * consumes it from the transcript and clears it, and a fresh turn injects
+ * whatever is still pending as a system message, then clears it. The
+ * transcript slice (8000 chars per result) matches what the agent sees.
+ */
+const pendingResultsStore = (userId) => userData(userId).pendingToolResults;
+
+async function persistPendingToolResults(userId, chatId, settled) {
+  const results = (settled ?? []).slice(0, 5).map(({ tc, result }) => ({
+    tool: tc.name,
+    content: JSON.stringify(result ?? {}).slice(0, 8000),
+  }));
+  if (!results.length) return;
+  const store = pendingResultsStore(userId);
+  await store.update((items) => {
+    const i = items.findIndex((x) => x.id === chatId);
+    const row = { id: chatId, at: new Date().toISOString(), results };
+    if (i === -1) items.push(row);
+    else items[i] = row;
+  });
+}
+
+async function clearPendingToolResults(userId, chatId) {
+  await pendingResultsStore(userId).removeWhere((x) => x.id === chatId);
+}
+
+/** Takes (reads + clears) the pending results for a hunt, oldest first. */
+async function takePendingToolResults(userId, chatId) {
+  const rows = await pendingResultsStore(userId).all().catch(() => []);
+  const row = rows.find((x) => x.id === chatId);
+  if (!row?.results?.length) return [];
+  await clearPendingToolResults(userId, chatId).catch(() => {});
+  return row.results;
+}
+
+function pendingResultsNote(results) {
+  const parts = results.map((r) => `--- ${r.tool} ---\n${r.content}`);
+  return `[system] The previous turn ended before you could see these completed tool results — they are still valid, use them now instead of re-running the tools:\n${parts.join('\n').slice(0, 16000)}`;
+}
+
 /** Errors that are our side's fault (AI provider/config), not the user's. */
 function isProviderSideFailure(err) {
   if (err?.provider) return true;
@@ -689,7 +734,12 @@ export async function runTurn(job) {
         // A reply carries the quoted message in front of the text (short, for tokens).
         { role: 'user', content: userTurnContent(userMessage) },
       ];
-      if (reactionNotes.length) await save(); // checkpoint now, so a resumed job keeps the (already taken) note
+      // Tool results the previous turn never got to see (it died on budget
+      // after the tools ran): they are still valid — hand them over now
+      // instead of making the agent re-run the tools. Taken = cleared.
+      const pending = await takePendingToolResults(userId, chatId).catch(() => []);
+      if (pending.length) transcript.push({ role: 'system', content: pendingResultsNote(pending) });
+      if (reactionNotes.length || pending.length) await save(); // checkpoint now, so a resumed job keeps the (already taken) note
     }
 
     // A decision (approval / vault) or sub-agent result arrived while waiting: tell the agent and continue.
@@ -771,6 +821,9 @@ export async function runTurn(job) {
         ...machineSnapshot(),
       });
       await save();
+      // This LLM call consumed the last tool round: those results are now
+      // delivered, so nothing pending survives into the next turn.
+      await clearPendingToolResults(userId, chatId).catch(() => {});
 
       if (!res.toolCalls?.length) {
         // Final answer — unless the user wrote again meanwhile: then keep going
@@ -858,6 +911,9 @@ export async function runTurn(job) {
         transcript.push({ role: 'system', content: `[system] A finding was just recorded: ${f.severity} — ${f.label}. Announce it to the user in your reply text now, with its severity, the proof, and the report link if there is one. Do not wait until the end of the hunt.` });
       }
       await save();
+      // Persist this round now: if the turn dies on budget before the next
+      // LLM call, the results are already durable for the next turn.
+      await persistPendingToolResults(userId, chatId, settled).catch(() => {});
 
       const waiting = results.find((r) => r.result?.waiting);
       if (waiting) {
@@ -883,6 +939,9 @@ export async function runTurn(job) {
       }
     }
 
+    // Clean end of the turn: nothing is pending any more — the last round
+    // was consumed by the LLM call that produced the final answer.
+    await clearPendingToolResults(userId, chatId).catch(() => {});
     if (!nonStop && steps >= config.AGENT_MAX_STEPS) {
       replyText += '\n\nI hit the step limit for this hunt, so I stopped here. Ask me to continue and I will pick up where I left off.';
     }
@@ -895,11 +954,16 @@ export async function runTurn(job) {
       // (and even when the agent forgot write_report): verified findings
       // with proof, unverified observations labelled as such.
       if (!reportWritten) {
-        const { writeHuntReport, reportTitleFor } = await import('./verification.js');
+        const { writeHuntReport, reportTargetFor } = await import('./verification.js');
+        // Fresh scope: verify_program may have run mid-turn, after the
+        // turn-start resolve. The report is about the hunt's program, not
+        // the first asset in the account (an owned asset used to win).
+        const scopeNow = await resolveScope(userId, { chatId }).catch(() => scope);
+        const target = reportTargetFor(scopeNow);
         const report = await writeHuntReport(userId, chatId, {
-          title: reportTitleFor(scope.assets),
-          target: scope.assets?.[0]?.identifier ?? null,
-          scope: (scope.assets ?? []).map((a) => a.identifier),
+          title: target.title,
+          target: target.target,
+          scope: target.scope,
           toolsUsed,
           spend: `${formatTokens(tokensUsed)} tokens`,
           phase,
@@ -966,9 +1030,14 @@ export async function runTurn(job) {
   } catch (err) {
     if (err.waiting) throw err; // re-thrown so the worker leaves the job `waiting`
     const code = err.code === 'cancelled' ? 'cancelled' : err.code ?? 'server';
-    // Non-stop hunts end with a summary even when they stop early (the user
-    // pressed Stop, or the balance ran out): the partial reply carries it.
-    if (nonStop && ['budget_exceeded', 'recharge_required', 'cancelled'].includes(code)) {
+    // A hunt that stops early still ends with a summary and a Library
+    // report (whatever findings/observations are already recorded). Budget
+    // ends (balance ran out / recharge needed) always qualify — hunt 2 died
+    // on budget as a normal turn and left no report at all. A user pressing
+    // Stop only gets one for a non-stop hunt; a plain turn that is stopped
+    // mid-reply keeps its partial reply as-is.
+    const budgetEnded = ['budget_exceeded', 'recharge_required'].includes(code);
+    if ((nonStop && ['budget_exceeded', 'recharge_required', 'cancelled'].includes(code)) || (!nonStop && budgetEnded)) {
       huntOutcome = code === 'cancelled' ? 'stopped' : 'budget';
       const summary = await buildHuntSummary(userId, chatId, job, {
         outcome: huntOutcome,
@@ -979,12 +1048,13 @@ export async function runTurn(job) {
       // A hunt stopped early still ends with a Library report.
       if (!reportWritten) {
         const scopeNow = await resolveScope(userId, { chatId }).catch(() => null);
-        const { writeHuntReport, reportTitleFor } = await import('./verification.js').catch(() => ({}));
+        const { writeHuntReport, reportTargetFor } = await import('./verification.js').catch(() => ({}));
         if (writeHuntReport) {
+          const target = reportTargetFor(scopeNow);
           const report = await writeHuntReport(userId, chatId, {
-            title: reportTitleFor(scopeNow?.assets),
-            target: scopeNow?.assets?.[0]?.identifier ?? null,
-            scope: (scopeNow?.assets ?? []).map((a) => a.identifier),
+            title: target.title,
+            target: target.target,
+            scope: target.scope,
             toolsUsed,
             spend: `${formatTokens(tokensUsed)} tokens`,
             phase,

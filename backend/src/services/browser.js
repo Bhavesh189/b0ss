@@ -46,7 +46,7 @@ export async function isBrowserAvailable() {
 /** Launch options shared by every render: no sandbox (rootless containers), no /dev/shm. */
 export function chromiumLaunchOptions() {
   return {
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-software-rasterizer'],
     ...(config.BROWSER_EXECUTABLE_PATH ? { executablePath: config.BROWSER_EXECUTABLE_PATH } : {}),
   };
 }
@@ -65,6 +65,10 @@ export async function renderPage({ url, waitMs = 2000 } = {}) {
     if (!found) return { ok: false, note: 'The headless browser is not installed on this server. Use http_fetch instead.' };
     const { chromium } = found;
     const launched = chromium.launch(chromiumLaunchOptions());
+    // If the launch-timeout wins the race, the launch promise still resolves
+    // later with a live browser — close it then, or the Chromium leaks.
+    // (When the race wins, browser === the launched one and this is a no-op.)
+    launched.then((b) => { if (browser !== b) b.close().catch(() => {}); }).catch(() => {});
     const timeout = new Promise((_, reject) => {
       setTimeout(() => reject(new Error('Browser launch timed out')), LAUNCH_TIMEOUT_MS);
     });

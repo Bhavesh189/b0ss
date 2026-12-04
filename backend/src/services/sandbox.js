@@ -38,17 +38,16 @@ const execFileAsync = promisify(execFile);
 // Tools the agent may run inside the sandbox. Deliberately small: each one
 // is a checksum-verified official release in the tools image (see
 // backend/tools/). Anything else is refused before a container starts.
-// NOTE: katana and dalfox are NOT here: their releases publish no
-// checksums file under any probed name (katana 1.8.0 zip exists, but
-// katana_1.8.0_checksums.txt / checksums.txt / katana_checksums.txt all
-// 404; dalfox 2.13.1's tarball itself 404s), so they cannot be verified
-// and are skipped per the tools rule — add them when their releases
-// publish checksums.
+// katana 1.9.0 + dalfox 3.3.0 joined in the infinity round: katana 1.9.0 ships
+// katana-1.9.0-checksums.txt; dalfox 3.3.0's tarball is verified against its
+// per-asset .sha256 (its checksum.txt covers only source archives).
 export const SANDBOX_ALLOWED_BINARIES = Object.freeze([
   'httpx',
   'subfinder',
   'nuclei',
   'ffuf',
+  'katana',
+  'dalfox',
   'nmap',
   'curl',
   'dig',

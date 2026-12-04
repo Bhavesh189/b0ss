@@ -33,6 +33,7 @@ export const EVENT_LABEL = {
   account_unblocked: 'Account unblocked',
   account_deleted: 'Account deleted',
   mode_changed: 'Mode changed',
+  tokens_granted: 'Tokens granted',
 };
 
 const METHOD_LABEL = { email: 'email', google: 'Google', guest: 'guest' };
@@ -431,14 +432,43 @@ function Pager({ page, pages, total, onPage }) {
   );
 }
 
-function UserDetail({ id, onBack }) {
-  const { data, error, reload } = useAdminFetch(() => api.adminAnalytics.user(id), [id]);
+export function UserDetail({ id, onBack, initialData = null }) {
+  const fetched = useAdminFetch(() => api.adminAnalytics.user(id), [id]);
+  // initialData is the SSR/test path (same pattern as HealthTab): the live
+  // fetch still runs in the browser and reload() refreshes after an action.
+  const data = initialData ?? fetched.data;
+  const error = initialData ? null : fetched.error;
+  const { reload } = fetched;
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState(null);
   const [selected, setSelected] = useState(new Set());
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [grantAmount, setGrantAmount] = useState('');
+  const [grantBusy, setGrantBusy] = useState(false);
+  const [grantDone, setGrantDone] = useState(null);
   const u = data?.user;
   const deviceAccounts = data?.deviceAccounts ?? [];
+
+  const grant = async () => {
+    const amount = Math.floor(Number(grantAmount));
+    if (!Number.isInteger(amount) || amount < 1 || amount > 10_000_000) {
+      setActionError({ message: 'Enter a whole number of tokens between 1 and 10,000,000.' });
+      return;
+    }
+    setGrantBusy(true);
+    setActionError(null);
+    setGrantDone(null);
+    try {
+      const out = await api.adminAnalytics.grantTokens(id, amount);
+      setGrantDone(`${fmt(amount)} tokens granted — new balance ${fmt(out?.credits ?? u?.credits)} tokens.`);
+      setGrantAmount('');
+      reload();
+    } catch (failure) {
+      setActionError(failure);
+    } finally {
+      setGrantBusy(false);
+    }
+  };
 
   const toggleBlock = async () => {
     setBusy(true);
@@ -501,7 +531,31 @@ function UserDetail({ id, onBack }) {
               {u.blocked ? 'Approve (unblock)' : 'Block user'}
             </Button>
           </div>
+          <div className="aa-detail__actions aa-grant">
+            <label className="aa-field aa-grant__field">
+              Grant tokens
+              <input
+                type="number"
+                min="1"
+                max="10000000"
+                step="1"
+                inputMode="numeric"
+                placeholder="e.g. 100000"
+                value={grantAmount}
+                onChange={(e) => setGrantAmount(e.target.value)}
+                disabled={grantBusy}
+              />
+            </label>
+            <Button variant="primary" size="sm" isLoading={grantBusy} onClick={grant} disabled={!grantAmount}>
+              Grant tokens
+            </Button>
+            {grantDone && <span role="status">{grantDone}</span>}
+          </div>
           <dl className="admin-facts aa-detail__facts">
+            <div>
+              <dt>Token balance</dt>
+              <dd>{fmt(u.credits)} tokens</dd>
+            </div>
             <div>
               <dt>Joined</dt>
               <dd>{formatDate(u.createdAt)}</dd>

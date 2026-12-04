@@ -47,6 +47,7 @@ test('normal users get 403 on every admin route, signed-out users 401', async ()
     ['get', '/v1/admin/users'],
     ['get', '/v1/admin/usage'],
     ['get', '/v1/admin/inbox'],
+    ['post', `/v1/admin/users/${normal.user.id}/grant-tokens`, { amount: 100 }],
   ];
   for (const [method, url, body] of routes) {
     const res = await request[method](url).set(auth(normal.token)).send(body);
@@ -129,6 +130,56 @@ test('server health is read-only and admin-only', async () => {
   assert.ok(Array.isArray(res.body.recentErrors));
   assert.equal(typeof res.body.restarts.last24h, 'number');
   assert.equal(typeof res.body.queue.huntsRunning, 'number');
+});
+
+test('admin grants tokens: balance, wallet row and audit event (non-admin 403, signed out 401)', async () => {
+  const { WalletTransaction } = await import('../src/db/models/ops.js');
+  const target = await signup('Grant Target');
+  const before = (await User.findById(target.user.id).lean()).credits ?? 0;
+
+  // Non-admins and signed-out callers can't grant.
+  assert.equal((await request.post(`/v1/admin/users/${target.user.id}/grant-tokens`).set(auth(normal.token)).send({ amount: 1000 })).status, 403);
+  assert.equal((await request.post(`/v1/admin/users/${target.user.id}/grant-tokens`).send({ amount: 1000 })).status, 401);
+  assert.equal((await User.findById(target.user.id).lean()).credits, before);
+
+  const res = await request.post(`/v1/admin/users/${target.user.id}/grant-tokens`).set(auth(admin.token)).send({ amount: 250000 });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.granted, 250000);
+  assert.equal(res.body.credits, before + 250000);
+  assert.equal(res.body.user.credits, before + 250000);
+
+  const after = await User.findById(target.user.id).lean();
+  assert.equal(after.credits, before + 250000);
+  assert.ok(after.rechargedAt, 'rechargedAt is set like the top-up approve path');
+
+  const tx = await WalletTransaction.findOne({ userId: target.user.id, type: 'topup', status: 'succeeded' }).sort({ createdAt: -1 }).lean();
+  assert.ok(tx);
+  assert.equal(tx.credits, 250000);
+  assert.match(tx.description, /Admin grant/);
+
+  const events = await ActivityEvent.find({ userId: admin.user.id, type: 'tokens_granted' }).lean();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].meta.tokens, 250000);
+  assert.equal(events[0].meta.email, String(target.user.email).toLowerCase());
+});
+
+test('grant-tokens validates the amount and the target', async () => {
+  const target = await signup('Grant Target 2');
+  for (const bad of [0, -5, 1.5, '1000', 10_000_001, null]) {
+    const res = await request.post(`/v1/admin/users/${target.user.id}/grant-tokens`).set(auth(admin.token)).send({ amount: bad });
+    assert.equal(res.status, 400, `amount ${JSON.stringify(bad)}`);
+  }
+  // Missing amount, unknown user, and a malformed id are rejected too.
+  assert.equal((await request.post(`/v1/admin/users/${target.user.id}/grant-tokens`).set(auth(admin.token)).send({})).status, 400);
+  assert.equal((await request.post('/v1/admin/users/000000000000000000000000/grant-tokens').set(auth(admin.token)).send({ amount: 100 })).status, 404);
+  assert.equal((await request.post('/v1/admin/users/not-an-id/grant-tokens').set(auth(admin.token)).send({ amount: 100 })).status, 400);
+  // Nothing was credited by the rejected calls.
+  const target2 = await signup('Grant Target 3');
+  const before = (await User.findById(target2.user.id).lean()).credits ?? 0;
+  for (const bad of [0, 10_000_001]) {
+    assert.equal((await request.post(`/v1/admin/users/${target2.user.id}/grant-tokens`).set(auth(admin.token)).send({ amount: bad })).status, 400);
+  }
+  assert.equal((await User.findById(target2.user.id).lean()).credits, before);
 });
 
 test('teardown', async () => {

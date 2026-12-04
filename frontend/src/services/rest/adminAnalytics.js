@@ -7,6 +7,7 @@ export function createAdminAnalyticsApi(http) {
     user: (id) => http.get(`/admin/users/${encodeURIComponent(id)}`),
     blockUser: (id) => http.post(`/admin/users/${encodeURIComponent(id)}/block`, {}),
     unblockUser: (id) => http.post(`/admin/users/${encodeURIComponent(id)}/unblock`, {}),
+    grantTokens: (id, amount) => http.post(`/admin/users/${encodeURIComponent(id)}/grant-tokens`, { amount }),
     bulkDeleteUsers: (userIds) => http.post('/admin/users/bulk-delete', { userIds }),
     activity: ({ page = 1, limit = 50, type = '', from = '', to = '', userId = '' } = {}) =>
       http.get('/admin/activity', { query: { page, limit, ...(type && { type }), ...(from && { from }), ...(to && { to }), ...(userId && { userId }) } }),

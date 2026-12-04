@@ -10,6 +10,7 @@
  *                                           lifetime free-token caps and the per-device account limit
  *   POST   /admin/users/:id/block          block any user (never an admin or yourself)
  *   POST   /admin/users/:id/unblock        approve / restore a blocked user
+ *   POST   /admin/users/:id/grant-tokens   { amount: 1..10,000,000 } credit tokens (audited)
  *   POST   /admin/users/bulk-delete        { userIds: [...] } remove same-device accounts (never admins/self)
  *   GET    /admin/health                   read-only server health (Oracle VM)
  *   POST   /admin/platform/admins          { email }  grant admin
@@ -40,7 +41,7 @@ import { adminUserDetail } from '../services/activity.js';
 import { User } from '../db/models/account.js';
 import { queueHealth } from '../services/jobs.js';
 import { serverHealth } from '../services/serverHealth.js';
-import { adminListPayments, reviewPayment } from '../services/payments.js';
+import { adminListPayments, reviewPayment, grantTokens, MAX_TOKEN_GRANT } from '../services/payments.js';
 import { readHuntLog } from '../services/huntLog.js';
 import { chatSpend } from '../services/metering.js';
 
@@ -129,6 +130,13 @@ export function adminRoutes() {
 
   // ---- Users: block / approve / bulk-remove same-device accounts ----
   const userIdParam = z.object({ id: z.string().regex(/^[a-f0-9]{24}$/) });
+  r.post('/admin/users/:id/grant-tokens', adminOnly, limits.sensitive(), validate({
+    params: userIdParam,
+    body: z.object({ amount: z.number().int().min(1).max(MAX_TOKEN_GRANT) }).strict(),
+  }), asyncHandler(async (req, res) => {
+    const out = await grantTokens(req.user, req.params.id, { amount: req.body.amount });
+    res.json({ ...(await adminUserDetail(req.params.id)), granted: out.granted, credits: out.credits });
+  }));
   r.post('/admin/users/:id/block', adminOnly, limits.sensitive(), validate({
     params: userIdParam,
     body: z.object({ reason: z.string().max(200).optional() }).strict(),

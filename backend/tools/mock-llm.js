@@ -20,6 +20,7 @@ import http from 'node:http';
 const PORT = Number(process.env.MOCK_LLM_PORT ?? 11434);
 export const requests = [];
 export const searchRequests = [];
+let btCalls = 0; // budget-test probe calls (unique tool-call ids per round)
 
 const TARGET = 'http://127.0.0.1:11435/target-page';
 const PROTECTED = 'http://127.0.0.1:11435/protected';
@@ -100,6 +101,17 @@ function decide(messages) {
       return { content: '', toolCalls: [{ id: 'call_ns2', name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Tested everything in scope: search, login, profile. One P1 found and reported.' }) }] };
     }
     return { content: 'Done.', toolCalls: [] };
+  }
+  // Budget test (infinity round, steps 5c/5d): keep probing until the turn
+  // dies on budget; the next turn must still see the last probe results
+  // (re-delivered from the pending-results store, not re-probed).
+  if (messages.some((m) => m.role === 'user' && /budget test/i.test(String(m.content)))) {
+    const all = messages.map((m) => String(m.content ?? '')).join('\n');
+    if (/previous turn ended before you could see/i.test(all)) {
+      return { content: 'I can see the earlier probe results now — continuing from them, no need to re-probe.', toolCalls: [] };
+    }
+    btCalls += 1;
+    return { content: '', toolCalls: [{ id: `call_bt${btCalls}`, name: 'http_probe', arguments: JSON.stringify({ target: '127.0.0.1' }) }] };
   }
   if (/thanks b0ss/i.test(user)) {
     if (!hasToolCall(messages, 'react_to_message')) {
