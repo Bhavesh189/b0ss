@@ -82,3 +82,21 @@ export function currentOption(options, selectedId, fallback = null) {
   if (!selectedId) return options.find((voice) => voice.isDefault) ?? fallback;
   return options.find((voice) => voice.id === selectedId) ?? fallback;
 }
+
+/*
+  Short voice name for the call screen's chip on phones (~129px: the full
+  "B0SS (Andrew) voice" label truncated to "B0SS (ANDRE…"). Just the
+  person's name: "B0SS (Andrew)" -> "Andrew", "Michael (Kokoro)" ->
+  "Michael", "Microsoft Andrew Online (Natural) - English (United States)"
+  -> "Andrew". The full name stays in the chip's aria-label and the picker.
+*/
+export function shortVoiceName(name) {
+  const clean = String(name ?? '')
+    .replace(/^B0SS\s*/i, '')
+    .replace(/[()]/g, ' ')
+    .trim();
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return String(name ?? '');
+  if (/^(microsoft|google|apple|amazon)$/i.test(words[0]) && words[1]) return words[1];
+  return words[0];
+}

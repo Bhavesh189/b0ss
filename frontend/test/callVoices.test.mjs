@@ -1,7 +1,7 @@
 // Call screen voice picker: which voices it lists, in which order.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { callVoiceOptions, currentOption, KOKORO_ON_DEVICE, DEVICE_LIMIT } from '../src/features/call/callVoices.js';
+import { callVoiceOptions, currentOption, shortVoiceName, KOKORO_ON_DEVICE, DEVICE_LIMIT } from '../src/features/call/callVoices.js';
 
 const device = (name, lang, extra = {}) => ({ id: `device:${name}`, name, isDevice: true, language: lang.split('-')[0], locale: lang, native: { name, lang }, ...extra });
 const items = [
@@ -47,4 +47,14 @@ test('the chip shows the saved voice, else the voice the call is really using', 
   const live = items[2];
   assert.equal(currentOption(list, 'kokoro:not-listed', live), live);
   assert.equal(currentOption(list, null, live), live);
+});
+
+test('shortVoiceName: the person\'s name, for the narrow phone chip', () => {
+  assert.equal(shortVoiceName('B0SS (Andrew)'), 'Andrew');
+  assert.equal(shortVoiceName('Michael (Kokoro)'), 'Michael');
+  assert.equal(shortVoiceName('Microsoft Andrew Online (Natural) - English (United States)'), 'Andrew');
+  assert.equal(shortVoiceName('Microsoft Madhur Online (Natural) - Hindi (India)'), 'Madhur');
+  assert.equal(shortVoiceName('Google Deutsch'), 'Deutsch');
+  assert.equal(shortVoiceName('Default'), 'Default');
+  assert.equal(shortVoiceName(''), '');
 });

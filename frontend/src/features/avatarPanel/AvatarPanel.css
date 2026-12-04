@@ -2,8 +2,8 @@
 
 .avatar-panel {
   flex: none;
-  /* ~12% wider than before so the avatar can be bigger */
-  width: clamp(260px, 21vw, 304px);
+  /* ~10% wider than before so "Schedule message" fits beside Hide */
+  width: clamp(280px, 23vw, 336px);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);

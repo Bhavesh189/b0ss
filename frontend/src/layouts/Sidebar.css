@@ -59,6 +59,12 @@
   margin-left: auto;
 }
 
+/* Second home for the bell: a rail icon on desktop. Hidden everywhere
+   else (the open drawer uses the brand-row bell instead). */
+.sidebar__rail-bell {
+  display: none;
+}
+
 .sidebar__bell,
 .sidebar__toggle {
   color: var(--text-faint);
@@ -517,6 +523,23 @@
 
   .sidebar--rail .sidebar__expand:hover,
   .sidebar--rail .sidebar__expand--active {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+
+  /* The bell is a rail icon too: the brand row (its other home) is hidden
+     in rail mode, so without this slot notifications were unreachable. */
+  .sidebar--rail .sidebar__rail-bell {
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 46px;
+    margin-left: 6px;
+    border-radius: var(--radius-md);
+    color: var(--text-faint);
+  }
+
+  .sidebar--rail .sidebar__rail-bell .icon-button:hover {
     background: var(--surface-hover);
     color: var(--text);
   }

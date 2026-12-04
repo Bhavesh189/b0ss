@@ -1,6 +1,7 @@
 .auth-alt {
   display: grid;
   gap: var(--space-3);
+  min-width: 0; /* the Google iframe inside must never widen the auth card */
 }
 
 .auth-alt__divider {

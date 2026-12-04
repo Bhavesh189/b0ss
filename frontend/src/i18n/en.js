@@ -214,7 +214,7 @@ const en = {
     programs: { title: 'Review my HackerOne programs', prompt: 'Review my HackerOne programs and suggest where to focus this week.' },
     scope: { title: 'Check scope for a program', prompt: 'Show me what is in and out of scope for ' },
     report: { title: 'Draft a vulnerability report', prompt: 'Help me draft a clear vulnerability report for this finding: ' },
-    submissions: { title: 'Summarise my Bugcrowd submissions', prompt: 'Summarise the status of my Bugcrowd submissions.' },
+    submissions: { title: 'Summarise Bugcrowd submissions', prompt: 'Summarise the status of my Bugcrowd submissions.' },
   },
   chat: {
     choices: 'Reply options',

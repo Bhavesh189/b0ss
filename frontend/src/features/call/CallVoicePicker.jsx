@@ -23,7 +23,7 @@ import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
 import * as engine from '../voiceEngine/voiceEngine';
 import { describeLocale } from '../settings/voiceFilters';
-import { callVoiceOptions, currentOption } from './callVoices';
+import { callVoiceOptions, currentOption, shortVoiceName } from './callVoices';
 import './CallVoicePicker.css';
 
 const PHONE_QUERY = '(max-width: 640px)';
@@ -157,7 +157,15 @@ export default function CallVoicePicker({ items, liveVoice, language, onHoldList
         aria-label={t('call.voicePicker.open', { voice: shown?.name ?? t('call.defaultVoice') })}
         onClick={() => (isOpen ? close() : setIsOpen(true))}
       >
-        <span className="call-voice__chip-text">{t('call.voice', { voice: shown?.name ?? t('call.defaultVoice') })}</span>
+        <span className="call-voice__chip-text">
+          {/*
+            Phones only get ~129px for this chip, so the full
+            "B0SS (Andrew) voice" label truncated to "B0SS (ANDRE…".
+            The person's name alone fits; the full label stays in
+            aria-label and in the picker list.
+          */}
+          {isPhone ? shortVoiceName(shown?.name ?? t('call.defaultVoice')) : t('call.voice', { voice: shown?.name ?? t('call.defaultVoice') })}
+        </span>
         <Icon name="chevronDown" size={13} />
       </button>
       {isOpen &&

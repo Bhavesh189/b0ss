@@ -399,3 +399,17 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Phones: the hint is a full sentence, not a label — let it wrap to a
+   second line instead of cutting off mid-sentence. */
+@media (max-width: 640px) {
+  .composer__nonstop {
+    align-items: flex-start;
+  }
+
+  .composer__nonstop-hint {
+    overflow: visible;
+    white-space: normal;
+    line-height: 1.4;
+  }
+}

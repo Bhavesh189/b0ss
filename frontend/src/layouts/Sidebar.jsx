@@ -103,6 +103,15 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
         <Icon name="history" size={18} />
       </button>
 
+      {/*
+        Rail only: the bell lives in the brand row, which the rail hides, so
+        without this second slot notifications were unreachable on desktop
+        (the brand-actions bell is only visible in the open drawer).
+      */}
+      <div className="sidebar__rail-bell">
+        <NotificationsBell className="sidebar__bell" />
+      </div>
+
       <div className="sidebar__actions">
         <Link to={ROUTES.home} className="sidebar__new-hunt" onClick={onClose} data-tip={t('nav.newChat')} data-anim="plus">
           <Icon name="plus" size={16} strokeWidth={2.4} />

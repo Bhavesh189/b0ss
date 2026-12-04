@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { env } from '../../config/env';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
@@ -41,9 +41,33 @@ export default function GoogleButton({ onCredential, text = 'continue_with', dis
   const [state, setState] = useState('loading'); // loading | ready | failed
   callback.current = onCredential;
 
+  // Google draws a FIXED-WIDTH iframe once, sized from the slot at mount.
+  // If the viewport narrows afterwards (phone rotated, window resized, or a
+  // 1366px load resized to 360px) the stale wide iframe used to force the
+  // whole auth card past the right edge with no scroll to reach it — the
+  // card's nested grids sized themselves from the iframe's min-content.
+  // So the button re-renders whenever the slot width changes materially,
+  // and the CSS below (min-width: 0 + overflow hidden on the slot) makes
+  // sure a stale iframe can never widen its ancestors in the meantime.
+  const render = useCallback((google) => {
+    if (!slot.current) return;
+    const width = Math.max(200, Math.min(400, Math.floor(slot.current.clientWidth)));
+    slot.current.innerHTML = '';
+    google.accounts.id.renderButton(slot.current, {
+      type: 'standard',
+      theme: mode === 'dark' ? 'filled_black' : 'outline',
+      size: 'large',
+      shape: 'pill',
+      text,
+      logo_alignment: 'center',
+      width,
+    });
+  }, [mode, text]);
+
   useEffect(() => {
     if (!env.googleClientId) return undefined;
     let isActive = true;
+    let observer;
     loadGis()
       .then((google) => {
         if (!isActive || !slot.current) return;
@@ -54,25 +78,27 @@ export default function GoogleButton({ onCredential, text = 'continue_with', dis
           auto_select: false,
           cancel_on_tap_outside: true,
         });
-        // GIS draws a fixed-width iframe; size it to the card (GIS allows 200–400px)
-        const width = Math.max(200, Math.min(400, Math.floor(slot.current.clientWidth)));
-        slot.current.innerHTML = '';
-        google.accounts.id.renderButton(slot.current, {
-          type: 'standard',
-          theme: mode === 'dark' ? 'filled_black' : 'outline',
-          size: 'large',
-          shape: 'pill',
-          text,
-          logo_alignment: 'center',
-          width,
-        });
+        render(google);
         setState('ready');
+        // Re-draw at the new width when the slot resizes (rotation, window
+        // resize, devtools docking). The slot's own width never changes as
+        // a result of the draw, so this cannot loop.
+        let lastWidth = slot.current.clientWidth;
+        observer = new ResizeObserver(() => {
+          if (!isActive || !slot.current) return;
+          const next = slot.current.clientWidth;
+          if (Math.abs(next - lastWidth) <= 4) return;
+          lastWidth = next;
+          render(google);
+        });
+        observer.observe(slot.current);
       })
       .catch(() => isActive && setState('failed'));
     return () => {
       isActive = false;
+      observer?.disconnect();
     };
-  }, [mode, text]);
+  }, [render]);
 
   if (!env.googleClientId) return null;
   // Google's script didn't load (offline, blocked): callers may show a note instead

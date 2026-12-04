@@ -57,7 +57,8 @@
      The call button lives in the avatar sheet. */
   .chat-header {
     height: calc(env(safe-area-inset-top) + 68px);
-    padding: env(safe-area-inset-top) calc(env(safe-area-inset-right) + 6px) 0 calc(env(safe-area-inset-left) + 64px);
+    /* 12px on the right: the round DP used to sit 6px from the edge and read as clipped */
+    padding: env(safe-area-inset-top) calc(env(safe-area-inset-right) + 12px) 0 calc(env(safe-area-inset-left) + 64px);
   }
   .chat-header__call {
     display: none;
