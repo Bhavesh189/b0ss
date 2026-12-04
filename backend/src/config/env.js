@@ -188,6 +188,19 @@ const schema = z.object({
   SANDBOX_DRIVER: z.enum(['', 'docker']).default(''),
   SANDBOX_IMAGE: str('b0ss/hunter-tools:latest'),
   SANDBOX_TIMEOUT_MS: int(10 * 60 * 1000),
+  // Hard caps for one sandbox container (the host has 1 GB RAM + 3 GB swap).
+  SANDBOX_MEMORY_MB: int(512),
+  SANDBOX_CPUS: str('1'),
+  SANDBOX_PIDS_LIMIT: int(128),
+  // One heavy process at a time; extra runs queue behind it.
+  SANDBOX_MAX_CONCURRENT: int(1),
+
+  // --- Headless browser (Playwright) ---
+  // Full path to a Chromium/Chrome binary, or empty to let Playwright find
+  // its own. Empty + no Playwright installed = browser_open answers "not
+  // installed" instead of failing.
+  BROWSER_EXECUTABLE_PATH: str(''),
+  PLAYWRIGHT_BROWSERS_PATH: str(''),
 
   // --- Bug bounty platform API bases (overridable so tests can use local mocks) ---
   HACKERONE_API_BASE: str('https://api.hackerone.com/v1'),

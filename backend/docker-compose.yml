@@ -29,10 +29,17 @@ services:
       WORKER_MODE: separate
       KOKORO_URL: http://kokoro:8880
       DATA_DIR: /data
+      # Hunt sandbox: the api drives the host Docker daemon to run the
+      # hunter-tools image (one capped container per tool run). Needs the
+      # socket mount below; without it run_command answers "not configured".
+      SANDBOX_DRIVER: ${SANDBOX_DRIVER:-}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-b0ss/hunter-tools:latest}
     ports:
       - "8080:8080"
     volumes:
       - b0ss-data:/data
+      # Host Docker socket for the hunt sandbox (see SANDBOX_DRIVER above).
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       - worker
       - kokoro

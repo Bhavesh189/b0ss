@@ -149,6 +149,62 @@ export async function memoryContextBlock(userId, query) {
   return `Things you remember about this user (from earlier conversations; trust them over guesses):\n${hits.map((m) => `- ${m.content}`).join('\n')}`;
 }
 
+// ---- hunt lessons: what worked, per target type (self-tooling) -------------
+// A verified finding teaches the next hunt; a failed technique is recorded
+// too, so the agent does not repeat a dead end on the same kind of target.
+// Lessons are per user, keyed by target type, and consulted in the system
+// prompt before a hunt starts. Spend caps and the cost meter are untouched.
+
+/** 'api' for API assets/hosts, else 'web-app' (mobile/app targets later). */
+export function targetTypeFor({ assetType = null, host = null } = {}) {
+  if (String(assetType ?? '').toLowerCase() === 'api') return 'api';
+  const h = String(host ?? '').toLowerCase();
+  if (h.startsWith('api.') || h.includes('.api.') || h.endsWith('/api') || h.includes('/api/')) return 'api';
+  return 'web-app';
+}
+
+export async function recordHuntLesson(userId, { targetType = 'web-app', technique, outcome = 'worked', target = null, detail = '', chatId = null } = {}) {
+  if (!technique || !String(technique).trim()) return null;
+  const cleanOutcome = ['worked', 'failed', 'partial'].includes(outcome) ? outcome : 'partial';
+  const now = new Date().toISOString();
+  const lesson = {
+    id: id('les'),
+    targetType: String(targetType).slice(0, 40),
+    technique: String(technique).slice(0, 300),
+    outcome: cleanOutcome,
+    target: target ? String(target).slice(0, 200) : null,
+    detail: String(detail).slice(0, 500),
+    source: chatId,
+    createdAt: now,
+  };
+  await userData(userId).huntLessons.insert(lesson);
+  return lesson;
+}
+
+/** Newest lessons for a target type (worked first, then the rest). */
+export async function lessonsForTarget(userId, targetType, limit = 6) {
+  const items = await userData(userId).huntLessons.all();
+  const mine = items.filter((l) => l.targetType === String(targetType));
+  mine.sort((a, b) => {
+    const rank = { worked: 0, partial: 1, failed: 2 };
+    return rank[a.outcome] - rank[b.outcome] || String(b.createdAt).localeCompare(String(a.createdAt));
+  });
+  return mine.slice(0, limit);
+}
+
+/** Prompt block for a hunt's scope: what worked before on these target types. */
+export async function huntLessonsBlock(userId, scope) {
+  const types = [...new Set((scope?.assets ?? []).map((a) => targetTypeFor({ assetType: a.assetType, host: a.identifier })))];
+  const lines = [];
+  for (const type of types) {
+    const lessons = await lessonsForTarget(userId, type, 4).catch(() => []);
+    if (!lessons.length) continue;
+    lines.push(`What worked before on ${type} targets (try these first; do not repeat the failures):`);
+    for (const l of lessons) lines.push(`- [${l.outcome}] ${l.technique}${l.detail ? ` — ${l.detail}` : ''}`);
+  }
+  return lines.length ? lines.join('\n') : '';
+}
+
 // ---- tasks ------------------------------------------------------------------
 
 export function toTask(t) {

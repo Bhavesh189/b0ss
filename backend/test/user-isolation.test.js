@@ -8,7 +8,9 @@
  *  - agent file tools refuse ../, absolute paths, another user's id and
  *    symlinks that point outside the user's folder (read and write);
  *  - run_command is off unless the sandbox driver is set, and even then it
- *    runs in a throwaway container with no network and no mounted folders;
+ *    runs in a throwaway container: offline by default, the user's own
+ *    workspace the only mount, never /data or another user's folder;
+ *  - http_fetch / browser_open can't be pointed at file:// to read the disk.
  *  - http_fetch / browser_open can't be pointed at file:// to read the disk.
  * No real AI: the mock LLM answers.
  */
@@ -202,13 +204,34 @@ test('run_command is off without the sandbox; http_fetch/browser_open cannot rea
   }
 });
 
-test('run_command (when enabled) gets no network and no mounted folders', async () => {
-  const src = fs.readFileSync(new URL('../src/services/tools.js', import.meta.url), 'utf8');
-  const block = src.slice(src.indexOf("'run_command'"), src.indexOf('// ---- memory / look-back'));
-  assert.match(block, /'--network', 'none'/);
-  assert.match(block, /'--read-only'/);
-  assert.match(block, /'--cap-drop', 'ALL'/);
-  assert.doesNotMatch(block, /'-v'|'--volume'|'--mount'|DATA_DIR/);
+test('run_command (when enabled): offline by default, only the user workspace mounted, never /data', async () => {
+  const { buildDockerArgs } = await import('../src/services/sandbox.js');
+  const ws = workspaceRoot(bob.user.id);
+  const offline = buildDockerArgs({ command: 'httpx', args: ['-u', 'https://127.0.0.1'], workspaceDir: ws, containerName: 'b0ss-sandbox-test', network: 'offline' });
+  // No network unless a scope-checked target is given (offline mode).
+  assert.ok(offline.includes('--network') && offline.includes('none'));
+  // Hard caps + read-only rootfs + no capabilities.
+  assert.ok(offline.includes('--read-only'));
+  assert.ok(offline.includes('--cap-drop') && offline.includes('ALL'));
+  assert.ok(offline.includes('--memory') && offline.includes('512m'));
+  assert.ok(offline.includes('--pids-limit'));
+  // Exactly one mount, and it is the CALLER's workspace — never another
+  // user's folder. (The path lives under DATA_DIR by design; what matters
+  // is that only this user's workspace is mounted, nothing else.)
+  const mounts = offline.filter((a, i) => offline[i - 1] === '-v');
+  assert.deepEqual(mounts, [`${ws}:/workspace:rw`]);
+  assert.ok(!offline.some((a) => a.includes(alice.user.id)), 'no other user in the argv');
+  // Scoped mode (a target was given and scope-checked): bridge, metadata
+  // blackholed, still only the workspace mounted.
+  const scoped = buildDockerArgs({ command: 'httpx', args: ['-u', 'https://127.0.0.1'], workspaceDir: ws, containerName: 'b0ss-sandbox-test', network: 'scoped' });
+  assert.ok(scoped.includes('bridge'));
+  assert.ok(scoped.includes('169.254.169.254:127.0.0.1'), 'cloud metadata blackholed');
+  assert.deepEqual(scoped.filter((a, i) => scoped[i - 1] === '-v'), [`${ws}:/workspace:rw`]);
+  // The tool itself must go through the sandbox (the caps live in one place).
+  const toolsSrc = fs.readFileSync(new URL('../src/services/tools.js', import.meta.url), 'utf8');
+  const block = toolsSrc.slice(toolsSrc.indexOf("'run_command'"), toolsSrc.indexOf('// ---- memory / look-back'));
+  assert.match(block, /runSandboxed/);
+  assert.doesNotMatch(block, /DATA_DIR/);
 });
 
 test('teardown', async () => {

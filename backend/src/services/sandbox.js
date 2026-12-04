@@ -1,0 +1,322 @@
+/**
+ * Sandboxed command execution — the hunt's own tool container.
+ *
+ * One heavy tool run at a time (the server has 1 GB RAM): runs serialise
+ * through a single slot, each in its own throwaway Docker container with
+ * hard caps (memory, memory-swap, CPU, pids), a read-only rootfs, no
+ * capabilities, no new privileges, and ONLY the user's own agent workspace
+ * mounted (at /workspace). Nothing else on the server — no /data, no other
+ * user's files, no secrets — is visible inside the container.
+ *
+ * Egress: containers run with `--network none` unless the command is given
+ * an in-scope target, in which case they run on the default bridge with the
+ * cloud metadata addresses blackholed. Every target-like argument is
+ * scope-checked (assertInScope) and SSRF-checked (assertPublicHost) BEFORE
+ * the container starts, so the agent can only ever point a tool at a target
+ * it is authorised to test. A filtering egress proxy is the follow-up
+ * hardening; the launch-time scope gate is the enforcement in v1.
+ *
+ * Watchdog: while a container runs, its memory is polled with
+ * `docker stats`; over the cap the container is killed and the agent is
+ * told to use a lighter alternative (fewer targets, smaller wordlist,
+ * http_probe/http_fetch instead). `watchProcess` does the same for a local
+ * child process (used by tests and by any future local driver).
+ *
+ * With no Docker configured (SANDBOX_DRIVER unset) everything here answers
+ * with the same clean "not configured" message the old run_command gave —
+ * tests and small deployments never need Docker.
+ */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import fs from 'node:fs/promises';
+import crypto from 'node:crypto';
+import { config } from '../config/env.js';
+import { assertInScope, assertPublicHost, hostOf } from './scope.js';
+
+const execFileAsync = promisify(execFile);
+
+// Tools the agent may run inside the sandbox. Deliberately small: each one
+// is a checksum-verified official release in the tools image (see
+// backend/tools/). Anything else is refused before a container starts.
+export const SANDBOX_ALLOWED_BINARIES = Object.freeze([
+  'httpx',
+  'subfinder',
+  'katana',
+  'nuclei',
+  'ffuf',
+  'dalfox',
+  'nmap',
+  'curl',
+  'dig',
+]);
+
+// Paths a tool argument may point at. Everything else absolute is refused:
+// the container only ever sees /workspace (the user's workspace) plus the
+// image's own template/wordlist dirs.
+const ALLOWED_ARG_PATH_PREFIXES = ['/workspace', '/templates', '/usr/share/wordlists'];
+
+// Shell metacharacters: arguments are passed to `docker run` as an argv, never
+// through a shell, but a tool argument containing one is never legitimate
+// (a URL, a host, a flag, a wordlist name) and usually an escape attempt.
+const SHELL_META = /[;&|<>$`\\!\n\r]/;
+
+export function isSandboxEnabled() {
+  return config.SANDBOX_DRIVER === 'docker';
+}
+
+export function sandboxDisabledResult() {
+  return { ok: false, note: 'Sandboxed command execution is not configured on this server.' };
+}
+
+/** Hard caps for one sandbox container, from env (sized for the 1 GB VM). */
+export function sandboxLimits() {
+  return {
+    memoryMB: config.SANDBOX_MEMORY_MB,
+    cpus: String(config.SANDBOX_CPUS),
+    pidsLimit: config.SANDBOX_PIDS_LIMIT,
+    timeoutMs: config.SANDBOX_TIMEOUT_MS,
+  };
+}
+
+/** Arguments that look like a target (a URL or a bare host) and must be scope-checked. */
+export function extractTargetArgs(args) {
+  return (args ?? []).filter((a) => {
+    const s = String(a);
+    if (s.startsWith('http://') || s.startsWith('https://')) return true;
+    if (s.startsWith('-') || s.includes('/') || s.includes(' ') || s.includes('=')) return false;
+    return s.includes('.');
+  });
+}
+
+/**
+ * Pure validation of a sandbox call: allowlisted binary, no shell tricks,
+ * no path escapes. Scope checks need the user and run separately
+ * (assertSandboxScope) because they hit the database.
+ */
+export function validateSandboxArgs(command, args = []) {
+  if (!SANDBOX_ALLOWED_BINARIES.includes(command)) {
+    return { ok: false, error: `Not a sandboxed tool: ${command}. Use one of: ${SANDBOX_ALLOWED_BINARIES.join(', ')}.` };
+  }
+  for (const a of args) {
+    const s = String(a);
+    if (SHELL_META.test(s)) return { ok: false, error: `Refused argument containing shell characters: ${s.slice(0, 80)}` };
+    if (s.includes('..')) return { ok: false, error: `Refused argument containing "..": ${s.slice(0, 80)}` };
+    if (s.startsWith('/') && !ALLOWED_ARG_PATH_PREFIXES.some((p) => s === p || s.startsWith(`${p}/`))) {
+      return { ok: false, error: `Refused absolute path outside the workspace: ${s.slice(0, 80)}` };
+    }
+    if (s.length > 2000) return { ok: false, error: 'Refused over-long argument' };
+  }
+  return { ok: true };
+}
+
+/** Scope + SSRF checks for every target-like argument. Throws 403 when refused. */
+export async function assertSandboxScope(userId, args, { chatId = null } = {}) {
+  for (const t of extractTargetArgs(args)) {
+    await assertInScope(userId, t, { chatId });
+    // Tests/dev may point at 127.0.0.1 mock targets (same flag as safeFetch);
+    // in production internal addresses are always refused.
+    if (!config.ALLOW_PRIVATE_NETWORK_TARGETS) await assertPublicHost(hostOf(t));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// docker argv (pure: buildable and testable without Docker)
+// ---------------------------------------------------------------------------
+
+export function sandboxContainerName() {
+  return `b0ss-sandbox-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+}
+
+/**
+ * `docker run` argv for one sandboxed call.
+ * network: 'offline' (--network none) or 'scoped' (bridge, metadata blackholed).
+ */
+export function buildDockerArgs({ command, args = [], workspaceDir, containerName, network = 'offline', limits = sandboxLimits() }) {
+  const argv = [
+    'run',
+    '--rm',
+    '--name',
+    containerName,
+    '--memory',
+    `${limits.memoryMB}m`,
+    '--memory-swap',
+    `${limits.memoryMB}m`,
+    '--cpus',
+    String(limits.cpus),
+    '--pids-limit',
+    String(limits.pidsLimit),
+    '--read-only',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
+    '--tmpfs',
+    '/tmp:rw,size=64m',
+    '-e',
+    'HOME=/tmp',
+    '-v',
+    `${workspaceDir}:/workspace:rw`,
+    '-w',
+    '/workspace',
+  ];
+  if (network === 'offline') {
+    argv.push('--network', 'none');
+  } else {
+    // Scoped egress: the container may reach the network, but only ever at
+    // targets the scope guard already approved (see assertSandboxScope).
+    // Cloud metadata endpoints are blackholed so a rogue binary cannot
+    // reach them even if it tried.
+    argv.push('--network', 'bridge');
+    for (const host of ['169.254.169.254', 'metadata.google.internal', 'metadata']) {
+      argv.push('--add-host', `${host}:127.0.0.1`);
+    }
+  }
+  argv.push(config.SANDBOX_IMAGE, command, ...args.map(String));
+  return argv;
+}
+
+/** Parses one `docker stats --format '{{.MemUsage}}'` value: "12.34MiB / 512MiB". */
+export function parseMemUsage(line) {
+  const m = String(line ?? '').match(/([\d.]+)\s*([KMG]iB)\s*\/\s*([\d.]+)\s*([KMG]iB)/i);
+  if (!m) return null;
+  const mult = { kib: 1 / 1024, mib: 1, gib: 1024 };
+  return {
+    usedMB: Number(m[1]) * (mult[m[2].toLowerCase()] ?? 1),
+    limitMB: Number(m[3]) * (mult[m[4].toLowerCase()] ?? 1),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// One heavy process at a time
+// ---------------------------------------------------------------------------
+
+let heavyQueue = Promise.resolve();
+let heavyRunning = 0;
+
+export function heavySlotStatus() {
+  return { running: heavyRunning, maxConcurrent: Math.max(1, config.SANDBOX_MAX_CONCURRENT) };
+}
+
+/** Runs `fn` holding the single heavy-process slot; queued runs wait their turn. */
+export function withHeavySlot(fn) {
+  const run = heavyQueue.then(async () => {
+    heavyRunning += 1;
+    try {
+      return await fn();
+    } finally {
+      heavyRunning -= 1;
+    }
+  });
+  // A failure must not break the queue for the next run.
+  heavyQueue = run.catch(() => {});
+  return run;
+}
+
+// ---------------------------------------------------------------------------
+// Watchdogs
+// ---------------------------------------------------------------------------
+
+/**
+ * Watches a local child process's resident memory (Linux /proc) and kills it
+ * over the limit. Resolves { killed, peakRssMB, watchdog } — watchdog is
+ * 'unavailable' where /proc has no entry for the pid (non-Linux), in which
+ * case the caller still has the exec timeout as its backstop.
+ */
+export function watchProcess(child, { maxRssMB, pollMs = 500 } = {}) {
+  return new Promise((resolve) => {
+    let peakRssMB = 0;
+    let killed = false;
+    let unavailable = false;
+    const timer = setInterval(async () => {
+      if (child.exitCode !== null) return;
+      let status;
+      try {
+        status = await fs.readFile(`/proc/${child.pid}/status`, 'utf8');
+      } catch {
+        unavailable = true;
+        clearInterval(timer);
+        resolve({ killed: false, peakRssMB, watchdog: 'unavailable' });
+        return;
+      }
+      const m = status.match(/VmRSS:\s*(\d+)\s*kB/);
+      if (!m) return;
+      const rssMB = Number(m[1]) / 1024;
+      if (rssMB > peakRssMB) peakRssMB = rssMB;
+      if (rssMB > maxRssMB) {
+        killed = true;
+        clearInterval(timer);
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // already gone
+        }
+        resolve({ killed, peakRssMB, watchdog: 'rss' });
+      }
+    }, pollMs);
+    child.once('exit', () => {
+      clearInterval(timer);
+      resolve({ killed, peakRssMB, watchdog: unavailable ? 'unavailable' : 'rss' });
+    });
+  });
+}
+
+async function watchContainer(name, { maxRssMB, execFn = execFileAsync, pollMs = 1000, isDone = () => false }) {
+  for (;;) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    if (isDone()) return { killed: false };
+    let out;
+    try {
+      ({ stdout: out } = await execFn('docker', ['stats', '--no-stream', '--format', '{{.MemUsage}}', name], { timeout: 10000 }));
+    } catch {
+      continue; // stats hiccup (container starting/stopping): keep watching
+    }
+    const usage = parseMemUsage(out);
+    if (usage && usage.usedMB > maxRssMB) {
+      await execFn('docker', ['kill', name], { timeout: 10000 }).catch(() => {});
+      return { killed: true, peakRssMB: usage.usedMB };
+    }
+  }
+}
+
+export const WATCHDOG_NOTE =
+  'Killed: the tool passed the sandbox memory limit. Use a lighter alternative — fewer targets, a smaller wordlist, a lower rate, or http_probe / http_fetch instead of the heavy tool.';
+
+// ---------------------------------------------------------------------------
+// The run itself
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs one tool inside the sandbox. Returns the result the agent sees.
+ * `execFn` is injectable so tests can stub Docker out.
+ */
+export async function runSandboxed({ userId, chatId, command, args = [], workspaceDir, network = 'auto', execFn = execFileAsync }) {
+  if (!isSandboxEnabled()) return sandboxDisabledResult();
+  const valid = validateSandboxArgs(command, args);
+  if (!valid.ok) return { ok: false, error: valid.error };
+  try {
+    await assertSandboxScope(userId, args, { chatId });
+  } catch (err) {
+    return { ok: false, error: String(err.message ?? err) };
+  }
+  const mode = network === 'auto' ? (extractTargetArgs(args).length ? 'scoped' : 'offline') : network;
+  const limits = sandboxLimits();
+  const name = sandboxContainerName();
+  const dockerArgs = buildDockerArgs({ command, args, workspaceDir, containerName: name, network: mode, limits });
+
+  return withHeavySlot(async () => {
+    let done = false;
+    const watchdog = watchContainer(name, { maxRssMB: limits.memoryMB, execFn, isDone: () => done });
+    try {
+      const { stdout, stderr } = await execFn('docker', dockerArgs, { timeout: limits.timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+      done = true;
+      const killed = await watchdog;
+      if (killed.killed) return { ok: false, error: 'Sandbox memory limit exceeded', note: WATCHDOG_NOTE, killedByWatchdog: true, peakRssMB: killed.peakRssMB };
+      return { ok: true, stdout: String(stdout ?? '').slice(0, 20000), stderr: String(stderr ?? '').slice(0, 2000), network: mode, limits: { memoryMB: limits.memoryMB, cpus: limits.cpus, pidsLimit: limits.pidsLimit } };
+    } catch (err) {
+      done = true;
+      const killed = await watchdog;
+      if (killed.killed) return { ok: false, error: 'Sandbox memory limit exceeded', note: WATCHDOG_NOTE, killedByWatchdog: true, peakRssMB: killed.peakRssMB };
+      return { ok: false, error: String(err.message ?? err).slice(0, 1000) };
+    }
+  });
+}

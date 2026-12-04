@@ -9,8 +9,6 @@
  * `assertInScope`. Tools that need a secret the agent doesn't have ask for it
  * through a Secure Vault card instead of ever seeing the value.
  */
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from '../config/env.js';
@@ -31,8 +29,6 @@ import { requestPlatformConnect, isPlatformConnected, notConnectedResult, availa
 import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore.js';
 import { getStore, userData } from '../storage/userData.js';
 import * as recon from './recon.js';
-
-const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
 // Activity + audit log (per-user JSONL, one file per month)
@@ -222,45 +218,82 @@ export function buildTools(ctx) {
 
     tool(
       'browser_open',
-      'Open a URL in a headless browser and read the rendered page (for JavaScript-heavy targets). In-scope targets only. Requires the optional Playwright dependency.',
+      'Open a URL in a headless browser and read the rendered page (for JavaScript-heavy targets). In-scope targets only. Launches a fresh Chromium per use and always closes it — nothing lingers on the server. Requires the optional Playwright dependency.',
       obj({ url: str('URL to open'), waitMs: { type: 'integer', description: 'Extra wait after load (default 2000)' } }, ['url']),
       async ({ url, waitMs = 2000 }) => {
         await scopeTarget(url);
-        let chromium;
-        try {
-          ({ chromium } = await import('playwright'));
-        } catch {
-          return { ok: false, note: 'The headless browser is not installed on this server. Use http_fetch instead.' };
-        }
-        const browser = await chromium.launch({ args: ['--no-sandbox'] });
-        try {
-          const page = await browser.newPage({ userAgent: 'B0SS-Hunter/1.0 (authorised security research)' });
-          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-          await page.waitForTimeout(Math.min(waitMs, 10000));
-          const text = (await page.evaluate(() => document.body?.innerText ?? '')).slice(0, 20000);
-          return { ok: true, url: page.url(), title: await page.title(), text };
-        } finally {
-          await browser.close();
-        }
+        const { renderPage } = await import('./browser.js');
+        return renderPage({ url, waitMs });
       },
       { action: true },
     ),
 
     tool(
       'run_command',
-      'Run a recon command inside the sandboxed job container (nmap, subfinder, nuclei, etc.). Disabled unless SANDBOX_DRIVER=docker is configured. Egress only to in-scope targets; no access to our own network, database or secrets.',
-      obj({ command: str('Binary to run, e.g. "subfinder"'), args: { type: 'array', items: { type: 'string' }, description: 'Arguments' } }, ['command']),
-      async ({ command, args = [] }) => {
-        if (config.SANDBOX_DRIVER !== 'docker') return { ok: false, note: 'Sandboxed command execution is not configured on this server.' };
-        const targetArgs = args.filter((a) => a.includes('.'));
-        for (const t of targetArgs) await scopeTarget(t);
-        const dockerArgs = ['run', '--rm', '--network', 'none', '--memory', '512m', '--cpus', '1', '--read-only', '--cap-drop', 'ALL', config.SANDBOX_IMAGE, command, ...args];
-        try {
-          const { stdout, stderr } = await execFileAsync('docker', dockerArgs, { timeout: config.SANDBOX_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 });
-          return { ok: true, stdout: stdout.slice(0, 20000), stderr: stderr.slice(0, 2000) };
-        } catch (err) {
-          return { ok: false, error: String(err.message ?? err).slice(0, 1000) };
-        }
+      'Run a recon tool inside the sandboxed job container (httpx, subfinder, katana, nuclei, ffuf, dalfox, nmap, curl, dig). One heavy run at a time; hard memory/CPU/pids caps with a watchdog that kills over-limit runs. Only the hunt workspace is mounted; egress only to in-scope targets (scope-checked before launch). Disabled unless SANDBOX_DRIVER=docker is configured.',
+      obj(
+        {
+          command: str('Binary to run, e.g. "subfinder"'),
+          args: { type: 'array', items: { type: 'string' }, description: 'Arguments' },
+          network: { type: 'string', enum: ['auto', 'offline', 'scoped'], description: 'auto (default): network only when a target is given; offline: no network; scoped: network to the scope-checked target' },
+        },
+        ['command'],
+      ),
+      async ({ command, args = [], network = 'auto' }) => {
+        const { runSandboxed } = await import('./sandbox.js');
+        const { workspaceRoot } = await import('../storage/workspace.js');
+        return runSandboxed({ userId, chatId, command, args, workspaceDir: workspaceRoot(userId), network });
+      },
+      { action: true },
+    ),
+
+    // ---- deep hunting: playbooks + verification (self-tooling) ----
+    tool(
+      'get_playbook',
+      'Get the deep test cases for one bug class against one target: headers/CORS/cookies, auth/session, IDOR/access control, XSS, SSRF, open redirect, injection, info disclosure, subdomain takeover, business logic. Work through the checks instead of surface recon.',
+      obj(
+        {
+          bugClass: str('One of: headers-cors-cookies, auth-session, idor-access-control, xss, ssrf, open-redirect, injection, info-disclosure, subdomain-takeover, business-logic'),
+          target: str('In-scope target, e.g. https://api.example.com/login'),
+        },
+        ['bugClass'],
+      ),
+      async ({ bugClass, target }) => {
+        const { enumerateChecks } = await import('./playbooks.js');
+        return enumerateChecks(bugClass, target ?? '');
+      },
+    ),
+
+    tool(
+      'verify_finding',
+      'Record a candidate finding and say whether you reproduced it. verified ONLY when reproduced=true AND you give the reproduction steps. Anything else is stored as UNVERIFIED — an observation, never a bug. Verified findings also teach the learning memory what worked.',
+      obj(
+        {
+          title: str('Finding title, e.g. "Reflected XSS on search"'),
+          bugClass: str('Playbook class, e.g. "xss" (optional)'),
+          severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'], description: 'Default low' },
+          target: str('Target URL or host'),
+          evidence: str('What you saw: requests, responses, headers (no secrets)'),
+          reproduction: str('Exact steps to reproduce it, so anyone can re-run them'),
+          reproduced: { type: 'boolean', description: 'true only if you actually reproduced it with those steps' },
+        },
+        ['title'],
+      ),
+      async (args) => {
+        const { recordFinding } = await import('./verification.js');
+        const record = await recordFinding(userId, chatId, args);
+        return { ok: true, record, note: record.status === 'verified' ? 'Verified and recorded.' : 'Recorded as UNVERIFIED — reproduce it before calling it a bug.' };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'record_observation',
+      'Record something you noticed that you could NOT reproduce (a missing header, a strange response, an old version string). It is stored as an unverified observation and labelled as such in the hunt report — never presented as a bug.',
+      obj({ text: str('What you saw'), target: str('Target URL or host (optional)'), bugClass: str('Playbook class (optional)') }, ['text']),
+      async (args) => {
+        const { recordObservation } = await import('./verification.js');
+        return { ok: true, record: await recordObservation(userId, chatId, args) };
       },
       { action: true },
     ),
@@ -283,6 +316,36 @@ export function buildTools(ctx) {
         if (calledName) return { ok: true, saved: await rememberPreferredName(userId, calledName, chatId) };
         const saved = await rememberFact(userId, fact, chatId);
         return saved ? { ok: true, saved: saved.content } : { ok: false, error: 'Nothing to save' };
+      },
+    ),
+
+    tool(
+      'record_lesson',
+      'Record what a technique did on this kind of target, so later hunts learn from it: worked (a finding came out of it), failed (a dead end — do not repeat it here), or partial. Verified findings record their own lesson automatically; use this for the rest.',
+      obj(
+        {
+          technique: str('What you tried, e.g. "xss: reflected payload in the search box"'),
+          outcome: { type: 'string', enum: ['worked', 'failed', 'partial'] },
+          targetType: { type: 'string', enum: ['web-app', 'api'], description: 'Default web-app' },
+          target: str('Target it ran against (optional)'),
+          detail: str('One line on what happened (optional)'),
+        },
+        ['technique', 'outcome'],
+      ),
+      async ({ technique, outcome, targetType = 'web-app', target, detail }) => {
+        const { recordHuntLesson } = await import('./memory.js');
+        return { ok: true, lesson: await recordHuntLesson(userId, { technique, outcome, targetType, target, detail, chatId }) };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'hunt_lessons',
+      'What past hunts learned about a kind of target: techniques that worked, and dead ends not to repeat. Read it before starting on a new target of the same type.',
+      obj({ targetType: { type: 'string', enum: ['web-app', 'api'], description: 'Default web-app' } }),
+      async ({ targetType = 'web-app' }) => {
+        const { lessonsForTarget } = await import('./memory.js');
+        return { ok: true, targetType, lessons: await lessonsForTarget(userId, targetType, 10) };
       },
     ),
 
@@ -924,9 +987,14 @@ export function buildTools(ctx) {
       ? [
           tool(
             'hunt_complete',
-            'End a non-stop hunt: call this ONLY when you have tested everything in scope and there is nothing left worth trying, or when you have found and reported everything worth reporting. The hunt then ends with a final summary of all findings.',
+            'End a non-stop hunt: call this ONLY when you have tested everything in scope and there is nothing left worth trying, and you have written the hunt report with write_report first (confirmed findings with proof, plus unverified observations labelled as such — or "no confirmed bugs" when there are none). The hunt then ends with a final summary of all findings.',
             obj({ reason: str('Why the hunt is done: what was tested, what is left (nothing), and how many findings were confirmed') }, ['reason']),
-            async ({ reason }) => ({ ok: true, huntComplete: true, reason: String(reason ?? '').slice(0, 500) }),
+            async ({ reason }) => ({
+              ok: true,
+              huntComplete: true,
+              reason: String(reason ?? '').slice(0, 500),
+              ...(ctx.reportWritten ? {} : { reportPending: true, note: 'No report was written yet — one is auto-written at hunt end. Write it yourself with write_report next time, before hunt_complete.' }),
+            }),
           ),
         ]
       : []),

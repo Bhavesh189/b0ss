@@ -21,7 +21,7 @@ import { assertWithinBudget } from './metering.js';
 import { AppError } from '../lib/errors.js';
 import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm, toWireToolCall } from './llm.js';
 import { buildTools, toolSchemas, runTool, logActivity } from './tools.js';
-import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, rememberPreferredName } from './memory.js';
+import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, rememberPreferredName, huntLessonsBlock } from './memory.js';
 import { resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
@@ -42,6 +42,7 @@ import { appendHuntLog, machineSnapshot } from './huntLog.js';
 import { huntSpendForJob } from './metering.js';
 import { perMessageTokenCap } from './platformState.js';
 import { userData } from '../storage/userData.js';
+import { playbookPromptBlock } from './playbooks.js';
 
 const WAITING = Symbol('waiting-for-user');
 
@@ -56,7 +57,7 @@ class WaitingError extends Error {
 // Prompt
 // ---------------------------------------------------------------------------
 
-function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '', userName = '', userEmail = null, calledName = null }) {
+function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '', userName = '', userEmail = null, calledName = null, lessons = '' }) {
   const fallback = { en: 'English', hi: 'Hindi (Devanagari)', hinglish: 'Hinglish (Hindi in Roman script, casual)' }[settings.replyLanguage] ?? 'English';
   const lang = detectLanguage(userText)?.name ?? fallback;
   const lines = [
@@ -73,11 +74,13 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
       : `Nothing is in scope yet. To hunt, ask for a program link (verify_program checks it, no connector needed), or run verify_ownership for a site they own. You can still answer questions and plan.`,
     ``,
     memories ? `${memories}\n` : '',
+    lessons ? `${lessons}\n` : '',
     profile && Object.keys(profile).length ? `What you know about this user: ${JSON.stringify(profile)}\n` : '',
     toggles.requireApproval ? `Before any consequential action (submitting a report, sending anything outside, changing anything) use request_approval and wait.` : '',
     toggles.activeScanning ? `Active scanning is enabled for in-scope assets.` : `Active scanning is off: prefer passive recon (headers, DNS, public data) unless the user asks for more.`,
     ``,
     `TOOLS: use them. Prefer facts over guesses: search memory and past hunts before acting (memory_search, read_past_messages, hunt_steps for what a hunt already did), keep notes in the workspace (file_write), and write findings as a report (write_report) when you have something solid. When you are done, reply with a clear summary.`,
+    playbookPromptBlock(),
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
     ``,
@@ -426,7 +429,7 @@ export function kickInlineWorker() {
 // The loop
 // ---------------------------------------------------------------------------
 
-const ACTION_TOOLS = new Set(['dns_lookup', 'subdomain_enum', 'port_scan', 'http_probe', 'tls_check', 'http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'create_schedule', 'create_goal', 'submit_platform_report']);
+const ACTION_TOOLS = new Set(['dns_lookup', 'subdomain_enum', 'port_scan', 'http_probe', 'tls_check', 'http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'create_schedule', 'create_goal', 'submit_platform_report', 'verify_finding', 'record_observation', 'record_lesson']);
 
 /** "Look back before acting": what memory/activity says about this target/task. */
 async function checkBeforeAct(userId, chatId, toolName, args) {
@@ -585,10 +588,12 @@ export async function runTurn(job) {
   let phaseTokens = checkpoint.phaseTokens ?? 0; // tokens in the current phase
   let findings = checkpoint.findings ?? []; // confirmed bugs, announced as found
   let huntDoneReason = checkpoint.huntDoneReason ?? null;
+  let reportWritten = checkpoint.reportWritten ?? false; // a write_report already landed this hunt
+  let toolsUsed = checkpoint.toolsUsed ?? []; // tool names, for the end-of-hunt report
   let stalls = 0; // final answers in a row with no tool call (non-stop only)
   let huntOutcome = null; // completed | phase_cap | budget | stopped — for the final summary
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles });
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed });
   let lastSegment = null; // the newest reply bubble already saved in this turn
 
   // Text written so far becomes its own bubble, so what comes next (after a card,
@@ -674,10 +679,11 @@ export async function runTurn(job) {
     if (!transcript) {
       const history = (await allMessages(userId, chatId)).filter((m) => m.id !== userMessage.id && !m.notice); // predefined recharge replies are not the AI's words
       const memories = await memoryContextBlock(userId, userMessage.content);
+      const lessons = await huntLessonsBlock(userId, scope).catch(() => '');
       // Reactions the user left since the last turn: told to the agent once (taken = cleared).
       const reactionNotes = await takeReactionNotes(userId, chatId);
       transcript = [
-        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content, userName: account?.name, userEmail: account?.isGuest ? null : account?.email, calledName }) },
+        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content, userName: account?.name, userEmail: account?.isGuest ? null : account?.email, calledName, lessons }) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
         ...(reactionNotes.length ? [{ role: 'system', content: reactionNotes.join('\n') }] : []),
         // A reply carries the quoted message in front of the text (short, for tokens).
@@ -809,6 +815,13 @@ export async function runTurn(job) {
         const toolStarted = Date.now();
         const result = await runTool(ctx, tools, tc);
         const toolMs = Date.now() - toolStarted;
+        toolsUsed.push(tc.name);
+        // The hunt's report landed (or the agent is about to end the hunt
+        // without one — see the auto-report at the end of runTurn).
+        if (tc.name === 'write_report' && result?.ok) {
+          reportWritten = true;
+          ctx.reportWritten = true;
+        }
         turnFiles = addTurnFiles(turnFiles, filesFromToolCall(tc.name, args, result));
         settled.push({ tc, result });
         // A confirmed bug: record it, and tell the agent to announce it in
@@ -878,6 +891,24 @@ export async function runTurn(job) {
       // finish with a summary of everything found and spent.
       const summary = await buildHuntSummary(userId, chatId, job, { outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings, tokensUsed, promptTokens, completionTokens, steps, phase });
       if (summary) replyText += `\n\n${summary}`;
+      // Every hunt ends with a Library report, even when nothing was found
+      // (and even when the agent forgot write_report): verified findings
+      // with proof, unverified observations labelled as such.
+      if (!reportWritten) {
+        const { writeHuntReport, reportTitleFor } = await import('./verification.js');
+        const report = await writeHuntReport(userId, chatId, {
+          title: reportTitleFor(scope.assets),
+          target: scope.assets?.[0]?.identifier ?? null,
+          scope: (scope.assets ?? []).map((a) => a.identifier),
+          toolsUsed,
+          spend: `${formatTokens(tokensUsed)} tokens`,
+          phase,
+        }).catch(() => null);
+        if (report?.markdownPath) {
+          reportWritten = true;
+          replyText += `\n\nFull hunt report saved to the Library: ${report.markdownPath}`;
+        }
+      }
       await appendHuntLog(userId, chatId, { kind: 'end', jobId: String(job._id), phase, outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings: findings.length, tokensUsed, ...machineSnapshot() });
     }
 
@@ -945,6 +976,22 @@ export async function runTurn(job) {
         findings, tokensUsed, promptTokens, completionTokens, steps, phase,
       }).catch(() => '');
       if (summary) replyText += `\n\n${summary}`;
+      // A hunt stopped early still ends with a Library report.
+      if (!reportWritten) {
+        const scopeNow = await resolveScope(userId, { chatId }).catch(() => null);
+        const { writeHuntReport, reportTitleFor } = await import('./verification.js').catch(() => ({}));
+        if (writeHuntReport) {
+          const report = await writeHuntReport(userId, chatId, {
+            title: reportTitleFor(scopeNow?.assets),
+            target: scopeNow?.assets?.[0]?.identifier ?? null,
+            scope: (scopeNow?.assets ?? []).map((a) => a.identifier),
+            toolsUsed,
+            spend: `${formatTokens(tokensUsed)} tokens`,
+            phase,
+          }).catch(() => null);
+          if (report?.markdownPath) replyText += `\n\nFull hunt report saved to the Library: ${report.markdownPath}`;
+        }
+      }
       await appendHuntLog(userId, chatId, { kind: 'end', jobId: String(job._id), phase, outcome: huntOutcome, reason: code, findings: findings.length, tokensUsed, ...machineSnapshot() }).catch(() => {});
     }
     // The one free message failed before any reply reached the user (AI
