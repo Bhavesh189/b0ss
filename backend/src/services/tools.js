@@ -230,7 +230,7 @@ export function buildTools(ctx) {
 
     tool(
       'run_command',
-      'Run a recon tool inside the sandboxed job container (httpx, subfinder, katana, nuclei, ffuf, dalfox, nmap, curl, dig). One heavy run at a time; hard memory/CPU/pids caps with a watchdog that kills over-limit runs. Only the hunt workspace is mounted; egress only to in-scope targets (scope-checked before launch). Disabled unless SANDBOX_DRIVER=docker is configured.',
+      'Run a recon tool inside the sandboxed job container (httpx, subfinder, nuclei, ffuf, nmap, curl, dig). One heavy run at a time; hard memory/CPU/pids caps with a watchdog that kills over-limit runs. Only the hunt workspace is mounted; egress only to in-scope targets (scope-checked before launch). Disabled unless SANDBOX_DRIVER=docker is configured.',
       obj(
         {
           command: str('Binary to run, e.g. "subfinder"'),

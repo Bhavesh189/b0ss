@@ -47,12 +47,14 @@ test('setup: user, hunt, owned asset 127.0.0.1', async () => {
   assert.equal(isSandboxEnabled(), true, 'SANDBOX_DRIVER=docker is on for this file');
 });
 
-test('allowlist: only the six hunter tools (+ nmap/curl/dig) are runnable', () => {
-  for (const bin of ['httpx', 'subfinder', 'katana', 'nuclei', 'ffuf', 'dalfox', 'nmap', 'curl', 'dig']) {
+test('allowlist: only the checksum-verified hunter tools (+ nmap/curl/dig) are runnable', () => {
+  for (const bin of ['httpx', 'subfinder', 'nuclei', 'ffuf', 'nmap', 'curl', 'dig']) {
     assert.equal(validateSandboxArgs(bin, []).ok, true, bin);
   }
-  assert.deepEqual(SANDBOX_ALLOWED_BINARIES, ['httpx', 'subfinder', 'katana', 'nuclei', 'ffuf', 'dalfox', 'nmap', 'curl', 'dig']);
-  for (const bad of ['bash', 'sh', 'python3', 'nc', 'burpsuite', '', 'subfinder;id']) {
+  assert.deepEqual(SANDBOX_ALLOWED_BINARIES, ['httpx', 'subfinder', 'nuclei', 'ffuf', 'nmap', 'curl', 'dig']);
+  // katana / dalfox are NOT installed: their releases publish no verifiable
+  // checksums (see backend/tools/README.md), so they are refused here too.
+  for (const bad of ['bash', 'sh', 'python3', 'nc', 'burpsuite', '', 'subfinder;id', 'katana', 'dalfox']) {
     assert.equal(validateSandboxArgs(bad, []).ok, false, bad);
   }
 });

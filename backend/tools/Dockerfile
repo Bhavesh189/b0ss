@@ -1,6 +1,6 @@
 # B0SS hunter-tools image — the binaries the sandbox runs.
 #
-# Small on purpose (Alpine + six static Go binaries + a curated slice of
+# Small on purpose (Alpine + four static Go binaries + a curated slice of
 # nuclei templates + two small wordlists): the Oracle host has 1 GB RAM and
 # the image is pulled/built there, so nothing here may be big.
 #
@@ -12,12 +12,11 @@
 # Pinned versions (2026-12-04):
 #   httpx     1.12.0  projectdiscovery/httpx
 #   subfinder 2.17.0  projectdiscovery/subfinder   (confirmed via GitHub API)
-#   katana    1.8.0   projectdiscovery/katana
 #   nuclei    3.11.1  projectdiscovery/nuclei      (confirmed via GitHub API)
 #   ffuf      2.3.0   ffuf/ffuf
-#   dalfox    2.13.1  hahwul/dalfox  (Go v2 line: fixes CVE-2026-45087 and
-#             friends; v3 is a Rust rewrite with a different CLI — adopt
-#             later once its release asset names are verified)
+# Skipped (no verifiable checksums published — see README.md):
+#   katana 1.8.0 (zip exists, but no checksums file under any probed name)
+#   dalfox 2.13.1 (its tarball itself 404s)
 # Nuclei templates are pinned to one commit of projectdiscovery/
 # nuclei-templates (SHA below, via git ls-remote 2026-12-04) and only the
 # curated, rate-limited dirs are checked out: misconfiguration, exposures,
@@ -38,10 +37,8 @@ RUN chmod +x /build/fetch-tool.sh
 RUN mkdir -p /build/bin \
  && /build/fetch-tool.sh projectdiscovery/httpx 1.12.0 httpx_1.12.0_linux_amd64.zip httpx_1.12.0_checksums.txt /build/bin \
  && /build/fetch-tool.sh projectdiscovery/subfinder 2.17.0 subfinder_2.17.0_linux_amd64.zip subfinder_2.17.0_checksums.txt /build/bin \
- && /build/fetch-tool.sh projectdiscovery/katana 1.8.0 katana_1.8.0_linux_amd64.zip katana_1.8.0_checksums.txt /build/bin \
  && /build/fetch-tool.sh projectdiscovery/nuclei 3.11.1 nuclei_3.11.1_linux_amd64.zip nuclei_3.11.1_checksums.txt /build/bin \
- && /build/fetch-tool.sh ffuf/ffuf 2.3.0 ffuf_2.3.0_linux_amd64.tar.gz ffuf_2.3.0_checksums.txt /build/bin \
- && /build/fetch-tool.sh hahwul/dalfox 2.13.1 dalfox_2.13.1_linux_amd64.tar.gz dalfox_2.13.1_checksums.txt /build/bin
+ && /build/fetch-tool.sh ffuf/ffuf 2.3.0 ffuf_2.3.0_linux_amd64.tar.gz ffuf_2.3.0_checksums.txt /build/bin
 
 # Nuclei templates at one pinned commit, curated dirs only (blob-filtered
 # sparse clone downloads just those paths; the full history is fetched so
@@ -63,13 +60,11 @@ RUN apk add --no-cache ca-certificates
 COPY --from=builder /build/bin /usr/local/bin
 COPY --from=builder /build/nuclei-templates /templates
 COPY --from=builder /build/wordlists /usr/share/wordlists
-# Sanity: every tool answers to its version flag (dalfox v2: `dalfox version`).
+# Sanity: every tool answers to its version flag.
 RUN httpx -version \
  && subfinder -version \
- && katana -version \
  && nuclei -version \
  && ffuf -V \
- && dalfox version \
  && ls /templates/http/misconfiguration >/dev/null \
  && ls /usr/share/wordlists/common.txt >/dev/null
 WORKDIR /workspace

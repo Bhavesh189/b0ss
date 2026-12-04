@@ -12,6 +12,11 @@
  * The agent consults these two ways: the compact block in its system prompt
  * (playbookPromptBlock) and the get_playbook tool, which returns the full
  * check list for one class against one target.
+ *
+ * NOTE: katana and dalfox are not in the v1 tools image — their releases
+ * publish no verifiable checksums (see backend/tools/README.md) — so the
+ * playbooks below use the installed tools (httpx, subfinder, nuclei, ffuf,
+ * http_fetch, browser_open) for crawling and XSS confirmation.
  */
 export const PLAYBOOKS = [
   {
@@ -46,7 +51,7 @@ export const PLAYBOOKS = [
     checks: [
       { id: 'idor-ids', title: 'Direct object reference', method: 'With TWO test accounts you own: create an object as A, then request it as B (same id, no other change). Try sequential ids, UUIDs from your own objects, and ids seen in responses. A 200 with A\'s data as B is the finding — save both requests.', tools: ['http_fetch'] },
       { id: 'idor-verbs', title: 'Verb and parameter tampering', method: 'Replay a read as POST/PUT/DELETE, change role/userId/isAdmin parameters, and remove parameters one at a time. A privilege change from a parameter the client controls is a finding.', tools: ['http_fetch'] },
-      { id: 'admin-functions', title: 'Hidden admin / privileged endpoints', method: 'Enumerate /admin, /api/admin, /manage and the endpoints katana finds. Request each as a low-privilege test user: a 200 (not a redirect to login) is worth reproducing.', tools: ['katana', 'ffuf', 'http_fetch'] },
+      { id: 'admin-functions', title: 'Hidden admin / privileged endpoints', method: 'Enumerate /admin, /api/admin, /manage and the endpoints http_probe and ffuf find. Request each as a low-privilege test user: a 200 (not a redirect to login) is worth reproducing.', tools: ['ffuf', 'http_fetch'] },
       { id: 'file-access', title: 'File / path access', method: 'Request another user\'s file by name or id (only files your test accounts own or that are clearly meant to be private). Try ../ traversal only on paths that stay inside the application — never outside the target.', tools: ['http_fetch'] },
     ],
   },
@@ -55,10 +60,10 @@ export const PLAYBOOKS = [
     name: 'XSS (reflected, stored, DOM)',
     when: 'Any target that reflects input or stores user content.',
     checks: [
-      { id: 'reflected-params', title: 'Reflected input in every parameter', method: 'For every parameter katana/http_probe finds, inject a harmless marker (e.g. B0SSxssTEST) and see where it lands in the response: inside a tag, an attribute, a script block, or an event handler. Then craft the smallest working payload for that context — and run it through dalfox for confirmation.', tools: ['katana', 'dalfox', 'http_fetch'] },
+      { id: 'reflected-params', title: 'Reflected input in every parameter', method: 'For every parameter http_probe finds, inject a harmless marker (e.g. B0SSxssTEST) and see where it lands in the response: inside a tag, an attribute, a script block, or an event handler. Then craft the smallest working payload for that context and confirm it with a second, independent request (dalfox is not installed in this image build).', tools: ['http_fetch'] },
       { id: 'stored', title: 'Stored XSS', method: 'Submit content (profile fields, comments, file names) as your test account, then view it as a second test account. Anything that executes in the second account\'s browser is stored XSS — prove it with browser_open, never with a real user.', tools: ['browser_open', 'http_fetch'] },
-      { id: 'dom', title: 'DOM XSS', method: 'Find sinks in JavaScript (innerHTML, document.write, eval, location.hash flows) with katana -jc, then feed the source (hash, query, postMessage) and watch whether it reaches the sink. Confirm in the headless browser.', tools: ['katana', 'browser_open'] },
-      { id: 'context', title: 'Context & encoding', method: 'For each reflection, note the exact context and what encoding the app applies. A payload that only works after double-encoding, or only inside a JSON string, is still XSS if it executes — record the exact request.', tools: ['http_fetch', 'dalfox'] },
+      { id: 'dom', title: 'DOM XSS', method: 'Find sinks in JavaScript (innerHTML, document.write, eval, location.hash flows) by reading the site\'s scripts with http_fetch, then feed the source (hash, query, postMessage) and watch whether it reaches the sink. Confirm in the headless browser.', tools: ['http_fetch', 'browser_open'] },
+      { id: 'context', title: 'Context & encoding', method: 'For each reflection, note the exact context and what encoding the app applies. A payload that only works after double-encoding, or only inside a JSON string, is still XSS if it executes — record the exact request.', tools: ['http_fetch'] },
     ],
   },
   {
