@@ -215,25 +215,31 @@ export async function safeFetch(rawUrl, { method = 'GET', headers = {}, body, ti
     if (!config.ALLOW_PRIVATE_NETWORK_TARGETS) await assertPublicHost(url.hostname);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // The timer must cover the BODY read, not just the headers: a server
+    // that streams forever (an SSE turn queued behind the running hunt did
+    // this for 77 min in the infinity round) would otherwise hang the tool
+    // call indefinitely, because fetch() resolves as soon as headers arrive.
     let res;
+    let buf;
     try {
       res = await fetch(url, { method, headers, body, signal: controller.signal, redirect: 'manual' });
+      if (!returnRedirects && [301, 302, 303, 307, 308].includes(res.status) && res.headers.get('location')) {
+        if (++hops > maxRedirects) throw errors.validation('Too many redirects', { field: 'url' });
+        url = new URL(res.headers.get('location'), url);
+        if (!['http:', 'https:'].includes(url.protocol)) throw errors.validation('Redirect to a non-http URL was refused', { field: 'url' });
+        method = res.status === 303 ? 'GET' : method;
+        body = res.status === 303 ? undefined : body;
+        clearTimeout(timer);
+        continue;
+      }
+      buf = Buffer.from(await res.arrayBuffer());
     } catch (err) {
       clearTimeout(timer);
-      if (err.name === 'AbortError') throw errors.server('The request timed out');
+      if (err.name === 'AbortError' || controller.signal.aborted) throw errors.server('The request timed out');
+      if (err.code === 'validation') throw err;
       throw errors.platformUnreachable(url.hostname);
-    } finally {
-      clearTimeout(timer);
     }
-    if (!returnRedirects && [301, 302, 303, 307, 308].includes(res.status) && res.headers.get('location')) {
-      if (++hops > maxRedirects) throw errors.validation('Too many redirects', { field: 'url' });
-      url = new URL(res.headers.get('location'), url);
-      if (!['http:', 'https:'].includes(url.protocol)) throw errors.validation('Redirect to a non-http URL was refused', { field: 'url' });
-      method = res.status === 303 ? 'GET' : method;
-      body = res.status === 303 ? undefined : body;
-      continue;
-    }
-    const buf = Buffer.from(await res.arrayBuffer().catch(() => new ArrayBuffer(0)));
+    clearTimeout(timer);
     if (buf.length > maxBytes) throw errors.fileTooLarge('The response was too large');
     return { status: res.status, headers: Object.fromEntries(res.headers.entries()), body: buf, text: () => buf.toString('utf8') };
   }

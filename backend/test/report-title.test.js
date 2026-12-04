@@ -90,6 +90,22 @@ test('end to end: resolveScope + reportTargetFor titles the real hunt report Sho
   assert.doesNotMatch(md, /api\.hackwithai\.xyz/);
 });
 
+test('two hunts with the same title get different report files (no overwrite)', async () => {
+  // Hunt 1 and hunt 2 in the infinity round were both titled "Hunt report —
+  // api.hackwithai.xyz", so hunt 2's report overwrote hunt 1's files and the
+  // Library kept attributing them to hunt 1's chat.
+  const title = 'Hunt report — api.hackwithai.xyz';
+  const chat2 = await request.post('/v1/chats').set(auth(user.token)).send({ title: 'Second hunt' });
+  const r1 = await writeHuntReport(user.user.id, chatId, { title, target: 'api.hackwithai.xyz', scope: ['api.hackwithai.xyz'], toolsUsed: ['http_probe'], spend: '1 tokens', phase: 0 });
+  const r2 = await writeHuntReport(user.user.id, chat2.body.id, { title, target: 'api.hackwithai.xyz', scope: ['api.hackwithai.xyz', 'hackwithai.xyz'], toolsUsed: ['http_probe'], spend: '2 tokens', phase: 0 });
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.notEqual(r1.markdownPath, r2.markdownPath, 'same title, different hunts -> different files');
+  assert.notEqual(r1.file?.id, r2.file?.id, 'separate Library records');
+  assert.equal(r2.file?.chatId, chat2.body.id, 'the second report belongs to the second hunt');
+  assert.match(r1.markdownPath, /-[a-z0-9]{8}\.md$/, 'slug carries a per-hunt suffix');
+});
+
 test('teardown', async () => {
   await t.teardown();
 });

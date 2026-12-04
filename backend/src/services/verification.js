@@ -169,7 +169,14 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
 export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
   const records = await listFindings(userId, chatId);
   const markdown = buildHuntReport({ title, findings: records, ...rest });
-  const slug = String(title ?? 'hunt-report').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'hunt-report';
+  // The slug must be unique per hunt: two hunts with the same title (hunt 1
+  // and hunt 2 in the infinity round were both "Hunt report —
+  // api.hackwithai.xyz") otherwise share one workspace path, so the second
+  // report overwrites the first's files and the Library keeps attributing
+  // them to the first hunt's chat.
+  const slugBase = String(title ?? 'hunt-report').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'hunt-report';
+  const huntSuffix = String(chatId ?? '').replace(/[^a-zA-Z0-9]+/g, '').slice(-8).toLowerCase();
+  const slug = huntSuffix ? `${slugBase}-${huntSuffix}` : slugBase;
   const rel = `reports/${slug}.md`;
   await writeFile(userId, rel, markdown);
   const { markdownToPdf } = await import('./tools.js');
