@@ -453,11 +453,30 @@ async function emitStatus(userId, chatId, state, label, action) {
   return emit(userId, chatId, 'status', { state, ...(label && { label }), ...(action && { action }) });
 }
 
+/**
+ * The last n messages, extended backwards so the tail never starts with a
+ * tool result. A tool message without its assistant message (the one carrying
+ * tool_calls) makes the provider reject the whole request with 400
+ * ("role='tool' message ... has no matching assistant message with
+ * tool_calls") — both hunt-1 attempts in the infinity round died on exactly
+ * this the first time compaction cut a tool-call group. The tail may grow
+ * past n to include the owning assistant message; the head shrinks to match
+ * so nothing is summarised twice.
+ */
+export function alignedTail(messages, n = 8) {
+  const tail = messages.slice(-n);
+  let start = messages.length - tail.length;
+  while (start > 0 && messages[start]?.role === 'tool') {
+    start -= 1;
+    tail.unshift(messages[start]);
+  }
+  return { head: messages.slice(0, start), tail };
+}
+
 /** Compacts old history into a short summary so long hunts stay inside the context budget. */
-async function compactHistory(messages) {
+export async function compactHistory(messages) {
   if (estimateTokens(JSON.stringify(messages)) < config.AI_CONTEXT_TOKENS * 0.6) return messages;
-  const keepTail = messages.slice(-8);
-  const head = messages.slice(0, -8);
+  const { head, tail } = alignedTail(messages, 8);
   try {
     const res = await chatCompletions({
       model: pickModel('fast'),
@@ -468,9 +487,9 @@ async function compactHistory(messages) {
       temperature: 0,
       useCache: true,
     });
-    return [{ role: 'system', content: `Summary of earlier in this hunt:\n${res.content}` }, ...keepTail];
+    return [{ role: 'system', content: `Summary of earlier in this hunt:\n${res.content}` }, ...tail];
   } catch {
-    return keepTail; // summarisation failed: just drop the oldest turns
+    return tail; // summarisation failed: just drop the oldest turns
   }
 }
 

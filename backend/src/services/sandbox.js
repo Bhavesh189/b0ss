@@ -309,13 +309,30 @@ export async function runSandboxed({ userId, chatId, command, args = [], workspa
   return withHeavySlot(async () => {
     let done = false;
     const watchdog = watchContainer(name, { maxRssMB: limits.memoryMB, execFn, isDone: () => done });
+    // The exec timeout alone cannot stop a hung tool: `docker run` forwards
+    // SIGTERM to the container and waits, and a PID-1 tool may ignore the
+    // default-disposition SIGTERM (dalfox did — a scan ran 30+ min past the
+    // 10-min timeout and the turn hung). So a second timer SIGKILLs the
+    // container itself; the exec then settles and the agent gets a timeout
+    // error instead of a dead turn.
+    let timeoutId;
+    const timeoutP = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => {
+        execFn('docker', ['kill', name], { timeout: 10000 }).catch(() => {});
+        reject(Object.assign(new Error(`Sandbox timed out after ${Math.round(limits.timeoutMs / 60000)} min — use a narrower target, fewer templates, or a lighter tool`), { code: 'SANDBOX_TIMEOUT' }));
+      }, limits.timeoutMs);
+    });
+    const execP = execFn('docker', dockerArgs, { timeout: limits.timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+    execP.catch(() => {}); // the race may already have settled via the timeout
     try {
-      const { stdout, stderr } = await execFn('docker', dockerArgs, { timeout: limits.timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+      const { stdout, stderr } = await Promise.race([execP, timeoutP]);
+      clearTimeout(timeoutId);
       done = true;
       const killed = await watchdog;
       if (killed.killed) return { ok: false, error: 'Sandbox memory limit exceeded', note: WATCHDOG_NOTE, killedByWatchdog: true, peakRssMB: killed.peakRssMB };
       return { ok: true, stdout: String(stdout ?? '').slice(0, 20000), stderr: String(stderr ?? '').slice(0, 2000), network: mode, limits: { memoryMB: limits.memoryMB, cpus: limits.cpus, pidsLimit: limits.pidsLimit } };
     } catch (err) {
+      clearTimeout(timeoutId);
       done = true;
       const killed = await watchdog;
       if (killed.killed) return { ok: false, error: 'Sandbox memory limit exceeded', note: WATCHDOG_NOTE, killedByWatchdog: true, peakRssMB: killed.peakRssMB };
