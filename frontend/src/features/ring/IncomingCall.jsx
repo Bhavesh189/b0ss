@@ -38,6 +38,7 @@ export default function IncomingCall() {
   const [isBusy, setIsBusy] = useState(false);
   const [error, setError] = useState('');
   const inputRef = useRef(null);
+  const dropTimer = useRef(null);
   const ring = activeRing(rings, now);
   const name = settings?.assistantName || 'B0SS';
 
@@ -73,10 +74,12 @@ export default function IncomingCall() {
   // Ringtone (one tab) + vibration while ringing and not typing a message
   const ringId = ring?.id ?? null;
   useEffect(() => {
-    if (!ringId || mode !== 'ring') return undefined;
+    // Already on a call: the ringtone would play over the live call (the
+    // UI below returns null on /call, but this effect had no such check).
+    if (!ringId || mode !== 'ring' || location.pathname === '/call') return undefined;
     const sound = claimRingtone(ringId, TAB_ID);
     return startRingtone({ sound });
-  }, [ringId, mode]);
+  }, [ringId, mode, location.pathname]);
 
   // A new ring starts fresh
   useEffect(() => {
@@ -91,6 +94,16 @@ export default function IncomingCall() {
   }, [mode]);
 
   const drop = useCallback((id) => setRings((list) => list.filter((item) => item.id !== id)), []);
+  // The 1.5 s "show the error, then drop the ring" delay, tracked so it
+  // never fires after unmount or after a new ring arrived.
+  const scheduleDrop = useCallback(
+    (id) => {
+      clearTimeout(dropTimer.current);
+      dropTimer.current = setTimeout(() => drop(id), 1500);
+    },
+    [drop],
+  );
+  useEffect(() => () => clearTimeout(dropTimer.current), []);
 
   const answer = async () => {
     if (!ring || isBusy) return;
@@ -102,7 +115,7 @@ export default function IncomingCall() {
       navigate(`${path}${path.includes('?') ? '&' : '?'}ring=${encodeURIComponent(ring.id)}`);
     } catch {
       setError(t('ring.over'));
-      setTimeout(() => drop(ring.id), 1500);
+      scheduleDrop(ring.id);
     } finally {
       setIsBusy(false);
     }
@@ -110,8 +123,19 @@ export default function IncomingCall() {
 
   const decline = async () => {
     if (!ring || isBusy) return;
-    drop(ring.id);
-    api.rings.decline(ring.id).catch(() => {});
+    setIsBusy(true);
+    try {
+      await api.rings.decline(ring.id);
+      drop(ring.id);
+    } catch (err) {
+      // Already over on the server: just drop it. Any other failure means
+      // the server is still ringing — keep the ring on screen with an
+      // error instead of looking declined while other tabs keep ringing.
+      if (err?.code === 'call_over' || err?.status === 409) drop(ring.id);
+      else setError(t('ring.over'));
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const sendMessage = async () => {
@@ -120,15 +144,30 @@ export default function IncomingCall() {
     setIsBusy(true);
     try {
       await api.rings.decline(ring.id, { replied: true });
-      drop(ring.id);
-      if (ring.chatId) {
-        // Posted like a typed message (counts against limits as usual); the hunt picks it up live
-        api.chats.sendMessage(ring.chatId, { content }, { onEvent: () => {} }).catch(() => {});
-        navigate(`/chat/${encodeURIComponent(ring.chatId)}`);
+    } catch (err) {
+      // Already declined / over: the reply can still be sent. Any other
+      // failure keeps the ring on screen with the error, so the text is
+      // not lost and the user can retry.
+      if (err?.code !== 'call_over' && err?.status !== 409) {
+        setError(t('ring.over'));
+        setIsBusy(false);
+        return;
       }
+    }
+    if (!ring.chatId) {
+      drop(ring.id);
+      setIsBusy(false);
+      return;
+    }
+    try {
+      // Posted like a typed message (counts against limits as usual); the hunt picks it up live
+      await api.chats.sendMessage(ring.chatId, { content }, { onEvent: () => {} });
+      drop(ring.id);
+      navigate(`/chat/${encodeURIComponent(ring.chatId)}`);
     } catch {
+      // The message never sent: stay with the error instead of navigating
+      // away as if it had — the text is kept and the user can retry.
       setError(t('ring.over'));
-      setTimeout(() => drop(ring.id), 1500);
     } finally {
       setIsBusy(false);
     }

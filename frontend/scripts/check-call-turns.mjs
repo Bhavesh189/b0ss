@@ -5,6 +5,11 @@
 // word boundaries at a fixed pace), getUserMedia + AudioContext (we set the
 // mic level). No real AI, no real audio.
 //   run via scripts/run-call-turns.sh (starts the API + preview in a private netns)
+//
+// Coverage: the DEVICE-listening / device-voice path only (the e2e API has
+// no STT/TTS configured, so the server never transcribes and never sends
+// audio frames). The server-STT path (eot, Whisper, stt_fallback) is NOT
+// covered here — see the note at the reply check below.
 import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 
@@ -112,27 +117,40 @@ check('auth frame announces playback caps', sent.some((f) => f.type === 'auth' &
 check('no "Conversation"/"Current chat" heading', !(await page.evaluate(() => /\b(Conversation|Current chat)\b/.test(document.body.innerText))));
 
 // 1. Live captions while the user talks
-await page.evaluate(() => window.__hear('check the', false));
-const partial = await waitFor(() => page.evaluate(() => document.querySelector('.call-line--partial')?.textContent ?? ''), 2000);
+const heard1 = await page.evaluate(() => window.__hear('check the', false));
+check('the interim words reached the recogniser', heard1 === true);
+const partial = await waitFor(() => page.evaluate(() => document.querySelector('.message--call-speaking .message__bubble')?.textContent ?? ''), 2000);
 check('live caption shows the user speaking (interim)', /check the/.test(partial ?? ''), partial);
 check('interim speech tells the server the user is still talking', sent.some((f) => f.type === 'user_speaking'));
 
 // 2. Listen fully: two sentences with a short pause are ONE turn, sent only after the pause
 const t0 = Date.now();
-await page.evaluate(() => window.__hear('check the login page', true));
+const heard2a = await page.evaluate(() => window.__hear('check the login page', true));
 await sleep(500);
-await page.evaluate(() => window.__hear('and then the admin panel', true));
+const heard2b = await page.evaluate(() => window.__hear('and then the admin panel', true));
+check('both sentences reached the recogniser', heard2a === true && heard2b === true);
 const t1 = Date.now();
-await sleep(600);
-check('no turn sent while the user is mid-thought (<900 ms pause)', texts().length === 0, `sent=${texts().length} after ${Date.now() - t1} ms`);
+// Production waits TURN_GAP_MS (1400 ms) before sending a turn: a 900 ms
+// regression used to pass this check, so wait past it.
+await sleep(1200);
+check('no turn sent while the user is mid-thought (<1300 ms pause)', texts().length === 0, `sent=${texts().length} after ${Date.now() - t1} ms`);
 const turn1 = await waitFor(() => texts()[0], 3000);
-check('the whole utterance is sent as one turn after the pause', turn1?.text === 'check the login page and then the admin panel' && turn1.at - t1 >= 850, `${JSON.stringify(turn1?.text)} at +${turn1 ? turn1.at - t1 : '?'} ms (from start ${turn1 ? turn1.at - t0 : '?'})`);
+check('the whole utterance is sent as one turn after the pause', turn1?.text === 'check the login page and then the admin panel' && turn1.at - t1 >= 1300, `${JSON.stringify(turn1?.text)} at +${turn1 ? turn1.at - t1 : '?'} ms (from start ${turn1 ? turn1.at - t0 : '?'})`);
 
 // 3. B0SS replies by voice; typewriter follows the voice word by word
 const reply = await waitFor(() => got.find((f) => f.type === 'caption' && f.role === 'assistant'), 8000);
 check('B0SS reply caption arrives (device voice)', reply?.speak === true, reply?.text);
+// Fail fast if the server ever speaks with audio frames: this script only
+// covers the device-voice path, and the checks below would pass vacuously
+// (no utterance, no typewriter) on the server-audio path.
+check('server is on the device-voice path (no server audio frames)', !got.some((f) => f.type === 'audio'), got.filter((f) => f.type === 'audio').length + ' audio frames');
 const u1 = await waitFor(() => page.evaluate(() => window.__calls.utter[0]), 2000);
-check('device voice speaks the reply', u1?.text === reply?.text, u1?.text);
+// The device voice speaks one utterance per sentence chunk, so the first
+// utterance is a prefix of the reply, not the whole reply.
+check('device voice speaks the reply', Boolean(u1 && reply?.text?.startsWith(u1.text)), u1?.text);
+// Check this while the utterance is still playing: after the sampling loop
+// below a short reply has already ended and the server is "listening" again.
+check('server waits: not "listening" while B0SS is still speaking', lastState() !== 'listening', `state=${lastState()}`);
 const typed = [];
 for (let i = 0; i < 6; i++) {
   typed.push(await page.evaluate(() => document.querySelector('.call-line--typing .call-line__text > span:first-child')?.textContent?.length ?? -1));
@@ -141,12 +159,12 @@ for (let i = 0; i < 6; i++) {
 const full = reply?.text?.length ?? 0;
 const grows = typed.filter((n) => n >= 0);
 check('typewriter reveals the reply progressively, synced to speech', grows.length >= 3 && grows[0] < full && grows.every((n, i) => i === 0 || n >= grows[i - 1]) && grows.some((n, i) => i > 0 && n > grows[i - 1]), `lengths ${typed.join(',')} of ${full}`);
-check('server waits: not "listening" while B0SS is still speaking', lastState() !== 'listening', `state=${lastState()}`);
 
 // 4. Never hears itself: its own words picked up by the mic are dropped, and echo-level audio is not a barge-in
 const before = texts().length;
 await page.evaluate(() => window.__micLevel = 0.05);
-await page.evaluate((r) => { window.__hear(r.split(' ').slice(0, 3).join(' '), false); window.__hear(r, true); }, reply.text);
+const heard4 = await page.evaluate((r) => [window.__hear(r.split(' ').slice(0, 3).join(' '), false), window.__hear(r, true)], reply.text);
+check('the echo test words reached the recogniser', heard4.every(Boolean), JSON.stringify(heard4));
 await waitFor(() => page.evaluate(() => window.__calls.utter[0].ended), 4000);
 await page.evaluate(() => window.__micLevel = 0.01);
 await sleep(1300);
@@ -157,7 +175,8 @@ check('typewriter shows the full reply when speech ends', (await page.evaluate((
 
 // 5. Barge-in: user talks over B0SS -> its voice stops at once, it listens, then answers the new sentence
 await page.evaluate(() => (window.__calls.wordMs = 700)); // a longer reply window
-await page.evaluate(() => window.__hear('tell me about recon', true));
+const heard5 = await page.evaluate(() => window.__hear('tell me about recon', true));
+check('the second-turn words reached the recogniser', heard5 === true);
 await waitFor(() => texts().length === before + 1, 3000);
 const u2 = await waitFor(() => page.evaluate(() => window.__calls.utter[1]), 8000);
 check('second reply starts speaking', Boolean(u2), u2?.text);
@@ -171,7 +190,8 @@ check('barge-in: the server goes back to listening', Boolean(await waitFor(() =>
 check('barge-in: the typing line stops', Boolean(await waitFor(() => page.evaluate(() => !document.querySelector('.call-line--typing')), 2000)));
 await page.evaluate(() => window.__micLevel = 0.01);
 const n = texts().length;
-await page.evaluate(() => window.__hear('stop and check the admin login instead', true));
+const heard5b = await page.evaluate(() => window.__hear('stop and check the admin login instead', true));
+check('the barge-in sentence reached the recogniser', heard5b === true);
 const turn3 = await waitFor(() => texts()[n], 3000);
 check('the barge-in sentence is sent after the user finishes', turn3?.text === 'stop and check the admin login instead');
 const reply3 = await waitFor(() => got.filter((f) => f.type === 'caption' && f.role === 'assistant').length >= 3, 8000);
@@ -181,16 +201,18 @@ check('…and B0SS answers it', Boolean(reply3));
 await waitFor(() => page.evaluate(() => window.__calls.utter.length >= 3), 4000);
 const sentBarges = sent.filter((f) => f.type === 'barge_in').length;
 await sleep(300);
-await page.evaluate(() => window.__hear('wait wait hold on', false));
+const heard6 = await page.evaluate(() => window.__hear('wait wait hold on', false));
+check('the barge-in words reached the recogniser', heard6 === true);
 const barge2 = await waitFor(() => sent.filter((f) => f.type === 'barge_in').length > sentBarges, 2000);
 check('barge-in by words: a real sentence over B0SS also stops it', Boolean(barge2) && (await page.evaluate(() => window.__calls.utter[2]?.cancelled)) === true);
 
 // 7. The call turns are saved into the same hunt
-await page.evaluate(() => window.__hear('thanks', true));
+const heard7 = await page.evaluate(() => window.__hear('thanks', true));
+check('the last turn reached the recogniser', heard7 === true);
 await sleep(2500);
 const msgs = await api(`/chats/${chatId}/messages`, { token });
 const items = msgs.body?.items ?? msgs.body?.messages ?? [];
-check('call turns are saved into the same hunt', items.some((m) => /admin panel/.test(m.content ?? m.text ?? '')) && items.some((m) => m.role === 'assistant'), `${items.length} messages`);
+check('call turns are saved into the same hunt', items.some((m) => /admin panel/.test(m.content ?? m.text ?? '')) && items.some((m) => /thanks/.test(m.content ?? m.text ?? '')) && items.some((m) => m.role === 'assistant'), `${items.length} messages`);
 check('no console errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
 
 await browser.close();

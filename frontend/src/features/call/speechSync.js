@@ -127,7 +127,10 @@ export function createSpeechSync(text, { rate = 1, now = 0 } = {}) {
     shownAt(at) {
       if (done) return str.length;
       // A voice that never fires `start` (rare): begin from creation time
-      if (anchor.mode === 'pending' && at - anchor.at > 1500) anchor = { word: 0, at, mode: 'start', capChar: null };
+      // (anchor.at), not from now — the old code anchored at the current
+      // time, so the typewriter ran ~1.5 s behind the voice for the rest
+      // of the line.
+      if (anchor.mode === 'pending' && at - anchor.at > 1500) anchor = { word: 0, at: anchor.at, mode: 'start', capChar: null };
       shown = Math.max(shown, Math.min(str.length, estimated(at)));
       return shown;
     },

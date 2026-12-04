@@ -203,11 +203,8 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
   const isListening = call.phase === 'listening' && !call.isMuted;
   // Screen stays on during the call; black-out near the ear where the browser can tell
   const device = useCallDevice(!['connecting', 'ended', 'failed'].includes(call.phase));
-  // Before launch there is no voice server; say so calmly instead of "failed"
-  const isNotLive = call.errorCode === 'not_live';
-  const statusText = isNotLive
-    ? t('errors.notLive')
-    : call.isMuted && !['ended', 'failed'].includes(call.phase)
+  const statusText =
+    call.isMuted && !['ended', 'failed'].includes(call.phase)
       ? t('call.muted')
       : t(`call.${call.phase}`);
 
@@ -232,7 +229,7 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
   };
 
   return (
-    <div className={`call-screen call-screen--${isNotLive ? 'standby' : call.phase}`}>
+    <div className={`call-screen call-screen--${call.phase}`}>
       <ProximityShield isNear={device.isNear} />
       <header className="call-screen__header">
         <button className="call-screen__minimize" onClick={leave} aria-label={t('call.back')}>
@@ -253,8 +250,8 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
               size="lg"
               variant="full"
               name={assistantName}
-              state={call.activity?.state ?? AVATAR_STATE[call.phase] ?? 'idle'}
-              label={call.activity?.label ?? statusText}
+              state={AVATAR_STATE[call.phase] ?? 'idle'}
+              label={statusText}
               followWork
             />
             <Waveform isActive={isListening} />
@@ -266,9 +263,16 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
               </div>
             )}
             {call.phase === 'failed' && (
-              <Button variant="secondary" onClick={leave}>
-                {t('call.back')}
-              </Button>
+              <>
+                {call.errorCode && call.errorCode !== 'mic_blocked' && call.errorCode !== 'no_speech_input' && (
+                  <p className="call-screen__error-text" role="alert">
+                    {typeof call.errorDetails === 'string' ? call.errorDetails : call.errorDetails?.text ?? call.errorCode}
+                  </p>
+                )}
+                <Button variant="secondary" onClick={leave}>
+                  {t('call.back')}
+                </Button>
+              </>
             )}
           </div>
 

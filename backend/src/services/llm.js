@@ -203,7 +203,17 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     if (isTrainingTierModel(candidate) && config.AI_ALLOW_TRAINING_TIER !== 'true') continue;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (attempt > 0) await sleep(800 * 2 ** (attempt - 1), signal);
-      res = await sendOnce(url, body, signal, directAuth);
+      try {
+        res = await sendOnce(url, body, signal, directAuth);
+      } catch (err) {
+        // No HTTP response at all (DNS / connection blip): the retry loop
+        // only ran on 5xx responses, so a network failure used to kill the
+        // whole turn on the first try. Retry it like a 5xx instead.
+        if (signal?.aborted) throw err;
+        lastError = err.message;
+        logger.warn({ model: candidate, attempt, error: err.message }, 'AI provider unreachable, retrying');
+        continue;
+      }
       if (res.ok) {
         if (candidate !== chosen) logger.warn({ from: chosen, to: candidate }, 'AI fell back to another model');
         break outer;
@@ -214,6 +224,12 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     }
   }
 
+  if (!res) {
+    // Every candidate was skipped (training-tier) or unreachable: no
+    // response object exists at all, so there is no status to report.
+    // (Used to be a raw TypeError from `res.ok` below.)
+    throw errors.server('The AI provider could not be reached. Please try again.');
+  }
   if (!res.ok) {
     const detail = res.bodyUsed ? lastError : await res.text().catch(() => '');
     logger.warn({ status: res.status }, 'AI provider error');
@@ -237,6 +253,7 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
   let finishReason = null;
 
   if (stream) {
+    if (!res.body) throw errors.server('The AI provider returned an unreadable response');
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -275,7 +292,11 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
       .filter((t) => t.name)
       .map((t) => ({ id: t.id || `call_${crypto.randomBytes(8).toString('hex')}`, name: t.name, arguments: t.arguments || '{}', ...(t.extra_content && { extra_content: t.extra_content }) }));
   } else {
-    const data = await res.json();
+    // A 200 with a non-JSON body (relay/proxy error page) used to throw a
+    // raw SyntaxError out of the turn; report it as a provider error.
+    const data = await res.json().catch(() => {
+      throw errors.server('The AI provider returned an unreadable response');
+    });
     const choice = data.choices?.[0];
     content = choice?.message?.content ?? '';
     finishReason = choice?.finish_reason ?? null;

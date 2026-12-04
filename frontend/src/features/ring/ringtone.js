@@ -57,6 +57,16 @@ export function startRingtone({ sound = true } = {}) {
       gain.gain.linearRampToValueAtTime(0.08, t0 + 0.53);
       gain.gain.setValueAtTime(0.08, t0 + 0.87);
       gain.gain.linearRampToValueAtTime(0, t0 + 0.9);
+      // The oscillators stop by 0.9 s, but the gain node stays attached to
+      // the context forever unless it is disconnected: one node per ring
+      // (plus 4 oscillators) for the whole life of the page.
+      setTimeout(() => {
+        try {
+          gain.disconnect();
+        } catch {
+          /* already gone */
+        }
+      }, 1200);
     }
     timer = setTimeout(ringOnce, 3000);
   };

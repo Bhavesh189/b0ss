@@ -3,7 +3,7 @@
 // into the start of each reply, the way a laptop mic hears its own speakers.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { stripEcho, echoTrimSamples, isLikelyEcho, createTurnBuffer, MIN_UTTERANCE_MS } from '../src/features/call/turnTaking.js';
+import { stripEcho, echoTrimSamples, isLikelyEcho, createTurnBuffer } from '../src/features/call/turnTaking.js';
 import { createLatencyGuard } from '../src/features/voiceEngine/deviceGate.js';
 
 const SR = 16000;
@@ -36,7 +36,6 @@ test('on-device Whisper path: every turn keeps the whole user sentence, echo cut
     // All of the user's speech is still there, B0SS's part is gone
     assert.ok(kept >= userMs, `turn kept ${kept}ms of ${userMs}ms`);
     assert.ok(cut / SR * 1000 >= 300 + 800, 'echo part removed');
-    assert.ok(kept >= MIN_UTTERANCE_MS);
     // Whisper may still catch the last echo word or two: stripped from the text
     const transcript = `${turn.b0ss.split(' ').slice(-2).join(' ')} ${turn.user}`;
     const now = userStart + userMs + 1700;

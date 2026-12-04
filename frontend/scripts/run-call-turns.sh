@@ -19,6 +19,14 @@ exec unshare -rn sh -c '
   npx vite preview --outDir "'"$OUT"'/dist" --port 4173 --strictPort >"'"$OUT"'/preview.log" 2>&1 &
   WEB=$!
   for i in $(seq 1 60); do grep -q "e2e api on" "'"$OUT"'/api.log" 2>/dev/null && break; sleep 0.5; done
+  # Fail fast if the API never came up: without this the checks ran against
+  # a dead server and failed (or passed vacuously) for the wrong reason.
+  if ! grep -q "e2e api on" "'"$OUT"'/api.log" 2>/dev/null; then
+    echo "e2e api did not start in 30 s — last lines of api.log:"
+    tail -20 "'"$OUT"'/api.log" 2>/dev/null || true
+    kill $WEB 2>/dev/null; kill $API 2>/dev/null; wait 2>/dev/null
+    exit 1
+  fi
   sleep 1
   for s in ${CHECKS:-check-call-turns.mjs}; do node scripts/$s || CODE=1; done; CODE=${CODE:-0}
   kill $WEB; kill $API; wait 2>/dev/null

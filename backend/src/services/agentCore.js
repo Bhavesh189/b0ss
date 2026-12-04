@@ -23,6 +23,15 @@ import { appendEvent } from '../storage/eventLog.js';
 import { resumeJobDoc } from './jobs.js';
 import { hostOf } from './scope.js';
 
+/**
+ * Approvals being decided right now (in this process). decideApproval is a
+ * read-then-patch: two concurrent decisions (double-click, retried request)
+ * can both pass the `status === 'pending'` check and both run
+ * onApprovalDecided + wake the waiting job. The store has no conditional
+ * patch, so the in-flight set closes the window in-process instead.
+ */
+const decidingApprovals = new Set();
+
 async function publishCard(userId, approval) {
   const { publishUserEvent } = await import('./userEvents.js');
   await publishUserEvent(userId, 'approval_updated', { chatId: approval.chatId, approval: toApproval(approval) }).catch(() => {});
@@ -71,6 +80,18 @@ export async function listApprovals(userId, { status, chatId, cursor, limit }) {
 }
 
 export async function decideApproval(userId, approvalId, decision, reason = null, { internal = false } = {}) {
+  // A second decision on the same approval while one is in flight is a
+  // double-click / retry, not a second verdict: refuse it outright.
+  if (decidingApprovals.has(approvalId)) throw errors.conflict('This approval is already being decided', 'already_deciding');
+  decidingApprovals.add(approvalId);
+  try {
+    return await decideApprovalOnce(userId, approvalId, decision, reason, { internal });
+  } finally {
+    decidingApprovals.delete(approvalId);
+  }
+}
+
+async function decideApprovalOnce(userId, approvalId, decision, reason = null, { internal = false } = {}) {
   const approval = await userData(userId).approvals.get(approvalId);
   if (!approval) throw errors.notFound('Approval');
   if (approval.status !== 'pending') throw errors.conflict('This approval was already decided', 'not_pending');

@@ -90,9 +90,10 @@ test('Hindi message mid-turn gets a Hindi reply, not the stale English one', asy
 
   // Turn A, in English. Its reply is parked inside speak() (slow first-sentence TTS).
   ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
-  await new Promise((r) => setTimeout(r, 250));
+  // A must have entered speak() before we claim it is "still inside" it: a
+  // fixed sleep alone passes vacuously if the mock LLM is just slow.
+  await waitFor(() => frames.some((f) => f.type === 'state' && (f.state === 'thinking' || f.state === 'speaking')), { label: 'turn A thinking/speaking' });
   assert.equal(replies(frames).length, 0, 'A is still inside speak(): no reply out yet');
-  const bAt = Date.now();
   // Turn B, in Hindi, while A is still streaming/finishing.
   ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
   await waitFor(() => replies(frames).some((f) => f.text.includes('ज़रूर')), { label: 'Hindi reply' });
@@ -100,10 +101,14 @@ test('Hindi message mid-turn gets a Hindi reply, not the stale English one', asy
   clearInterval(acker);
   ws.close();
 
-  const englishAfterB = replies(frames).filter((f) => f.text === 'Sure, I am on it.');
-  assert.equal(englishAfterB.length, 0, `the stale English reply to turn A must never go out after the Hindi turn arrived (sent at ${bAt})`);
+  // The stale reply never went out at all (frames carry no timestamp, so
+  // this is a never-sent check, not an after-B check).
+  const staleEnglish = replies(frames).filter((f) => f.text === 'Sure, I am on it.');
+  assert.equal(staleEnglish.length, 0, 'the stale English reply to turn A must never go out');
   assert.ok(replies(frames).some((f) => f.text.includes('ज़रूर')), 'the Hindi turn is answered in Hindi');
-  assert.ok(edgeCalls >= 1, 'the stubbed Edge TTS was used');
+  // Both turns speak through Edge: A's first sentence (parked in speak())
+  // and B's reply. One call would mean a turn never reached the voice.
+  assert.ok(edgeCalls >= 2, 'the stubbed Edge TTS was used for both turns');
 });
 
 test('a superseded voice reply is neither spoken nor saved in the hunt', async () => {

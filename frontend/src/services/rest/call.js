@@ -13,6 +13,8 @@ const SPEECH_RATE = 0.97; // a touch slower than default sounds calmer and more 
 const SPEECH_PITCH = 1; // natural pitch, never shifted
 const SENTENCE_PAUSE_MS = 250; // short breath between sentences
 const VOICES_WAIT_MS = 1200; // voices load asynchronously in Chrome; wait this long at most
+// One-word interruptions over B0SS that are a deliberate "stop", not a backchannel
+const STOP_WORDS = new Set(['stop', 'bas', 'ruk', 'ruko', 'chup', 'enough', 'quiet', 'wait']);
 
 const Recognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
 const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
@@ -92,6 +94,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let modelStarting = false; // on-device VAD is starting (never two at once)
       let liveWords = null; // server STT: a display-only browser recogniser for the live bubble
       let liveText = { finals: '', interim: '' }; // what it heard in the current turn
+      let pendingRecorderStop = null; // server STT: the one stop handler for the current recording (see below)
+      let lastUserSpeakingAt = 0; // server STT: last {type:'user_speaking'} sent, throttled
       let serverSttOn = Boolean(serverStt); // false after the server said its Whisper is unavailable
       const detector = createBargeInDetector();
       const endOfTurn = createEndOfTurnDetector();
@@ -144,15 +148,23 @@ export function createCallApi(http, { voiceSocketUrl }) {
           } else if (message.type === 'end_call') {
             // B0SS hung up because the user asked it to ("call kaat de", "bye").
             // Same as the End button: stop the mic now, let the goodbye finish
-            // playing (max a few seconds), then leave the call.
+            // playing (a few seconds at most), then leave the call. The server
+            // closes the socket 250 ms after this frame, so waiting the full
+            // voice timeouts (up to 8 s) used to strand the screen on a call
+            // that was already over.
             endedByAgent = true;
             stopListening();
-            Promise.all([player.whenIdle(5000), voice.whenIdle(8000), modelVoice.whenIdle(8000)]).then(() => {
-              player.stop();
-              voice.stop();
-              modelVoice.stop();
-              onEvent({ type: 'end_call', reason: message.reason });
-            });
+            Promise.race([
+              Promise.all([player.whenIdle(5000), voice.whenIdle(8000), modelVoice.whenIdle(8000)]),
+              new Promise((r) => setTimeout(r, 3000)),
+            ])
+              .catch(() => {})
+              .then(() => {
+                player.stop();
+                voice.stop();
+                modelVoice.stop();
+                onEvent({ type: 'end_call', reason: message.reason });
+              });
           } else if (message.type === 'lang') {
             // The server noticed which language the user speaks: listen in it
             setHeardLanguage(message.code);
@@ -198,7 +210,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
         socket.send({ type: 'playback', state: 'end' });
         // Second-turn fix: the next turn must start clean, not continue the
         // recording / phrase that holds B0SS's own voice (see turnTaking.js).
-        if (listenMode === 'device' && !interrupted) recognizer?.restart();
+        // That holds after a barge-in too: the interrupted phrase holds
+        // B0SS's voice as well, so the recogniser restarts either way.
+        if (listenMode === 'device') recognizer?.restart();
         if (listenMode === 'server') restartServerRecording();
       }
 
@@ -220,8 +234,11 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (!clean) return;
         if (isLikelyEcho(clean, spoken, Date.now())) return; // B0SS hearing itself
         if (speaking) {
-          // Real words over B0SS that are not its own: a barge-in too
-          if (clean.split(/\s+/).length >= 3) bargeIn();
+          // Real words over B0SS that are not its own: a barge-in too. A
+          // one-word "stop" / "bas" / "ruk" is a deliberate interruption,
+          // not a backchannel — it barges in as well.
+          const words = clean.split(/\s+/);
+          if (words.length >= 3 || STOP_WORDS.has(words[0].toLowerCase().replace(/[^a-z]/g, ''))) bargeIn();
           else return;
         }
         if (isFinal) {
@@ -265,7 +282,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
           vad = started;
           // Hand over from the fallback the call started on
           if (recorder && recorder.state !== 'inactive') {
-            recorder.onstop = null;
+            pendingRecorderStop = null;
             recorder.ondataavailable = null;
             recorder.stop();
           }
@@ -317,17 +334,58 @@ export function createCallApi(http, { voiceSocketUrl }) {
         startFallbackListening();
       }
 
+      /**
+       * A recorder for this browser, or null. MediaRecorder throws without a
+       * supported mime type (Safari: no webm/opus), so the types are tried in
+       * order. Only webm is tried: the server transcribes the audio as webm,
+       * so an mp4 recording would come back undecodable. Null means "no
+       * server recording here" — the caller falls back to device recognition.
+       */
+      function createRecorder() {
+        if (typeof MediaRecorder === 'undefined' || !micStream) return null;
+        for (const type of ['audio/webm;codecs=opus', 'audio/webm']) {
+          try {
+            if (!MediaRecorder.isTypeSupported(type)) continue;
+            return new MediaRecorder(micStream, { mimeType: type });
+          } catch {
+            /* try the next type */
+          }
+        }
+        return null;
+      }
+
       function startFallbackListening() {
         if (serverSttOn) {
           listenMode = 'server';
-          recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
+          recorder = createRecorder();
+          if (!recorder) {
+            // No server recording in this browser: listen on the device
+            // instead of going silently deaf.
+            useDeviceListening();
+            return;
+          }
           // The server drops audio while B0SS speaks; don't even send it
           recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && !discardRecording && socket.sendBinary(event.data);
+          // One stop handler for the whole call: endServerTurn and
+          // restartServerRecording queue their work through pendingRecorderStop,
+          // so neither can overwrite the other's pending stop (a lost eot, or
+          // a discardRecording that never resets and drops all later audio).
+          recorder.onstop = () => {
+            const run = pendingRecorderStop;
+            pendingRecorderStop = null;
+            run?.();
+          };
           recorder.start(AUDIO_CHUNK_MS);
           startLiveWords();
         } else if (Recognition) {
           listenMode = 'device';
           recognizer = createRecognizer({ language: heardLang, onHeard, onRestart: () => turns.promoteTail(), isActive: () => !ended && !muted });
+          // The main recogniser's errors must reach the call screen: without
+          // this the mic dies silently (e.g. permission revoked mid-call)
+          // and the user sits in "listening" with a dead mic.
+          recognizer.onError = (code) => {
+            onEvent({ type: 'error', error: { code: code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture' ? 'mic_blocked' : 'speech_error' } });
+          };
           if (!muted) recognizer.start();
         } else {
           listenMode = null;
@@ -386,7 +444,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         serverSttOn = false;
         stopLiveWords();
         if (recorder) {
-          recorder.onstop = null;
+          pendingRecorderStop = null;
           recorder.ondataavailable = null;
           if (recorder.state !== 'inactive') recorder.stop();
         }
@@ -405,11 +463,16 @@ export function createCallApi(http, { voiceSocketUrl }) {
         const liveLang = heardLang || null;
         liveText = { finals: '', interim: '' }; // the next turn's live words start fresh
         liveWords?.restart(); // late words of this turn never start a second bubble
-        if (!recorder || recorder.state !== 'recording') return;
+        if (!recorder || recorder.state !== 'recording') {
+          // Nothing was recorded (the recorder was stopped, e.g. by a
+          // handover): the live words still carry the turn — send them as
+          // the eot so the server answers instead of dropping the turn.
+          if (live) socket.send({ type: 'eot', uid: newUid(), live, liveLang });
+          return;
+        }
         const uid = newUid();
         const rec = recorder;
-        rec.onstop = () => {
-          rec.onstop = null;
+        pendingRecorderStop = () => {
           socket.send({ type: 'eot', uid, ...(live && { live, liveLang }) });
           if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
@@ -425,8 +488,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (!recorder || recorder.state === 'inactive' || ended) return;
         discardRecording = true;
         const rec = recorder;
-        rec.onstop = () => {
-          rec.onstop = null;
+        pendingRecorderStop = () => {
           discardRecording = false;
           if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
@@ -434,7 +496,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       }
 
       function stopListening() {
-        if (recorder) recorder.onstop = null;
+        pendingRecorderStop = null;
         if (recorder && recorder.state !== 'inactive') recorder.stop();
         micStream?.getTracks().forEach((track) => track.stop());
         recognizer?.stop();
@@ -451,27 +513,48 @@ export function createCallApi(http, { voiceSocketUrl }) {
         micStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
         });
-        levelMeter = createLevelMeter(micStream, (level) => {
-          if (!muted && detector.update(level, Date.now(), { assistantSpeaking: Boolean(speaking) })) bargeIn();
-          // Server STT: tell the server the user finished, so it transcribes the whole turn
-          if (listenMode === 'server' && !muted && !speaking) {
-            const now = Date.now();
-            if (endOfTurn.update(level, now)) endServerTurn();
-            // The server writes the words after the turn: a "listening…" bubble meanwhile
-            else if (!serverListeningShown && !liveText.finals && !liveText.interim && endOfTurn.isTalking(now)) {
-              serverListeningShown = true;
-              onEvent({ type: 'caption', role: 'user', text: '…', final: false });
-            }
-          }
-        });
-        // Order: on-device Whisper (once loaded) -> server Whisper -> browser recogniser.
-        // The call starts at once on the fallback and switches when the model is ready.
-        startFallbackListening();
-        unsubscribeEngine = engine.subscribe((st) => {
-          if (st.listen === 'ready' && listenMode !== 'model' && !ended && !serverSttOn) startModelListening();
-        });
       } catch {
         onEvent({ type: 'error', error: { code: 'mic_blocked' } });
+      }
+      if (micStream) {
+        try {
+          levelMeter = createLevelMeter(micStream, (level) => {
+            if (!muted && detector.update(level, Date.now(), { assistantSpeaking: Boolean(speaking) })) bargeIn();
+            // Server STT: tell the server the user finished, so it transcribes the whole turn
+            if (listenMode === 'server' && !muted && !speaking) {
+              const now = Date.now();
+              if (endOfTurn.update(level, now)) endServerTurn();
+              else if (endOfTurn.isTalking(now)) {
+                // Speech in progress is not silence: the server's idle watch
+                // only pauses on {type:'user_speaking'}, and nothing else
+                // sends it in server-STT mode — without this, a long
+                // utterance crossing the idle prompt is cut off mid-sentence.
+                if (now - lastUserSpeakingAt > 5000) {
+                  lastUserSpeakingAt = now;
+                  socket.send({ type: 'user_speaking' });
+                }
+                // The server writes the words after the turn: a "listening…" bubble meanwhile
+                if (!serverListeningShown && !liveText.finals && !liveText.interim) {
+                  serverListeningShown = true;
+                  onEvent({ type: 'caption', role: 'user', text: '…', final: false });
+                }
+              }
+            }
+          });
+          // Order: on-device Whisper (once loaded) -> server Whisper -> browser recogniser.
+          // The call starts at once on the fallback and switches when the model is ready.
+          startFallbackListening();
+          unsubscribeEngine = engine.subscribe((st) => {
+            if (st.listen === 'ready' && listenMode !== 'model' && !ended && !serverSttOn) startModelListening();
+          });
+        } catch {
+          // Only the mic request itself is a blocked mic. A failure here
+          // (MediaRecorder / AudioContext / engine) used to be mislabelled
+          // the same way — and leaked the mic tracks and the level meter.
+          micStream.getTracks().forEach((track) => track.stop());
+          levelMeter?.stop();
+          onEvent({ type: 'error', error: { code: 'audio_failed' } });
+        }
       }
 
       return {
@@ -511,6 +594,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
           modelVoice.setOutput(id);
         },
         async end() {
+          // Idempotent: the call screen ends on tap AND on unmount, so one
+          // tap used to send {type:'end'} and POST /calls/:id/end twice.
+          if (ended) return;
           ended = true;
           socket.send({ type: 'end' });
           stopListening();
@@ -541,6 +627,8 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
   let running = false;
   let wanted = false;
   let lang = recognitionLang(language);
+  let restarts = 0; // consecutive onend restarts inside the current window
+  let restartWindowAt = 0;
 
   const make = () => {
     const r = new Recognition();
@@ -560,6 +648,21 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
       if (r !== recognition) return; // an old session ending after restart()/setLanguage(): ignore
       running = false;
       onRestart?.();
+      // A persistently failing recogniser (e.g. no network for the speech
+      // service) used to restart every 120 ms forever: stop after 15
+      // restarts in 10 s and report it, so the call fails visibly. A real
+      // call restarts at most once per turn, far below this.
+      const now = Date.now();
+      if (now - restartWindowAt > 10_000) {
+        restartWindowAt = now;
+        restarts = 0;
+      }
+      restarts += 1;
+      if (restarts > 15) {
+        wanted = false;
+        api.onError?.('restart-loop');
+        return;
+      }
       // Browsers stop after a silence; keep listening for the whole call
       if (wanted && isActive()) setTimeout(() => wanted && isActive() && start(), 120);
     };
@@ -579,8 +682,10 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
       recognition = recognition ?? make();
       recognition.start();
       running = true;
-    } catch {
-      /* already started */
+    } catch (err) {
+      // Only "already started" is harmless; anything else (security,
+      // invalid state) used to vanish silently with a dead recogniser.
+      if (err?.name !== 'InvalidStateError') api.onError?.('start-failed');
     }
   }
 
@@ -634,6 +739,9 @@ function createLevelMeter(stream, onLevel) {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return { stop() {} };
   const ctx = new Ctx();
+  // A context created outside a user gesture starts suspended: without this
+  // the analyser reads zeros and barge-in / end-of-turn never trigger.
+  ctx.resume?.().catch(() => {});
   const source = ctx.createMediaStreamSource(stream);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
@@ -815,6 +923,9 @@ function createModelVoice(initialVoice = null) {
       ctx = new (window.AudioContext || window.webkitAudioContext)();
       if (sinkId && ctx.setSinkId) ctx.setSinkId(sinkId).catch(() => {});
     }
+    // A context created outside a user gesture starts suspended: without
+    // this, play() schedules silently and onended never fires.
+    ctx.resume?.().catch(() => {});
     const buffer = ctx.createBuffer(1, audio.length, sampleRate);
     buffer.copyToChannel(audio, 0);
     const src = ctx.createBufferSource();
@@ -840,6 +951,23 @@ function createModelVoice(initialVoice = null) {
         cbs.onEnd?.();
         notifyIdle();
       };
+      /**
+       * Hand the rest of this reply to the browser voice. The rest is the
+       * ORIGINAL text from this chunk on (not the chunks re-joined with
+       * single spaces), so the boundary offsets the device voice reports
+       * still line up with the caption the typewriter follows.
+       */
+      const handToDeviceVoice = (fromIndex, fromOffset, { started = false } = {}) => {
+        current = null;
+        const restAt = text.indexOf(chunks[fromIndex], fromOffset);
+        const rest = restAt < 0 ? chunks.slice(fromIndex).join(' ') : text.slice(restAt);
+        const shift = restAt < 0 ? 0 : restAt;
+        fallback.speak(rest, language, {
+          ...cbs,
+          onStart: fromIndex === 0 && !started ? cbs.onStart : undefined,
+          onBoundary: (b) => cbs.onBoundary?.({ ...b, charIndex: (b.charIndex ?? 0) + shift }),
+        });
+      };
       (async () => {
         const voiceName = kokoroVoice ?? undefined;
         let next = chunks.length ? engine.synthesizeOnDevice(chunks[0], { voice: voiceName }) : null;
@@ -851,8 +979,7 @@ function createModelVoice(initialVoice = null) {
           } catch {
             if (current !== line) return;
             // Too slow / failed: the browser voice says the rest of this reply
-            current = null;
-            fallback.speak(chunks.slice(i).join(' '), language, { ...cbs, onStart: i === 0 ? cbs.onStart : undefined });
+            handToDeviceVoice(i, offset);
             return;
           }
           if (current !== line) return;
@@ -860,7 +987,29 @@ function createModelVoice(initialVoice = null) {
           if (i === 0) cbs.onStart?.();
           cbs.onBoundary?.({ charIndex: offset, charLength: chunks[i].length, name: 'sentence' });
           pulseSpeech(0.9);
-          await play(out.audio, out.sampleRate, line);
+          try {
+            // A stalled play (suspended context) must not hang the reply
+            // forever: time it out like the device voice's watchdog does.
+            await Promise.race([
+              play(out.audio, out.sampleRate, line),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('play-timeout')), estimateSpeechMs(chunks[i]) * 3 + 5000)),
+            ]);
+          } catch {
+            // Playback failed or stalled: stop the stalled sources and hand
+            // the rest to the browser voice. A throw here used to reject
+            // this whole IIFE unhandled, leaving the call stuck "speaking"
+            // with no onEnd while the server waited on its playback ack.
+            for (const s of line.sources) {
+              try {
+                s.src.stop();
+              } catch {
+                /* already ended */
+              }
+            }
+            if (current !== line) return;
+            handToDeviceVoice(i, offset, { started: true });
+            return;
+          }
           offset += chunks[i].length + 1;
           if (current !== line) return;
           if (i + 1 < chunks.length) await new Promise((r) => setTimeout(r, SENTENCE_PAUSE_MS));

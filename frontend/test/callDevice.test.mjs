@@ -49,13 +49,15 @@ test('wake lock: taken on start, re-taken when the tab is visible again, release
   const doc = { visibilityState: 'visible', addEventListener: (k, f) => (events[k] = f), removeEventListener: (k) => delete events[k] };
   let requests = 0;
   let released = 0;
+  let sentinel = null;
   const nav = {
     wakeLock: {
       async request(type) {
         assert.equal(type, 'screen');
         requests += 1;
         const listeners = {};
-        return { addEventListener: (k, f) => (listeners[k] = f), release: async () => { released += 1; listeners.release?.(); }, drop: () => listeners.release?.() };
+        sentinel = { addEventListener: (k, f) => (listeners[k] = f), release: async () => { released += 1; listeners.release?.(); }, drop: () => listeners.release?.() };
+        return sentinel;
       },
     },
   };
@@ -63,6 +65,13 @@ test('wake lock: taken on start, re-taken when the tab is visible again, release
   assert.equal(lock.isSupported, true);
   assert.equal(await lock.start(), true);
   assert.equal(requests, 1);
+  // The browser drops the lock when the tab hides: the lock is re-taken
+  // when the tab is visible again. This path had no coverage before — the
+  // test name promised it but never fired visibilitychange.
+  sentinel.drop();
+  assert.equal(requests, 1, 'dropping alone does not re-take');
+  await events.visibilitychange();
+  assert.equal(requests, 2, 're-taken when visible again');
   lock.stop();
   assert.equal(released, 1);
   assert.equal(events.visibilitychange, undefined);

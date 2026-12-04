@@ -81,8 +81,11 @@ const CROSS_SCRIPT_WINDOW_MS = 1500;
 
 export function isDuplicateTurn(previous, next) {
   if (!previous || !next) return false;
-  if (previous.uid && next.uid && previous.uid === next.uid) return true;
+  // The window first: a uid is only a duplicate while it is still fresh.
+  // The old order (uid first) dropped the same uid forever — 60 s later a
+  // re-sent frame with a recycled uid was still treated as a repeat.
   if (next.at - previous.at > DUPLICATE_WINDOW_MS) return false;
+  if (previous.uid && next.uid && previous.uid === next.uid) return true;
   const a = normalizeSpeech(previous.text);
   const b = normalizeSpeech(next.text);
   if (!a || !b) return false;

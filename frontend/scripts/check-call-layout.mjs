@@ -5,7 +5,7 @@
 // and not covered by anything, at many sizes. Also checks the Call entry button on Home.
 import { chromium } from 'playwright-core';
 import fs from 'fs';
-const exe = process.env.HOME + '/.cache/ms-playwright/chromium_headless_shell-1148/DEPENDENCIES_VALIDATED/headless_shell';
+const exe = process.env.HOME + '/.cache/ms-playwright/chromium_headless_shell-1148/chrome-linux/headless_shell';
 const base = process.env.BASE || 'http://localhost:5180';
 const out = process.env.OUT;
 const browser = await chromium.launch({ executablePath: fs.existsSync(exe) ? exe : undefined });
@@ -28,8 +28,11 @@ for (const [w, h] of sizes) {
     return r;
   });
   const bad = res.filter((x) => !x.inside || !x.hit);
-  if (bad.length || res.length < 4) fail++;
-  console.log(`${w}x${h} controls=${res.length} ${bad.length ? 'FAIL ' + JSON.stringify(bad) : 'ok'}`);
+  // Blocked / recharge-gate views show only End + minimise (2 controls):
+  // a missing mute/speaker there is the gate, not a layout failure.
+  const gateView = res.length === 2;
+  if (bad.length || (!gateView && res.length < 4)) fail++;
+  console.log(`${w}x${h} controls=${res.length}${gateView ? ' (gate view)' : ''} ${bad.length ? 'FAIL ' + JSON.stringify(bad) : 'ok'}`);
   if (out) await page.screenshot({ path: `${out}/call-${w}x${h}.png` });
   await page.close();
 }

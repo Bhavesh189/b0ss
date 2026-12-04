@@ -238,10 +238,15 @@ async function startHuntOnCall({ userId, chatId, url, language }) {
   }
   await saveHuntScope(userId, chatId, out.program);
   const { startHuntFromCall } = await import('./agent.js');
-  const started = await startHuntFromCall(userId, chatId, `Hunt this program now, strictly in its scope: ${out.program.url}`).catch(() => ({ queued: false }));
+  const started = await startHuntFromCall(userId, chatId, `Hunt this program now, strictly in its scope: ${out.program.url}`).catch(() => ({ queued: false, error: true }));
   const name = out.program.name;
   const n = out.program.inScope.length;
-  if (!started.queued) return hinglish ? `${name} verify ho gaya, lekin ye hunt abhi kuch aur kar raha hai. Wo khatam hote hi bolo, main shuru kar dunga.` : `${name} is verified, but this hunt is busy right now. Ask me again when it finishes.`;
+  if (!started.queued) {
+    // A failed queue is not a busy hunt: say the start failed, so the user
+    // retries instead of waiting for a hunt that is not running.
+    if (started.error) return hi ? `${name} वेरिफ़ाई हो गया, लेकिन हंट शुरू करने में दिक्कत आ गई। एक बार फिर बोलिए।` : hinglish ? `${name} verify ho gaya, lekin hunt start karne mein dikkat aa gayi. Ek baar phir boliye.` : `${name} is verified, but I couldn't start the hunt just now. Please say it once more.`;
+    return hinglish ? `${name} verify ho gaya, lekin ye hunt abhi kuch aur kar raha hai. Wo khatam hote hi bolo, main shuru kar dunga.` : `${name} is verified, but this hunt is busy right now. Ask me again when it finishes.`;
+  }
   if (hi) return `${name} वेरिफ़ाई हो गया, स्कोप में ${n} एसेट हैं। हंट शुरू कर रहा हूँ, प्रोग्रेस चैट में दिखेगी।`;
   if (hinglish) return `${name} verify ho gaya, scope mein ${n} assets hain. Hunt shuru kar raha hoon, progress chat mein dikhegi.`;
   return `${name} is verified, with ${n} in-scope assets. Starting the hunt now; you'll see progress in the chat.`;
@@ -278,6 +283,19 @@ export async function createCall(userId, { voiceId = null, chatId = null, ringId
   if (chatId) {
     const { getChatRecord } = await import('./chats.js');
     await getChatRecord(userId, chatId); // 404 for someone else's hunt
+  }
+  // One live call per user: a retry loop (or a second tab) must not open a
+  // second call on the same hunt. A crash can leave status 'active' with no
+  // socket behind it, so records older than 2 h are ended here instead of
+  // locking the user out of every future call.
+  const STALE_CALL_MS = 2 * 60 * 60 * 1000;
+  const existing = await userData(userId).calls.all().catch(() => []);
+  for (const c of existing.filter((x) => x.status === 'active')) {
+    if (Date.now() - Date.parse(c.startedAt ?? 0) > STALE_CALL_MS) {
+      await userData(userId).calls.patch(c.id, { status: 'ended', endedAt: new Date().toISOString() }).catch(() => {});
+    } else {
+      throw errors.conflict('A call is already active', 'call_active');
+    }
   }
   const callId = id('call');
   const now = new Date().toISOString();
@@ -449,6 +467,22 @@ export function createIdleWatch({ promptMs, hangupMs, onPrompt, onHangup }) {
     pause() {
       clear();
     },
+    /**
+     * The prompt (or hang-up) fired while B0SS was busy: try again after
+     * the normal wait instead of giving up on the auto hang-up for the
+     * rest of the call. Only the matching stage re-arms, so a prompt never
+     * becomes a hang-up and a hang-up never becomes a second prompt.
+     */
+    rearmPrompt() {
+      if (stage !== 'prompted') return;
+      stage = 'waiting';
+      this.start();
+    },
+    rearmHangup() {
+      if (stage !== 'done') return;
+      stage = 'prompted';
+      this.start();
+    },
     userSpoke() {
       clear();
       if (stage !== 'done') stage = 'idle';
@@ -495,6 +529,14 @@ export function voiceForLanguage(voiceId, langCode) {
  * recent messages and every spoken turn is saved into it, so the call is the
  * same conversation, not a new one.
  */
+/**
+ * callIds with a live voice socket. Turn state (turnSeq, busy, history,
+ * audioBuf) lives in the per-connection closure, so two sockets on one
+ * callId would run two uncoordinated turns: both consume the message gate,
+ * both save into the same hunt, both speak. The second socket is refused.
+ */
+const liveCallSockets = new Map();
+
 export function attachVoiceServer(httpServer) {
   const wss = new WebSocketServer({ server: httpServer, path: '/v1/voice' });
   wss.on('connection', (ws, req) => {
@@ -613,6 +655,9 @@ export function attachVoiceServer(httpServer) {
         if (!authed || muted) return;
         // B0SS's own voice would come back through the mic: drop audio while it talks
         if (speaking) return;
+        // STT already gave up on this call (stt_fallback sent): stop sending
+        // audio to the down / rate-limited provider on every chunk.
+        if (sttOff) return;
         if (audioBytes > 4_000_000) {
           audioBuf = []; // runaway stream: drop it rather than hold it in memory
           audioBytes = 0;
@@ -643,7 +688,17 @@ export function attachVoiceServer(httpServer) {
           const { user } = await authenticateToken(msg.token);
           const call = await userData(String(user._id)).calls.get(callId);
           if (!call) throw new Error('unknown call');
+          // A disconnect ends the call (see the close handler), so an ended
+          // record must not authenticate a new socket: the client has no
+          // reconnect, and a resurrected call would keep consuming the
+          // message gate on a call the server considers finished.
+          if (call.status !== 'active') throw new Error('call not active');
+          if (liveCallSockets.has(callId)) {
+            ws.close(4409, 'call already connected');
+            return;
+          }
           authed = { userId: String(user._id), callId };
+          liveCallSockets.set(callId, ws);
           clearTimeout(authTimer);
           playbackAcks = Array.isArray(msg.caps) && msg.caps.includes('playback');
           eotCap = Array.isArray(msg.caps) && msg.caps.includes('eot');
@@ -710,15 +765,23 @@ export function attachVoiceServer(httpServer) {
       if (msg.type === 'eot') {
         // The user finished speaking: transcribe the whole utterance, then answer.
         const uid = typeof msg.uid === 'string' ? msg.uid.slice(0, 64) : null;
-        if (muted || !sttConfigured() || !audioBuf.length) {
+        const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
+        const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
+        if (muted) {
           send({ type: 'caption', role: 'user', text: '', final: true, uid }); // nothing to write: the bubble goes
+          return;
+        }
+        if (!sttConfigured() || sttOff || !audioBuf.length) {
+          // No audio to transcribe (server STT off, STT gave up, or the
+          // buffer was cleared while B0SS spoke): the client's live words
+          // still carry the turn, so use them instead of dropping it.
+          if (live) await onUserText(live, { uid });
+          else send({ type: 'caption', role: 'user', text: '', final: true, uid });
           return;
         }
         const chunk = Buffer.concat(audioBuf);
         audioBuf = [];
         audioBytes = 0;
-        const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
-        const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
         const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang) }).catch(() => null);
         // Whisper's text in another language than the live bubble showed: keep the live words
         const text = heard || live ? pickFinalText({ final: heard, live }) : null;
@@ -887,7 +950,12 @@ export function attachVoiceServer(httpServer) {
     }
 
     async function idleCheckIn() {
-      if (busy || muted || speaking || ws.readyState !== 1) return;
+      if (busy || muted || speaking || ws.readyState !== 1) {
+        // Fired while B0SS was busy or speaking: try the check-in again
+        // later. (Muted needs no re-arm: unmuting restarts the clock.)
+        if (busy || speaking) idle?.rearmPrompt();
+        return;
+      }
       busy = true;
       const line = callLine('checkIn', lang.code);
       history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
@@ -898,7 +966,10 @@ export function attachVoiceServer(httpServer) {
     }
 
     async function idleHangup() {
-      if (busy || muted || speaking || ws.readyState !== 1) return;
+      if (busy || muted || speaking || ws.readyState !== 1) {
+        if (busy || speaking) idle?.rearmHangup();
+        return;
+      }
       await hangUp('idle', callLine('idleBye', lang.code));
     }
 
@@ -944,6 +1015,9 @@ export function attachVoiceServer(httpServer) {
         }
         send({ type: 'error', error: { code: err.code || RECHARGE_REQUIRED_CODE, message: err.message, ...(err.details && { details: err.details }) } });
         send({ type: 'state', state: 'listening' });
+        // A refused turn is still a live call: restart the silence clock,
+        // or the call sits in listening forever with the timer paused.
+        if (!muted) idle?.start();
         return;
       }
       await saveToChat('user', text);
@@ -951,7 +1025,10 @@ export function attachVoiceServer(httpServer) {
       send({ type: 'state', state: 'thinking' });
       const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang: turnLang, userId: authed.userId, callId, chatId, free: Boolean(gate?.free), userName });
       // The user said more while B0SS was thinking: that newer turn answers both.
-      if (isStale() || ws.readyState !== 1) return;
+      if (isStale() || ws.readyState !== 1) {
+        busy = false; // otherwise the idle watch never restarts (it bails while busy)
+        return;
+      }
       // Card tools: put the secure card on screen (call view + approvals).
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {
@@ -964,11 +1041,15 @@ export function attachVoiceServer(httpServer) {
       // The save and the speak are both guarded, and a reply that went stale
       // in between — saved, but never spoken — is rolled back here, so the
       // hunt never keeps a reply the user never heard.
-      if (isStale()) return;
+      if (isStale()) {
+        busy = false;
+        return;
+      }
       const entry = { role: 'assistant', text: reply, at: new Date().toISOString() };
       history.push(entry);
       const saved = await saveToChat('assistant', reply, { isStale });
       if (isStale()) {
+        busy = false;
         await rollbackUnspoken(entry, saved);
         return;
       }
@@ -977,10 +1058,14 @@ export function attachVoiceServer(httpServer) {
         // Superseded while speaking, before a single caption or audio frame
         // went out: same rollback. A reply the user heard (even partly,
         // before barging in) stays in the hunt.
+        busy = false;
         await rollbackUnspoken(entry, saved);
         return;
       }
-      if (isStale()) return; // cut off and already answering something newer
+      if (isStale()) {
+        busy = false;
+        return; // cut off and already answering something newer
+      }
       // Persist the transcript on the call record.
       await userData(authed.userId).calls.patch(callId, { transcript: history }).catch(() => {});
       if (action === 'mute') {
@@ -996,6 +1081,9 @@ export function attachVoiceServer(httpServer) {
 
     ws.on('close', async () => {
       clearTimeout(authTimer);
+      // Only clear our own registration: a refused second socket (4409)
+      // also fires close, and must not unregister the live one.
+      if (liveCallSockets.get(callId) === ws) liveCallSockets.delete(callId);
       idle?.stop();
       speaking?.done({ interrupted: true });
       if (authed) await endCall(authed.userId, callId).catch(() => {});
