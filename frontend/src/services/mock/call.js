@@ -54,6 +54,11 @@ export const mockCallApi = {
     return {
       setMuted() {},
       setSpeaker() {},
+      // Same interface as the real session: the call screen calls these
+      // unconditionally (via `?.`), and a mock missing them hides real
+      // wiring bugs in dev.
+      setVoice() {},
+      setOutput() {},
       async end() {
         ended = true;
         clearTimeout(timer);

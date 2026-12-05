@@ -30,7 +30,8 @@ test('the same utterance twice is one turn; a real follow-up is not', () => {
   assert.equal(isDuplicateTurn({ text: 'Nam Gai Meera', at }, { text: 'Nam Gai Meera.', at: at + 900 }), true);
   assert.equal(isDuplicateTurn({ text: 'What is my name?', at }, { text: 'what is my name', at: at + 1800 }), true);
   assert.equal(isDuplicateTurn({ text: 'मेरा नाम भावेश है।', at }, { text: 'میرا نام بہویش ہے', at: at + 500 }), true);
-  assert.equal(isDuplicateTurn({ text: 'hello', at, uid: 'u1' }, { text: 'something else', at: at + 60_000, uid: 'u1' }), true);
+  assert.equal(isDuplicateTurn({ text: 'hello', at, uid: 'u1' }, { text: 'something else', at: at + 60_000, uid: 'u1' }), false); // same uid, but outside the 4 s duplicate window: a new turn
+  assert.equal(isDuplicateTurn({ text: 'hello', at, uid: 'u1' }, { text: 'something else', at: at + 1000, uid: 'u1' }), true); // same uid inside the window: a re-sent frame
   assert.equal(isDuplicateTurn({ text: 'scan example.com', at }, { text: 'aur ports bhi dekho', at: at + 2000 }), false);
   assert.equal(isDuplicateTurn({ text: 'haan', at }, { text: 'haan', at: at + 9000 }), false);
   // A real next turn in another language (after B0SS answered) is never dropped

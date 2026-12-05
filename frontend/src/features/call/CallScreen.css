@@ -196,6 +196,16 @@
   font-size: var(--text-sm);
 }
 
+/* The reason a call failed (network, speech service, …): shown above the Back button */
+.call-screen__error-text {
+  max-width: 420px;
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 .call-screen--failed .call-screen__control,
 .call-screen--ended .call-screen__control {
   opacity: 0.4;

@@ -411,7 +411,9 @@ export function setInlineWorker(worker) {
  */
 export async function startHuntFromCall(userId, chatId, content) {
   const chat = await getChatRecord(userId, chatId);
-  if (await chatBusy(userId, chatId).catch(() => false)) return { queued: false, busy: true };
+  // A database error is NOT "not busy": swallowing it used to enqueue a
+  // second turn on top of a running one (shared checkpoint/transcript).
+  if (await chatBusy(userId, chatId)) return { queued: false, busy: true };
   const userMessage = await addMessage(userId, chatId, { role: 'user', content, meta: { via: 'voice' } });
   await appendEvent(userId, chatId, 'user_message', { message: userMessage });
   await touchChat(userId, chatId, { preview: content.slice(0, 120) });
@@ -773,8 +775,13 @@ export async function runTurn(job) {
     let deltaBuffer = '';
     const flushDelta = async () => {
       if (!deltaBuffer) return;
-      await emit(userId, chatId, 'delta', { text: deltaBuffer });
+      // Snapshot + clear synchronously: onDelta is called un-awaited by the
+      // streamer, so two flushes can overlap — clearing after the emit used
+      // to wipe text appended mid-flight (lost chunk) and emit the same text
+      // twice (duplicated chunk).
+      const text = deltaBuffer;
       deltaBuffer = '';
+      await emit(userId, chatId, 'delta', { text });
     };
 
     for (;; steps += 1) {
@@ -873,7 +880,16 @@ export async function runTurn(job) {
       const newFindings = []; // confirmed bugs from this round of tool calls
       for (const tc of res.toolCalls) {
         const toolDef = tools.find((t) => t.name === tc.name);
-        const args = JSON.parse(tc.arguments || '{}');
+        // A truncated stream can yield invalid JSON: one bad tool call used
+        // to kill the whole turn (and drop the results already collected).
+        // Feed the failure back so the model can retry instead.
+        let args;
+        try {
+          args = JSON.parse(tc.arguments || '{}');
+        } catch {
+          settled.push({ tc, result: { ok: false, error: 'Tool call arguments were not valid JSON.' } });
+          continue;
+        }
         if (toolDef && ACTION_TOOLS.has(tc.name)) {
           const lookback = await checkBeforeAct(userId, chatId, tc.name, args);
           if (lookback) transcript.push({ role: 'system', content: lookback });

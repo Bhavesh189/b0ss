@@ -20,6 +20,8 @@ export const LISTENING = '…';
 export const LISTENING_TIMEOUT_MS = 12000;
 /** A sent bubble whose saved copy never shows up (no hunt) goes away. */
 export const SENT_TIMEOUT_MS = 15000;
+/** A "speaking" bubble whose final caption never arrives (recogniser error, socket drop) goes away. */
+export const SPEAKING_TIMEOUT_MS = 30000;
 
 /**
  * Next state for one user caption from the call.
@@ -50,6 +52,7 @@ export function nextLiveTurn(state, caption, now) {
 export function expireLiveTurn(state, now) {
   if (!state) return null;
   if (state.status === 'listening' && now - state.at > LISTENING_TIMEOUT_MS) return null;
+  if (state.status === 'speaking' && now - state.at > SPEAKING_TIMEOUT_MS) return null;
   if (state.status === 'sent' && now - state.at > SENT_TIMEOUT_MS) return null;
   return state;
 }

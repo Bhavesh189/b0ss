@@ -2,12 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services';
 import { createSpeechSync } from './speechSync';
 import { loadOutputId, loadSpeakerOn, saveOutputId, saveSpeakerOn } from './callDevice';
-import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } from './liveTurn';
+import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS, SPEAKING_TIMEOUT_MS } from './liveTurn';
 
 /*
   State for the voice screen, driven by events from api.call.connect():
     { type: 'state', state: 'connecting' | 'listening' | 'thinking' | 'speaking' }
-    { type: 'status', state, label }   optional finer activity for the avatar
     { type: 'caption', role, text, final }
     { type: 'card', card: { kind: 'connect' | 'vault', approvalId, ... } }
     { type: 'error', error: { code } }
@@ -23,14 +22,11 @@ const typingPassMs = (text) => Math.min(3000, Math.max(600, String(text).length 
 
 export function useCallSession({ voiceId, chatId = null, language = 'en', ringId = null }) {
   const [phase, setPhase] = useState('connecting');
-  const [caption, setCaption] = useState('');
   // The conversation so far, shown beside the avatar on wide screens.
-  // Final captions become lines; a partial one is the live line at the end.
+  // Final captions become lines; the live line is the liveTurn bubble.
   const [transcript, setTranscript] = useState([]);
-  const [partial, setPartial] = useState(null); // { role, text }
   const [errorCode, setErrorCode] = useState(null);
   const [errorDetails, setErrorDetails] = useState(null); // e.g. the localized recharge text
-  const [activity, setActivity] = useState(null); // { state, label } from `status` frames
   const [cards, setCards] = useState([]); // Connect / Secure Vault cards B0SS put on screen
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(loadSpeakerOn); // remembered on this device
@@ -45,10 +41,12 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
   const [liveTurn, setLiveTurn] = useState(null);
-  // "listening…" that never got words, or a sent bubble never saved: let it go
+  // "listening…" that never got words, a "speaking" bubble whose final
+  // caption never arrived, or a sent bubble never saved: let it go
   useEffect(() => {
-    if (!liveTurn || liveTurn.status === 'speaking') return undefined;
-    const timer = setTimeout(() => setLiveTurn((state) => expireLiveTurn(state, Date.now())), (liveTurn.status === 'listening' ? LISTENING_TIMEOUT_MS : SENT_TIMEOUT_MS) + 50);
+    if (!liveTurn) return undefined;
+    const timeoutMs = liveTurn.status === 'listening' ? LISTENING_TIMEOUT_MS : liveTurn.status === 'speaking' ? SPEAKING_TIMEOUT_MS : SENT_TIMEOUT_MS;
+    const timer = setTimeout(() => setLiveTurn((state) => expireLiveTurn(state, Date.now())), timeoutMs + 50);
     return () => clearTimeout(timer);
   }, [liveTurn]);
   const sessionRef = useRef(null);
@@ -91,20 +89,16 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
       if (!isActive) return;
       if (event.type === 'state') {
         setPhase(event.state);
-        setActivity(null); // a coarse phase change resets any finer status
-      } else if (event.type === 'status') setActivity({ state: event.state, label: event.label });
-      else if (event.type === 'caption') {
-        if (event.role === 'assistant') setCaption(event.text);
+      } else if (event.type === 'caption') {
         // B0SS's reply: its line is held (nothing shown yet) from the moment the
         // text arrives until the voice starts, so the full reply never flashes
         // up and then re-types. Words then appear only with the voice, once.
         if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text);
         // The user's own words: one live bubble, faded while talking, solid once sent
         if (event.role === 'user') setLiveTurn((state) => nextLiveTurn(state, event, Date.now()));
-        if (event.final === false) setPartial({ role: event.role, text: event.text });
-        else if (!event.text?.trim()) setPartial(null); // the turn was silence: its live line goes
-        else if (event.text?.trim()) {
-          setPartial(null);
+        // Final captions with words join the transcript (both roles: without
+        // a hunt the user's turns live only here once the live bubble goes).
+        if (event.final !== false && event.text?.trim()) {
           setTranscript((lines) => [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text, createdAt: new Date().toISOString() }]);
         }
       }
@@ -144,8 +138,11 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         const code = event.error?.code ?? 'unknown';
         setErrorDetails(event.error?.details ?? null);
         setErrorCode(code);
-        // A blocked mic still lets you hear the assistant; anything else ends the call
-        if (code !== 'mic_blocked' && code !== 'no_speech_input') setPhase('failed');
+        // A blocked mic still lets you hear the assistant, so the call stays
+        // up. No speech input at all (no recogniser and no server STT) means
+        // the call can never hear the user: end it instead of leaving a
+        // "listening" call that is deaf. Anything else ends the call too.
+        if (code !== 'mic_blocked') setPhase('failed');
       }
     };
 
@@ -227,5 +224,5 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput };
+  return { phase, transcript, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput };
 }

@@ -11,7 +11,7 @@ const items = [
   device('Microsoft Madhur Online (Natural) - Hindi (India)', 'hi-IN', { hinglishCapable: true }),
 ];
 
-test('Kokoro voices are listed first, but only once the on-device engine is ready', () => {
+test('on-device Kokoro voices lead the list (after any default server voice), once the engine is ready', () => {
   const before = callVoiceOptions(items, { kokoroReady: false, language: 'en' });
   assert.ok(before.every((v) => !v.onDevice));
   const after = callVoiceOptions(items, { kokoroReady: true, language: 'en' });
@@ -19,6 +19,16 @@ test('Kokoro voices are listed first, but only once the on-device engine is read
   // then server voices, then device voices
   assert.equal(after[KOKORO_ON_DEVICE.length].id, 'piper:en_US-ryan');
   assert.ok(after.slice(KOKORO_ON_DEVICE.length + 1).every((v) => v.isDevice));
+});
+
+test('a default server voice stays first, ahead of Kokoro', () => {
+  // In real production config Edge TTS lists B0SS (Andrew) with isDefault:
+  // the default server voice is first, not Kokoro. The fixture above has
+  // no default voice, so it cannot catch an ordering regression there.
+  const withDefault = [{ id: 'edge:en-US-AndrewMultilingualNeural', name: 'B0SS (Andrew)', source: 'edge', language: 'en', isDefault: true }, ...items];
+  const list = callVoiceOptions(withDefault, { kokoroReady: true, language: 'en' });
+  assert.equal(list[0].id, 'edge:en-US-AndrewMultilingualNeural');
+  assert.equal(list.slice(1, 1 + KOKORO_ON_DEVICE.length).every((v) => v.onDevice && v.id.startsWith('kokoro:')), true);
 });
 
 test('device voices: the reply language first, then English, then the rest', () => {
