@@ -32,6 +32,7 @@ const sidecar = http.createServer((req, res) => {
     const send = () => res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(Buffer.alloc(2000, 7));
     if (mode === 'slow') setTimeout(send, 2500);
     else if (mode === 'slow5') setTimeout(send, 5000); // a cold Edge first byte (live: 4.7 s)
+    else if (mode === 'slow10') setTimeout(send, 10000); // a very cold Edge first byte (live: 8.0 s)
     else send();
   });
 });
@@ -140,7 +141,7 @@ async function callOpening(token, userId, chatId, update) {
   ws.on('message', (raw, isBinary) => { if (!isBinary) frames.push(JSON.parse(raw.toString())); });
   await new Promise((r) => ws.on('open', r));
   ws.send(JSON.stringify({ type: 'auth', token }));
-  const deadline = Date.now() + 8000;
+  const deadline = Date.now() + 20000;
   while (!frames.some((f) => f.type === 'caption' && f.role === 'assistant') && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
   await new Promise((r) => setTimeout(r, 200));
   ws.close();
@@ -179,7 +180,7 @@ test('on a call: Andrew audio by default; sidecar down -> caption with speak:tru
   assert.equal(heard.length, 0);
 });
 
-test('on a call: a cold Edge first byte (5 s) still plays Andrew - the first sentence gets the 8 s floor', async () => {
+test('on a call: a cold Edge first byte (5 s) still plays Andrew - the first sentence gets the 15 s floor', async () => {
   config.EDGE_TTS_URL = sidecarUrl;
   const u = await signup('Call Voice Cold');
   await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
@@ -192,6 +193,24 @@ test('on a call: a cold Edge first byte (5 s) still plays Andrew - the first sen
   heard.length = 0;
   const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: the hunt is slow today.');
   assert.ok(frames.some((f) => f.type === 'audio' && f.mimeType === 'audio/mpeg'), 'server audio sent despite the 5 s first byte');
+  const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
+  assert.equal(cap.speak, undefined, 'no browser-voice fallback');
+  mode = 'ok';
+});
+
+test('on a call: a very cold Edge first byte (10 s) still plays Andrew - the 15 s floor covers it', async () => {
+  config.EDGE_TTS_URL = sidecarUrl;
+  const u = await signup('Call Voice Very Cold');
+  await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
+  const chatId = (await request.post('/v1/chats').set(auth(u.token)).send({})).body.id;
+
+  // Live (2026-12-07): after the floor went from 4.5 s to 8 s, a Hindi reply
+  // still fell back - the cold first byte took 8.0 s. A 10 s first byte must
+  // still come back as server audio under the 15 s floor.
+  mode = 'slow10';
+  heard.length = 0;
+  const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: the hunt is slow today.');
+  assert.ok(frames.some((f) => f.type === 'audio' && f.mimeType === 'audio/mpeg'), 'server audio sent despite the 10 s first byte');
   const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
   assert.equal(cap.speak, undefined, 'no browser-voice fallback');
   mode = 'ok';

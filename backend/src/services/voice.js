@@ -141,7 +141,7 @@ export async function synthesize({ voiceId, text }) {
   text = pronounce(text, /[\u0900-\u097F]/.test(text) ? 'hi' : 'en'); // "zero", "Boss"
   if (provider === 'edge') {
     if (!edgeConfigured() || name !== config.EDGE_TTS_VOICE) throw errors.ttsUnavailable();
-    const audio = await edgeSpeech(text, { voice: name, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+    const audio = await edgeSpeech(text, { voice: name, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
     if (!audio) throw errors.ttsUnavailable();
     return audio;
   }
@@ -830,10 +830,11 @@ export function attachVoiceServer(httpServer) {
           // voice speaks the reply instead.
           const [first, rest] = splitFirstSentence(say);
           // The first sentence gets the same floor as the rest and the /tts
-          // preview (8 s): a cold Edge connection takes ~4.7 s to its first
-          // byte, which the old 4.5 s budget aborted - every reply fell back
-          // to the browser voice (live call, 2026-12-07).
-          const audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+          // preview (15 s): a cold Edge connection takes ~4.7 s to its first
+          // byte and occasionally over 8 s (live, 2026-12-07: 8.0 s on a
+          // Hindi reply), which the old 4.5 s budget aborted - every reply
+          // fell back to the browser voice (live call, 2026-12-07).
+          const audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
           if (stale()) return { interrupted: true, sent };
           if (audio) {
             sent = true;
@@ -841,7 +842,7 @@ export function attachVoiceServer(httpServer) {
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest });
             sentAudio = true;
             if (rest) {
-              const more = await edgeSpeech(rest, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+              const more = await edgeSpeech(rest, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
               // The rest failed: still close the line so the client stops waiting
               if (stale()) send({ type: 'audio_end' });
               else send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true } : { type: 'audio_end' });

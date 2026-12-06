@@ -9,8 +9,9 @@
  * debug level (status / timing only, never the text).
  *
  * Note the timeout is a first-byte budget, and a cold Edge connection takes
- * ~4.7 s to its first byte (live, 2026-12-07), so callers that must hear the
- * server voice pass a higher floor (8 s) - see voice.js speak().
+ * ~4.7 s to its first byte and occasionally over 8 s (live, 2026-12-07:
+ * 8.0 s on a Hindi reply), so callers that must hear the server voice pass
+ * a higher floor (15 s) - see voice.js speak().
  */
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
