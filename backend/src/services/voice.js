@@ -835,13 +835,14 @@ export function attachVoiceServer(httpServer) {
           // Hindi reply), which the old 4.5 s budget aborted - every reply
           // fell back to the browser voice (live call, 2026-12-07).
           let audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
-          if (!audio && !stale() && Date.now() - startedAt < 5000) {
+          if (!audio && !stale() && Date.now() - startedAt < 12000) {
             // The Edge service sometimes closes the connection before any
             // audio (close 1006, live 2026-12-07): a fresh connection
             // usually works, so one quick retry before falling back to the
-            // browser voice. Only when the first attempt failed fast - after
-            // a slow timeout the service is slow, not flaky, and the user
-            // should not wait twice.
+            // browser voice. The close can arrive slowly (11 s live), so
+            // the gate is 12 s, not 5 s - but after a slow timeout the
+            // service is slow, not flaky, and the user should not wait
+            // twice, so a failure past 12 s is not retried.
             audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
           }
           if (stale()) return { interrupted: true, sent };
@@ -984,7 +985,12 @@ export function attachVoiceServer(httpServer) {
       send({ type: 'state', state: 'thinking' });
       // Warm the Edge voice while the model thinks, so the reply's first
       // sentence does not pay the cold-start cost (see warmEdgeVoice).
-      warmEdgeVoice({ minGapMs: 15_000 });
+      // Always (no gap): the call-start warm-up is stale by the first
+      // reply - the user speaks, STT runs and the model thinks, ~6-10 s -
+      // and the 15 s gap used to skip this warm-up, so the first reply
+      // went out cold and Microsoft closed the connection (live,
+      // 2026-12-07, call_Vaw70d-ciu5HbvVk turn 1).
+      warmEdgeVoice({ minGapMs: 0 });
       const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang: turnLang, userId: authed.userId, callId, chatId, free: Boolean(gate?.free), userName });
       // The user said more while B0SS was thinking: that newer turn answers both.
       if (isStale() || ws.readyState !== 1) return;

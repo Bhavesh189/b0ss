@@ -30,6 +30,7 @@ const sidecar = http.createServer((req, res) => {
     { const b = JSON.parse(body || '{}'); if (b.text === 'Hi.') warmups.push(1); else if (b.text) heard.push(b); } // the call-start warm-up 'Hi.' is not a reply
     if (mode === 'error') return res.writeHead(502).end('no');
     if (mode === 'flaky' && heard.filter((h) => h.text !== 'Hi.').length === 1) return res.writeHead(502).end('no'); // first reply fails fast (live: Edge close 1006), the retry works
+    if (mode === 'slowfail' && heard.filter((h) => h.text !== 'Hi.').length === 1) return setTimeout(() => res.writeHead(502).end('no'), 6000); // first reply fails SLOWLY (live: close 1006 after ~11 s), the retry still works
     const send = () => res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(Buffer.alloc(2000, 7));
     if (mode === 'slow') setTimeout(send, 2500);
     else if (mode === 'slow5') setTimeout(send, 5000); // a cold Edge first byte (live: 4.7 s)
@@ -234,6 +235,61 @@ test('on a call: a fast Edge failure (502 / connection closed) retries once and 
   const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
   assert.equal(cap.speak, undefined, 'no browser-voice fallback');
   assert.equal(heard.filter((h) => h.text !== 'Hi.').length, 2, 'exactly one retry');
+  mode = 'ok';
+});
+
+test('on a call: a slow Edge failure (502 after 6 s) still retries and plays Andrew', async () => {
+  config.EDGE_TTS_URL = sidecarUrl;
+  const u = await signup('Call Voice Slow Fail');
+  await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
+  const chatId = (await request.post('/v1/chats').set(auth(u.token)).send({})).body.id;
+
+  // Live (2026-12-07, call_Vaw70d-ciu5HbvVk turn 1): Microsoft closed
+  // the connection after ~11 s, so the 5 s retry gate blocked the retry
+  // and the reply fell back. A slow failure must still be retried.
+  mode = 'slowfail';
+  heard.length = 0;
+  const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: the hunt is slow today.');
+  assert.ok(frames.some((f) => f.type === 'audio' && f.mimeType === 'audio/mpeg'), 'server audio sent after the retry of a slow failure');
+  const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
+  assert.equal(cap.speak, undefined, 'no browser-voice fallback');
+  mode = 'ok';
+});
+
+test('on a call: the reply warms the voice again seconds after call start', async () => {
+  config.EDGE_TTS_URL = sidecarUrl;
+  const u = await signup('Call Voice Rewarm');
+  await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
+  const chatId = (await request.post('/v1/chats').set(auth(u.token)).send({})).body.id;
+
+  // Live (2026-12-07, call_Vaw70d-ciu5HbvVk turn 1): the call-start
+  // warm-up was 4 s old when the first reply was made, the 15 s gap
+  // skipped the reply warm-up, and the first reply went out cold and
+  // Microsoft closed the connection. A reply must warm again even
+  // seconds after call start. (The ring opening does not warm - only a
+  // user turn does, via respond() - so this test sends a real turn.)
+  resetWarmEdgeVoice();
+  warmups.length = 0;
+  mode = 'ok';
+  const { ring } = await R.requestCall(u.user.id, { chatId, reason: 'Test', update: false, when: 'now' });
+  await request.post(`/v1/rings/${ring.id}/answer`).set(auth(u.token)).send({});
+  const call = await request.post('/v1/calls').set(auth(u.token)).send({ ringId: ring.id });
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);
+  const frames = [];
+  ws.on('message', (raw, isBinary) => { if (!isBinary) frames.push(JSON.parse(raw.toString())); });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'auth', token: u.token }));
+  // Wait for the ring opening to finish speaking before sending the turn.
+  const openDeadline = Date.now() + 20000;
+  while (!frames.some((f) => f.type === 'caption' && f.role === 'assistant') && Date.now() < openDeadline) await new Promise((r) => setTimeout(r, 100));
+  const captionsBefore = frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length;
+  ws.send(JSON.stringify({ type: 'text', text: 'hello there' }));
+  const deadline = Date.now() + 20000;
+  while (frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length <= captionsBefore && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+  await new Promise((r) => setTimeout(r, 300));
+  ws.close();
+  assert.ok(frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length > captionsBefore, 'assistant replied to the turn');
+  assert.ok(warmups.length >= 2, `call-start warm-up + reply warm-up (got ${warmups.length})`);
   mode = 'ok';
 });
 
