@@ -16,6 +16,18 @@
  * it is authorised to test. A filtering egress proxy is the follow-up
  * hardening; the launch-time scope gate is the enforcement in v1.
  *
+ * Workspace mount: the api talks to the HOST's Docker daemon through the
+ * socket, so the `-v` source is resolved on the host, not in this
+ * container. When the api itself runs in a container whose data dir is a
+ * bind mount (Oracle: container /data == host /opt/b0ss/data), the
+ * container path does not exist on the host — Docker silently creates an
+ * empty dir there and the sandbox sees an empty workspace (found by live
+ * verification 2026-12-07: agent-written scripts were invisible inside
+ * sandbox containers). HOST_DATA_DIR is the host-side path of DATA_DIR;
+ * hostWorkspaceDir() translates the mount source, the in-container
+ * /workspace path is unchanged. Empty HOST_DATA_DIR (dev, tests) means
+ * the paths already coincide and nothing is translated.
+ *
  * Watchdog: while a container runs, its memory is polled with
  * `docker stats`; over the cap the container is killed and the agent is
  * told to use a lighter alternative (fewer targets, smaller wordlist,
@@ -29,6 +41,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from '../config/env.js';
 import { assertInScope, assertPublicHost, hostOf } from './scope.js';
@@ -190,7 +203,7 @@ export function buildDockerArgs({ command, args = [], workspaceDir, containerNam
     '-e',
     'HOME=/tmp',
     '-v',
-    `${workspaceDir}:/workspace:rw`,
+    `${hostWorkspaceDir(workspaceDir)}:/workspace:rw`,
     '-w',
     '/workspace',
   ];
@@ -208,6 +221,16 @@ export function buildDockerArgs({ command, args = [], workspaceDir, containerNam
   }
   argv.push(config.SANDBOX_IMAGE, command, ...args.map(String));
   return argv;
+}
+
+/** Host-side path of a workspace dir, for the docker `-v` mount (see header). */
+export function hostWorkspaceDir(workspaceDir, { dataDir = config.DATA_DIR, hostDataDir = config.HOST_DATA_DIR } = {}) {
+  const host = String(hostDataDir ?? '').trim();
+  if (!host) return workspaceDir;
+  const base = path.resolve(String(dataDir ?? './data'));
+  const full = path.resolve(String(workspaceDir ?? ''));
+  if (full !== base && !full.startsWith(`${base}${path.sep}`)) return workspaceDir;
+  return full === base ? host : path.join(host, path.relative(base, full));
 }
 
 /** Parses one `docker stats --format '{{.MemUsage}}'` value: "12.34MiB / 512MiB". */

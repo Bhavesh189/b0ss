@@ -42,6 +42,13 @@ const schema = z.object({
   STORAGE_DRIVER: z.enum(['fs']).default('fs'),
   DATA_DIR: str('./data'),
   USER_QUOTA_BYTES: int(1024 * 1024 * 1024),
+  // Host-side path of DATA_DIR, for the hunt sandbox ONLY. The api talks to
+  // the host's Docker daemon, so a sandbox `-v` source is resolved on the
+  // host: when the api runs in a container (Oracle: /data is a bind mount of
+  // /opt/b0ss/data), the container path does not exist on the host and the
+  // sandbox would mount an empty dir. Set to the host path (e.g.
+  // /opt/b0ss/data) on such hosts; empty anywhere else (dev, tests).
+  HOST_DATA_DIR: str(''),
 
   // --- Auth ---
   JWT_SECRET: str(''),

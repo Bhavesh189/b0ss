@@ -129,13 +129,17 @@ docker run --rm b0ss/hunter-tools:latest dalfox --version
 docker run --rm b0ss/hunter-tools:latest /opt/chromium/chrome.sh --version
 ```
 
-The image is ~1.35 GB (tools ~350 MB + katana 76 MB + dalfox + the ~585 MB
-Chromium closure; disk on the VM is plentiful). The sandbox runs it
-read-only, capped (512 MB / 1 CPU / 128 pids), with only the hunt
-workspace mounted — see `src/services/sandbox.js`. The API container
-needs the Docker CLI and the host socket for this: `SANDBOX_DRIVER=docker`
-in `/opt/b0ss/.env` and `/var/run/docker.sock:/var/run/docker.sock` on
-the `api` service.
+The image is ~1.45 GB (tools ~350 MB + katana 76 MB + dalfox + the ~585 MB
+Chromium closure + bash/python3/node ~100 MB; disk on the VM is plentiful).
+The sandbox runs it read-only, capped (512 MB / 1 CPU / 128 pids), with
+only the hunt workspace mounted — see `src/services/sandbox.js`. The API
+container needs the Docker CLI and the host socket for this:
+`SANDBOX_DRIVER=docker` in `/opt/b0ss/.env` and
+`/var/run/docker.sock:/var/run/docker.sock` on the `api` service. It also
+needs `HOST_DATA_DIR=/opt/b0ss/data` in `/opt/b0ss/.env`: the api talks to
+the host's Docker daemon, so a sandbox `-v` source is resolved on the host,
+and the container path `/data` does not exist there — without it Docker
+silently mounts an empty dir and the sandbox sees an empty workspace.
 
 ## Adding a tool
 
