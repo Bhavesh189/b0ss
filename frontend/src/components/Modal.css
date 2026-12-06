@@ -1,6 +1,8 @@
 .modal {
   width: min(100% - 32px, 480px);
   max-height: min(100% - 32px, 720px);
+  /* dvh so a short/mobile viewport (dynamic toolbar) measures right */
+  max-height: min(100dvh - 32px, 720px);
   padding: 0;
   border: none;
   border-radius: var(--radius-xl);
@@ -29,6 +31,10 @@
 
 .modal__panel {
   display: grid;
+  /* Header and footer stay put; only the body scrolls, so the footer
+     (e.g. a Submit button) is always reachable on short viewports. */
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  max-height: inherit;
   gap: var(--space-5);
   padding: var(--space-5);
   border-radius: var(--radius-xl);
@@ -53,6 +59,11 @@
 .modal__body {
   display: grid;
   gap: var(--space-4);
+  /* The panel caps the height; the body takes the leftover space and
+     scrolls inside it instead of pushing the footer off-screen. */
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .modal__footer {

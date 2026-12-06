@@ -41,9 +41,9 @@ function UpiQr({ value }) {
 
 const isPhone = () => typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
 
-export default function UpiPayDialog({ order, onClose, onSubmitted }) {
+export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr = '' }) {
   const toast = useToast();
-  const [utr, setUtr] = useState('');
+  const [utr, setUtr] = useState(defaultUtr);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(order?.status === 'pending_review');
@@ -73,6 +73,16 @@ export default function UpiPayDialog({ order, onClose, onSubmitted }) {
       toast.show(t('wallet.upi.copied'));
     } catch {
       /* clipboard blocked: the ID is visible anyway */
+    }
+  };
+
+  // Enter in the UTR field submits, like the footer button: the field is
+  // not inside a <form> (the button lives in the Modal footer slot), so the
+  // browser has no implicit submission to trigger.
+  const onUtrKeyDown = (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      submit();
     }
   };
 
@@ -146,6 +156,7 @@ export default function UpiPayDialog({ order, onClose, onSubmitted }) {
             error={error}
             value={utr}
             onChange={setUtr}
+            onKeyDown={onUtrKeyDown}
             inputMode="numeric"
             autoComplete="off"
             maxLength={16}
