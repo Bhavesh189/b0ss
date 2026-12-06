@@ -44,11 +44,16 @@ const HALLUCINATIONS = [
   ("Eğilin birine bekle") and in Urdu script. Whisper still detects the
   language itself (so English stays English and Hindi stays Hindi), but a
   result in a language the user doesn't speak is decoded once more in the
-  user's main spoken language. Languages Whisper typically mistakes Hindi for:
+  user's main spoken language. Languages Whisper typically mistakes Hindi /
+  Hinglish for — including Spanish (a short Hinglish "ab ho gaya kya finish?"
+  came back as "¿Aboquea que finish?" on a live call, 2026-12-07) and the
+  other Indic languages it confuses Hindi with:
 */
-const HINDI_LOOKALIKES = new Set(['urdu', 'turkish', 'arabic', 'persian', 'punjabi', 'nepali', 'sindhi', 'pashto', 'azerbaijani', 'uzbek', 'malay', 'indonesian', 'tagalog', 'swahili', 'ur', 'tr', 'ar', 'fa', 'pa', 'ne', 'sd', 'ps', 'az', 'uz', 'ms', 'id', 'tl', 'sw']);
+const HINDI_LOOKALIKES = new Set(['urdu', 'turkish', 'arabic', 'persian', 'punjabi', 'nepali', 'sindhi', 'pashto', 'azerbaijani', 'uzbek', 'malay', 'indonesian', 'tagalog', 'swahili', 'spanish', 'marathi', 'bengali', 'gujarati', 'tamil', 'telugu', 'kannada', 'malayalam', 'odia', 'assamese', 'maithili', 'bhojpuri', 'sinhala', 'kashmiri', 'dogri', 'santali', 'konkani', 'manipuri', 'ur', 'tr', 'ar', 'fa', 'pa', 'ne', 'sd', 'ps', 'az', 'uz', 'ms', 'id', 'tl', 'sw', 'es', 'mr', 'bn', 'gu', 'ta', 'te', 'kn', 'ml', 'or', 'as', 'mai', 'bho', 'si', 'ks', 'doi', 'sat', 'kok', 'mni']);
 /** Whisper language names / codes for the user's languages we always accept. */
 const NAME_OF = { en: 'english', hi: 'hindi', hinglish: 'hindi', ur: 'urdu' };
+/** Whisper's reported name -> ISO code, so a detected language can be compared with the account's code. */
+const CODE_OF_NAME = { urdu: 'ur', turkish: 'tr', arabic: 'ar', persian: 'fa', punjabi: 'pa', nepali: 'ne', sindhi: 'sd', pashto: 'ps', azerbaijani: 'az', uzbek: 'uz', malay: 'ms', indonesian: 'id', tagalog: 'tl', swahili: 'sw', spanish: 'es', marathi: 'mr', bengali: 'bn', gujarati: 'gu', tamil: 'ta', telugu: 'te', kannada: 'kn', malayalam: 'ml', odia: 'or', assamese: 'as', maithili: 'mai', bhojpuri: 'bho', sinhala: 'si', kashmiri: 'ks', dogri: 'doi', santali: 'sat', konkani: 'kok', manipuri: 'mni', english: 'en', hindi: 'hi' };
 
 export function sttProvider() {
   if (config.STT_PROVIDER === 'openai' && config.STT_BASE_URL && config.STT_API_KEY) return 'openai';
@@ -84,13 +89,15 @@ export function languageRetry({ detected, text, userLanguage }) {
   const own = NAME_OF[userLanguage] ?? null;
   // A user whose own language is written in Arabic script (Urdu, Arabic, Persian) keeps it.
   if (['ur', 'ar', 'fa'].includes(String(userLanguage))) return null;
+  // The user really speaking that language keeps it. Whisper reports names
+  // ('bengali') while the account holds codes ('bn'): compare both, so a
+  // Bengali / Punjabi / Spanish speaker is never re-decoded as Hindi.
+  const userCode = String(userLanguage ?? '').toLowerCase();
+  if (userCode && (lang === userCode || lang === own || CODE_OF_NAME[lang] === userCode)) return null;
   if (lang === 'english' || lang === 'en' || lang === 'hindi' || lang === 'hi') {
     // Hindi in Urdu script still slips through sometimes
     return arabicChars >= 3 ? 'hi' : null;
   }
-  if (own && (lang === own || lang === userLanguage)) return null;
-  // A user whose language is something else (es, fr, ...) keeps what Whisper heard
-  if (userLanguage && !own && lang === String(userLanguage)) return null;
   if (HINDI_LOOKALIKES.has(lang) || arabicChars >= 3) return 'hi';
   return null;
 }
@@ -225,7 +232,10 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
     const text = cleanTranscript(data?.text, { audioBytes: buffer.length });
     return { text, language: data?.language ?? null };
   }
-  const prompt = sttPrompt({ userLanguage, userName });
+  // The style prompt is in the language being transcribed: when the live
+  // bubble already showed Hindi, an English prompt (from an 'en' account)
+  // would bias Whisper back toward English. Otherwise the account language.
+  const prompt = sttPrompt({ userLanguage: language ?? userLanguage, userName });
   // A language seen live (Hindi on screen) is used as is: transcribe, never translate.
   let out = await openaiTranscribe(buffer, { mimeType, prompt, ...(language && { language }) });
   if (out.error) return out;

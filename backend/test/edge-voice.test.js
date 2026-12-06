@@ -15,21 +15,23 @@ const { request, auth, signup, base } = t;
 const { config } = await import('../src/config/env.js');
 const { pronounce, speakable } = await import('../src/services/speakable.js');
 const { edgeSpeech, edgeVoiceFor } = await import('../src/services/edgeVoice.js');
-const { clearVoicesCache } = await import('../src/services/voice.js');
+const { clearVoicesCache, warmEdgeVoice, resetWarmEdgeVoice } = await import('../src/services/voice.js');
 const R = await import('../src/services/ringing.js');
 const { User } = await import('../src/db/models/account.js');
 
 // Fake sidecar
 let mode = 'ok';
 const heard = [];
+const warmups = []; // one entry per 'Hi.' warm-up request, whatever the mode
 const sidecar = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
-    { const b = JSON.parse(body || '{}'); if (b.text !== 'Hi.') heard.push(b); } // the call-start warm-up 'Hi.' is not a reply
+    { const b = JSON.parse(body || '{}'); if (b.text === 'Hi.') warmups.push(1); else if (b.text) heard.push(b); } // the call-start warm-up 'Hi.' is not a reply
     if (mode === 'error') return res.writeHead(502).end('no');
     const send = () => res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(Buffer.alloc(2000, 7));
     if (mode === 'slow') setTimeout(send, 2500);
+    else if (mode === 'slow5') setTimeout(send, 5000); // a cold Edge first byte (live: 4.7 s)
     else send();
   });
 });
@@ -64,6 +66,28 @@ test('which voice the server speaks with: Andrew for everyone by default; a user
   assert.equal(edgeVoiceFor('edge:en-US-AndrewMultilingualNeural'), 'en-US-AndrewMultilingualNeural');
   assert.equal(edgeVoiceFor('device:Microsoft Mark'), null);
   assert.equal(edgeVoiceFor('kokoro:am_michael'), null);
+});
+
+test('warm-up: throttled at call start, but a reply warms again (short gap)', async () => {
+  config.EDGE_TTS_URL = sidecarUrl;
+  mode = 'ok';
+  resetWarmEdgeVoice();
+  warmups.length = 0;
+  warmEdgeVoice();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(warmups.length, 1, 'first warm-up fires');
+  warmEdgeVoice(); // within the 2-minute call-start gap: no second warm-up
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(warmups.length, 1, 'throttled');
+  // A reply warms again with its own short gap (production: 15 s, so a reply
+  // minutes into the call re-warms; 0 here proves the gap, not the clock,
+  // is what gates it).
+  warmEdgeVoice({ minGapMs: 0 });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(warmups.length, 2, 'reply-time warm-up fires');
+  warmEdgeVoice({ minGapMs: 15_000 }); // just warmed: the gap is honoured
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(warmups.length, 2, 'reply-time gap honoured');
 });
 
 test('edgeSpeech: mp3 on success; null on error or when slower than the timeout (fallback)', async () => {
@@ -153,6 +177,24 @@ test('on a call: Andrew audio by default; sidecar down -> caption with speak:tru
   frames = await callOpening(u.token, u.user.id, chatId, 'Device voice please.');
   assert.ok(!frames.some((f) => f.type === 'audio'));
   assert.equal(heard.length, 0);
+});
+
+test('on a call: a cold Edge first byte (5 s) still plays Andrew - the first sentence gets the 8 s floor', async () => {
+  config.EDGE_TTS_URL = sidecarUrl;
+  const u = await signup('Call Voice Cold');
+  await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
+  const chatId = (await request.post('/v1/chats').set(auth(u.token)).send({})).body.id;
+
+  // Live (2026-12-07): the cold first byte took 4.7 s and the old 4.5 s
+  // budget aborted every first sentence, so every reply fell back to the
+  // browser voice. A 5 s first byte must still come back as server audio.
+  mode = 'slow5';
+  heard.length = 0;
+  const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: the hunt is slow today.');
+  assert.ok(frames.some((f) => f.type === 'audio' && f.mimeType === 'audio/mpeg'), 'server audio sent despite the 5 s first byte');
+  const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
+  assert.equal(cap.speak, undefined, 'no browser-voice fallback');
+  mode = 'ok';
 });
 
 test('teardown', async () => {

@@ -42,7 +42,7 @@ process.env.ADMIN_EMAILS = 'stt-admin@example.com';
 const { setup } = await import('./helpers/setup.js');
 const t = await setup({ startWorker: false });
 const { request, auth, signupAdmin, base } = t;
-const { transcribeAudio, cleanTranscript, sttConfigured, pickFinalText, languageFromLive, scriptOf } = await import('../src/services/stt.js');
+const { transcribeAudio, cleanTranscript, sttConfigured, pickFinalText, languageFromLive, scriptOf, languageRetry } = await import('../src/services/stt.js');
 const { speakable, speechChunks } = await import('../src/services/speakable.js');
 let user;
 
@@ -96,6 +96,80 @@ test('Hindi speech written in Urdu script is decoded again as Hindi', async () =
   const ur = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'ur' });
   assert.equal(ur.text, 'مجھے میری رپورٹ بتاؤ');
   answers = null;
+});
+
+test('Hindi misheard as Spanish is decoded again as Hindi (live call, 2026-12-07: "¿Aboquea que finish?")', async () => {
+  sttRequests.length = 0;
+  // Bhavesh's account language is 'en': the retry must still fire for a
+  // language he does not speak, and the retry is a transcription, never a translation.
+  answers = [{ text: '¿Aboquea que finish?', language: 'spanish' }, { text: 'अब हो गया क्या फिनिश?', language: 'hindi' }];
+  const out = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'en' });
+  assert.equal(out.text, 'अब हो गया क्या फिनिश?');
+  assert.equal(out.language, 'hindi');
+  assert.equal(sttRequests.length, 2);
+  assert.equal(sttRequests[1].language, 'hi');
+  assert.equal(sttRequests[1].path, '/openai/v1/audio/transcriptions');
+  answers = null;
+});
+
+test('languageRetry: Indic confusables are retried as Hindi; a speaker of that language keeps it', () => {
+  for (const detected of ['marathi', 'bengali', 'gujarati', 'tamil', 'telugu', 'kannada', 'malayalam', 'odia', 'assamese', 'maithili', 'bhojpuri', 'mr', 'bn', 'gu', 'ta', 'te', 'kn', 'ml', 'or', 'as']) {
+    assert.equal(languageRetry({ detected, text: 'kuch bolo', userLanguage: 'en' }), 'hi', detected);
+    assert.equal(languageRetry({ detected, text: 'kuch bolo', userLanguage: 'hi' }), 'hi', detected);
+  }
+  // The user really speaking that language keeps it (name vs code both checked)
+  assert.equal(languageRetry({ detected: 'bengali', text: 'ami bhalo achi', userLanguage: 'bn' }), null);
+  assert.equal(languageRetry({ detected: 'punjabi', text: 'ki haal hai', userLanguage: 'pa' }), null);
+  assert.equal(languageRetry({ detected: 'spanish', text: 'hola, ¿qué tal?', userLanguage: 'es' }), null);
+  assert.equal(languageRetry({ detected: 'marathi', text: 'kasa aahes', userLanguage: 'mr' }), null);
+  // English is never retried (the common case: the user really spoke English)
+  assert.equal(languageRetry({ detected: 'english', text: 'check my report', userLanguage: 'en' }), null);
+  assert.equal(languageRetry({ detected: 'english', text: 'check my report', userLanguage: 'hi' }), null);
+  // Hindi and Urdu-script Hindi still behave as before
+  assert.equal(languageRetry({ detected: 'turkish', text: 'bekle', userLanguage: 'en' }), 'hi');
+  assert.equal(languageRetry({ detected: 'urdu', text: 'مجھے بتاؤ', userLanguage: 'ur' }), null);
+  assert.equal(languageRetry({ detected: 'english', text: 'مجھے بتاؤ', userLanguage: 'hi' }), 'hi');
+});
+
+test('the style prompt follows the forced language, not the account language', async () => {
+  sttRequests.length = 0;
+  nextAnswer = { text: 'मेरा नाम भावेश है', language: 'hindi' };
+  // Account language 'en' but the live bubble already showed Hindi: the
+  // prompt sent with the forced-Hindi request must be the Hindi one, or
+  // Whisper is biased back toward English.
+  const out = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'en', language: 'hi' });
+  assert.equal(out.text, 'मेरा नाम भावेश है');
+  assert.match(sttRequests[0].prompt, /हाँ भाई/);
+  assert.doesNotMatch(sttRequests[0].prompt, /Okay, my name is/);
+});
+
+test('call: after a Hindi turn, the next turn is prompted in Hindi (call language, not account)', async () => {
+  nextAnswer = { text: 'मेरी रिपोर्ट का स्टेटस बताओ', language: 'hindi' };
+  sttRequests.length = 0;
+  const call = await request.post('/v1/calls').set(auth(user.token)).send({ voiceId: null });
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);
+  const frames = [];
+  ws.on('message', (raw, isBinary) => { if (!isBinary) frames.push(JSON.parse(raw.toString())); });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'auth', token: user.token, caps: ['playback', 'eot'] }));
+  await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'listening'), 'listening');
+  for (let i = 0; i < 4; i += 1) ws.send(Buffer.alloc(30_000, i + 1));
+  await new Promise((r) => setTimeout(r, 300));
+  ws.send(JSON.stringify({ type: 'eot', uid: 'u-prompt-1' }));
+  await waitFor(() => frames.some((f) => f.type === 'caption' && f.role === 'assistant'), 'first reply');
+  ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
+  await new Promise((r) => setTimeout(r, 300));
+  // Second turn, no live words: the prompt must follow the Hindi the call
+  // is now in, not the account's English.
+  nextAnswer = { text: 'theek hai', language: 'hindi' };
+  const before = sttRequests.length;
+  for (let i = 0; i < 4; i += 1) ws.send(Buffer.alloc(30_000, i + 1));
+  await new Promise((r) => setTimeout(r, 300));
+  ws.send(JSON.stringify({ type: 'eot', uid: 'u-prompt-2' }));
+  await waitFor(() => sttRequests.length > before, 'second transcription');
+  assert.match(sttRequests[before].prompt, /हाँ भाई/, 'second turn prompted in Hindi');
+  ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
+  ws.close();
 });
 
 test('silence hallucinations on tiny clips are dropped, real speech kept', () => {

@@ -123,7 +123,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
           } else if (message.type === 'audio_end') {
             endAudioLineWhenPlayed();
           } else if (message.type === 'stt_fallback') {
-            // The server's Whisper is down or out of free requests: listen on the device
+            // The server's Whisper is down or out of free requests: listen on the device,
+            // in the language the server last heard - never silently back to English.
+            if (message.lang) setHeardLanguage(message.lang);
             useDeviceListening();
           } else if (message.type === 'caption' && message.role === 'assistant' && message.final !== false) {
             onEvent(message);

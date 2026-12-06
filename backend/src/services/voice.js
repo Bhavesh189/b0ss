@@ -301,9 +301,20 @@ export async function createCall(userId, { voiceId = null, chatId = null, ringId
 }
 
 let lastWarmAt = 0;
-/** One tiny synthesis at most every 2 minutes keeps the edge-tts connection warm. */
-export function warmEdgeVoice() {
-  if (!edgeConfigured() || Date.now() - lastWarmAt < 120_000) return;
+/** Tests: forget the last warm-up, so the throttle can be exercised. */
+export function resetWarmEdgeVoice() {
+  lastWarmAt = 0;
+}
+/**
+ * One tiny synthesis keeps the edge-tts connection warm. At call start the
+ * gap is 2 minutes; while a call is running, a reply warms it again (short
+ * gap) so the real first sentence lands on a warm connection - every /speak
+ * opens a fresh connection to Microsoft, so a single warm-up at call start
+ * does not cover replies minutes later (live call, 2026-12-07: cold first
+ * byte 4.7 s, 8 aborted streams in 10 minutes).
+ */
+export function warmEdgeVoice({ minGapMs = 120_000 } = {}) {
+  if (!edgeConfigured() || Date.now() - lastWarmAt < minGapMs) return;
   lastWarmAt = Date.now();
   edgeSpeech('Hi.', { timeoutMs: 10000 }).catch(() => {});
 }
@@ -751,14 +762,22 @@ export function attachVoiceServer(httpServer) {
 
     /** Whole-utterance STT: exactly what was said, in the language and script spoken. */
     async function transcribe(chunk, { language = null } = {}) {
-      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: userLanguage ?? lang.code, userName, language });
+      // The style prompt follows the language actually being spoken on this
+      // call (the previous turn's language), not only the account language:
+      // once the user speaks Hindi, the next turn is prompted in Hindi
+      // instead of the account's English. The account language is the
+      // fallback while the call is still in English.
+      const promptLanguage = (lang.code && lang.code !== 'en') ? lang.code : (userLanguage ?? lang.code);
+      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: promptLanguage, userName, language });
       if (out?.error) {
         // Groq down or both free models used up: after two misses in a row the
         // client listens with the browser's recogniser for the rest of the call.
         sttFailures += 1;
         if (!sttOff && (sttFailures >= 2 || out.error === 'limit')) {
           sttOff = true;
-          send({ type: 'stt_fallback', reason: out.error });
+          // The device recogniser must start in the language the server last
+          // heard - never silently back to English for a Hindi speaker.
+          send({ type: 'stt_fallback', reason: out.error, lang: lang.code });
         }
         return null;
       }
@@ -810,7 +829,11 @@ export function attachVoiceServer(httpServer) {
           // plays. Errors / no first audio within EDGE_TTS_TIMEOUT_MS: the client
           // voice speaks the reply instead.
           const [first, rest] = splitFirstSentence(say);
-          const audio = await edgeSpeech(first, { voice: edge, lang: langCode });
+          // The first sentence gets the same floor as the rest and the /tts
+          // preview (8 s): a cold Edge connection takes ~4.7 s to its first
+          // byte, which the old 4.5 s budget aborted - every reply fell back
+          // to the browser voice (live call, 2026-12-07).
+          const audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
           if (stale()) return { interrupted: true, sent };
           if (audio) {
             sent = true;
@@ -949,6 +972,9 @@ export function attachVoiceServer(httpServer) {
       await saveToChat('user', text);
       busy = true;
       send({ type: 'state', state: 'thinking' });
+      // Warm the Edge voice while the model thinks, so the reply's first
+      // sentence does not pay the cold-start cost (see warmEdgeVoice).
+      warmEdgeVoice({ minGapMs: 15_000 });
       const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang: turnLang, userId: authed.userId, callId, chatId, free: Boolean(gate?.free), userName });
       // The user said more while B0SS was thinking: that newer turn answers both.
       if (isStale() || ws.readyState !== 1) return;

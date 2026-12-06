@@ -4,10 +4,16 @@
  * EDGE_TTS_URL). It speaks English, Hindi and other languages with one voice.
  *
  * Off when EDGE_TTS_URL is empty. Any error or no audio within
- * EDGE_TTS_TIMEOUT_MS (default 3 s) returns null, so the caller falls back to
- * the browser / on-device voice. Nothing is cached or logged.
+ * EDGE_TTS_TIMEOUT_MS (default 4.5 s) returns null, so the caller falls back to
+ * the browser / on-device voice. Nothing is cached; failures are logged at
+ * debug level (status / timing only, never the text).
+ *
+ * Note the timeout is a first-byte budget, and a cold Edge connection takes
+ * ~4.7 s to its first byte (live, 2026-12-07), so callers that must hear the
+ * server voice pass a higher floor (8 s) - see voice.js speak().
  */
 import { config } from '../config/env.js';
+import { logger } from '../lib/logger.js';
 import { pronounce } from './speakable.js';
 
 export const EDGE_VOICE_PREFIX = 'edge:';
@@ -43,11 +49,20 @@ export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = '
       signal: controller.signal,
     });
     clearTimeout(firstByte);
-    if (!res?.ok) return null;
+    if (!res?.ok) {
+      // Silent nulls used to hide every Edge failure (live call, 2026-12-07:
+      // 8 aborted streams, no line in the log): record why, at debug level.
+      logger.debug({ status: res?.status, voice }, 'edge tts unavailable');
+      return null;
+    }
     const buffer = Buffer.from(await res.arrayBuffer());
-    if (buffer.length < 200) return null; // not real audio
+    if (buffer.length < 200) {
+      logger.debug({ bytes: buffer.length, voice }, 'edge tts returned no audio');
+      return null; // not real audio
+    }
     return { buffer, mimeType: 'audio/mpeg' };
-  } catch {
+  } catch (err) {
+    logger.debug({ err: err?.message, voice, timeoutMs }, 'edge tts failed');
     return null;
   } finally {
     clearTimeout(firstByte);

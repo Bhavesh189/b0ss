@@ -36,6 +36,39 @@ test('Whisper / server STT: a "listening…" bubble fills in with the final text
   assert.equal(s.status, 'sent');
 });
 
+test('a new turn after a pause replaces the old words (never the previous utterance)', () => {
+  let s = null;
+  s = nextLiveTurn(s, interim('haan bhai ye bug report check karo'), 0);
+  s = nextLiveTurn(s, interim('haan bhai ye bug report check karo please'), 500);
+  assert.equal(s.text, 'haan bhai ye bug report check karo please');
+  // The next turn starts after a pause, while the old turn's final caption
+  // is still on its way (STT runs after end-of-turn): its first short words
+  // are a prefix of the old turn, and must replace it, not be grown back
+  // into it (live, 2026-12-07).
+  s = nextLiveTurn(s, interim('haan'), 3000);
+  assert.equal(s.text, 'haan');
+  s = nextLiveTurn(s, interim('haan bhai'), 3400);
+  assert.equal(s.text, 'haan bhai');
+  // Within one turn, a shorter revision still keeps the longer guess
+  s = nextLiveTurn(s, interim('haan'), 3500);
+  assert.equal(s.text, 'haan bhai');
+});
+
+test('a late "listening…" after a pause starts a fresh turn instead of keeping old words', () => {
+  let s = nextLiveTurn(null, interim('example.com ka recon karo'), 0);
+  s = nextLiveTurn(s, interim(LISTENING), 3000);
+  assert.deepEqual(s, { text: LISTENING, status: 'listening', at: 3000 });
+});
+
+test('sent bubble hides when its saved copy is worded differently (Whisper vs live words)', () => {
+  const sentAt = Date.parse('2026-12-03T13:00:10Z');
+  const s = { text: 'meri awaaz a rahi hai', status: 'sent', at: sentAt };
+  // Whisper's saved copy, created just after the bubble went sent
+  assert.equal(showLiveTurn(s, [{ role: 'user', content: 'मेरी आवाज़ आ रही है', createdAt: '2026-12-03T13:00:10Z' }]), false);
+  // A message saved before the bubble went sent is a different turn: the bubble stays
+  assert.equal(showLiveTurn(s, [{ role: 'user', content: 'kuch aur', createdAt: '2026-12-03T13:00:05Z' }]), true);
+});
+
 test('no words heard: the listening bubble goes away (at once on an empty result, else after a timeout)', () => {
   assert.equal(nextLiveTurn({ text: LISTENING, status: 'listening', at: 0 }, interim(''), 10), null);
   const s = nextLiveTurn(null, interim(LISTENING), 0);
