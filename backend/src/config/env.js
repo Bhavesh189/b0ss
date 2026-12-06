@@ -100,6 +100,14 @@ const schema = z.object({
   // tokens (the cap becomes a compaction point, not a stop). This is the
   // runaway guard: after this many phases the hunt ends with a summary.
   NONSTOP_MAX_PHASES: int(20),
+  // Keep-hunting guard (Bhavesh, 2026-12-06): a non-stop hunt ends early only
+  // when its coverage checklist is complete. Otherwise the model is nudged
+  // back with the next uncovered playbook/asset; after this many consecutive
+  // nudges with no tool work the hunt ends anyway (logged), so a model that
+  // refuses to test can never loop forever.
+  KEEP_HUNTING_MAX_NUDGES: int(5),
+  // In-scope assets in the coverage checklist (first N, in scope order).
+  COVERAGE_MAX_ASSETS: int(10),
 
   // --- Spending control (tokens are prompt + completion as reported by the provider) ---
   // Free tokens every account gets per calendar month (UTC), used before the purchased

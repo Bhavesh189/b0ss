@@ -43,6 +43,7 @@ import { huntSpendForJob } from './metering.js';
 import { perMessageTokenCap } from './platformState.js';
 import { userData } from '../storage/userData.js';
 import { playbookPromptBlock } from './playbooks.js';
+import { checkCoverage, coverageNudgeText, toolActivityFromCall } from './huntCoverage.js';
 
 const WAITING = Symbol('waiting-for-user');
 
@@ -654,10 +655,16 @@ export async function runTurn(job) {
   let huntDoneReason = checkpoint.huntDoneReason ?? null;
   let reportWritten = checkpoint.reportWritten ?? false; // a write_report already landed this hunt
   let toolsUsed = checkpoint.toolsUsed ?? []; // tool names, for the end-of-hunt report
-  let stalls = 0; // final answers in a row with no tool call (non-stop only)
+  // Keep-hunting guard (Bhavesh, 2026-12-06): what this hunt actually tested,
+  // and how many consecutive "continue" nudges the model ignored. A non-stop
+  // hunt ends early only when its coverage checklist is complete (or the
+  // nudge bound is hit); both live in the checkpoint so a resumed turn keeps them.
+  let coverageActivity = checkpoint.coverageActivity ?? []; // { tool, host, playbookId?, command? } per settled tool call
+  let nudges = checkpoint.nudges ?? 0; // consecutive nudges with no tool work
+  let totalNudges = checkpoint.totalNudges ?? 0;
   let huntOutcome = null; // completed | phase_cap | budget | stopped — for the final summary
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed });
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges });
   let lastSegment = null; // the newest reply bubble already saved in this turn
 
   // Text written so far becomes its own bubble, so what comes next (after a card,
@@ -794,6 +801,7 @@ export async function runTurn(job) {
         phase += 1;
         steps = 0;
         phaseTokens = 0;
+        nudges = 0; // a new phase is a fresh start, not a stall
         transcript = await compactHistory(transcript);
         transcript.push({ role: 'system', content: NONSTOP_CONTINUE });
         await appendHuntLog(userId, chatId, { kind: 'phase', jobId: String(job._id), phase, steps, tokensUsed, ...machineSnapshot() });
@@ -851,26 +859,40 @@ export async function runTurn(job) {
         if (await takeNewInputs()) continue;
         transcript.pop();
         if (!nonStop) break;
-        // Non-stop: a final answer is a progress update, not the end. Keep
-        // hunting — unless the model has nothing left to add twice in a row,
-        // in which case the scope is, for it, exhausted.
-        stalls += 1;
-        if (stalls >= 2) {
+        // Keep-hunting guard (Bhavesh, 2026-12-06): a final answer is a
+        // progress update, not the end. The hunt ends here only when the
+        // coverage checklist is complete (every playbook ran against every
+        // in-scope asset) — otherwise the model is nudged back with the next
+        // uncovered check. The nudge bound stops a model that refuses to
+        // test from looping forever; the end reason says so, in the summary
+        // and in the hunt log.
+        const coverage = await checkCoverage(userId, chatId, coverageActivity);
+        if (coverage.complete) {
           huntOutcome = 'completed';
-          huntDoneReason = huntDoneReason ?? 'The agent had nothing more to add.';
+          huntDoneReason =
+            coverage.total === 0
+              ? 'Nothing in scope to test.'
+              : `Scope exhausted: all ${coverage.total} coverage checks ran (coverage ${coverage.covered}/${coverage.total}).`;
           break;
         }
-        transcript.push({ role: 'system', content: NONSTOP_CONTINUE });
+        if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
+          huntOutcome = 'completed';
+          huntDoneReason = `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}.`;
+          break;
+        }
+        nudges += 1;
+        totalNudges += 1;
+        transcript.push({ role: 'system', content: coverageNudgeText(coverage) });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...machineSnapshot() });
         await save();
         continue;
       }
-      stalls = 0; // a tool call means the hunt is still moving
-
       // Tool calls run ONE AT A TIME (the server has 1 GB RAM): each starts as soon as the
       // previous one finishes, then all results are fed back together.
       const results = [];
       const settled = [];
       const newFindings = []; // confirmed bugs from this round of tool calls
+      let roundDidCoverageWork = false; // a testing tool ran (resets the nudge count — see below)
       for (const tc of res.toolCalls) {
         const toolDef = tools.find((t) => t.name === tc.name);
         const args = JSON.parse(tc.arguments || '{}');
@@ -888,6 +910,16 @@ export async function runTurn(job) {
         const result = await runTool(ctx, tools, tc);
         const toolMs = Date.now() - toolStarted;
         toolsUsed.push(tc.name);
+        // Keep-hunting guard: record what this call actually tested (only a
+        // call that reached its target counts — a refused/failed call proved
+        // nothing about the asset). Coverage is decided from this, not claims.
+        if (result?.ok !== false) {
+          const activity = toolActivityFromCall(tc.name, args, result);
+          if (activity) {
+            coverageActivity.push(activity);
+            roundDidCoverageWork = true; // the hunt is still moving (see below)
+          }
+        }
         // The hunt's report landed (or the agent is about to end the hunt
         // without one — see the auto-report at the end of runTurn).
         if (tc.name === 'write_report' && result?.ok) {
@@ -934,6 +966,13 @@ export async function runTurn(job) {
       // LLM call, the results are already durable for the next turn.
       await persistPendingToolResults(userId, chatId, settled).catch(() => {});
 
+      // A testing tool ran this round, so the hunt is still moving: the
+      // consecutive-nudge count resets. hunt_complete and write_report do NOT
+      // reset it — they are finish attempts, not testing, so a model that
+      // keeps calling hunt_complete reaches the nudge bound instead of
+      // looping forever.
+      if (roundDidCoverageWork) nudges = 0;
+
       const waiting = results.find((r) => r.result?.waiting);
       if (waiting) {
         // The job was already set to `waiting` by createApproval; stop here.
@@ -945,13 +984,30 @@ export async function runTurn(job) {
         await save();
         throw new WaitingError();
       }
-      // Non-stop only: the agent itself says the scope is exhausted.
+      // Non-stop only: the agent itself says the scope is exhausted. The
+      // keep-hunting guard checks the claim against the coverage checklist
+      // first — hunt_complete with open checks is a nudge, not an end.
       const done = results.find((r) => r.result?.huntComplete);
       if (done) {
-        huntOutcome = 'completed';
-        huntDoneReason = done.result.reason ?? 'Scope exhausted.';
+        const coverage = await checkCoverage(userId, chatId, coverageActivity);
+        if (coverage.complete) {
+          huntOutcome = 'completed';
+          huntDoneReason = done.result.reason ?? 'Scope exhausted.';
+          await save();
+          break;
+        }
+        if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
+          huntOutcome = 'completed';
+          huntDoneReason = `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}.)`;
+          await save();
+          break;
+        }
+        nudges += 1;
+        totalNudges += 1;
+        transcript.push({ role: 'system', content: coverageNudgeText(coverage, { huntCompleteCalled: true }) });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, huntCompleteRejected: true, ...machineSnapshot() });
         await save();
-        break;
+        continue;
       }
       if (!res.toolCalls.every((tc) => isQuietTool(tc.name))) {
         await emitStatus(userId, chatId, 'thinking', turn.label === 'Thinking…' ? 'Reviewing results…' : turn.label, 'think');

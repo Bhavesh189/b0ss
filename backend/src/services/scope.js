@@ -94,7 +94,8 @@ function cidrContains(cidr, ip) {
   return (ipv4ToInt(base) & mask) === (ipv4ToInt(ip) & mask);
 }
 
-function assetMatches(asset, host) {
+/** Matches a scope asset against a host (wildcard, URL host + subdomains, CIDR). Exported for the keep-hunting guard, which uses the same rule. */
+export function assetMatches(asset, host) {
   const id = String(asset.identifier).trim().toLowerCase();
   if (!id || !host) return false;
   if (id.startsWith('*.')) return host === id.slice(2) || host.endsWith(id.slice(1)); // *.example.com

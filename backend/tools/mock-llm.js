@@ -21,9 +21,18 @@ const PORT = Number(process.env.MOCK_LLM_PORT ?? 11434);
 export const requests = [];
 export const searchRequests = [];
 let btCalls = 0; // budget-test probe calls (unique tool-call ids per round)
+let kgCalls = 0; // keep-hunting-guard test calls (unique tool-call ids per round)
 
-const TARGET = 'http://127.0.0.1:11435/target-page';
-const PROTECTED = 'http://127.0.0.1:11435/protected';
+// Fake target pages live on the HackerOne mock: in tests that is
+// TEST_PORT_BASE + 1 (setup.js), standalone it is MOCK_HACKERONE_PORT
+// (default 11435). A hardcoded 11435 broke every guard-test fetch when the
+// suite ran on a moved port base (connection refused -> no coverage
+// activity -> the guard could never complete), so derive it here.
+const H1_PORT = process.env.TEST_PORT_BASE
+  ? Number(process.env.TEST_PORT_BASE) + 1
+  : Number(process.env.MOCK_HACKERONE_PORT ?? 11435);
+const TARGET = `http://127.0.0.1:${H1_PORT}/target-page`;
+const PROTECTED = `http://127.0.0.1:${H1_PORT}/protected`;
 
 function lastUserText(messages) {
   const m = [...messages].reverse().find((x) => x.role === 'user');
@@ -101,6 +110,59 @@ function decide(messages) {
       return { content: '', toolCalls: [{ id: 'call_ns2', name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Tested everything in scope: search, login, profile. One P1 found and reported.' }) }] };
     }
     return { content: 'Done.', toolCalls: [] };
+  }
+  // Keep-hunting guard test (see test/keep-hunting-guard.test.js): the model
+  // does minimal recon, tries to finish early ("Nothing more to add."), then
+  // — after each nudge naming the next uncovered check — works that check
+  // (get_playbook + http_fetch on the mock target page) until the checklist
+  // is complete and hunt_complete is accepted. The "stubborn" variant never
+  // does any more work: every nudge gets another final answer, so the hunt
+  // must end on the nudge bound with the reason logged.
+  if (/keep hunting guard stubborn test/i.test(user)) {
+    if (!hasToolCall(messages, 'http_probe')) {
+      return { content: '', toolCalls: [{ id: 'call_kg_s1', name: 'http_probe', arguments: JSON.stringify({ target: '127.0.0.1' }) }] };
+    }
+    return { content: 'Nothing more to add.', toolCalls: [] };
+  }
+  if (/keep hunting guard test/i.test(user)) {
+    const worked = new Set(
+      messages
+        .flatMap((m) => (m.role === 'assistant' ? (m.tool_calls ?? []) : []))
+        .filter((tc) => tc.function?.name === 'get_playbook')
+        .map((tc) => {
+          try {
+            return JSON.parse(tc.function.arguments).bugClass;
+          } catch {
+            return '';
+          }
+        }),
+    );
+    if (!hasToolCall(messages, 'http_probe')) {
+      return { content: '', toolCalls: [{ id: 'call_kg1', name: 'http_probe', arguments: JSON.stringify({ target: '127.0.0.1' }) }] };
+    }
+    const saidNothingMore = messages.some((m) => m.role === 'assistant' && /Nothing more to add/.test(String(m.content)));
+    // NOTE: the agent pops its own final answer out of the transcript before
+    // nudging (agent.js), so "said it" cannot be seen here — the nudge
+    // itself is the proof the model tried to finish.
+    const nudged = messages.some((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    if (!saidNothingMore && !nudged) return { content: 'Nothing more to add.', toolCalls: [] };
+    // Work the check the latest nudge named (once per item)…
+    const nudge = [...messages].reverse().find((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    const match = nudge?.content?.match(/Next uncovered check: (\S+) on (\S+)/);
+    if (match) {
+      const [, playbookId] = match;
+      if (!worked.has(playbookId)) {
+        kgCalls += 1;
+        return { content: '', toolCalls: [
+          { id: `call_kg_${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: playbookId, target: TARGET }) },
+          { id: `call_kg_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) },
+        ] };
+      }
+    }
+    // …otherwise try to finish. Before the checklist is complete the guard
+    // must reject this (nudge); once all ten playbooks ran, it must accept.
+    kgCalls += 1;
+    return { content: '', toolCalls: [{ id: `call_kg_done${kgCalls}`, name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Coverage checklist complete: every playbook ran against the asset.' }) }] };
   }
   // Budget test (infinity round, steps 5c/5d): keep probing until the turn
   // dies on budget; the next turn must still see the last probe results
