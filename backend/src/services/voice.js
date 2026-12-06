@@ -834,7 +834,16 @@ export function attachVoiceServer(httpServer) {
           // byte and occasionally over 8 s (live, 2026-12-07: 8.0 s on a
           // Hindi reply), which the old 4.5 s budget aborted - every reply
           // fell back to the browser voice (live call, 2026-12-07).
-          const audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+          let audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+          if (!audio && !stale() && Date.now() - startedAt < 5000) {
+            // The Edge service sometimes closes the connection before any
+            // audio (close 1006, live 2026-12-07): a fresh connection
+            // usually works, so one quick retry before falling back to the
+            // browser voice. Only when the first attempt failed fast - after
+            // a slow timeout the service is slow, not flaky, and the user
+            // should not wait twice.
+            audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+          }
           if (stale()) return { interrupted: true, sent };
           if (audio) {
             sent = true;

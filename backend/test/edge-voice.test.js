@@ -29,6 +29,7 @@ const sidecar = http.createServer((req, res) => {
   req.on('end', () => {
     { const b = JSON.parse(body || '{}'); if (b.text === 'Hi.') warmups.push(1); else if (b.text) heard.push(b); } // the call-start warm-up 'Hi.' is not a reply
     if (mode === 'error') return res.writeHead(502).end('no');
+    if (mode === 'flaky' && heard.filter((h) => h.text !== 'Hi.').length === 1) return res.writeHead(502).end('no'); // first reply fails fast (live: Edge close 1006), the retry works
     const send = () => res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(Buffer.alloc(2000, 7));
     if (mode === 'slow') setTimeout(send, 2500);
     else if (mode === 'slow5') setTimeout(send, 5000); // a cold Edge first byte (live: 4.7 s)
@@ -213,6 +214,26 @@ test('on a call: a very cold Edge first byte (10 s) still plays Andrew - the 15 
   assert.ok(frames.some((f) => f.type === 'audio' && f.mimeType === 'audio/mpeg'), 'server audio sent despite the 10 s first byte');
   const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
   assert.equal(cap.speak, undefined, 'no browser-voice fallback');
+  mode = 'ok';
+});
+
+test('on a call: a fast Edge failure (502 / connection closed) retries once and still plays Andrew', async () => {
+  config.EDGE_TTS_URL = sidecarUrl;
+  const u = await signup('Call Voice Flaky');
+  await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
+  const chatId = (await request.post('/v1/chats').set(auth(u.token)).send({})).body.id;
+
+  // Live (2026-12-07): the Edge service closed the connection before any
+  // audio (close 1006) on a Hindi reply, so the first sentence fell back
+  // to the browser voice even though the floor was 15 s. A fresh
+  // connection usually works, so one quick retry must save the reply.
+  mode = 'flaky';
+  heard.length = 0;
+  const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: the hunt is slow today.');
+  assert.ok(frames.some((f) => f.type === 'audio' && f.mimeType === 'audio/mpeg'), 'server audio sent after the retry');
+  const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
+  assert.equal(cap.speak, undefined, 'no browser-voice fallback');
+  assert.equal(heard.filter((h) => h.text !== 'Hi.').length, 2, 'exactly one retry');
   mode = 'ok';
 });
 
