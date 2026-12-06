@@ -22,6 +22,8 @@ import { AppError } from '../lib/errors.js';
 import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm, toWireToolCall } from './llm.js';
 import { buildTools, toolSchemas, runTool, logActivity } from './tools.js';
 import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, rememberPreferredName, huntLessonsBlock } from './memory.js';
+import { agentMemoryBlock, postHuntPersist } from './agentMemory.js';
+import { hypothesisBlock, reflectPrompt, readHypotheses } from './reasoningLoop.js';
 import { resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
@@ -340,12 +342,21 @@ async function takeInbox(jobId) {
  * parent: re-queues it when it was waiting on this child (and no others), or,
  * when the parent turn already finished, starts a follow-up turn in the hunt
  * so the result is never dropped.
+ *
+ * Spend roll-up (gap 6): the child's token use is added to the parent's
+ * `payload.subagentTokens`, which the parent's budget checks read — a
+ * sub-agent burning tokens trips the parent hunt's cap, not just the user's
+ * balance. Coverage roll-up (gap 7): the child's testing activity rides along
+ * in the result so the parent's keep-hunting guard can count it.
  */
-async function deliverToParent(job, summary) {
+async function deliverToParent(job, summary, { tokensUsed = 0, coverageActivity = [] } = {}) {
   if (!job.parentJobId) return;
-  const result = { title: job.title, summary: summary.slice(0, 4000), jobId: String(job._id) };
+  const result = { title: job.title, summary: summary.slice(0, 4000), jobId: String(job._id), tokensUsed, tested: coverageActivity.length > 0, coverageActivity: coverageActivity.slice(0, 100) };
   const pushed = await Job.updateOne({ _id: job.parentJobId }, { $push: { 'payload.subagentResults': result } });
   if (!pushed.matchedCount) return;
+  if (tokensUsed > 0) {
+    await Job.updateOne({ _id: job.parentJobId }, { $inc: { 'payload.subagentTokens': tokensUsed, 'payload.subagentCalls': 1 } });
+  }
   await Job.updateOne({ _id: job.parentJobId, 'waitingFor.subagents': job._id }, { $pull: { 'waitingFor.subagents': job._id } });
   const parent = await Job.findById(job.parentJobId);
   if (!parent) return;
@@ -663,8 +674,16 @@ export async function runTurn(job) {
   let nudges = checkpoint.nudges ?? 0; // consecutive nudges with no tool work
   let totalNudges = checkpoint.totalNudges ?? 0;
   let huntOutcome = null; // completed | phase_cap | budget | stopped — for the final summary
+  // Gap 6: tokens the hunt's sub-agents spent, rolled up onto this job's
+  // payload by deliverToParent. Refreshed from the job doc each loop
+  // iteration (it changes while this turn waits on a child); the budget
+  // checks below read it, so sub-agent spend trips the hunt's cap just like
+  // the parent's own calls. The phase baseline stops one phase's sub-agent
+  // spend from tripping the next phase's boundary.
+  let subagentTokens = 0;
+  let subagentTokensAtPhaseStart = checkpoint.subagentTokensAtPhaseStart ?? 0;
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges });
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, subagentTokensAtPhaseStart });
   let lastSegment = null; // the newest reply bubble already saved in this turn
 
   // Text written so far becomes its own bubble, so what comes next (after a card,
@@ -708,7 +727,7 @@ export async function runTurn(job) {
     // A card answered while the turn was already running again (it woke up for a message).
     const late = await takeInbox(job._id);
     if (late.decision) await applyDecision(late.decision);
-    for (const r of late.results) transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
+    await absorbSubagentResults(late.results);
     const inputs = await takePendingInputs(userId, chatId, job._id);
     if (!inputs.length) {
       if (late.decision || late.results.length) await save();
@@ -727,6 +746,30 @@ export async function runTurn(job) {
     transcript.push({ role: 'system', content: 'The user sent the message(s) above while you were working. Take them into account together with the task and answer everything in one reply (do not answer each separately, do not repeat what you already said).' });
     await save();
     return true;
+  };
+
+  /**
+   * Folds finished sub-agents into this turn (gap 7): each summary reaches
+   * the next LLM call as a user message, and any testing the child did counts
+   * toward this hunt's coverage. A child that finished without testing
+   * anything is re-nudged — its assigned work is still open — bounded by the
+   * same nudge cap as the keep-hunting guard (a model that keeps spawning
+   * empty sub-agents reaches the bound and the hunt ends instead of looping).
+   */
+  const absorbSubagentResults = async (results) => {
+    for (const r of results ?? []) {
+      transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
+      coverageActivity = mergeSubagentCoverage(coverageActivity, r);
+      if (nonStop && r.tested === false) {
+        const coverage = await checkCoverage(userId, chatId, coverageActivity);
+        if (!coverage.complete) {
+          transcript.push({ role: 'system', content: subagentEmptyNudgeText(r, coverage) });
+          nudges += 1;
+          totalNudges += 1;
+          await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, subagentEmpty: true, subagentTitle: r.title, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...machineSnapshot() });
+        }
+      }
+    }
   };
 
   try {
@@ -751,6 +794,10 @@ export async function runTurn(job) {
       const history = (await allMessages(userId, chatId)).filter((m) => m.id !== userMessage.id && !m.notice); // predefined recharge replies are not the AI's words
       const memories = await memoryContextBlock(userId, userMessage.content);
       const lessons = await huntLessonsBlock(userId, scope).catch(() => '');
+      // File-based agent memory (human-hunter round): durable learnings +
+      // today's notes + per-target notes, read once at hunt start. Folded
+      // into this turn's transcript — no extra LLM call.
+      const agentMemory = await agentMemoryBlock(userId, scope.assets?.[0]?.identifier ?? null).catch(() => '');
       // Reactions the user left since the last turn: told to the agent once (taken = cleared).
       const reactionNotes = await takeReactionNotes(userId, chatId);
       transcript = [
@@ -765,15 +812,14 @@ export async function runTurn(job) {
       // instead of making the agent re-run the tools. Taken = cleared.
       const pending = await takePendingToolResults(userId, chatId).catch(() => []);
       if (pending.length) transcript.push({ role: 'system', content: pendingResultsNote(pending) });
-      if (reactionNotes.length || pending.length) await save(); // checkpoint now, so a resumed job keeps the (already taken) note
+      if (agentMemory) transcript.push({ role: 'system', content: agentMemory });
+      if (reactionNotes.length || pending.length || agentMemory) await save(); // checkpoint now, so a resumed job keeps the (already taken) note
     }
 
     // A decision (approval / vault) or sub-agent result arrived while waiting: tell the agent and continue.
     const inbox = await takeInbox(job._id);
     if (inbox.decision) await applyDecision(inbox.decision);
-    for (const r of inbox.results) {
-      transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
-    }
+    await absorbSubagentResults(inbox.results);
     if (inbox.decision || inbox.results.length) await save();
 
     let lastDeltaAt = 0;
@@ -787,11 +833,14 @@ export async function runTurn(job) {
     for (;; steps += 1) {
       const freshJob = await Job.findById(job._id).lean();
       if (freshJob?.cancelRequested || freshJob?.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+      // Gap 6: what the hunt's sub-agents spent since this turn started (they
+      // roll it up onto this job while it waits on them).
+      subagentTokens = freshJob?.payload?.subagentTokens ?? 0;
       await takeNewInputs();
       if (!nonStop) {
         if (steps >= config.AGENT_MAX_STEPS) break;
-        if (tokensUsed > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
-      } else if (steps >= config.AGENT_MAX_STEPS || phaseTokens > budget) {
+        if (tokensUsed + subagentTokens > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
+      } else if (steps >= config.AGENT_MAX_STEPS || phaseTokens + (subagentTokens - subagentTokensAtPhaseStart) > budget) {
         // Phase boundary, NOT a stop: compact the history, start a fresh
         // phase and keep hunting. The 400K cap is a compaction point here.
         if (phase + 1 >= config.NONSTOP_MAX_PHASES) {
@@ -801,9 +850,17 @@ export async function runTurn(job) {
         phase += 1;
         steps = 0;
         phaseTokens = 0;
+        subagentTokensAtPhaseStart = subagentTokens; // this phase starts clean
         nudges = 0; // a new phase is a fresh start, not a stall
         transcript = await compactHistory(transcript);
         transcript.push({ role: 'system', content: NONSTOP_CONTINUE });
+        // Human-hunter round: reflect on the phase just ended and restate the
+        // open hypotheses, so the next phase follows leads instead of
+        // re-testing blindly. Pure prompt text — no extra LLM call.
+        transcript.push({ role: 'system', content: reflectPrompt(phase) });
+        const phaseHyps = await readHypotheses(userId, scope.assets?.[0]?.identifier ?? '').catch(() => []);
+        const hb = hypothesisBlock(phase, phaseHyps);
+        if (hb) transcript.push({ role: 'system', content: hb });
         await appendHuntLog(userId, chatId, { kind: 'phase', jobId: String(job._id), phase, steps, tokensUsed, ...machineSnapshot() });
         await save();
         continue;
@@ -1100,6 +1157,14 @@ export async function runTurn(job) {
     recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'done' } }); // never throws; don't delay the job's release
     // Memory extraction runs in the background; a failure must not fail the hunt.
     extractMemories(userId, chatId, await allMessages(userId, chatId)).catch((err) => logger.debug({ err: err.message }, 'memory extraction failed'));
+    // File-based agent memory (human-hunter round): fold the hunt's outcome
+    // into MEMORY.md + the daily note + the target note. Fire-and-forget,
+    // same as the Mongo memory extraction above — no extra LLM call.
+    postHuntPersist(userId, {
+      target: scope.assets?.[0]?.identifier ?? chat.title ?? null,
+      outcome: huntOutcome ?? 'completed',
+      findings: findings.map((f) => `${f.severity ?? ''} ${f.label ?? ''}`.trim()).filter(Boolean),
+    }).catch((err) => logger.debug({ err: err.message }, 'agent memory persist failed'));
     await Job.updateOne({ _id: job._id }, { $set: { usage: { promptTokens, completionTokens, steps } } });
     return { messageId: assistantMessage.id };
   } catch (err) {
@@ -1138,6 +1203,15 @@ export async function runTurn(job) {
         }
       }
       await appendHuntLog(userId, chatId, { kind: 'end', jobId: String(job._id), phase, outcome: huntOutcome, reason: code, findings: findings.length, tokensUsed, ...machineSnapshot() }).catch(() => {});
+      // File-based agent memory for hunts that stop early too (same
+      // fire-and-forget shape as the clean-end path above). NOTE: `scope`
+      // is declared inside the try block, so it is NOT visible here in the
+      // catch — the chat title is the target fallback for an early end.
+      postHuntPersist(userId, {
+        target: chat.title ?? null,
+        outcome: huntOutcome,
+        findings: findings.map((f) => `${f.severity ?? ''} ${f.label ?? ''}`.trim()).filter(Boolean),
+      }).catch((err) => logger.debug({ err: err.message }, 'agent memory persist failed'));
     }
     // The one free message failed before any reply reached the user (AI
     // provider error, AI not configured, rate limit): give it back, and don't
@@ -1165,10 +1239,53 @@ export async function runTurn(job) {
 // Sub-agents
 // ---------------------------------------------------------------------------
 
+/**
+ * How many sub-agents one parent job may have running at once (gap 6).
+ * Independent LLM-only work runs concurrently up to this cap; a further spawn
+ * is refused (rate_limited -> the parent sees `{ ok: false }` from the tool
+ * and carries on). The per-user cap in spawnSubagent still applies on top.
+ * Heavy tool runs are NOT covered here: they stay one-at-a-time behind the
+ * existing withHeavySlot rule in sandbox.js, which sub-agents share.
+ */
+export const AGENT_MAX_SUBAGENTS_PER_PARENT = 2;
+
+/**
+ * Merges one sub-agent result's testing activity into the parent's coverage
+ * activity (gap 7). A child that tested nothing contributes nothing — its
+ * empty finish is never coverage progress. Pure, exported for tests.
+ */
+export function mergeSubagentCoverage(activity, result) {
+  const extra = Array.isArray(result?.coverageActivity) ? result.coverageActivity : [];
+  return extra.length ? [...(activity ?? []), ...extra] : (activity ?? []);
+}
+
+/**
+ * The re-nudge for a sub-agent that finished without testing anything in
+ * scope (gap 7): its assigned work is still open, so the parent must cover
+ * the next uncovered check itself or re-delegate it with a sharper brief —
+ * never call hunt_complete on the strength of an empty summary. Pure,
+ * exported for tests. Names the next uncovered check in the same shape as
+ * coverageNudgeText, so the parent can act on it at once.
+ */
+export function subagentEmptyNudgeText(result, coverage) {
+  const next = coverage?.next;
+  return [
+    `[system] Sub-agent "${result?.title ?? 'helper'}" finished without testing anything in scope — no coverage activity was recorded, so its assigned work is still open.`,
+    next
+      ? `Next uncovered check: ${next.playbookId} on ${next.asset} — ${next.playbookName} (${next.checks} checks: ${(next.checkTitles ?? []).join('; ')}).`
+      : 'The coverage checklist has no uncovered check left.',
+    `Cover it yourself with your tools now, or delegate it again with a sharper brief. Do not call hunt_complete until the coverage checklist is complete.`,
+  ].join('\n');
+}
+
 export async function spawnSubagent(userId, { chatId, parentJobId, title, brief, depth = 1 }) {
   if (depth > config.AGENT_MAX_SUBAGENT_DEPTH) throw errors.validation('Sub-agent depth limit reached', { field: 'depth' });
   const running = await Job.countDocuments({ userId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
   if (running >= config.AGENT_MAX_CONCURRENT_JOBS_PER_USER) throw errors.rateLimited(60);
+  if (parentJobId) {
+    const siblings = await Job.countDocuments({ parentJobId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
+    if (siblings >= AGENT_MAX_SUBAGENTS_PER_PARENT) throw errors.rateLimited(60);
+  }
   const job = await enqueueJob(userId, { kind: 'subagent', chatId, title, payload: { brief, chatId }, depth, parentJobId });
   kickInlineWorker();
   return job;
@@ -1190,13 +1307,34 @@ export async function runSubagent(job) {
     { role: 'user', content: brief },
   ];
   let step = checkpoint.step ?? 0;
+  // Spend + coverage so far, restored on resume (a pause on our own
+  // sub-agent must not lose what this child already spent or tested).
+  let tokensUsed = checkpoint.tokensUsed ?? 0;
+  let promptTokens = checkpoint.promptTokens ?? 0;
+  let completionTokens = checkpoint.completionTokens ?? 0;
+  let coverageActivity = checkpoint.coverageActivity ?? [];
   // Results from our own sub-agents (resumed after waiting on them).
   const inbox = await takeInbox(job._id);
-  for (const r of inbox.results) messages.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
+  for (const r of inbox.results) {
+    messages.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
+    // A grandchild's testing counts as this child's testing (gap 7): it
+    // rolls up to the parent with this child's own activity on delivery.
+    coverageActivity = mergeSubagentCoverage(coverageActivity, r);
+    // …and its spend rolls up the same way (gap 6): the parent cap sees
+    // the whole subtree, not just this child's own calls. tokensUsed is
+    // checkpointed, so a second pause cannot lose or double-count it.
+    tokensUsed += r.tokensUsed ?? 0;
+  }
 
   let summary = '';
+  // Gap 6/7: the child's own spend and testing activity, rolled up to the
+  // parent on delivery (parent cap checks read the spend; the parent's
+  // keep-hunting guard counts the activity as coverage).
   for (; step < 12; step += 1) {
     const res = await chatCompletions({ messages, tools: toolSchemas(tools), stream: false });
+    tokensUsed += (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0);
+    promptTokens += res.usage?.prompt_tokens ?? 0;
+    completionTokens += res.usage?.completion_tokens ?? 0;
     if (!res.toolCalls?.length) {
       summary = res.content;
       break;
@@ -1206,16 +1344,23 @@ export async function runSubagent(job) {
     for (const tc of res.toolCalls) {
       const result = await runTool({ userId, chatId, job }, tools, tc);
       if (result?.waiting) waiting = true;
+      // Only a call that reached its target counts — a refused/failed call
+      // proved nothing about the asset (same rule as the parent's guard).
+      if (result?.ok !== false) {
+        const activity = toolActivityFromCall(tc.name, JSON.parse(tc.arguments || '{}'));
+        if (activity) coverageActivity.push(activity);
+      }
       messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 8000) });
     }
     summary = 'Completed tool work; see the hunt log for details.';
     if (waiting) {
       // Paused until our own sub-agent reports back (it re-queues this job).
-      await saveCheckpoint(job, { messages, step: step + 1 });
+      await saveCheckpoint(job, { messages, step: step + 1, tokensUsed, promptTokens, completionTokens, coverageActivity });
       throw new WaitingError();
     }
   }
-  await deliverToParent(job, summary);
+  await Job.updateOne({ _id: job._id }, { $set: { usage: { promptTokens, completionTokens, steps: step } } });
+  await deliverToParent(job, summary, { tokensUsed, coverageActivity });
   await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: job.title, status: 'done', progress: 1 } });
   return { summary: summary.slice(0, 4000) };
 }

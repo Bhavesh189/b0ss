@@ -118,8 +118,13 @@ RUN apk add --no-cache chromium \
  && chmod +x /build/chromium/chrome.sh
 
 # ---- runtime: binaries + templates + wordlists + chromium, nothing else ---
+# Script interpreters for the agent's own scripts (human-hunter round):
+# bash, python3 and node (Alpine packages, ~100 MB together; node ships
+# without npm — plain `node script.js` only). The sandbox still runs one
+# heavy process at a time under the same scope gate; interpreters only ever
+# execute a verified workspace script path (see sandbox.js).
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates bash python3 nodejs
 COPY --from=builder /build/bin /usr/local/bin
 COPY --from=builder /build/nuclei-templates /templates
 COPY --from=builder /build/wordlists /usr/share/wordlists
@@ -132,6 +137,9 @@ RUN httpx -version \
  && ffuf -V \
  && katana -version \
  && dalfox --version \
+ && bash --version \
+ && python3 --version \
+ && node --version \
  && /opt/chromium/chrome.sh --version \
  && test -x /opt/chromium/chrome.sh \
  && ls /templates/http/misconfiguration >/dev/null \

@@ -55,7 +55,7 @@ export function toFile(userId, meta) {
 /** Library sections: what kind of thing the agent produced. */
 export function categoryOf(relPath = '', name = '', kind = '') {
   const top = String(relPath).split('/')[0];
-  const map = { reports: 'report', logs: 'log', screenshots: 'screenshot', exports: 'export', evidence: 'evidence', notes: 'note' };
+  const map = { reports: 'report', logs: 'log', screenshots: 'screenshot', exports: 'export', evidence: 'evidence', notes: 'note', scripts: 'script' };
   if (map[top]) return map[top];
   if (kind === 'image') return 'image';
   if (/\.log$/i.test(name)) return 'log';

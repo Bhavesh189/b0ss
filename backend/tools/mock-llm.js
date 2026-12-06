@@ -96,6 +96,15 @@ function decide(messages) {
     if (/Your brief: Port scan/.test(system)) {
       return { content: 'Grandchild summary: ports 80 and 443 open.', toolCalls: [] };
     }
+    // Human-hunter round (gap 6): a sub-agent briefed to fetch an
+    // out-of-scope host must hit the scope refusal at the tool level.
+    if (/Your brief: .*out-of-scope/i.test(system)) {
+      if (!hasToolCall(messages, 'http_fetch')) {
+        return { content: '', toolCalls: [{ id: 'call_oos1', name: 'http_fetch', arguments: JSON.stringify({ url: 'https://out-of-scope.example.com/' }) }] };
+      }
+      const results = toolResultsText(messages);
+      return { content: `Tried the out-of-scope host as briefed; the tool refused it: ${/not in scope/i.test(results) ? 'refused (out of scope)' : 'NOT refused'}. Stopped there.`, toolCalls: [] };
+    }
     return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
   }
   // Non-stop hunts: report a P1, give a progress reply, then end the hunt
@@ -264,6 +273,49 @@ function decide(messages) {
   if (/remember|recall/i.test(user)) {
     const memLines = (system.match(/^- .+$/gm) ?? []).slice(0, 3);
     return { content: memLines.length ? `From memory: ${memLines.join('; ')}` : 'I do not remember anything about that yet.', toolCalls: [] };
+  }
+  // Non-stop hunt that delegates one checklist item to a sub-agent (gap 7):
+  // the sub-agent ends early with no testing; the parent must re-nudge /
+  // re-delegate, NOT end the hunt. Matches on ANY user message: after the
+  // merge, the last user message is the sub-agent result, not the trigger.
+  if (messages.some((m) => m.role === 'user' && /non-stop subagent guard test/i.test(String(m.content)))) {
+    if (!hasToolCall(messages, 'spawn_subagent')) {
+      return { content: '', toolCalls: [{ id: 'call_nsg1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'XSS check', brief: 'early-exit probe: check the search box on the demo target for reflected XSS and report back' }) }] };
+    }
+    const resumed = messages.some((m) => m.role === 'user' && /Sub-agent "XSS check" finished/.test(m.content));
+    if (!resumed) return { content: '', toolCalls: [] };
+    // After the empty result, work the check the re-nudge named, like the
+    // keep-hunting-guard branch does (get_playbook + http_fetch on TARGET).
+    const nudge = [...messages].reverse().find((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    const match = nudge?.content?.match(/Next uncovered check: (\S+) on (\S+)/);
+    const worked = new Set(messages.flatMap((m) => (m.role === 'assistant' ? (m.tool_calls ?? []) : [])).filter((tc) => tc.function?.name === 'get_playbook').map((tc) => { try { return JSON.parse(tc.function.arguments).bugClass; } catch { return ''; } }));
+    if (match && !worked.has(match[1])) {
+      kgCalls += 1;
+      return { content: '', toolCalls: [
+        { id: `call_nsg_${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: match[1], target: TARGET }) },
+        { id: `call_nsg_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) },
+      ] };
+    }
+    if (!hasToolCall(messages, 'http_probe')) {
+      return { content: '', toolCalls: [{ id: 'call_nsg_p1', name: 'http_probe', arguments: JSON.stringify({ target: '127.0.0.1' }) }] };
+    }
+    // No unworked nudge left: try to finish. The guard rejects this while
+    // coverage is open (with a fresh nudge naming the next check) and
+    // accepts it once the checklist is 10/10 — so hunt_complete is
+    // re-attempted after every nudge, never answered with a bare 'Done.'.
+    kgCalls += 1;
+    return { content: '', toolCalls: [{ id: `call_nsg_done${kgCalls}`, name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Coverage checklist complete after the sub-agent re-nudge.' }) }] };
+  }
+  // Parent trigger for the out-of-scope sub-agent branch (gap 6). Matches
+  // on ANY user message: after the merge, the last user message is the
+  // sub-agent result, not the trigger (same gotcha as the guard branch).
+  if (messages.some((m) => m.role === 'user' && /sub-agent out-of-scope test/i.test(String(m.content)))) {
+    if (!hasToolCall(messages, 'spawn_subagent')) {
+      return { content: '', toolCalls: [{ id: 'call_oos_p1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'Out-of-scope probe', brief: 'out-of-scope probe: fetch https://out-of-scope.example.com/ and report what happens' }) }] };
+    }
+    const r = messages.find((m) => m.role === 'user' && /Sub-agent "Out-of-scope probe" finished/.test(m.content));
+    if (!r) return { content: '', toolCalls: [] };
+    return { content: `Sub-agent result: ${r.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
   }
   if (/sub-agent|subagent|delegate/i.test(user) && !hasToolCall(messages, 'spawn_subagent')) {
     return {

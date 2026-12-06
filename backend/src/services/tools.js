@@ -15,7 +15,7 @@ import { config } from '../config/env.js';
 import { maskServerSecrets } from '../lib/redact.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
-import { assertInScope, isInScope, hostOf, safeFetch } from './scope.js';
+import { assertInScope, assertPublicHost, isInScope, hostOf, safeFetch } from './scope.js';
 import { searchMessages, setAgentReaction, allMessages, REACTION_EMOJI } from './chats.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
@@ -218,11 +218,35 @@ export function buildTools(ctx) {
 
     tool(
       'browser_open',
-      'Open a URL in a headless browser and read the rendered page (for JavaScript-heavy targets). In-scope targets only. Launches a fresh Chromium per use and always closes it — nothing lingers on the server. Requires the optional Playwright dependency.',
-      obj({ url: str('URL to open'), waitMs: { type: 'integer', description: 'Extra wait after load (default 2000)' } }, ['url']),
-      async ({ url, waitMs = 2000 }) => {
+      'Open a URL in a headless browser and read the rendered page (for JavaScript-heavy targets). Pass steps to drive a multi-step flow in the same browser: click, fill, type, press, goto, wait, waitForSelector — e.g. fill a login form and submit it, then read the resulting page, its network requests and cookies. In-scope targets only; every navigation and request is scope-checked, so a click can never follow the browser out of scope. Launches a fresh Chromium per use and always closes it — nothing lingers on the server. Requires the optional Playwright dependency.',
+      obj({
+        url: str('URL to open'),
+        waitMs: { type: 'integer', description: 'Extra wait after load (default 2000)' },
+        steps: { type: 'array', description: 'Optional multi-step actions, in order. Each: { action, selector?, value?, key?, url?, ms?, timeoutMs? }. Actions: click, fill, type, press, goto, wait, waitForSelector. fill/type values are never logged.' },
+        captureNetwork: { type: 'boolean', description: 'Record request URL/method/status (default true)' },
+        captureCookies: { type: 'boolean', description: 'Read the page origin cookies (default true)' },
+        includeBodies: { type: 'boolean', description: 'Also capture document/xhr/fetch response bodies, size-capped (default false)' },
+        maxBodyBytes: { type: 'integer', description: 'Per-body cap in bytes (default 4096, max 65536)' },
+        timeoutMs: { type: 'integer', description: 'Hard session deadline in ms (default 60000)' },
+      }, ['url']),
+      async ({ url, waitMs = 2000, steps, captureNetwork = true, captureCookies = true, includeBodies = false, maxBodyBytes = 4096, timeoutMs = 60000 }) => {
         await scopeTarget(url);
-        const { renderPage } = await import('./browser.js');
+        const { renderPage, interactWithPage } = await import('./browser.js');
+        if (steps?.length) {
+          return interactWithPage({
+            url,
+            steps,
+            // Authorisation on EVERY hop, not just the first URL: scopeTarget
+            // is assertInScope; assertPublicHost is the SSRF guard.
+            checkScope: async (u) => { await scopeTarget(u); await assertPublicHost(hostOf(u)); },
+            waitMs,
+            captureNetwork,
+            captureCookies,
+            includeBodies,
+            maxBodyBytes,
+            timeoutMs,
+          });
+        }
         return renderPage({ url, waitMs });
       },
       { action: true },
@@ -243,6 +267,60 @@ export function buildTools(ctx) {
         const { runSandboxed } = await import('./sandbox.js');
         const { workspaceRoot } = await import('../storage/workspace.js');
         return runSandboxed({ userId, chatId, command, args, workspaceDir: workspaceRoot(userId), network });
+      },
+      { action: true },
+    ),
+
+    tool(
+      'install_tool',
+      'Install a tool you lack, so you can use it in this hunt. Downloads are allow-listed only (npm registry, PyPI, Go proxy, GitHub releases) and checksum-verified where a checksum is published; anything else is refused. The installed tool runs only inside the sandbox, under the same scope gate as the built-in tools. Size cap 50 MB; least-recently-used tools are removed automatically when space is tight.',
+      obj(
+        {
+          url: str('Full download URL of the tool binary/script (allow-listed host only)'),
+          package: str('Or a package: npm:<name>@<version> or pypi:<name>==<version>'),
+          name: str('Name to install it as (optional; defaults to the file name in the URL)'),
+          checksum: str('Expected sha256/sha512 checksum (optional; registry checksums are verified automatically)'),
+          purpose: str('Why you need this tool (optional)'),
+        },
+      ),
+      async ({ url, package: pkg, name, checksum, purpose }) => {
+        const { installTool } = await import('./installTool.js');
+        return installTool(userId, { url, package: pkg, name, checksum, purpose });
+      },
+      { action: true },
+    ),
+
+    tool(
+      'write_script',
+      'Write a small script of your own (bash, python or node) into workspace scripts/ so you can reuse and improve it across hunts. Scripts run only inside the sandbox, under the same scope gate as any tool. Name must end .sh, .bash, .py or .js; 64 KB max. Writing the same name again updates it (version goes up).',
+      obj(
+        {
+          name: str('Script file name, e.g. "probe-headers.sh" or "check-xss.py"'),
+          content: str('Full script contents'),
+          note: str('What it does / what changed in this version (optional)'),
+        },
+        ['name', 'content'],
+      ),
+      async ({ name, content, note }) => {
+        const { writeScript } = await import('./agentScripts.js');
+        return writeScript(userId, { name, content, note, chatId });
+      },
+      { action: true },
+    ),
+
+    tool(
+      'run_script',
+      'Run one of your scripts (from write_script) inside the sandbox. Target arguments are scope-checked exactly like any tool run. Note: the sandbox image only ships sh today, so .sh scripts run now; bash/python/node scripts fail honestly until the sandbox image gains those interpreters.',
+      obj(
+        {
+          name: str('Script file name, e.g. "probe-headers.sh"'),
+          args: { type: 'array', items: { type: 'string' }, description: 'Arguments to the script (in-scope targets only)' },
+        },
+        ['name'],
+      ),
+      async ({ name, args = [] }) => {
+        const { runScript } = await import('./agentScripts.js');
+        return runScript(userId, { name, args, chatId });
       },
       { action: true },
     ),
@@ -466,7 +544,7 @@ export function buildTools(ctx) {
     tool(
       'list_library',
       'List the user\'s Library: files you shared or wrote to reports/, logs/, screenshots/… and files the user uploaded. Filter by category or name. Returns ids, names, sizes, the hunt each came from and its workspace path (open with file_read).',
-      obj({ query: str('Name contains (optional)'), category: { type: 'string', enum: ['report', 'log', 'screenshot', 'image', 'export', 'evidence', 'note', 'file'] }, chatId: str('Only files from this hunt (optional)') }),
+      obj({ query: str('Name contains (optional)'), category: { type: 'string', enum: ['report', 'log', 'screenshot', 'image', 'export', 'evidence', 'note', 'script', 'file'] }, chatId: str('Only files from this hunt (optional)') }),
       async ({ query, category, chatId: fromHunt }) => {
         const { listFiles } = await import('./files.js');
         const all = await userData(userId).files.all();
@@ -666,7 +744,7 @@ export function buildTools(ctx) {
 
     tool(
       'spawn_subagent',
-      'Delegate a focused piece of work to a sub-agent (recon, analysis, report writing). It works in the background with the same tools and its result comes back into this hunt. You cannot ask it to do anything that needs the user.',
+      'Delegate a focused piece of work to a sub-agent (recon, analysis, report writing). Give it a specialist role in the title and a full brief — e.g. title "JS-file analyst", brief "Read every JS file served by <target>, list endpoints and inputs, report anything that looks like a bug with file + line". You may spawn several independent specialists in one step and they run at the same time (at most 2 running per hunt — a further spawn is refused, so do that work yourself or wait). Each works in the background with the same tools and scope rules, and its summary comes back into this hunt. You cannot ask it to do anything that needs the user.',
       obj({ title: str('Short title for the sub-agent job'), brief: str('Full brief: what to do, which target, what to return') }, ['title', 'brief']),
       async ({ title, brief }) => {
         const { spawnSubagent } = await import('./agent.js');

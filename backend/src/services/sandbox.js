@@ -41,6 +41,14 @@ const execFileAsync = promisify(execFile);
 // katana 1.9.0 + dalfox 3.3.0 joined in the infinity round: katana 1.9.0 ships
 // katana-1.9.0-checksums.txt; dalfox 3.3.0's tarball is verified against its
 // per-asset .sha256 (its checksum.txt covers only source archives).
+//
+// Two narrow, verified exceptions (human-like hunter round): a tool the
+// agent installed through installTool.js (its path is in the per-user
+// manifest, re-hashed before every run) and an agent-written script in the
+// workspace scripts/ folder run by a listed interpreter. Both are passed
+// in as opts by their own module — validateSandboxArgs never accepts an
+// arbitrary command, and the scope gate below still applies to every
+// target argument either way.
 export const SANDBOX_ALLOWED_BINARIES = Object.freeze([
   'httpx',
   'subfinder',
@@ -52,6 +60,16 @@ export const SANDBOX_ALLOWED_BINARIES = Object.freeze([
   'curl',
   'dig',
 ]);
+
+// Interpreters that may run an agent-written workspace script. All four
+// ship in the sandbox image (backend/tools/Dockerfile: sh via busybox,
+// bash, python3, node).
+export const SANDBOX_SCRIPT_INTERPRETERS = Object.freeze(['sh', 'bash', 'python3', 'node']);
+
+// Exact shapes for the two verified exceptions above. A path that does
+// not match is never an exception — it is refused like any other command.
+const INSTALLED_TOOL_PATH = /^\/workspace\/tools\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const AGENT_SCRIPT_PATH = /^\/workspace\/scripts\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 // Paths a tool argument may point at. Everything else absolute is refused:
 // the container only ever sees /workspace (the user's workspace) plus the
@@ -95,11 +113,25 @@ export function extractTargetArgs(args) {
  * Pure validation of a sandbox call: allowlisted binary, no shell tricks,
  * no path escapes. Scope checks need the user and run separately
  * (assertSandboxScope) because they hit the database.
+ *
+ * opts.installedToolPath: the exact /workspace/tools/<name> of a tool
+ * this module's caller verified (installTool.js manifest + re-hash).
+ * opts.scriptPath: the exact /workspace/scripts/<name> of an agent-written
+ * script, run by a listed interpreter (agentScripts.js). Either opt lifts
+ * ONLY the command check for that one exact path — argument validation and
+ * the scope gate are unchanged.
  */
-export function validateSandboxArgs(command, args = []) {
-  if (!SANDBOX_ALLOWED_BINARIES.includes(command)) {
+export function validateSandboxArgs(command, args = [], opts = {}) {
+  const installedOk = opts.installedToolPath && command === opts.installedToolPath && INSTALLED_TOOL_PATH.test(command);
+  const scriptOk =
+    opts.scriptPath && SANDBOX_SCRIPT_INTERPRETERS.includes(command) && args[0] === opts.scriptPath && AGENT_SCRIPT_PATH.test(opts.scriptPath);
+  if (!installedOk && !scriptOk && !SANDBOX_ALLOWED_BINARIES.includes(command)) {
     return { ok: false, error: `Not a sandboxed tool: ${command}. Use one of: ${SANDBOX_ALLOWED_BINARIES.join(', ')}.` };
   }
+  return validateSandboxArgList(args);
+}
+
+function validateSandboxArgList(args = []) {
   for (const a of args) {
     const s = String(a);
     if (SHELL_META.test(s)) return { ok: false, error: `Refused argument containing shell characters: ${s.slice(0, 80)}` };
@@ -292,9 +324,9 @@ export const WATCHDOG_NOTE =
  * Runs one tool inside the sandbox. Returns the result the agent sees.
  * `execFn` is injectable so tests can stub Docker out.
  */
-export async function runSandboxed({ userId, chatId, command, args = [], workspaceDir, network = 'auto', execFn = execFileAsync }) {
+export async function runSandboxed({ userId, chatId, command, args = [], workspaceDir, network = 'auto', execFn = execFileAsync, scriptPath, installedToolPath }) {
   if (!isSandboxEnabled()) return sandboxDisabledResult();
-  const valid = validateSandboxArgs(command, args);
+  const valid = validateSandboxArgs(command, args, { scriptPath, installedToolPath });
   if (!valid.ok) return { ok: false, error: valid.error };
   try {
     await assertSandboxScope(userId, args, { chatId });
