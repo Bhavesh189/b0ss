@@ -42,6 +42,7 @@ const ringSchema = new Schema(
     status: { type: String, required: true },
     expiresAt: { type: Date, default: null }, // ringing rows: missed after this
     claimedByCall: { type: String, default: null }, // the voice call that spoke the update
+    retryUsed: { type: Boolean, default: false }, // a missed callback got its one retry
     createdByJobId: { type: Schema.Types.ObjectId, default: null },
     createdAt: { type: Date, default: Date.now },
     endedAt: { type: Date, default: null },
@@ -304,6 +305,20 @@ export async function sweepRings({ now = new Date(), userId = null } = {}) {
     await postToHunt(String(row.userId), row.chatId, missedNote(row, 'missed'), 'missed_call');
     const { notify } = await import('./agentCore.js');
     await notify(String(row.userId), { type: 'missed_call', title: `Missed call from B0SS: ${row.reason}`, chatId: row.chatId }).catch(() => {});
+    // Missed user-scheduled callback: try once more, 15 minutes later.
+    // Non-callback rings, '(retry)' rings and already-retried rings are
+    // never retried; a retry failure must never break the sweep.
+    const reasonLower = String(row.reason ?? '').toLowerCase();
+    if (reasonLower.startsWith('callback') && !reasonLower.includes('(retry)') && !row.retryUsed && row.chatId) {
+      try {
+        const { createReminder } = await import('./scheduler.js');
+        const note = `CALL THE USER NOW — one retry of a missed callback about: ${row.reason}. Use call_user with when "now", reason "Callback (retry): ${row.reason}" and a short spoken update in their language.`;
+        await createReminder(String(row.userId), { note, inMinutes: 15, chatId: row.chatId }, now);
+        await RingCall.updateOne({ _id: row._id }, { $set: { retryUsed: true } });
+      } catch (err) {
+        logger.debug({ err: err.message }, 'missed-callback retry scheduling failed');
+      }
+    }
   }
   return missed;
 }

@@ -42,7 +42,7 @@ process.env.ADMIN_EMAILS = 'stt-admin@example.com';
 const { setup } = await import('./helpers/setup.js');
 const t = await setup({ startWorker: false });
 const { request, auth, signupAdmin, base } = t;
-const { transcribeAudio, cleanTranscript, sttConfigured, pickFinalText, languageFromLive, scriptOf, languageRetry } = await import('../src/services/stt.js');
+const { transcribeAudio, cleanTranscript, sttConfigured, pickFinalText, languageFromLive, scriptOf, languageRetry, isPromptEcho } = await import('../src/services/stt.js');
 const { speakable, speechChunks } = await import('../src/services/speakable.js');
 let user;
 
@@ -254,6 +254,69 @@ test('call: live Hindi bubble + English from Whisper -> the Hindi words are sent
   assert.equal(frames.filter((f) => f.type === 'caption' && f.role === 'user' && f.text === 'मेरा नाम भावेश है').length, 1);
   ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
   ws.close();
+});
+
+test('prompt echo: a transcript that only repeats the Whisper vocab list is dropped, never saved', async () => {
+  // Live 2026-12-07: the first "turn" of Bhavesh's call was the vocab list
+  // itself ("B0SS, HackerOne, Bugcrowd, bug bounty, subdomain, XSS, IDOR,
+  // SSRF, API, scope, report.") — Whisper echoing the style prompt on silence.
+  assert.equal(isPromptEcho('B0SS, HackerOne, Bugcrowd, bug bounty, subdomain, XSS, IDOR, SSRF, API, scope, report.'), true);
+  assert.equal(isPromptEcho('XSS IDOR SSRF API scope'), true);
+  assert.equal(isPromptEcho('B0SS HackerOne Bugcrowd bug bounty'), true);
+  // Real turns about those words always carry other words: kept.
+  assert.equal(isPromptEcho('haan bhai main theek hoon'), false);
+  assert.equal(isPromptEcho('bhai mera report ka status batao'), false);
+  assert.equal(isPromptEcho('XSS IDOR kya hai'), false);
+  assert.equal(isPromptEcho('bug bounty program check karo'), false);
+  assert.equal(isPromptEcho('XSS'), false, 'too short to judge: kept');
+  assert.equal(cleanTranscript('B0SS, HackerOne, Bugcrowd, bug bounty, subdomain, XSS, IDOR, SSRF, API, scope, report.'), '');
+  assert.equal(cleanTranscript('bhai tu kya kar sakta hai'), 'bhai tu kya kar sakta hai');
+  // Through the whole path: dropped, and never decoded twice.
+  sttRequests.length = 0;
+  nextAnswer = { text: 'B0SS, HackerOne, Bugcrowd, bug bounty, subdomain, XSS, IDOR, SSRF, API, scope, report.', language: 'english' };
+  const out = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'en' });
+  assert.equal(out.text, '');
+  assert.equal(sttRequests.length, 1, 'no retry on a prompt echo');
+});
+
+test('no_speech_prob gate: Whisper saying the clip is silence drops a short hallucination', async () => {
+  nextAnswer = { text: 'kuch awaaz', language: 'hindi', segments: [{ no_speech_prob: 0.95 }] };
+  const silent = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'en' });
+  assert.equal(silent.text, '');
+  nextAnswer = { text: 'haan bhai, sun raha hoon', language: 'hindi', segments: [{ no_speech_prob: 0.2 }] };
+  const heard = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'en' });
+  assert.equal(heard.text, 'haan bhai, sun raha hoon');
+  nextAnswer = { text: 'मुझे मेरी रिपोर्ट का स्टेटस बताओ', language: 'hindi' };
+});
+
+test('pickFinalText: a one-word live turn with empty Whisper output is still the user', () => {
+  assert.equal(pickFinalText({ final: '', live: 'haan' }), 'haan');
+  assert.equal(pickFinalText({ final: '', live: 'ok' }), 'ok');
+  assert.equal(pickFinalText({ final: '', live: '…' }), '');
+  assert.equal(pickFinalText({ final: 'hello', live: 'haan' }), 'hello');
+});
+
+test('call: a prompt-echo turn is never saved or answered', async () => {
+  nextAnswer = { text: 'B0SS, HackerOne, Bugcrowd, bug bounty, subdomain, XSS, IDOR, SSRF, API, scope, report.', language: 'english' };
+  sttRequests.length = 0;
+  const call = await request.post('/v1/calls').set(auth(user.token)).send({ voiceId: null });
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);
+  const frames = [];
+  ws.on('message', (raw, isBinary) => { if (!isBinary) frames.push(JSON.parse(raw.toString())); });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'auth', token: user.token, caps: ['playback', 'eot'] }));
+  await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'listening'), 'listening');
+  for (let i = 0; i < 4; i += 1) ws.send(Buffer.alloc(30_000, i + 1));
+  await new Promise((r) => setTimeout(r, 300));
+  ws.send(JSON.stringify({ type: 'eot', uid: 'u-echo-1' }));
+  const cap = await waitFor(() => frames.find((f) => f.type === 'caption' && f.role === 'user' && f.final), 'empty user caption');
+  assert.equal(cap.text, '', 'the echo bubble clears instead of saving the vocab list');
+  assert.equal(sttRequests.length, 1, 'no retry on the echo');
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.ok(!frames.some((f) => f.type === 'state' && f.state === 'thinking'), 'no reply was started for the echo');
+  assert.ok(!frames.some((f) => f.type === 'caption' && f.role === 'assistant'), 'no assistant reply for the echo');
+  ws.close();
+  nextAnswer = { text: 'मुझे मेरी रिपोर्ट का स्टेटस बताओ', language: 'hindi' };
 });
 
 test('teardown', async () => {

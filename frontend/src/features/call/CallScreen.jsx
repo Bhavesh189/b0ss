@@ -241,6 +241,7 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
         <div className="call-screen__meta">
           <span className="call-screen__name">{assistantName}</span>
           <span className="call-screen__timer">{call.phase === 'connecting' ? t('call.connecting') : formatDuration(call.seconds)}</span>
+          {call.isHeld && <span className="call-screen__hold">{t('call.hold')}</span>}
         </div>
         <CallVoicePicker items={voices.items} liveVoice={voice} language={language} onHoldListening={call.holdListening} />
       </header>

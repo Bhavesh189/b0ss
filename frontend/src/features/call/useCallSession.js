@@ -33,6 +33,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   const [activity, setActivity] = useState(null); // { state, label } from `status` frames
   const [cards, setCards] = useState([]); // Connect / Secure Vault cards B0SS put on screen
   const [isMuted, setIsMuted] = useState(false);
+  const [isHeld, setIsHeld] = useState(false); // the server put this call on hold
   const [isSpeakerOn, setIsSpeakerOn] = useState(loadSpeakerOn); // remembered on this device
   const speakerRef = useRef(isSpeakerOn);
   const [outputId, setOutputIdState] = useState(loadOutputId);
@@ -129,6 +130,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
           });
         }
       } else if (event.type === 'chat' && event.chatId) setCreatedChatId(event.chatId);
+      else if (event.type === 'hold') setIsHeld(Boolean(event.held));
       else if (event.type === 'barge_in') setPhase('listening'); // the user talked over B0SS: it stops and listens
       else if (event.type === 'card' && event.card) setCards((current) => [...current.filter((c) => c.approvalId !== event.card.approvalId), event.card]);
       else if (event.type === 'ended') setPhase((current) => (current === 'failed' ? current : 'ended'));
@@ -227,5 +229,5 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput };
+  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isHeld, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput };
 }

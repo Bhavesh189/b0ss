@@ -7,7 +7,7 @@ import { asyncHandler } from '../lib/errors.js';
 import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
 import { LIMITS } from '../config/limits.js';
-import { listVoices, synthesize, createCall, endCall } from '../services/voice.js';
+import { listVoices, synthesize, createCall, endCall, closeCallSocket } from '../services/voice.js';
 import { reportDeviceVoices, MAX_DEVICE_VOICES } from '../services/deviceVoices.js';
 import { answerRing, declineRing, listRinging, pushConfigured, removePushSubscription, savePushSubscription } from '../services/ringing.js';
 import { config } from '../config/env.js';
@@ -55,6 +55,9 @@ export function voiceRoutes() {
     body: z.object({}).strict(),
   }), asyncHandler(async (req, res) => {
     await endCall(req.userId, req.params.callId);
+    // The record alone never ended the socket: a caller of this route left
+    // the call live until idle/close. Close it too (no-op when already gone).
+    closeCallSocket(req.params.callId);
     res.status(204).end();
   }));
 

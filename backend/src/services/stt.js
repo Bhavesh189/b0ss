@@ -30,6 +30,29 @@ const STYLE_PROMPT = {
 };
 /** Words Whisper should spell right on a B0SS call (prompt hint, never forced). */
 const VOCAB = 'B0SS, HackerOne, Bugcrowd, bug bounty, recon, subdomain, XSS, IDOR, SSRF, API, scope, report';
+/** The vocab as a word set, for spotting a transcript that only echoes the prompt. */
+const VOCAB_WORDS = new Set(VOCAB.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean));
+
+/**
+ * Whisper hallucinates the style prompt on silence/noise: the first "turn"
+ * of a call came back as the vocab list itself
+ * ("B0SS, HackerOne, Bugcrowd, bug bounty, subdomain, XSS, IDOR, SSRF, API,
+ * scope, report." — live, 2026-12-07, twice). A real turn that is (nearly)
+ * only those words is a bare list with no verb and no question; a real
+ * sentence about them always carries other words ("XSS IDOR kya hai",
+ * "bug bounty program check karo"). So: 4+ words, >=80% vocab words and
+ * 3+ distinct vocab words -> the prompt echo, not the user.
+ */
+export function isPromptEcho(text) {
+  const words = String(text ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u097f ]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length < 4) return false;
+  const vocab = words.filter((w) => VOCAB_WORDS.has(w));
+  return vocab.length / words.length >= 0.8 && new Set(vocab).size >= 3;
+}
 
 const ARABIC = /[\u0600-\u06FF]/g;
 const HALLUCINATIONS = [
@@ -63,10 +86,11 @@ export function sttProvider() {
 
 export const sttConfigured = () => Boolean(sttProvider());
 
-/** Drops the known "silence" hallucinations; keeps everything else as said. */
+/** Drops the known "silence" hallucinations — and a transcript that only echoes the Whisper prompt; keeps everything else as said. */
 export function cleanTranscript(text, { audioBytes = Infinity } = {}) {
   const t = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (!t) return '';
+  if (isPromptEcho(t)) return '';
   // Only tiny clips are suspicious; a long utterance that ends in "thank you" is real.
   if (audioBytes < 60_000 && HALLUCINATIONS.some((re) => re.test(t))) return '';
   return t;
@@ -157,7 +181,12 @@ async function openaiOnce(buffer, { mimeType, language, prompt, model }) {
   }
   const data = await res.json().catch(() => null);
   if (!data) return { error: 'provider' };
-  return { text: String(data.text ?? ''), language: data.language ? String(data.language).toLowerCase() : null };
+  // verbose_json segments carry no_speech_prob: Whisper's own silence
+  // signal, the server-side energy gate for clips that are only noise.
+  const segments = Array.isArray(data.segments) ? data.segments : [];
+  const probs = segments.map((s) => Number(s?.no_speech_prob)).filter((n) => Number.isFinite(n));
+  const noSpeechProb = probs.length ? probs.reduce((a, b) => a + b, 0) / probs.length : null;
+  return { text: String(data.text ?? ''), language: data.language ? String(data.language).toLowerCase() : null, noSpeechProb };
 }
 
 /** Tries each awake model in order; the first real answer wins. */
@@ -205,12 +234,15 @@ export function languageFromLive(live, liveLang = null) {
  * Bhavesh (2026-12-03): Hindi was shown live, then the sent message turned into
  * English. If Whisper's final text is in another script than the live words he
  * saw, the live words win (when there are real words, not a 1-word fragment).
+ * A one-word live turn ("haan", "ok") with empty Whisper output is still the
+ * user: the client only ends a turn after real speech, so keep it instead of
+ * dropping the turn and clearing the bubble.
  */
 export function pickFinalText({ final, live }) {
   const f = String(final ?? '').trim();
   const l = String(live ?? '').replace(/\s+/g, ' ').trim();
   if (!l || l === '…') return f;
-  if (!f) return l.split(/\s+/).length >= 2 ? l : f;
+  if (!f) return l;
   const ls = scriptOf(l);
   const fs = scriptOf(f);
   if (ls && fs && ls !== fs && l.split(/\s+/).length >= 2) return l;
@@ -239,17 +271,28 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
   // A language seen live (Hindi on screen) is used as is: transcribe, never translate.
   let out = await openaiTranscribe(buffer, { mimeType, prompt, ...(language && { language }) });
   if (out.error) return out;
-  if (language) {
-    const forced = cleanTranscript(out.text, { audioBytes: buffer.length });
-    return { text: forced, language: language === 'hi' ? 'hindi' : language };
+  // A prompt echo or a silence hallucination is dropped here, before any
+  // language retry: the same silence must never be decoded twice, and it
+  // must never be saved as a user message.
+  let text = cleanTranscript(out.text, { audioBytes: buffer.length });
+  if (!text) return { text: '', language: out.language };
+  if (out.noSpeechProb != null && out.noSpeechProb > 0.9 && text.length < 120) {
+    return { text: '', language: out.language };
   }
-  const retry = languageRetry({ detected: out.language, text: out.text, userLanguage });
+  if (language) {
+    return { text, language: language === 'hi' ? 'hindi' : language };
+  }
+  const retry = languageRetry({ detected: out.language, text, userLanguage });
   if (retry) {
     // Hindi heard as Turkish / written in Urdu script: decode once more as Hindi.
     const again = await openaiTranscribe(buffer, { mimeType, language: retry, prompt });
-    if (!again.error && again.text) out = { ...again, language: retry === 'hi' ? 'hindi' : retry };
+    if (!again.error && again.text) {
+      const againText = cleanTranscript(again.text, { audioBytes: buffer.length });
+      if (!againText) return { text: '', language: out.language };
+      out = { ...again, language: retry === 'hi' ? 'hindi' : retry };
+      text = againText;
+    }
   }
-  const text = cleanTranscript(out.text, { audioBytes: buffer.length });
   return { text, language: out.language };
 }
 

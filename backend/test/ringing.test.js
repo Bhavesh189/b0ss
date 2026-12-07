@@ -106,6 +106,50 @@ test('no answer in time: missed call + note via the scheduler sweep', async () =
   assert.equal(late.status, 409);
 });
 
+test('missed callback: one retry reminder 15 minutes later, never twice', async () => {
+  const S = await import('../src/services/scheduler.js');
+  const retryReminders = () => Schedule.find({ userId: paid.user.id, kind: 'reminder', status: 'active', prompt: /one retry of a missed callback/ }).lean();
+  const now = new Date();
+  const a = await R.requestCall(paid.user.id, { chatId, reason: 'Callback: status at 7pm', update: 'Checking in.', when: 'now' }, { now });
+  await S.schedulerTick({ now: new Date(now.getTime() + 31_000) });
+  const row = await R.RingCall.findOne({ rid: a.ring.id }).lean();
+  assert.equal(row.status, 'missed');
+  assert.equal(row.retryUsed, true);
+  const retries = await retryReminders();
+  assert.equal(retries.length, 1, 'exactly one retry reminder');
+  assert.match(retries[0].prompt, /CALL THE USER NOW — one retry of a missed callback about: Callback: status at 7pm/);
+  assert.match(retries[0].prompt, /reason "Callback \(retry\): Callback: status at 7pm"/);
+  assert.equal(retries[0].chatId, chatId);
+  assert.ok(Math.abs(new Date(retries[0].nextRunAt).getTime() - (now.getTime() + 31_000 + 15 * 60_000)) < 5000, 'fires 15 minutes after the sweep');
+  const saved = await messages(paid.token, chatId);
+  assert.ok(saved.some((m) => m.content === 'Missed call from B0SS: Callback: status at 7pm\n\nChecking in.'), 'missed-call note still posted');
+  // Sweeping again creates no second reminder
+  await R.sweepRings({ now: new Date(now.getTime() + 32_000) });
+  assert.equal((await retryReminders()).length, 1);
+});
+
+test('missed callback retry: a (retry) ring and a non-callback ring get no reminder', async () => {
+  const S = await import('../src/services/scheduler.js');
+  const retryCount = () => Schedule.countDocuments({ userId: paid.user.id, kind: 'reminder', status: 'active', prompt: /one retry of a missed callback/ });
+  assert.equal(await retryCount(), 1, 'one retry from the previous test');
+  const now = new Date();
+  const b = await R.requestCall(paid.user.id, { chatId, reason: 'Callback (retry): status at 7pm', update: 'Second try.', when: 'now' }, { now });
+  await S.schedulerTick({ now: new Date(now.getTime() + 31_000) });
+  const brow = await R.RingCall.findOne({ rid: b.ring.id }).lean();
+  assert.equal(brow.status, 'missed');
+  assert.equal(brow.retryUsed, false, 'a (retry) ring is never retried');
+  assert.equal(await retryCount(), 1);
+
+  const c = await R.requestCall(paid.user.id, { chatId, reason: 'Found a bug', update: 'Details.', when: 'now' }, { now: new Date(now.getTime() + 60_000) });
+  await S.schedulerTick({ now: new Date(now.getTime() + 60_000 + 31_000) });
+  const crow = await R.RingCall.findOne({ rid: c.ring.id }).lean();
+  assert.equal(crow.status, 'missed');
+  assert.equal(crow.retryUsed, false, 'a non-callback ring is never retried');
+  assert.equal(await retryCount(), 1);
+  const saved = await messages(paid.token, chatId);
+  assert.ok(saved.some((m) => m.content === 'Missed call from B0SS: Found a bug\n\nDetails.'));
+});
+
 test('on_event: one waiting request per hunt and event, rings when the finding lands', async () => {
   const w1 = await R.requestCall(paid.user.id, { chatId, reason: 'Call me on a bug', when: 'on_event', event: 'finding' });
   const w2 = await R.requestCall(paid.user.id, { chatId, reason: 'Call me when you find a bug', when: 'on_event', event: 'finding' });

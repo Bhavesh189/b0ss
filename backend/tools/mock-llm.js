@@ -80,6 +80,11 @@ function decide(messages) {
     if (/api key|secure vault/i.test(user)) {
       return { content: '', toolCalls: [{ id: 'call_vv1', name: 'request_vault_secret', arguments: JSON.stringify({ label: 'API key for the target', fields: ['apiKey'] }) }] };
     }
+    // Call streaming test: a two-sentence reply, so the first sentence can
+    // be spoken while the second is still generating.
+    if (/two sentences/i.test(user)) {
+      return { content: 'Pehli baat ye hai ki sab theek hai. Dusri baat ye hai ki hunt chal raha hai.', toolCalls: [] };
+    }
     if (/speaking Hindi \(Devanagari script\) right now/.test(system)) return { content: 'ज़रूर, मैं देखता हूँ।', toolCalls: [] };
     if (/speaking Hinglish/.test(system)) return { content: 'Haan bilkul, main dekh raha hoon.', toolCalls: [] };
     return { content: 'Sure, I am on it.', toolCalls: [] };

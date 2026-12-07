@@ -327,6 +327,7 @@ const en = {
       open: 'Voice: {voice}. Change voice',
     },
     defaultVoice: 'Default',
+    hold: 'On hold',
     failed: 'The call could not connect.',
     micBlocked: 'Microphone access is blocked. Allow it in your browser to talk.',
     noSpeechInput: "This browser can't hear you on a call. Use Chrome, Edge or Safari, or type in the hunt.",

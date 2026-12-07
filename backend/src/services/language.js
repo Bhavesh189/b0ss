@@ -83,6 +83,11 @@ const CALL_LINES = {
     hi: 'ठीक है, कॉल काट रहा हूँ। बाय!',
   },
   bye: { en: 'Okay, bye!', hinglish: 'Theek hai, bye!', hi: 'ठीक है, बाय!' },
+  mute: { en: 'Okay, muting your mic.', hinglish: 'Theek hai, aapka mic mute kar raha hoon.', hi: 'ठीक है, आपका माइक म्यूट कर रहा हूँ।' },
+  unmute: { en: 'Your mic is back on.', hinglish: 'Aapka mic wapas on ho gaya.', hi: 'आपका माइक वापस ऑन हो गया।' },
+  hold: { en: 'Okay, I am on hold. Say "resume" when you are ready.', hinglish: 'Theek hai, main hold pe hoon. Jab ready ho to "resume" bol dena.', hi: 'ठीक है, मैं होल्ड पर हूँ। जब तैयार हों तो "resume" बोल दीजिए।' },
+  resume: { en: 'I am back. What were we saying?', hinglish: 'Wapas aa gaya. Kya baat ho rahi thi?', hi: 'मैं वापस आ गया। क्या बात हो रही थी?' },
+  callbackFail: { en: 'Sorry, I could not set that call time. Please say it once more.', hinglish: 'Sorry, wo time set nahi ho paaya. Ek baar phir bol dijiye.', hi: 'माफ़ कीजिए, वो समय सेट नहीं हो पाया। एक बार फिर बोलिए।' },
 };
 
 export function callLine(kind, code) {

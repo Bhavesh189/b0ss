@@ -29,6 +29,22 @@ import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { detectLanguage, callLine } from './language.js';
 import { isLikelyEcho, isDuplicateTurn, estimateSpeechMs } from './voiceTurns.js';
+import { parseVoiceCommand, callbackConfirmLine } from './voiceCommands.js';
+
+/** Live voice sockets by call id, so the REST end-call route can close one too (not only the WS 'end' frame). */
+const callSockets = new Map();
+/** Close the live socket for a call (no-op when it is already gone). */
+export function closeCallSocket(callId) {
+  const ws = callSockets.get(callId);
+  if (!ws) return false;
+  callSockets.delete(callId);
+  try {
+    ws.close(1000, 'call ended');
+  } catch {
+    /* already closing */
+  }
+  return true;
+}
 
 // Kokoro's published voice ids (kokoro-v1). Names/genders follow the project docs.
 const KOKORO_VOICES = [
@@ -355,30 +371,68 @@ export function nameLine(userName) {
   return `\nThe user's name is ${name} (from their B0SS account; call them by their first name). This is fixed: speech recognition can mishear words as names, so never decide their name is something else from what you hear on the call. Only if they clearly say their name is different, ask them to change it in Settings.`;
 }
 
-// Used only if the AI call fails, so "bye"/"call kaat de" still hangs up.
-const HANGUP_FALLBACK = /^(ok(ay)?[, ]*)?(bye|bye bye|goodbye|hang ?up|end (the )?call|call (kaat|cut|end|band|khatam) (de|do|karo|kar do|kardo))[.! ]*$/i;
+/**
+ * Which tool call wins when the model emits several in one reply: a hang-up
+ * beats everything else the model said in the same breath (a start_hunt
+ * followed by end_call must still hang up), then mute, then the first call.
+ */
+export function resolveVoiceToolCalls(toolCalls = []) {
+  const calls = (toolCalls ?? []).filter((c) => c?.name);
+  return calls.find((c) => c.name === 'end_call') ?? calls.find((c) => c.name === 'mute_user') ?? calls[0] ?? null;
+}
 
 /**
  * Produces the assistant's spoken reply for one user utterance on a call,
  * plus an optional action: 'end_call' (user asked to hang up) or 'mute'.
  * Only voice-call turns get these tools.
+ * With `onSentence`, the reply streams and the first complete sentence is
+ * handed out as soon as it exists, so the caller can speak it while the
+ * model is still writing the rest (fast first audio). If the stream breaks
+ * after a sentence was already handed out, the partial text is the reply —
+ * never re-asked, so nothing is ever spoken twice.
  */
-export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, chatId = null, free = false, userName = '' }) {
+export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, chatId = null, free = false, userName = '', onSentence = null }) {
   const language = lang ?? detectLanguage(text) ?? { code: 'en', name: 'English' };
   try {
     const brief = userId ? await reportsBrief(userId) : '';
-    const res = await chatCompletions({
+    const messages = [
+      { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}${nameLine(userName)}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
+      ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
+      ...(history.at(-1)?.text === text && history.at(-1)?.role === 'user' ? [] : [{ role: 'user', content: text }]),
+    ];
+    const opts = {
       ...(userId && { meter: { userId, kind: 'voice', free } }),
       model: pickModel('fast'),
-      messages: [
-        { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}${nameLine(userName)}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
-        ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
-        ...(history.at(-1)?.text === text && history.at(-1)?.role === 'user' ? [] : [{ role: 'user', content: text }]),
-      ],
+      messages,
       tools: [...VOICE_TOOLS, ...(userId ? CALL_TOOLS : [])],
       temperature: 0.4,
-    });
-    const call = (res.toolCalls ?? [])[0];
+    };
+    let firstSentence = null;
+    let seen = '';
+    let res;
+    if (onSentence) {
+      const onDelta = (delta) => {
+        if (firstSentence) return;
+        seen += delta;
+        const m = /^(.{20,220}?[.!?।]["')\]]?)\s+\S/u.exec(seen);
+        if (m) {
+          firstSentence = m[1];
+          onSentence(firstSentence);
+        }
+      };
+      try {
+        res = await chatCompletions({ ...opts, stream: true, onDelta });
+      } catch (err) {
+        if (err.code === 'budget_exceeded') throw err;
+        // The stream broke after a sentence was already spoken: answer
+        // with what was heard instead of asking again (and speaking twice).
+        if (firstSentence) return { reply: seen.trim() || firstSentence, action: null };
+        res = await chatCompletions({ ...opts, stream: false });
+      }
+    } else {
+      res = await chatCompletions({ ...opts, stream: false });
+    }
+    const call = resolveVoiceToolCalls(res.toolCalls);
     if (call?.name === 'end_call' || call?.name === 'mute_user') {
       let args = {};
       try {
@@ -411,7 +465,10 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
   } catch (err) {
     if (err.code === 'budget_exceeded') return { reply: err.message, action: null };
     logger.debug({ err: err.message }, 'call reply failed');
-    if (HANGUP_FALLBACK.test(text.trim())) return { reply: callLine('bye', language.code), action: 'end_call' };
+    // Used only if the AI call fails, so "bye" / "call kaat de" still hangs
+    // up — the same deterministic parser respond() runs first, so the
+    // phrasings match there too.
+    if (parseVoiceCommand(text)?.kind === 'hangup') return { reply: callLine('bye', language.code), action: 'end_call' };
     return { reply: config.aiConfigured ? 'Sorry, I could not answer that just now.' : 'Voice replies need an AI provider configured on the server.', action: null };
   }
 }
@@ -513,6 +570,7 @@ export function attachVoiceServer(httpServer) {
     const callId = url.searchParams.get('callId');
     let authed = null;
     let muted = false;
+    let held = false; // "hold pe rakh do": B0SS waits, only resume / hang-up answer
     let voiceId = null;
     let lang = { code: 'en', name: 'English' }; // follows the user's last utterance
     let userLanguage = null; // the user's usual language (account), hint for STT
@@ -524,6 +582,13 @@ export function attachVoiceServer(httpServer) {
     let busy = false;
     let audioBuf = [];
     let audioBytes = 0;
+    // Call observability (a silent call must be diagnosable afterwards):
+    // server audio actually sent, times the client had to speak the caption
+    // itself, and playback failures the client reported.
+    let audioBytesSent = 0;
+    let audioFallbacks = 0;
+    let playbackFailures = 0;
+    let summarySaved = false; // the post-call summary goes into the hunt once
     let lastTranscriptAt = 0;
     let chatId = null; // the hunt this call belongs to (optional)
     let chatContext = []; // that hunt's recent messages, for the model only
@@ -655,6 +720,7 @@ export function attachVoiceServer(httpServer) {
           const call = await userData(String(user._id)).calls.get(callId);
           if (!call) throw new Error('unknown call');
           authed = { userId: String(user._id), callId };
+          callSockets.set(callId, ws); // the REST end-call route can close this socket too
           clearTimeout(authTimer);
           playbackAcks = Array.isArray(msg.caps) && msg.caps.includes('playback');
           eotCap = Array.isArray(msg.caps) && msg.caps.includes('eot');
@@ -728,6 +794,9 @@ export function attachVoiceServer(httpServer) {
         const chunk = Buffer.concat(audioBuf);
         audioBuf = [];
         audioBytes = 0;
+        // Warm the Edge voice while STT runs, so the reply's first sentence
+        // does not pay the cold-start cost on top of the transcription.
+        warmEdgeVoice({ minGapMs: 0 });
         const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
         const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
         const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang) }).catch(() => null);
@@ -753,7 +822,16 @@ export function attachVoiceServer(httpServer) {
         speaking?.done();
         return;
       }
+      if (msg.type === 'playback_failed') {
+        // The client could not play the server audio (autoplay block, dead
+        // output): it falls back to the device voice, and this is logged so
+        // a silent call is diagnosable afterwards instead of a mystery.
+        playbackFailures += 1;
+        logger.warn({ callId, reason: String(msg.reason ?? '').slice(0, 120) }, 'call playback failed on client');
+        return;
+      }
       if (msg.type === 'end') {
+        await saveCallSummary().catch(() => {});
         await endCall(authed.userId, callId).catch(() => {});
         send({ type: 'state', state: 'ended' });
         ws.close();
@@ -848,11 +926,13 @@ export function attachVoiceServer(httpServer) {
           if (stale()) return { interrupted: true, sent };
           if (audio) {
             sent = true;
+            audioBytesSent += audio.buffer.length;
             send({ type: 'caption', role: 'assistant', text, final: true });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest });
             sentAudio = true;
             if (rest) {
               const more = await edgeSpeech(rest, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+              if (more) audioBytesSent += more.buffer.length;
               // The rest failed: still close the line so the client stops waiting
               if (stale()) send({ type: 'audio_end' });
               else send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true } : { type: 'audio_end' });
@@ -862,6 +942,7 @@ export function attachVoiceServer(httpServer) {
           const audio = await synthesize({ voiceId: v, text: say });
           if (stale()) return { interrupted: true, sent };
           sent = true;
+          audioBytesSent += audio.buffer.length;
           send({ type: 'caption', role: 'assistant', text, final: true });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
           sentAudio = true;
@@ -872,6 +953,7 @@ export function attachVoiceServer(httpServer) {
           if (stale()) return { interrupted: true, sent };
           if (audio) {
             sent = true;
+            audioBytesSent += audio.buffer.length;
             send({ type: 'caption', role: 'assistant', text, final: true });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
             sentAudio = true;
@@ -883,6 +965,7 @@ export function attachVoiceServer(httpServer) {
       if (!sentAudio) {
         if (stale()) return { interrupted: true, sent };
         sent = true;
+        audioFallbacks += 1; // no server audio for this line: the client speaks the caption
         send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode) });
       }
       if (!playbackAcks) return { interrupted: false, sent };
@@ -902,6 +985,139 @@ export function attachVoiceServer(httpServer) {
       return result;
     }
 
+    /**
+     * One line in the hunt after the call ends, so the user can see what the
+     * call was about without replaying it. Saved once, never spoken, never
+     * in the call transcript. Only when the user actually spoke.
+     */
+    async function saveCallSummary() {
+      if (summarySaved || !authed || !chatId) return;
+      const userTurns = history.filter((h) => h.role === 'user');
+      if (!userTurns.length) return;
+      summarySaved = true;
+      const startedAt = history[0]?.at ? new Date(history[0].at).getTime() : Date.now();
+      const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const mm = Math.floor(secs / 60);
+      const ss = String(secs % 60).padStart(2, '0');
+      const asked = userTurns
+        .slice(0, 3)
+        .map((t) => `"${String(t.text).replace(/\s+/g, ' ').trim().slice(0, 60)}"`)
+        .join(', ');
+      const line =
+        lang.code === 'hi'
+          ? `कॉल सारांश — ${mm}:${ss}, आपने ${userTurns.length} बार बोला। आपने पूछा: ${asked}`
+          : lang.code === 'hinglish'
+            ? `Call summary — ${mm}:${ss}, aapne ${userTurns.length} baar bola. Aapne poocha: ${asked}`
+            : `Call summary — ${mm}:${ss}, ${userTurns.length} turn${userTurns.length === 1 ? '' : 's'}. You asked: ${asked}`;
+      await saveToChat('assistant', line).catch(() => {});
+    }
+
+    /** Live hunt status, spoken: running hunts + latest report states. */
+    async function huntStatusReply(code) {
+      const labels = [];
+      try {
+        const { listJobs } = await import('./jobs.js');
+        const running = await listJobs(authed.userId, { status: 'running' }).catch(() => ({ items: [] }));
+        const queued = await listJobs(authed.userId, { status: 'queued' }).catch(() => ({ items: [] }));
+        for (const j of [...(running.items ?? []), ...(queued.items ?? [])].slice(0, 3)) {
+          if (j.label) labels.push(String(j.label).slice(0, 80));
+        }
+      } catch {
+        /* status still answers from the reports brief below */
+      }
+      const brief = (await reportsBrief(authed.userId).catch(() => '')) || '';
+      const reportLines = brief
+        .split('\n')
+        .filter((l) => l.startsWith('- '))
+        .slice(0, 3)
+        .map((l) => l.replace(/^- /, '').split(':')[0]);
+      if (code === 'hi') {
+        if (labels.length) return `अभी ${labels.length} हंट चल रहा है: ${labels.join(', ')}।${reportLines.length ? ` रिपोर्ट्स: ${reportLines.join(', ')}।` : ''}`;
+        if (reportLines.length) return `अभी कोई हंट नहीं चल रहा है। आपकी रिपोर्ट्स: ${reportLines.join(', ')}।`;
+        return 'अभी कोई हंट नहीं चल रहा है।';
+      }
+      if (code === 'hinglish') {
+        if (labels.length) return `Abhi ${labels.length} hunt chal raha hai: ${labels.join(', ')}.${reportLines.length ? ` Reports: ${reportLines.join(', ')}.` : ''}`;
+        if (reportLines.length) return `Abhi koi hunt nahi chal raha hai. Aapki reports: ${reportLines.join(', ')}.`;
+        return 'Abhi koi hunt nahi chal raha hai.';
+      }
+      if (labels.length) return `Right now ${labels.length} hunt${labels.length === 1 ? ' is' : 's are'} running: ${labels.join(', ')}.${reportLines.length ? ` Reports: ${reportLines.join(', ')}.` : ''}`;
+      if (reportLines.length) return `No hunt is running right now. Your reports: ${reportLines.join(', ')}.`;
+      return 'No hunt is running right now.';
+    }
+
+    /**
+     * Runs a deterministic voice command (parsed before the LLM). Returns
+     * true when the command was handled (respond() then goes back to
+     * listening); false lets the LLM answer instead (e.g. no hunt to
+     * schedule the callback into).
+     */
+    async function runVoiceCommand(command, turnLang, isStale = null) {
+      const code = turnLang.code;
+      const speakAndSave = async (line) => {
+        history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
+        const saved = await saveToChat('assistant', line);
+        await speak(line, { langCode: code, isStale });
+        return saved;
+      };
+      if (command.kind === 'hangup') {
+        const line = callLine('bye', code);
+        await saveToChat('assistant', line);
+        await hangUp('user_asked', line, code);
+        return true;
+      }
+      if (command.kind === 'mute') {
+        muted = true;
+        audioBuf = [];
+        audioBytes = 0;
+        send({ type: 'mute', muted: true });
+        await speakAndSave(callLine('mute', code));
+        return true;
+      }
+      if (command.kind === 'unmute') {
+        muted = false;
+        send({ type: 'mute', muted: false });
+        await speakAndSave(callLine('unmute', code));
+        return true;
+      }
+      if (command.kind === 'hold') {
+        held = true;
+        idle?.pause();
+        send({ type: 'hold', held: true });
+        await speakAndSave(callLine('hold', code));
+        return true;
+      }
+      if (command.kind === 'resume') {
+        held = false;
+        send({ type: 'hold', held: false });
+        await speakAndSave(callLine('resume', code));
+        return true;
+      }
+      if (command.kind === 'callback') {
+        if (!chatId) return false;
+        try {
+          const { requestCall } = await import('./ringing.js');
+          await requestCall(authed.userId, {
+            chatId,
+            reason: `Callback: ${history.at(-1)?.text ?? 'you asked on the call'}`.slice(0, 160),
+            update: '',
+            when: 'at',
+            at: command.at.toISOString(),
+          });
+        } catch {
+          await speakAndSave(callLine('callbackFail', code));
+          return true;
+        }
+        await speakAndSave(callbackConfirmLine(command.at, code));
+        return true;
+      }
+      if (command.kind === 'status') {
+        await speakAndSave(await huntStatusReply(code));
+        return true;
+      }
+      return false;
+    }
+
     // The goodbye is spoken in the language of the turn that asked for it
     // (passed in), not the shared `lang`: a newer turn may have flipped that
     // while this call was hanging up. Idle hang-ups pass nothing and use the
@@ -913,7 +1129,8 @@ export function attachVoiceServer(httpServer) {
         history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
         await speak(line, { langCode });
       }
-      await userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason }).catch(() => {});
+      await saveCallSummary().catch(() => {});
+      await userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
       await endCall(authed.userId, callId).catch(() => {});
       // The client treats this frame exactly like its own End button.
       send({ type: 'end_call', reason });
@@ -921,18 +1138,18 @@ export function attachVoiceServer(httpServer) {
     }
 
     async function idleCheckIn() {
-      if (busy || muted || speaking || ws.readyState !== 1) return;
+      if (busy || muted || held || speaking || ws.readyState !== 1) return;
       busy = true;
       const line = callLine('checkIn', lang.code);
       history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
       await speak(line);
       busy = false;
       send({ type: 'state', state: 'listening' });
-      if (!muted) idle?.start(); // now counting down to the hang-up
+      if (!muted && !held) idle?.start(); // now counting down to the hang-up
     }
 
     async function idleHangup() {
-      if (busy || muted || speaking || ws.readyState !== 1) return;
+      if (busy || muted || held || speaking || ws.readyState !== 1) return;
       await hangUp('idle', callLine('idleBye', lang.code));
     }
 
@@ -981,6 +1198,29 @@ export function attachVoiceServer(httpServer) {
         return;
       }
       await saveToChat('user', text);
+      // Deterministic voice commands first: hang-up, mute, hold, callback,
+      // status — no LLM call, so they work even when the model is slow or
+      // down, and "call kaat de" never waits on a model reply.
+      const command = parseVoiceCommand(text, { now: new Date() });
+      if (held && !(command && ['resume', 'hangup', 'unmute'].includes(command.kind))) {
+        // On hold: only resume / hang-up / unmute answer; anything else is
+        // saved and left unanswered until the user resumes.
+        busy = false;
+        send({ type: 'state', state: 'listening' });
+        return;
+      }
+      if (command) {
+        busy = true;
+        const handled = await runVoiceCommand(command, turnLang, isStale);
+        busy = false;
+        if (handled) {
+          if (isStale() || ws.readyState !== 1) return;
+          send({ type: 'state', state: 'listening' });
+          if (!muted && !held) idle?.start();
+          return;
+        }
+        // Not handled (e.g. a callback with no hunt yet): the LLM answers.
+      }
       busy = true;
       send({ type: 'state', state: 'thinking' });
       // Warm the Edge voice while the model thinks, so the reply's first
@@ -991,9 +1231,33 @@ export function attachVoiceServer(httpServer) {
       // went out cold and Microsoft closed the connection (live,
       // 2026-12-07, call_Vaw70d-ciu5HbvVk turn 1).
       warmEdgeVoice({ minGapMs: 0 });
-      const { reply, action, card } = await voiceReply({ history: [...chatContext, ...history], text, lang: turnLang, userId: authed.userId, callId, chatId, free: Boolean(gate?.free), userName });
+      // Stream the reply and speak its first sentence as soon as it exists,
+      // while the model is still writing the rest: first audio in ~1 s of
+      // model time instead of after the whole reply.
+      let firstSentence = '';
+      let preSpeak = null;
+      const { reply, action, card } = await voiceReply({
+        history: [...chatContext, ...history],
+        text,
+        lang: turnLang,
+        userId: authed.userId,
+        callId,
+        chatId,
+        free: Boolean(gate?.free),
+        userName,
+        onSentence: (sentence) => {
+          if (!preSpeak && !isStale()) {
+            firstSentence = sentence;
+            preSpeak = speak(sentence, { langCode: turnLang.code, isStale });
+          }
+        },
+      });
       // The user said more while B0SS was thinking: that newer turn answers both.
       if (isStale() || ws.readyState !== 1) return;
+      // Let the pre-spoken first sentence finish before anything else
+      // speaks, so the goodbye (or the rest of the reply) never overlaps it.
+      const pre = preSpeak ? await preSpeak : null;
+      if (isStale()) return;
       // Card tools: put the secure card on screen (call view + approvals).
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {
@@ -1014,8 +1278,11 @@ export function attachVoiceServer(httpServer) {
         await rollbackUnspoken(entry, saved);
         return;
       }
-      const said = await speak(reply, { langCode: turnLang.code, isStale });
-      if (isStale() && !said.sent) {
+      // The first sentence already went out: speak only the rest of the reply.
+      const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
+      const said = rest ? await speak(rest, { langCode: turnLang.code, isStale }) : pre;
+      const anySent = Boolean(pre?.sent) || Boolean(said?.sent);
+      if (isStale() && !anySent) {
         // Superseded while speaking, before a single caption or audio frame
         // went out: same rollback. A reply the user heard (even partly,
         // before barging in) stays in the hunt.
@@ -1023,8 +1290,9 @@ export function attachVoiceServer(httpServer) {
         return;
       }
       if (isStale()) return; // cut off and already answering something newer
-      // Persist the transcript on the call record.
-      await userData(authed.userId).calls.patch(callId, { transcript: history }).catch(() => {});
+      // Persist the transcript on the call record, with the audio proof for
+      // this call (bytes sent, fallbacks, client playback failures).
+      await userData(authed.userId).calls.patch(callId, { transcript: history, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
       if (action === 'mute') {
         muted = true;
         audioBuf = [];
@@ -1033,14 +1301,18 @@ export function attachVoiceServer(httpServer) {
       }
       busy = false;
       send({ type: 'state', state: 'listening' });
-      if (!muted) idle?.start();
+      if (!muted && !held) idle?.start();
     }
 
     ws.on('close', async () => {
       clearTimeout(authTimer);
+      if (callSockets.get(callId) === ws) callSockets.delete(callId);
       idle?.stop();
       speaking?.done({ interrupted: true });
-      if (authed) await endCall(authed.userId, callId).catch(() => {});
+      if (authed) {
+        await saveCallSummary().catch(() => {});
+        await endCall(authed.userId, callId).catch(() => {});
+      }
     });
   });
   return wss;

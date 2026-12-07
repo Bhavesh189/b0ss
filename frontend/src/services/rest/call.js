@@ -2,6 +2,7 @@ import { openSocket } from '../http/socket';
 import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
 import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, echoTrimSamples, estimateSpeechMs, isLikelyEcho, MIN_UTTERANCE_MS, readRecognitionResults, recognitionLang, scriptLanguage, stripEcho } from '../../features/call/turnTaking';
+import { createAudioPlayer } from '../../features/call/audioPlayer';
 import { pickDeviceVoice } from '../../features/call/voiceChoice';
 import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
 import { createLatencyGuard, preferHindiOverUrdu } from '../../features/voiceEngine/deviceGate';
@@ -61,7 +62,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
       const url = new URL(socketUrl || voiceSocketUrl);
       url.searchParams.set('callId', callId);
 
-      const player = createAudioPlayer();
+      const player = createAudioPlayer({
+        // Server audio could not be heard (autoplay policy / dead output):
+        // the device voice speaks this whole line instead, so the user
+        // still hears the reply. speakViaDevice runs first, so by the time
+        // the player's idle waiters resolve, speaking.kind is 'device' and
+        // endAudioLineWhenPlayed's guard does not finish the line twice.
+        onPlayFailed: (reason) => {
+          audioFailed = true;
+          console.warn('[call] server audio failed to play, falling back to device voice', reason);
+          socket.send({ type: 'playback_failed', reason });
+          const text = speaking?.text ?? '';
+          if (text) speakViaDevice(text);
+          player.stop(); // drop the rest of this line's queued chunks
+        },
+      });
       const voice = createDeviceVoice(voiceId);
       // On-device models (voiceEngine.js) are only for calls without server
       // Whisper: with it (Groq whisper-large-v3) the server writes every turn,
@@ -84,6 +99,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let muted = false;
       let speaking = null; // { text, startedAt, kind: 'audio' | 'device' }
       let awaitingAudio = null; // caption that a server audio frame will voice
+      let audioFailed = false; // this line's server audio could not play: the device voice speaks it, later audio frames for the line are ignored
       const spoken = []; // recent B0SS lines (echo check)
       let lastSpokeEndedAt = -Infinity; // when B0SS last stopped talking (echo trim)
       let segmentStartAt = null; // VAD: when the current utterance started
@@ -111,6 +127,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
             // only part 0 starts the line, only the last part ends it.
             const isFirst = !(message.part > 0);
             const isLast = message.last !== false;
+            if (isFirst) audioFailed = false; // a new line: its audio is tried again
+            if (audioFailed) return; // this line's audio failed: the device voice is speaking it
             if (isFirst) {
               const text = awaitingAudio ?? '';
               awaitingAudio = null;
@@ -130,19 +148,11 @@ export function createCallApi(http, { voiceSocketUrl }) {
           } else if (message.type === 'caption' && message.role === 'assistant' && message.final !== false) {
             onEvent(message);
             if (message.speak) {
-              startSpeaking(message.text, 'device');
-              const progress = (boundary, charIndex = 0, charLength = 0) => onEvent({ type: 'speech', state: 'progress', text: message.text, boundary, charIndex, charLength });
-              const lang = message.lang ?? language;
-              // The voice never reads links, code or markdown; the caption keeps them
-              const say = message.say ?? speakable(message.text, lang);
-              // Kokoro (on-device) speaks English replies unless the user picked a voice
-              const useModel = lang === 'en' && !userPickedVoice && engine.speakReady() && !ttsGuard.tripped && !engine.lowMemory();
-              (useModel ? modelVoice : voice).speak(say, lang, {
-                onStart: () => progress('start'),
-                onBoundary: ({ charIndex, charLength, name }) => progress(name === 'sentence' ? 'sentence' : 'word', charIndex, charLength),
-                onEnd: () => speaking?.kind === 'device' && finishSpeaking(false),
-              });
-            } else awaitingAudio = message.text;
+              speakViaDevice(message.text, message.lang, message.say);
+            } else {
+              audioFailed = false; // a new line: its audio is tried again
+              awaitingAudio = message.text;
+            }
           } else if (message.type === 'end_call') {
             // B0SS hung up because the user asked it to ("call kaat de", "bye").
             // Same as the End button: stop the mic now, let the goodbye finish
@@ -173,6 +183,22 @@ export function createCallApi(http, { voiceSocketUrl }) {
       function endAudioLineWhenPlayed() {
         const text = speaking?.text ?? '';
         player.whenIdle(estimateSpeechMs(text) * 3 + 5000).then(() => speaking?.kind === 'audio' && finishSpeaking(false));
+      }
+
+      /** Speak a reply with a device voice (browser voice, or Kokoro for English). */
+      function speakViaDevice(text, lang = language, say = undefined) {
+        startSpeaking(text, 'device');
+        const progress = (boundary, charIndex = 0, charLength = 0) => onEvent({ type: 'speech', state: 'progress', text, boundary, charIndex, charLength });
+        lang ??= language;
+        // The voice never reads links, code or markdown; the caption keeps them
+        say ??= speakable(text, lang);
+        // Kokoro (on-device) speaks English replies unless the user picked a voice
+        const useModel = lang === 'en' && !userPickedVoice && engine.speakReady() && !ttsGuard.tripped && !engine.lowMemory();
+        (useModel ? modelVoice : voice).speak(say, lang, {
+          onStart: () => progress('start'),
+          onBoundary: ({ charIndex, charLength, name }) => progress(name === 'sentence' ? 'sentence' : 'word', charIndex, charLength),
+          onEnd: () => speaking?.kind === 'device' && finishSpeaking(false),
+        });
       }
 
       /** A fresh id for one utterance, so the server can never save it twice. */
@@ -900,66 +926,6 @@ function createModelVoice(initialVoice = null) {
         }
       }
       fallback.stop();
-      notifyIdle();
-    },
-  };
-}
-
-// Plays base64 audio chunks from the server one after another
-function createAudioPlayer() {
-  const queue = [];
-  let current = null;
-  let muted = false;
-  let sinkId = null; // chosen audio output (where the browser supports it)
-
-  const playNext = () => {
-    if (current || queue.length === 0) return;
-    current = new Audio(queue.shift());
-    current.muted = muted;
-    if (sinkId && current.setSinkId) current.setSinkId(sinkId).catch(() => {});
-    current.onended = () => {
-      current = null;
-      playNext();
-      notifyIdle();
-    };
-    current.play().catch(() => {
-      current = null;
-      playNext();
-      notifyIdle();
-    });
-  };
-
-  const idleWaiters = [];
-  const notifyIdle = () => {
-    if (current || queue.length) return;
-    while (idleWaiters.length) idleWaiters.shift()();
-  };
-
-  return {
-    /** Resolves once everything queued has played (or after timeoutMs). */
-    whenIdle(timeoutMs = 5000) {
-      if (!current && !queue.length) return Promise.resolve();
-      return new Promise((resolve) => {
-        idleWaiters.push(resolve);
-        setTimeout(resolve, timeoutMs);
-      });
-    },
-    enqueue(base64, mimeType = 'audio/mpeg') {
-      queue.push(`data:${mimeType};base64,${base64}`);
-      playNext();
-    },
-    setMuted(value) {
-      muted = value;
-      if (current) current.muted = value;
-    },
-    setOutput(id) {
-      sinkId = id || null;
-      if (current?.setSinkId) current.setSinkId(sinkId ?? '').catch(() => {});
-    },
-    stop() {
-      queue.length = 0;
-      current?.pause();
-      current = null;
       notifyIdle();
     },
   };
