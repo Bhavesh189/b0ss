@@ -65,8 +65,8 @@ test('browser_open tool: out-of-scope target is refused, in-scope without a brow
 
 // ---- playbooks (stage 4) ---------------------------------------------------
 
-test('playbooks: all ten bug classes exist, each with checks', () => {
-  assert.equal(PLAYBOOKS.length, 10);
+test('playbooks: all 42 bug classes exist, each with checks', () => {
+  assert.equal(PLAYBOOKS.length, 42);
   const ids = PLAYBOOKS.map((p) => p.id);
   for (const want of ['headers-cors-cookies', 'auth-session', 'idor-access-control', 'xss', 'ssrf', 'open-redirect', 'injection', 'info-disclosure', 'subdomain-takeover', 'business-logic']) {
     assert.ok(ids.includes(want), want);
@@ -77,7 +77,7 @@ test('playbooks: all ten bug classes exist, each with checks', () => {
       assert.ok(c.title && c.method && Array.isArray(c.tools) && c.tools.length, `${p.id}/${c.id} is a real check`);
     }
   }
-  assert.equal(listPlaybooks().length, 10);
+  assert.equal(listPlaybooks().length, 42);
   assert.equal(getPlaybook('xss').name, 'XSS (reflected, stored, DOM)');
   assert.equal(getPlaybook('nope'), null);
 });

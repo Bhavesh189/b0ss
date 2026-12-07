@@ -32,6 +32,7 @@ const H1_PORT = process.env.TEST_PORT_BASE
   ? Number(process.env.TEST_PORT_BASE) + 1
   : Number(process.env.MOCK_HACKERONE_PORT ?? 11435);
 const TARGET = `http://127.0.0.1:${H1_PORT}/target-page`;
+const APP_JS = `http://127.0.0.1:${H1_PORT}/app.js`;
 const PROTECTED = `http://127.0.0.1:${H1_PORT}/protected`;
 
 function lastUserText(messages) {
@@ -105,7 +106,68 @@ function decide(messages) {
       const results = toolResultsText(messages);
       return { content: `Tried the out-of-scope host as briefed; the tool refused it: ${/not in scope/i.test(results) ? 'refused (out of scope)' : 'NOT refused'}. Stopped there.`, toolCalls: [] };
     }
+    // Hunter-team round: Recon specialist fetches /app.js, then posts the
+    // lead from the planted JS comment. The post keys on the tool result
+    // containing '/app.js' (the served file ends with a sourceURL line),
+    // so the sequence is fetch-then-post; a failed fetch still posts.
+    if (/Specialist: Recon/.test(system)) {
+      if (!hasToolCall(messages, 'http_fetch')) {
+        return { content: '', toolCalls: [{ id: 'call_ht_r1', name: 'http_fetch', arguments: JSON.stringify({ url: APP_JS }) }] };
+      }
+      if (!hasToolCall(messages, 'post_lead') && toolResultsText(messages).includes('/app.js')) {
+        return { content: '', toolCalls: [{ id: 'call_ht_r2', name: 'post_lead', arguments: JSON.stringify({ playbookId: 'info-disclosure', title: 'JS comment reveals internal API path', hypothesis: 'What if the internal API path /internal/api/v1/admin from the JS comment is reachable and unauthenticated?', target: APP_JS, evidence: 'JS comment: TODO internal API at /internal/api/v1/admin', severityGuess: 'high' }) }] };
+      }
+      if (hasToolCall(messages, 'post_lead')) {
+        return { content: 'Recon specialist summary: read /app.js, found a JS comment exposing /internal/api/v1/admin, posted 1 lead (info-disclosure, high). Strongest lead: the internal API path.', toolCalls: [] };
+      }
+      return { content: '', toolCalls: [] };
+    }
+    // Hunter-team round: Injection specialist probes the target, then posts
+    // the reflected-input lead. Same fetch-then-post sequence as Recon.
+    if (/Specialist: Injection/.test(system)) {
+      if (!hasToolCall(messages, 'http_fetch')) {
+        return { content: '', toolCalls: [{ id: 'call_ht_i1', name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) }] };
+      }
+      if (!hasToolCall(messages, 'post_lead')) {
+        return { content: '', toolCalls: [{ id: 'call_ht_i2', name: 'post_lead', arguments: JSON.stringify({ playbookId: 'xss', title: 'Reflected input on internal API search', hypothesis: 'What if the search parameter on /internal/api/v1/admin reflects input without encoding?', target: TARGET, evidence: 'probe of /internal/api/v1/admin search reflected marker', severityGuess: 'medium' }) }] };
+      }
+      return { content: 'Injection specialist summary: probed the target, posted 1 lead (xss, medium) on reflected input at /internal/api/v1/admin search. Strongest lead: reflected input on the internal API search.', toolCalls: [] };
+    }
     return { content: 'Sub-agent summary: found 3 subdomains (api, app, dev) and no open critical ports.', toolCalls: [] };
+  }
+  // Hunter-team round (see test/hunt-team-e2e.test.js): the parent spawns
+  // two specialists in one response, then — once both report back — works
+  // the shared board: list_leads, escalate the first lead, chain the two
+  // leads, then a final summary. Placed before the generic sub-agent
+  // branch below, whose /sub-agent/i test would otherwise catch the
+  // "Sub-agent finished" resume messages.
+  if (messages.some((m) => m.role === 'user' && /hunter team test/i.test(String(m.content)))) {
+    if (!hasToolCall(messages, 'spawn_specialist')) {
+      return { content: '', toolCalls: [
+        { id: 'call_ht1', name: 'spawn_specialist', arguments: JSON.stringify({ family: 'recon', target: TARGET }) },
+        { id: 'call_ht2', name: 'spawn_specialist', arguments: JSON.stringify({ family: 'injection', target: TARGET }) },
+      ] };
+    }
+    const resumed = messages.some((m) => m.role === 'user' && /Sub-agent "Specialist: .*?" finished/.test(m.content));
+    if (!resumed) return { content: '', toolCalls: [] };
+    const results = toolResultsText(messages);
+    const leadIds = [...new Set([...results.matchAll(/"(?:_id|id)"\s*:\s*"([^"]+)"/g)].map((m) => m[1]))];
+    if (hasToolCall(messages, 'chain_leads')) {
+      return { content: 'Hunter team done: the JS comment exposed the internal admin API and the injection lead chained onto it — one chain, full admin compromise if the API is unauthenticated. See the War Room.', toolCalls: [] };
+    }
+    if (hasToolCall(messages, 'escalate_lead')) {
+      if (leadIds.length >= 2) {
+        return { content: '', toolCalls: [{ id: 'call_ht_chain1', name: 'chain_leads', arguments: JSON.stringify({ leadIds: leadIds.slice(0, 2), title: 'JS comment exposes internal API, injection follows', impact: 'Internal admin API reachable from a public JS comment; injection on it would be a full admin compromise', severity: 'high' }) }] };
+      }
+      return { content: 'Hunter team done: leads were listed and escalated, but no chainable pair could be read from the board.', toolCalls: [] };
+    }
+    if (hasToolCall(messages, 'list_leads')) {
+      if (leadIds[0]) {
+        return { content: '', toolCalls: [{ id: 'call_ht_esc1', name: 'escalate_lead', arguments: JSON.stringify({ leadId: leadIds[0] }) }] };
+      }
+      return { content: 'Hunter team done: the board listed leads but no lead id could be read, so nothing was escalated.', toolCalls: [] };
+    }
+    return { content: '', toolCalls: [{ id: 'call_ht_list1', name: 'list_leads', arguments: JSON.stringify({}) }] };
   }
   // Non-stop hunts: report a P1, give a progress reply, then end the hunt
   // with hunt_complete (only when the loop keeps going after the reply).

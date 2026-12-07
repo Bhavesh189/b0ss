@@ -99,6 +99,9 @@ const schema = z.object({
   AGENT_MAX_STEPS: int(40),
   AGENT_MAX_SUBAGENT_DEPTH: int(2),
   AGENT_MAX_CONCURRENT_JOBS_PER_USER: int(3),
+  // Hunter-team specialists (1 GB VM sized): how many Specialist:*
+  // sub-agents one hunt may have running at once.
+  HUNT_SPECIALISTS_MAX: int(3),
   // Hard cap for one hunt turn (prompt + completion tokens across all steps).
   AGENT_TOKEN_BUDGET_PER_HUNT: int(400_000),
   // Non-stop hunts (Bhavesh, 2026-12-03): a hunt keeps going in phases until

@@ -76,6 +76,13 @@ export function createHackerOneMock() {
       res.end('<html><head><title>Example target page</title></head><body><h1>Example target page</h1><p>server: nginx</p></body></html>');
       return;
     }
+    // Hunter-team round: the demo app bundle. Its planted comment is the
+    // small lead the Recon specialist picks up and posts to the board.
+    if (url.pathname === '/app.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end('// B0SS demo app bundle\nwindow.__APP__ = { version: \'1.0.0\' };\n// TODO: internal API at /internal/api/v1/admin — debug endpoint, remove before prod\n//# sourceURL=/app.js\n');
+      return;
+    }
     if (url.pathname === '/protected') {
       if (!req.headers.authorization) {
         res.writeHead(401).end('unauthorized');

@@ -15,7 +15,7 @@ import { config } from '../config/env.js';
 import { maskServerSecrets } from '../lib/redact.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
-import { assertInScope, assertPublicHost, isInScope, hostOf, safeFetch } from './scope.js';
+import { assertInScope, assertPublicHost, isInScope, hostOf, safeFetch, resolveScope } from './scope.js';
 import { searchMessages, setAgentReaction, allMessages, REACTION_EMOJI } from './chats.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
@@ -28,6 +28,7 @@ import * as platform from './platform.js';
 import { requestPlatformConnect, isPlatformConnected, notConnectedResult, availablePlatformIds } from './connectCards.js';
 import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore.js';
 import { getStore, userData } from '../storage/userData.js';
+import { recordHypothesis, dropLead } from './reasoningLoop.js';
 import * as recon from './recon.js';
 
 // ---------------------------------------------------------------------------
@@ -779,6 +780,42 @@ export function buildTools(ctx) {
       },
     ),
 
+    // Hunter-team round: one specialist sub-agent for a bug family. Same
+    // pause shape as spawn_subagent, so the parent waits the same way.
+    tool(
+      'spawn_specialist',
+      'Spawn a specialist sub-agent for one bug family (recon, auth, injection, logic, headers, cloud, api). It works its family\'s playbooks against the in-scope targets and posts every "what if I change this?" hypothesis to the shared board. At most 3 specialists run per hunt (a further spawn is refused with ok:false, so do that work yourself or wait). Use in non-stop hunts, early, one per family that fits the target.',
+      obj({ family: { type: 'string', enum: ['recon', 'auth', 'injection', 'logic', 'headers', 'cloud', 'api'], description: 'Bug family for this specialist' }, target: str('Target to focus on, e.g. https://api.example.com (optional)') }, ['family']),
+      async ({ family, target }) => {
+        const { spawnSpecialist } = await import('./agent.js');
+        // Current scope: in-scope assets + the hunt's program name/rules.
+        const scope = await resolveScope(userId, { chatId });
+        const scopeText = [
+          scope.huntProgram ? `Program: ${scope.huntProgram.name} (${scope.huntProgram.url})` : '',
+          scope.assets.length ? `In-scope assets: ${scope.assets.map((a) => a.identifier).join(', ')}` : 'No in-scope assets yet.',
+          scope.excluded?.length ? `Out of scope (never touch): ${scope.excluded.map((x) => x.identifier).join(', ')}` : '',
+        ].filter(Boolean).join('\n');
+        const huntScope = chatId ? await userData(userId).huntScopes.get(String(chatId)).catch(() => null) : null;
+        const programRules = String(huntScope?.rules ?? scope.assets.map((a) => a.instruction).filter(Boolean).join(' ') ?? '').slice(0, 600);
+        let sub;
+        try {
+          sub = await spawnSpecialist(userId, { chatId, parentJobId: job?._id, family, scopeText, programRules, target: target ?? '' });
+        } catch (err) {
+          // Capped or unknown family: the parent sees ok:false and carries
+          // on (same shape runTool gives spawn_subagent's rate-limit throw).
+          return { ok: false, error: err.message ?? 'Could not spawn the specialist' };
+        }
+        // Pause this turn until the specialist reports back.
+        const { Job } = await import('../db/models/ops.js');
+        if (job?._id) {
+          // Append (not overwrite): several specialists may spawn in one step.
+          await Job.updateOne({ _id: job._id, 'waitingFor.subagents': { $not: { $type: 'array' } } }, { $set: { waitingFor: { subagents: [] } } });
+          await Job.updateOne({ _id: job._id }, { $set: { status: 'waiting' }, $push: { 'waitingFor.subagents': sub._id } });
+        }
+        return { ok: true, waiting: true, subagentJobId: String(sub._id), note: 'Paused until the specialist finishes. Its summary will arrive here.' };
+      },
+    ),
+
     // ---- publishing / scheduling ----
     tool(
       'check_disclosure',
@@ -1077,6 +1114,103 @@ export function buildTools(ctx) {
         const chain = await wr.proposeChain(userId, args, { chatId, createdBy: creatorFromJob(job) });
         return { ok: true, chain: { id: chain.id, severity: chain.severity, steps: chain.steps.length } };
       },
+    ),
+
+    // ---- hunter-team board (services/huntBoard.js, dynamic import so a
+    // missing module fails only when the tool is called, never at start) ----
+    tool(
+      'post_lead',
+      'Post one "what if I change this?" hypothesis to the shared hunter-team board as a lead (one lead per hypothesis, with target + evidence). Specialists post here; the parent ranks the board and escalates the strongest leads.',
+      obj({
+        playbookId: str('Playbook the hypothesis belongs to, e.g. "info-disclosure"'),
+        title: str('Short lead title'),
+        hypothesis: str('The "what if I change this?" hypothesis'),
+        target: str('Target URL or host the lead is about'),
+        evidence: str('What you saw: request/response excerpt, file + line (optional)'),
+        severityGuess: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'], description: 'Rough severity guess (optional)' },
+      }, ['playbookId', 'title', 'hypothesis', 'target']),
+      async (args) => {
+        try {
+          const { postLead } = await import('./huntBoard.js');
+          const specialist = job?.title?.startsWith('Specialist:') ? job.title.slice('Specialist: '.length) : 'parent';
+          const lead = await postLead(userId, { chatId, ...args, specialist, family: 'parent' });
+          return { ok: true, lead };
+        } catch (err) {
+          return { ok: false, error: err.message ?? 'Could not post the lead' };
+        }
+      },
+    ),
+    tool(
+      'list_leads',
+      'List the hunter-team board leads for this hunt, ranked strongest first (each with a score). Call after specialists report, then escalate the strongest.',
+      obj({ status: { type: 'string', enum: ['open', 'escalated', 'chained', 'confirmed', 'refuted', 'dropped'], description: 'Filter by status (optional)' } }),
+      async ({ status }) => {
+        try {
+          const { listLeads, rankLeads } = await import('./huntBoard.js');
+          const leads = await listLeads(userId, chatId, { ...(status ? { status } : {}) });
+          const ranked = rankLeads ? await rankLeads(leads) : leads;
+          return { ok: true, leads: ranked, count: ranked.length };
+        } catch (err) {
+          return { ok: false, error: err.message ?? 'Could not list the leads' };
+        }
+      },
+    ),
+    tool(
+      'escalate_lead',
+      'Escalate one board lead: mark it as the strongest to chase next.',
+      obj({ leadId: str('Lead id, from list_leads'), assignee: str('Who should chase it: a specialist family or "parent" (optional)') }, ['leadId']),
+      async ({ leadId, assignee }) => {
+        try {
+          const { updateLead } = await import('./huntBoard.js');
+          const lead = await updateLead(userId, { chatId, leadId, status: 'escalated', ...(assignee ? { assignee } : {}) });
+          return { ok: true, lead };
+        } catch (err) {
+          return { ok: false, error: err.message ?? 'Could not escalate the lead' };
+        }
+      },
+    ),
+    tool(
+      'chain_leads',
+      'Chain several board leads into one bigger impact (e.g. an info-disclosure lead plus an injection lead = admin compromise). Recorded in the War Room.',
+      obj({
+        leadIds: { type: 'array', items: { type: 'string' }, description: 'Lead ids, in attack order (2+)' },
+        title: str('Chain title'),
+        impact: str('Combined impact in one or two sentences'),
+        rationale: str('Why the leads connect (optional)'),
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'], description: 'Combined severity (optional)' },
+      }, ['leadIds', 'title', 'impact']),
+      async (args) => {
+        try {
+          const { chainLeads } = await import('./huntBoard.js');
+          const out = await chainLeads(userId, { chatId, ...args });
+          return { ok: true, chain: out?.chain ?? out ?? null, leads: out?.leads ?? [] };
+        } catch (err) {
+          return { ok: false, error: err.message ?? 'Could not chain the leads' };
+        }
+      },
+    ),
+    tool(
+      'record_hypothesis',
+      'Record a "what if I change this?" hypothesis for the current phase (open by default). Hypotheses are the hunt\'s working notes: what you suspect, what you still need to test.',
+      obj({
+        target: str('Target URL or host'),
+        phase: str('Hunt phase, e.g. "recon"'),
+        hypothesis: str('The hypothesis, e.g. "What if the search parameter reflects input?"'),
+        status: { type: 'string', enum: ['open', 'confirmed', 'refuted', 'dropped'], description: 'Default open' },
+        reason: str('Why this status (optional)'),
+      }, ['target', 'phase', 'hypothesis']),
+      async (args) => ({ ok: true, hypothesis: await recordHypothesis(userId, { ...args, chatId }) }),
+    ),
+    tool(
+      'drop_lead',
+      'Drop a lead: mark its hypothesis dropped WITH a reason, so the hunt never re-tests the same dead end. The reason is required.',
+      obj({
+        target: str('Target URL or host'),
+        phase: str('Hunt phase, e.g. "recon"'),
+        hypothesis: str('The hypothesis being dropped'),
+        reason: str('Why it is a dead end'),
+      }, ['target', 'phase', 'hypothesis', 'reason']),
+      async (args) => ({ ok: true, hypothesis: await dropLead(userId, { ...args, chatId }) }),
     ),
     // Non-stop hunts only (see services/agent.js): the agent's own signal
     // that the scope is truly exhausted and the hunt may end with a summary.

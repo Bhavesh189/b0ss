@@ -141,6 +141,7 @@ export function userData(userId) {
     pendingToolResults: c('hunts/pending-tool-results'), // tool results the agent never saw (budget-killed turn)
     huntLessons: c('hunt-lessons'), // self-tooling: technique -> outcome per target type
     messages: (chatId) => new Collection(userId, `hunts/${safeSegment(chatId)}/messages`),
+    huntBoard: (chatId) => new Collection(userId, `hunts/${safeSegment(chatId)}/board`),
   };
 }
 

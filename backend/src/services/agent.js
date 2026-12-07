@@ -44,7 +44,8 @@ import { appendHuntLog, machineSnapshot } from './huntLog.js';
 import { huntSpendForJob } from './metering.js';
 import { perMessageTokenCap } from './platformState.js';
 import { userData } from '../storage/userData.js';
-import { playbookPromptBlock } from './playbooks.js';
+import { playbookPromptBlock, PLAYBOOKS } from './playbooks.js';
+import { SPECIALISTS, specialistById, buildSpecialistBrief } from './huntTeam.js';
 import { checkCoverage, coverageNudgeText, toolActivityFromCall, isOutOfScopeRefusal } from './huntCoverage.js';
 import { costUsd } from '../config/pricing.js';
 
@@ -61,7 +62,7 @@ class WaitingError extends Error {
 // Prompt
 // ---------------------------------------------------------------------------
 
-function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '', userName = '', userEmail = null, calledName = null, lessons = '' }) {
+function buildSystemPrompt({ settings, profile, memories, scope, toggles, userText = '', userName = '', userEmail = null, calledName = null, lessons = '', nonStop = false }) {
   const fallback = { en: 'English', hi: 'Hindi (Devanagari)', hinglish: 'Hinglish (Hindi in Roman script, casual)' }[settings.replyLanguage] ?? 'English';
   const lang = detectLanguage(userText)?.name ?? fallback;
   const lines = [
@@ -87,6 +88,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     playbookPromptBlock(),
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
+    nonStop ? `SPECIALIST TEAM: spawn up to ${config.HUNT_SPECIALISTS_MAX} specialists early with spawn_specialist (one per family, pick the families that fit this target: ${SPECIALISTS.map((s) => s.id).join(', ')}); each specialist posts "what if I change this?" hypotheses to the shared board with post_lead. After specialists report, call list_leads, rank the board, escalate the strongest leads with escalate_lead, and chain small leads into bigger impact with chain_leads (recorded in the War Room). Specialist spend counts against this hunt's budget and caps; scope and program rules bind every specialist.` : '',
     ``,
     `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
     `- Logins/keys for a target or any other service ("where do I put my API key?", "give me the secure vault"): call request_vault_secret. A Secure Vault card appears in the chat; you only get a vault:<id> reference.`,
@@ -648,6 +650,17 @@ function coverageCompleteReason(coverage) {
   return `Scope exhausted: all ${coverage.total} coverage checks resolved (coverage ${coverage.covered}/${coverage.total}${extra.length ? `, ${extra.join(', ')}` : ''}).`;
 }
 
+/**
+ * Hunter-team round: which playbooks this hunt actually consulted
+ * (get_playbook / verify_finding activity in the coverage log, unique).
+ * Computed inline from coverageActivity — no huntCoverage.js import.
+ * Pure, exported for tests.
+ */
+export function playbookCoverageEntry(coverageActivity) {
+  const consulted = [...new Set((coverageActivity ?? []).filter((a) => (a.tool === 'get_playbook' || a.tool === 'verify_finding') && a.playbookId).map((a) => a.playbookId))];
+  return { kind: 'playbook-coverage', consulted, count: consulted.length, total: PLAYBOOKS.length };
+}
+
 export async function runTurn(job) {
   const userId = String(job.userId);
   const chatId = job.chatId;
@@ -655,7 +668,7 @@ export async function runTurn(job) {
   const checkpoint = (await loadCheckpoint(job)) ?? {};
   const ctx = { userId, chatId, job };
   // The one free message gets the hunting tools but no sub-agents (cost guard).
-  const tools = job.payload?.freeTurn ? buildTools(ctx).filter((tl) => tl.name !== 'spawn_subagent') : buildTools(ctx);
+  const tools = job.payload?.freeTurn ? buildTools(ctx).filter((tl) => tl.name !== 'spawn_subagent' && tl.name !== 'spawn_specialist') : buildTools(ctx);
 
   let transcript = checkpoint.messages ?? null; // LLM messages (system + history), restored on resume
   let steps = checkpoint.steps ?? 0;
@@ -848,7 +861,7 @@ export async function runTurn(job) {
       // Reactions the user left since the last turn: told to the agent once (taken = cleared).
       const reactionNotes = await takeReactionNotes(userId, chatId);
       transcript = [
-        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content, userName: account?.name, userEmail: account?.isGuest ? null : account?.email, calledName, lessons }) },
+        { role: 'system', content: buildSystemPrompt({ settings, profile, memories, scope, toggles, userText: userMessage.content, userName: account?.name, userEmail: account?.isGuest ? null : account?.email, calledName, lessons, nonStop }) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
         ...(reactionNotes.length ? [{ role: 'system', content: reactionNotes.join('\n') }] : []),
         // A reply carries the quoted message in front of the text (short, for tokens).
@@ -1182,6 +1195,10 @@ export async function runTurn(job) {
       // finish with a summary of everything found and spent.
       const summary = await buildHuntSummary(userId, chatId, job, { outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase });
       if (summary) replyText += `\n\n${summary}`;
+      // Hunter-team round: which playbooks this hunt actually consulted.
+      const coverageEntry = playbookCoverageEntry(coverageActivity);
+      await appendHuntLog(userId, chatId, { ...coverageEntry, jobId: String(job._id), phase, ...machineSnapshot() });
+      replyText += `\n\nPlaybooks consulted: ${coverageEntry.count}/${coverageEntry.total}: ${coverageEntry.consulted.join(', ') || 'none'}.`;
       // Every hunt ends with a Library report, even when nothing was found
       // (and even when the agent forgot write_report): verified findings
       // with proof, unverified observations labelled as such.
@@ -1303,6 +1320,10 @@ export async function runTurn(job) {
         }
       }
       await appendHuntLog(userId, chatId, { kind: 'end', jobId: String(job._id), phase, outcome: huntOutcome, reason: code, findings: findings.length, tokensUsed, ...machineSnapshot() }).catch(() => {});
+      // Hunter-team round: playbook coverage is logged on this end path too.
+      if (nonStop) {
+        await appendHuntLog(userId, chatId, { ...playbookCoverageEntry(coverageActivity), jobId: String(job._id), phase, ...machineSnapshot() }).catch(() => {});
+      }
       // File-based agent memory for hunts that stop early too (same
       // fire-and-forget shape as the clean-end path above). NOTE: `scope`
       // is declared inside the try block, so it is NOT visible here in the
@@ -1378,17 +1399,39 @@ export function subagentEmptyNudgeText(result, coverage) {
   ].join('\n');
 }
 
-export async function spawnSubagent(userId, { chatId, parentJobId, title, brief, depth = 1 }) {
+export async function spawnSubagent(userId, { chatId, parentJobId, title, brief, depth = 1 }, options = {}) {
   if (depth > config.AGENT_MAX_SUBAGENT_DEPTH) throw errors.validation('Sub-agent depth limit reached', { field: 'depth' });
   const running = await Job.countDocuments({ userId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
   if (running >= config.AGENT_MAX_CONCURRENT_JOBS_PER_USER) throw errors.rateLimited(60);
   if (parentJobId) {
-    const siblings = await Job.countDocuments({ parentJobId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
-    if (siblings >= AGENT_MAX_SUBAGENTS_PER_PARENT) throw errors.rateLimited(60);
+    if (options.specialist) {
+      // Hunter-team specialists have their own cap: only running sibling
+      // Specialist:* jobs count, up to HUNT_SPECIALISTS_MAX.
+      const specialists = await Job.countDocuments({ parentJobId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] }, title: /^Specialist:/ });
+      if (specialists >= config.HUNT_SPECIALISTS_MAX) throw errors.rateLimited(60);
+    } else {
+      const siblings = await Job.countDocuments({ parentJobId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
+      if (siblings >= AGENT_MAX_SUBAGENTS_PER_PARENT) throw errors.rateLimited(60);
+    }
   }
   const job = await enqueueJob(userId, { kind: 'subagent', chatId, title, payload: { brief, chatId }, depth, parentJobId });
   kickInlineWorker();
   return job;
+}
+
+/**
+ * Hunter-team round: spawn one specialist sub-agent for a bug family.
+ * Validates the family, builds its brief from the hunt scope + program
+ * rules, and spawns it one level below the parent job (same depth rule as
+ * spawn_subagent). The specialist cap (HUNT_SPECIALISTS_MAX) applies
+ * instead of the generic per-parent cap.
+ */
+export async function spawnSpecialist(userId, { chatId, parentJobId, family, scopeText, programRules, target }) {
+  const spec = specialistById(family);
+  if (!spec) throw errors.validation('Unknown specialist family', { field: 'family' });
+  const brief = buildSpecialistBrief(spec, { scopeText, programRules, target });
+  const parent = parentJobId ? await Job.findById(parentJobId, { depth: 1 }).lean() : null;
+  return spawnSubagent(userId, { chatId, parentJobId, title: `Specialist: ${spec.name}`, brief, depth: (parent?.depth ?? 0) + 1 }, { specialist: true });
 }
 
 export async function runSubagent(job) {

@@ -86,6 +86,32 @@ export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_
   };
 }
 
+/**
+ * Which playbooks a hunt actually consulted, in first-seen order: a
+ * get_playbook activity (toolActivityFromCall shape {tool:'get_playbook',
+ * playbookId}) OR a verify_finding activity with that playbookId. Pure
+ * helper for the end-of-hunt recording (agent.js wires it from the hunt's
+ * coverage activity); unknown playbook ids are ignored.
+ */
+export function consultedPlaybooks(activity) {
+  const consulted = [];
+  const seen = new Set();
+  for (const act of activity ?? []) {
+    if (act?.tool !== 'get_playbook' && act?.tool !== 'verify_finding') continue;
+    const id = String(act.playbookId ?? '');
+    if (!id || seen.has(id)) continue;
+    if (!PLAYBOOKS.some((p) => p.id === id)) continue;
+    seen.add(id);
+    consulted.push(id);
+  }
+  return {
+    consulted,
+    count: consulted.length,
+    total: PLAYBOOKS.length,
+    missing: PLAYBOOKS.map((p) => p.id).filter((id) => !seen.has(id)),
+  };
+}
+
 /** Whether a skipped (refused-out-of-scope / blocked) entry resolves an item's asset. */
 function skippedAssetMatches(entry, assetIdentifier) {
   if (!entry?.asset || !assetIdentifier) return false;

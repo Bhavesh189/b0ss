@@ -21,6 +21,15 @@ import mongoose from 'mongoose';
 process.env.TEST_PORT_BASE = '26434';
 process.env.ADMIN_EMAILS = 'sub-admin@example.com';
 process.env.KEEP_HUNTING_MAX_NUDGES = '2';
+// 42 playbooks make the cooperative hunt long enough (~85 LLM calls) that
+// compactHistory would fire mid-hunt at the default 64K context and
+// summarise the trigger message away — the scripted mock keys its guard
+// branch on the last user message, so it would fall through to generic
+// replies and the guard would end the hunt on the nudge bound. The guard
+// assertions below stay full-strength (all 42 playbooks must be consulted);
+// this only keeps the mock's trigger visible, as KEEP_HUNTING_MAX_NUDGES
+// above keeps the nudge bound deterministic.
+process.env.AI_CONTEXT_TOKENS = '1000000';
 const { setup } = await import('./helpers/setup.js');
 const t = await setup({ startWorker: false });
 const { request, auth, signup, signupAdmin } = t;
@@ -47,7 +56,9 @@ const messages = async (token, chatId) => (await request.get(`/v1/chats/${chatId
 const lastAssistant = async (token, chatId) =>
   [...(await messages(token, chatId))].reverse().find((m) => m.role === 'assistant');
 const huntLog = async (adminToken, userId, chatId) =>
-  (await request.get(`/v1/admin/hunt-logs/${userId}/${chatId}`).set(auth(adminToken))).body.entries;
+  // A 42-playbook hunt writes ~260 log lines; the endpoint defaults to the
+  // last 200, which would drop the earliest nudges / coverage-skips.
+  (await request.get(`/v1/admin/hunt-logs/${userId}/${chatId}?limit=500`).set(auth(adminToken))).body.entries;
 
 let admin;
 let hunter;
@@ -102,7 +113,7 @@ test('merge: a sub-agent result with no activity adds nothing; real activity cou
   assert.equal(merged.length, activity.length);
   const done = coverageStatus(list, merged);
   assert.equal(done.complete, true, 'sub-agent activity completes the checklist');
-  assert.equal(done.covered, 10);
+  assert.equal(done.covered, PLAYBOOKS.length);
 });
 
 test('re-nudge text: names the next uncovered check; silent when coverage is complete', () => {
@@ -137,7 +148,7 @@ test('an early-ending sub-agent does NOT end the hunt: parent re-nudges and fini
   const guardNudges = entries.filter((e) => e.kind === 'nudge' && !e.subagentEmpty);
   assert.ok(guardNudges.length >= 1, 'the guard kept nudging after the re-nudge');
   const playbooks = entries.filter((e) => e.kind === 'tool' && e.tool === 'get_playbook');
-  assert.equal(playbooks.length, 10, 'the parent covered every playbook itself after the empty result');
+  assert.equal(playbooks.length, PLAYBOOKS.length, 'the parent covered every playbook itself after the empty result');
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
   assert.match(end.reason, /Coverage checklist complete/);
@@ -152,7 +163,7 @@ test('stubborn model + empty sub-agent: hunt ends on the nudge bound, report sti
   const reply = await lastAssistant(hunter.token, chat);
   assert.match(reply.content, /## Hunt finished/, 'summary heading');
   assert.match(reply.content, /Stopped after 2 nudges/, 'end reason names the nudge bound');
-  assert.match(reply.content, /Coverage 0\/10/, 'end reason says what was left uncovered');
+  assert.match(reply.content, new RegExp(`Coverage 0/${PLAYBOOKS.length}`), 'end reason says what was left uncovered');
   assert.match(reply.content, /Full hunt report saved to the Library/, 'end-of-hunt report still written on a nudge-bound end');
   const entries = await huntLog(admin.token, hunter.user.id, chat);
   const nudges = entries.filter((e) => e.kind === 'nudge');
