@@ -11,7 +11,7 @@
  */
 import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
-import { edgeConfigured, edgeSpeech, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
+import { edgeConfigured, edgeSpeech, edgeSpeechHedged, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -912,7 +912,9 @@ export function attachVoiceServer(httpServer) {
           // byte and occasionally over 8 s (live, 2026-12-07: 8.0 s on a
           // Hindi reply), which the old 4.5 s budget aborted - every reply
           // fell back to the browser voice (live call, 2026-12-07).
-          let audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+          // Hedged: if the default voice is slow on Microsoft's side, the backup
+          // voice (Brian) answers instead (Bhavesh, 2026-12-07 16:03 IST).
+          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
           if (!audio && !stale() && Date.now() - startedAt < 12000) {
             // The Edge service sometimes closes the connection before any
             // audio (close 1006, live 2026-12-07): a fresh connection
@@ -921,7 +923,7 @@ export function attachVoiceServer(httpServer) {
             // the gate is 12 s, not 5 s - but after a slow timeout the
             // service is slow, not flaky, and the user should not wait
             // twice, so a failure past 12 s is not retried.
-            audio = await edgeSpeech(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+            audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
           }
           if (stale()) return { interrupted: true, sent };
           if (audio) {
@@ -931,7 +933,8 @@ export function attachVoiceServer(httpServer) {
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest });
             sentAudio = true;
             if (rest) {
-              const more = await edgeSpeech(rest, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+              // The rest of the line keeps the voice that spoke the first sentence.
+              const more = await edgeSpeech(rest, { voice: audio.voice || edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
               if (more) audioBytesSent += more.buffer.length;
               // The rest failed: still close the line so the client stops waiting
               if (stale()) send({ type: 'audio_end' });

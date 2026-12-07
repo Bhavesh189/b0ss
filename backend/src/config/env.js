@@ -247,6 +247,12 @@ const schema = z.object({
   EDGE_TTS_URL: str(''),
   EDGE_TTS_VOICE: str('en-US-AndrewMultilingualNeural'),
   EDGE_TTS_TIMEOUT_MS: int(4500),
+  // Backup server voice when the default (Andrew) is slow or failing on
+  // Microsoft's side (live 2026-12-07: Andrew 502 / 12-15 s while Brian ~3 s).
+  // Empty string turns the backup off.
+  EDGE_TTS_FALLBACK_VOICE: str('en-US-BrianMultilingualNeural'),
+  // How long the default voice gets before the backup is asked in parallel.
+  EDGE_TTS_HEDGE_MS: int(4000),
 
   // --- B0SS calls the user (incoming-call screen) ---
   // Seconds an incoming call rings before it counts as missed.
