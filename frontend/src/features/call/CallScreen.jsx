@@ -319,8 +319,12 @@ function HuntOnCall({ chatId, call, assistantName }) {
   const chat = useChat(chatId);
   const typing = typingText(call);
   // The spoken reply is saved into the hunt at once; while it is still typing
-  // out it is shown once, by the typewriter line at the end
-  const messages = typing ? chat.messages.filter((m, i, all) => !(m.role === 'assistant' && m.content === typing && i >= all.length - 2)) : chat.messages;
+  // out it is shown once, by the typewriter line at the end. The saved copy
+  // is the full reply and the live line grows toward it, so either may be a
+  // prefix of the other while it types.
+  const messages = typing
+    ? chat.messages.filter((m, i, all) => !(m.role === 'assistant' && i >= all.length - 2 && (m.content === typing || typing.startsWith(m.content) || m.content.startsWith(typing))))
+    : chat.messages;
   const live = liveLines(call, assistantName, messages);
   const last = messages.at(-1);
   const { containerRef } = useStickToBottom(`${messages.length}:${last?.content?.length ?? 0}:${live.key}`);
@@ -348,7 +352,10 @@ function HuntOnCall({ chatId, call, assistantName }) {
 /** A call without a hunt: just this call's lines. */
 function CallLines({ lines, call, assistantName }) {
   const typing = typingText(call);
-  const shown = typing ? lines.filter((line, i) => !(line.role === 'assistant' && line.text === typing && i === lines.length - 1)) : lines;
+  const liveId = call.speech && !call.speech.done ? call.speech.lineId : null;
+  // The live line's own transcript copy stays hidden while it types (matched
+  // by line, not by text: the line grows as the rest of the reply arrives).
+  const shown = typing ? lines.filter((line, i) => !(line.role === 'assistant' && i === lines.length - 1 && (liveId && line.lineId ? line.lineId === liveId : line.text === typing))) : lines;
   const live = liveLines(call, assistantName, shown);
   const { containerRef } = useStickToBottom(`${shown.length}:${live.key}`);
   return (
@@ -387,7 +394,7 @@ function liveLines(call, assistantName, shown = []) {
           <UserBubble text={turn.text} status={turn.status} />
         </li>
       )}
-      {speech && <TypedLine key={`${speech.startedAt}`} speech={speech} who={assistantName} />}
+      {speech && <TypedLine key={speech.lineId ?? speech.startedAt} speech={speech} who={assistantName} />}
     </ol>
   );
   return { nodes, key: `${turn?.status ?? ''}:${turn?.text ?? ''}|${speech?.text ?? ''}|${speech?.tick ?? ''}` };

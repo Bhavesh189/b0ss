@@ -1,7 +1,7 @@
 // Typewriter in step with the voice (features/call/speechSync.js)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSpeechSync, estimateWordStarts, wordSpans } from '../src/features/call/speechSync.js';
+import { createSpeechSync, estimateWordStarts, wordSpans, appendLineText } from '../src/features/call/speechSync.js';
 
 const text = 'Recon is the first look at a target.';
 const upTo = (word) => text.indexOf(word) + word.length;
@@ -77,7 +77,92 @@ test('end (or error / barge-in) shows the full text', () => {
   assert.equal(sync.done, true);
 });
 
-test('voice that never fires start: begins on its own after a moment', () => {
+test('a finished line never re-types: a late onStart after onEnd is ignored', () => {
   const sync = createSpeechSync(text, { now: 0 });
-  assert.ok(sync.shownAt(2000) >= 'Recon'.length);
+  sync.onStart(0);
+  assert.equal(sync.shownAt(100000), text.length);
+  sync.onEnd();
+  sync.onStart(200000);
+  assert.equal(sync.done, true);
+  assert.equal(sync.shownAt(200001), text.length);
+});
+
+test('progress clock: words follow the audio position, not the wall clock', () => {
+  let progress = 0;
+  const sync = createSpeechSync(text, { now: 0, progressMs: () => progress });
+  sync.onStart(0);
+  assert.equal(sync.shownAt(60000), 'Recon'.length, 'wall clock far ahead, audio still at 0: only the first word');
+  progress = 400; // 'is' starts at 310 ms
+  assert.equal(sync.shownAt(60000), upTo('is'));
+  progress = 800; // 'first' starts at 690 ms
+  assert.equal(sync.shownAt(60000), upTo('first'));
+  progress = 100000; // the audio ran to the end
+  assert.equal(sync.shownAt(60000), text.length);
+});
+
+test('extendText: the line grows (first sentence, then the rest) without moving shown words', () => {
+  const first = 'Recon is the first look';
+  const full = 'Recon is the first look at a target.';
+  let progress = 400; // only 'is' spoken so far
+  const sync = createSpeechSync(first, { now: 0, progressMs: () => progress });
+  sync.onStart(0);
+  assert.equal(sync.shownAt(0), upTo('is'));
+  assert.equal(sync.extendText(full), true);
+  assert.equal(sync.text, full);
+  assert.equal(sync.shownAt(0), upTo('is'), 'shown words do not move when the line grows');
+  progress = 100000;
+  assert.equal(sync.shownAt(0), full.length, 'the rest types on afterwards');
+  // Not an extension: refused, text unchanged, nothing re-types.
+  assert.equal(sync.extendText('Something else entirely.'), false);
+  assert.equal(sync.text, full);
+  assert.equal(sync.extendText(full), false);
+});
+
+test('appendLineText: a duplicate or overlap is kept once, a continuation is appended', () => {
+  assert.equal(appendLineText('', 'Hello there.'), 'Hello there.');
+  assert.equal(appendLineText('Hello there.', 'Hello there.'), 'Hello there.');
+  assert.equal(appendLineText('Hello there.', 'Hello there. How are you?'), 'Hello there. How are you?');
+  assert.equal(appendLineText('Hello there.', 'How are you?'), 'Hello there. How are you?');
+  assert.equal(appendLineText('Hello ', 'there.'), 'Hello there.');
+  assert.equal(appendLineText('Hello there.', ''), 'Hello there.');
+});
+
+test('onResume: a fallback voice takes over mid-line without re-typing shown words', () => {
+  const sync = createSpeechSync(text, { now: 0 });
+  sync.onStart(0);
+  sync.onBoundary({ charIndex: 6, charLength: 2, name: 'word' }, 300); // 'is'
+  assert.equal(sync.shownAt(301), upTo('is'));
+  // Server audio failed at the third word; the device voice resumes there.
+  sync.onResume(5000, 9); // char 9 is 'the'
+  assert.equal(sync.shownAt(5000), upTo('the'), 'the resumed word shows, earlier words stay');
+  assert.equal(sync.shownAt(5001), upTo('the'));
+  // The rest follows the estimate from the resume point, not from 0.
+  const starts = estimateWordStarts(text);
+  assert.equal(sync.shownAt(5000 + (starts[3] - starts[2]) - 1), upTo('the'));
+  assert.equal(sync.shownAt(5000 + (starts[3] - starts[2])), upTo('first'));
+});
+
+test('revive: a finished line that grows types on instead of re-typing', () => {
+  const first = 'Recon is the first look';
+  const full = 'Recon is the first look at a target.';
+  const sync = createSpeechSync(first, { now: 0 });
+  sync.onStart(0);
+  sync.onEnd(); // the first sentence finished; the rest is coming
+  assert.equal(sync.done, true);
+  assert.equal(sync.extendText(full), false, 'a finished line cannot grow until revived');
+  sync.revive(100);
+  assert.equal(sync.done, false);
+  assert.equal(sync.extendText(full), true);
+  assert.equal(sync.shownAt(100), first.length, 'the words already shown stay shown');
+  assert.equal(sync.shownAt(100000), full.length, 'the rest types on');
+});
+
+test('revealUpTo: words a fallback pass already typed stay shown', () => {
+  const sync = createSpeechSync(text, { now: 0 });
+  sync.revealUpTo(10, 100); // mid-'the'
+  assert.equal(sync.shownAt(100), upTo('the'));
+  sync.onStart(200);
+  assert.equal(sync.shownAt(200), upTo('the'), 'starting the voice does not restart the line');
+  const starts = estimateWordStarts(text);
+  assert.equal(sync.shownAt(200 + (starts[3] - starts[2])), upTo('first'));
 });

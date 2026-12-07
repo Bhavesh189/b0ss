@@ -65,28 +65,40 @@ function wordAt(spans, charIndex) {
 
 /**
  * Typewriter state for one spoken line.
- *   const sync = createSpeechSync(text, { rate, now })
+ *   const sync = createSpeechSync(text, { rate, now, progressMs })
  *   sync.onStart(now)                  the audio really started
+ *   sync.onResume(now, charIndex)      a fallback voice takes over mid-line
  *   sync.onBoundary({ charIndex, charLength, name }, now)
  *   sync.onEnd()                       finished / failed / cut off
+ *   sync.extendText(longerText)        the line grew (first sentence, then the rest)
+ *   sync.setProgressMs(fn)             real audio playback position, in ms
  *   sync.shownAt(now) -> characters of `text` to show
+ *
+ * `progressMs`, when set, is the audio's real playback clock for this line
+ * (ms played, from the player): words are revealed when the audio reaches
+ * them, not when a wall-clock estimate says so — so a late second audio
+ * part cannot reveal words before they are spoken. Without it (device
+ * voices) the wall clock + boundary events drive the reveal, as before.
  */
-export function createSpeechSync(text, { rate = 1, now = 0 } = {}) {
-  const str = String(text ?? '');
-  const spans = wordSpans(str);
-  const starts = estimateWordStarts(str, { rate });
+export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null } = {}) {
+  let str = String(text ?? '');
+  let spans = wordSpans(str);
+  let starts = estimateWordStarts(str, { rate });
+  const pace = Math.min(10, Math.max(0.1, Number(rate) || 1));
   // Where the reveal is counted from: word index + time + how it was learnt
   let anchor = { word: 0, at: now, mode: 'pending', capChar: null };
   let heardBoundary = false;
   let done = false;
   let shown = 0;
+  let progressFn = typeof progressMs === 'function' ? progressMs : null;
 
   /** Characters revealed by the estimate running from the anchor. */
   function estimated(at) {
     if (!spans.length) return str.length;
     if (anchor.mode === 'pending') return 0; // waiting for the voice to start
     const slack = anchor.mode === 'word' ? WORD_MODE_SLACK : 1;
-    const elapsed = Math.max(0, at - anchor.at);
+    // Real audio position when the player reports it, else the wall clock.
+    const elapsed = progressFn ? Math.max(0, progressFn() - starts[anchor.word]) : Math.max(0, at - anchor.at);
     let word = anchor.word;
     while (word + 1 < spans.length && (starts[word + 1] - starts[anchor.word]) * slack <= elapsed) word += 1;
     let chars = spans[word].end;
@@ -95,14 +107,51 @@ export function createSpeechSync(text, { rate = 1, now = 0 } = {}) {
   }
 
   return {
-    text: str,
+    get text() {
+      return str;
+    },
     get done() {
       return done;
     },
     /** The utterance's `start` event: audio is playing from now. */
     onStart(at) {
       if (heardBoundary || done) return;
-      anchor = { word: 0, at, mode: 'start', capChar: null };
+      // The reveal continues from the words already shown (a fallback pass
+      // may have typed some): never back to the first word.
+      const word = shown > 0 && spans.length ? wordAt(spans, shown - 1) : 0;
+      anchor = { word, at, mode: 'start', capChar: null };
+    },
+    /**
+     * The line ended (its voice finished) but more of it is coming (the
+     * rest of the reply): un-finish it, keeping the words already shown,
+     * so the continuation types on instead of re-typing.
+     */
+    revive(at) {
+      if (!done) return;
+      done = false;
+      const word = spans.length ? wordAt(spans, Math.max(0, shown - 1)) : 0;
+      anchor = { word, at, mode: 'start', capChar: null };
+    },
+    /**
+     * A fallback voice takes over mid-line (server audio failed part-way):
+     * the reveal continues from the word at charIndex — words already shown
+     * stay shown, nothing is re-typed. `at` is the wall clock; with a
+     * progress clock the anchor word is what matters.
+     */
+    onResume(at, charIndex = 0) {
+      if (done || !spans.length) return;
+      const index = Math.max(0, Math.min(str.length - 1, Number(charIndex) || 0));
+      const word = wordAt(spans, index);
+      shown = Math.max(shown, spans[word].start);
+      anchor = { word, at, mode: 'start', capChar: null };
+    },
+    /** The reveal never goes backwards: mark chars as shown (e.g. a fallback pass already typed them). */
+    revealUpTo(chars, at) {
+      if (done || !spans.length) return;
+      const n = Math.max(0, Math.min(str.length, Number(chars) || 0));
+      shown = Math.max(shown, n);
+      const word = n >= str.length ? spans.length - 1 : wordAt(spans, n);
+      anchor = { word, at, mode: 'start', capChar: null };
     },
     /** A speechSynthesis `boundary` event. */
     onBoundary({ charIndex = 0, charLength = 0, name = 'word' } = {}, at) {
@@ -124,6 +173,23 @@ export function createSpeechSync(text, { rate = 1, now = 0 } = {}) {
       done = true;
       shown = str.length;
     },
+    /**
+     * The line grew (the reply's first sentence, then the rest, same turn):
+     * the new text must extend the old one, so every word span so far stays
+     * valid and nothing already shown moves. Returns false otherwise.
+     */
+    extendText(newText) {
+      const next = String(newText ?? '');
+      if (!next.startsWith(str) || next === str || done) return false;
+      str = next;
+      spans = wordSpans(str);
+      starts = estimateWordStarts(str, { rate: pace });
+      return true;
+    },
+    /** Real audio clock for this line (ms played), or null to use the wall clock. */
+    setProgressMs(fn) {
+      progressFn = typeof fn === 'function' ? fn : null;
+    },
     shownAt(at) {
       if (done) return str.length;
       // A voice that never fires `start` (rare): begin from creation time
@@ -132,4 +198,20 @@ export function createSpeechSync(text, { rate = 1, now = 0 } = {}) {
       return shown;
     },
   };
+}
+
+/**
+ * Join two captions of one spoken line (first sentence, then the rest) into
+ * the line's full text: a duplicate or an overlap is kept once, a
+ * continuation is appended. The result always extends the previous text,
+ * so a typewriter built on it never re-types.
+ */
+export function appendLineText(prev, next) {
+  const a = String(prev ?? '');
+  const b = String(next ?? '');
+  if (!a) return b;
+  if (!b || b === a) return a;
+  if (b.startsWith(a)) return b;
+  if (a.endsWith(b)) return a;
+  return `${a}${a.endsWith(' ') ? '' : ' '}${b}`;
 }

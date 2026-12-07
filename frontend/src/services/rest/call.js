@@ -3,6 +3,7 @@ import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
 import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, echoTrimSamples, estimateSpeechMs, isLikelyEcho, MIN_UTTERANCE_MS, readRecognitionResults, recognitionLang, scriptLanguage, stripEcho } from '../../features/call/turnTaking';
 import { createAudioPlayer } from '../../features/call/audioPlayer';
+import { estimateWordStarts, wordSpans } from '../../features/call/speechSync';
 import { pickDeviceVoice } from '../../features/call/voiceChoice';
 import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
 import { createLatencyGuard, preferHindiOverUrdu } from '../../features/voiceEngine/deviceGate';
@@ -64,16 +65,25 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       const player = createAudioPlayer({
         // Server audio could not be heard (autoplay policy / dead output):
-        // the device voice speaks this whole line instead, so the user
-        // still hears the reply. speakViaDevice runs first, so by the time
-        // the player's idle waiters resolve, speaking.kind is 'device' and
+        // the device voice speaks only the part of this line that was not
+        // heard yet, so the user still hears the reply — once, not twice.
+        // speakViaDevice runs first, so by the time the player's idle
+        // waiters resolve, speaking.kind is 'device' and
         // endAudioLineWhenPlayed's guard does not finish the line twice.
-        onPlayFailed: (reason) => {
+        onPlayFailed: (reason, info) => {
           audioFailed = true;
+          audioFailedLineId = info?.lineId ?? null;
           console.warn('[call] server audio failed to play, falling back to device voice', reason);
           socket.send({ type: 'playback_failed', reason });
-          const text = speaking?.text ?? '';
-          if (text) speakViaDevice(text);
+          const line = speaking;
+          const text = line?.text ?? '';
+          if (!text) {
+            player.stop();
+            return;
+          }
+          // How much of the line was already heard: speak only the rest.
+          const rest = remainderAfter(text, info?.playedMs ?? 0);
+          if (rest.text) speakViaDevice(rest.text, scriptLanguage(text) ?? undefined, undefined, { lineId: info?.lineId ?? null, charOffset: rest.charOffset, fullText: text });
           player.stop(); // drop the rest of this line's queued chunks
         },
       });
@@ -97,9 +107,12 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let endedByAgent = false;
       let ended = false;
       let muted = false;
-      let speaking = null; // { text, startedAt, kind: 'audio' | 'device' }
-      let awaitingAudio = null; // caption that a server audio frame will voice
+      let speaking = null; // { text, startedAt, kind: 'audio' | 'device', lineId }
+      let awaitingAudio = null; // { text, lineId }: caption that a server audio frame will voice
       let audioFailed = false; // this line's server audio could not play: the device voice speaks it, later audio frames for the line are ignored
+      let audioFailedLineId = null; // the line that failed: only its audio is ignored, the next line plays
+      let lastAudioLineId = null; // the line whose part 0 started speaking last (a later part 0 for it is a continuation, not a new line)
+      const spokenLineIds = new Set(); // lineIds already spoken by the device voice: a re-sent caption never speaks twice
       const spoken = []; // recent B0SS lines (echo check)
       let lastSpokeEndedAt = -Infinity; // when B0SS last stopped talking (echo trim)
       let segmentStartAt = null; // VAD: when the current utterance started
@@ -124,19 +137,26 @@ export function createCallApi(http, { voiceSocketUrl }) {
         onMessage(message) {
           if (message.type === 'audio') {
             // A reply can come in parts (first sentence first, then the rest):
-            // only part 0 starts the line, only the last part ends it.
+            // only the first part 0 of a line starts it — the rest's part 0
+            // is a continuation of the same line, not a new one. Only the
+            // last part ends it.
             const isFirst = !(message.part > 0);
             const isLast = message.last !== false;
-            if (isFirst) audioFailed = false; // a new line: its audio is tried again
-            if (audioFailed) return; // this line's audio failed: the device voice is speaking it
-            if (isFirst) {
-              const text = awaitingAudio ?? '';
-              awaitingAudio = null;
-              startSpeaking(text, 'audio');
-              // Server audio has no word events: the typewriter estimates from now
-              onEvent({ type: 'speech', state: 'progress', text, boundary: 'start', charIndex: 0, charLength: 0 });
+            const lineId = message.lineId ?? null;
+            if (isFirst && lineId !== audioFailedLineId) {
+              audioFailed = false; // a new line: its audio is tried again
+              audioFailedLineId = null;
             }
-            player.enqueue(message.data, message.mimeType);
+            if (audioFailed) return; // this line's audio failed: the device voice is speaking it
+            if (isFirst && lineId !== lastAudioLineId) {
+              const { text, lineId: awaited } = awaitingAudio ?? {};
+              awaitingAudio = null;
+              lastAudioLineId = lineId;
+              startSpeaking(text ?? '', 'audio', awaited ?? lineId);
+              // Server audio has no word events: the typewriter estimates from now
+              onEvent({ type: 'speech', state: 'progress', text: text ?? '', boundary: 'start', charIndex: 0, charLength: 0, lineId: awaited ?? lineId });
+            }
+            player.enqueue(message.data, message.mimeType, lineId);
             if (isLast) endAudioLineWhenPlayed();
           } else if (message.type === 'audio_end') {
             endAudioLineWhenPlayed();
@@ -148,10 +168,20 @@ export function createCallApi(http, { voiceSocketUrl }) {
           } else if (message.type === 'caption' && message.role === 'assistant' && message.final !== false) {
             onEvent(message);
             if (message.speak) {
-              speakViaDevice(message.text, message.lang, message.say);
+              // One line, one voice: a re-sent caption never speaks twice.
+              const lineId = message.lineId ?? null;
+              if (lineId && spokenLineIds.has(lineId)) {
+                // already spoken: the typewriter already has this line
+              } else {
+                if (lineId) spokenLineIds.add(lineId);
+                speakViaDevice(message.text, message.lang, message.say, { lineId });
+              }
             } else {
-              audioFailed = false; // a new line: its audio is tried again
-              awaitingAudio = message.text;
+              if (message.lineId !== audioFailedLineId) {
+                audioFailed = false; // a new line: its audio is tried again
+                audioFailedLineId = null;
+              }
+              awaitingAudio = { text: message.text, lineId: message.lineId ?? null };
             }
           } else if (message.type === 'end_call') {
             // B0SS hung up because the user asked it to ("call kaat de", "bye").
@@ -185,10 +215,30 @@ export function createCallApi(http, { voiceSocketUrl }) {
         player.whenIdle(estimateSpeechMs(text) * 3 + 5000).then(() => speaking?.kind === 'audio' && finishSpeaking(false));
       }
 
+      /**
+       * The part of a line not yet heard, after `playedMs` of its audio
+       * played: from the word playing at the failure point, so a word cut
+       * off mid-way is heard whole. Empty when the line was (nearly) done.
+       */
+      function remainderAfter(text, playedMs) {
+        const str = String(text ?? '');
+        if (!str.trim() || playedMs >= estimateSpeechMs(str)) return { text: '', charOffset: str.length };
+        const spans = wordSpans(str);
+        const starts = estimateWordStarts(str, { rate: SPEECH_RATE });
+        let i = 0;
+        while (i + 1 < spans.length && starts[i + 1] <= playedMs) i += 1;
+        const at = spans[i]?.start ?? str.length;
+        return { text: str.slice(at).trim(), charOffset: at };
+      }
+
       /** Speak a reply with a device voice (browser voice, or Kokoro for English). */
-      function speakViaDevice(text, lang = language, say = undefined) {
-        startSpeaking(text, 'device');
-        const progress = (boundary, charIndex = 0, charLength = 0) => onEvent({ type: 'speech', state: 'progress', text, boundary, charIndex, charLength });
+      function speakViaDevice(text, lang = language, say = undefined, { lineId = null, charOffset = 0, fullText = null } = {}) {
+        // `text` is what is spoken (the whole line, or only its unplayed
+        // remainder after a server-audio failure); `fullText` is the line
+        // the typewriter shows. Boundary offsets are in the full line.
+        startSpeaking(fullText ?? text, 'device', lineId, text);
+        const progress = (boundary, charIndex = 0, charLength = 0) =>
+          onEvent({ type: 'speech', state: 'progress', text: fullText ?? text, boundary, charIndex: charIndex + charOffset, charLength, lineId });
         lang ??= language;
         // The voice never reads links, code or markdown; the caption keeps them
         say ??= speakable(text, lang);
@@ -204,25 +254,28 @@ export function createCallApi(http, { voiceSocketUrl }) {
       /** A fresh id for one utterance, so the server can never save it twice. */
       const newUid = () => (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
-      function startSpeaking(text, kind) {
+      function startSpeaking(text, kind, lineId = null, spokenText = text) {
         const now = Date.now();
-        speaking = { text, startedAt: now, kind };
-        spoken.push({ text, startedAt: now, endsAt: now + estimateSpeechMs(text) });
+        speaking = { text: spokenText, startedAt: now, kind, lineId };
+        spoken.push({ text: spokenText, startedAt: now, endsAt: now + estimateSpeechMs(spokenText) });
         if (spoken.length > 4) spoken.shift();
         turns.clear(); // nothing half-heard before B0SS spoke is a new turn
         liveText = { finals: '', interim: '' };
         detector.reset();
-        onEvent({ type: 'speech', state: 'start', text, durationMs: estimateSpeechMs(text), rate: SPEECH_RATE });
+        // The typewriter reads the real audio position for this line, so its
+        // words follow the audio that is actually playing.
+        const progressMs = kind === 'audio' ? () => player.positionMs(lineId) : null;
+        onEvent({ type: 'speech', state: 'start', text, durationMs: estimateSpeechMs(text), rate: SPEECH_RATE, lineId, progressMs });
       }
 
       function finishSpeaking(interrupted) {
         if (!speaking) return;
         const line = spoken.at(-1);
         if (line) line.endsAt = Date.now();
-        const { text } = speaking;
+        const { text, lineId } = speaking;
         speaking = null;
         lastSpokeEndedAt = Date.now();
-        onEvent({ type: 'speech', state: 'end', text, interrupted });
+        onEvent({ type: 'speech', state: 'end', text, interrupted, lineId });
         socket.send({ type: 'playback', state: 'end' });
         // Second-turn fix: the next turn must start clean, not continue the
         // recording / phrase that holds B0SS's own voice (see turnTaking.js).

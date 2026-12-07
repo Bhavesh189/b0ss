@@ -9,7 +9,7 @@
  * Piper voices are enumerated from the sidecar when it is configured.
  * Piper voice models carry their own licences — see docs/VOICES.md.
  */
-import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText } from './stt.js';
+import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
 import { edgeConfigured, edgeSpeech, edgeSpeechHedged, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
@@ -27,7 +27,7 @@ import { isBlocked, blockedError } from './abuse.js';
 import { detectUserLanguage } from './rechargeText.js';
 import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
-import { detectLanguage, callLine } from './language.js';
+import { detectLanguage, callLine, turnLanguageFor } from './language.js';
 import { isLikelyEcho, isDuplicateTurn, estimateSpeechMs } from './voiceTurns.js';
 import { parseVoiceCommand, callbackConfirmLine } from './voiceCommands.js';
 
@@ -659,7 +659,7 @@ export function attachVoiceServer(httpServer) {
     }
 
     /** One finished user utterance (typed, on-device recognised or server STT). */
-    async function onUserText(rawText, { uid = null } = {}) {
+    async function onUserText(rawText, { uid = null, sttLang = null } = {}) {
       const text = String(rawText ?? '').trim().slice(0, 2000);
       if (!text) return;
       if (isLikelyEcho(text, spokenLines)) {
@@ -678,7 +678,7 @@ export function attachVoiceServer(httpServer) {
       history.push({ role: 'user', text, at: new Date().toISOString() });
       send({ type: 'caption', role: 'user', text, final: true });
       try {
-        await respond(text);
+        await respond(text, { sttLang });
       } finally {
         turn.answered = true; // after a reply, only the same uid/words count as a repeat
       }
@@ -703,8 +703,8 @@ export function attachVoiceServer(httpServer) {
           const chunk = Buffer.concat(audioBuf);
           audioBuf = [];
           audioBytes = 0;
-          const text = await transcribe(chunk).catch(() => null);
-          if (text) await onUserText(text);
+          const heard = await transcribe(chunk).catch(() => null);
+          if (heard?.text) await onUserText(heard.text, { sttLang: heard.language });
         }
         return;
       }
@@ -799,10 +799,11 @@ export function attachVoiceServer(httpServer) {
         warmEdgeVoice({ minGapMs: 0 });
         const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
         const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
-        const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang) }).catch(() => null);
+        const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang }).catch(() => null);
         // Whisper's text in another language than the live bubble showed: keep the live words
-        const text = heard || live ? pickFinalText({ final: heard, live }) : null;
-        if (text) await onUserText(text, { uid });
+        const heardText = heard?.text || null;
+        const text = heardText || live ? pickFinalText({ final: heardText, live }) : null;
+        if (text) await onUserText(text, { uid, sttLang: heard?.language ?? null });
         else send({ type: 'caption', role: 'user', text: '', final: true, uid });
         return;
       }
@@ -839,14 +840,18 @@ export function attachVoiceServer(httpServer) {
     });
 
     /** Whole-utterance STT: exactly what was said, in the language and script spoken. */
-    async function transcribe(chunk, { language = null } = {}) {
-      // The style prompt follows the language actually being spoken on this
-      // call (the previous turn's language), not only the account language:
-      // once the user speaks Hindi, the next turn is prompted in Hindi
-      // instead of the account's English. The account language is the
-      // fallback while the call is still in English.
-      const promptLanguage = (lang.code && lang.code !== 'en') ? lang.code : (userLanguage ?? lang.code);
-      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: promptLanguage, userName, language });
+    async function transcribe(chunk, { language = null, live = '', liveLang = null } = {}) {
+      // The style prompt follows the language actually being spoken on THIS
+      // turn (the live bubble's words), not the previous turn's language and
+      // not only the account language: once the user switches to English,
+      // the next turn is prompted in English instead of the Hindi the call
+      // was in — a Hindi prompt on English speech writes it back in Hindi
+      // (Bhavesh, 2026-12-07 17:56 IST). With no live words the call's
+      // language so far is the best guess; transcribeAudio still repairs a
+      // transcript whose script contradicts Whisper's own detection.
+      const hint = promptLanguageFromLive(live, liveLang);
+      const promptLanguage = hint ?? ((lang.code && lang.code !== 'en') ? lang.code : (userLanguage ?? lang.code));
+      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: promptLanguage, userName, language, turnHint: hint });
       if (out?.error) {
         // Groq down or both free models used up: after two misses in a row the
         // client listens with the browser's recogniser for the rest of the call.
@@ -860,7 +865,7 @@ export function attachVoiceServer(httpServer) {
         return null;
       }
       sttFailures = 0;
-      return out?.text || null;
+      return { text: out?.text || null, language: out?.language ?? null };
     }
 
     /** Ends the current spoken line early (barge-in). */
@@ -882,10 +887,14 @@ export function attachVoiceServer(httpServer) {
      * sent }`: `sent` is false when no caption or audio went out at all, so
      * the caller can tell a reply that was never spoken from one the user
      * heard (partly) before barging in.
+     * Every frame of one spoken line carries the same `lineId`, so the
+     * client types one reply as one line (the first sentence and the rest
+     * arrive as two captions for the same turn) and never re-types it.
      */
-    async function speak(text, { langCode = lang.code, isStale = null } = {}) {
+    async function speak(text, { langCode = lang.code, isStale = null, lineId = null } = {}) {
       const stale = () => isStale?.() ?? false;
       if (stale()) return { interrupted: true, sent: false };
+      const lineUid = lineId ?? id('line');
       send({ type: 'state', state: 'speaking' });
       idle?.pause();
       audioBuf = []; // nothing heard before or during this line is the user
@@ -929,16 +938,16 @@ export function attachVoiceServer(httpServer) {
           if (audio) {
             sent = true;
             audioBytesSent += audio.buffer.length;
-            send({ type: 'caption', role: 'assistant', text, final: true });
-            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest });
+            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest, lineId: lineUid });
             sentAudio = true;
             if (rest) {
               // The rest of the line keeps the voice that spoke the first sentence.
               const more = await edgeSpeech(rest, { voice: audio.voice || edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
               if (more) audioBytesSent += more.buffer.length;
               // The rest failed: still close the line so the client stops waiting
-              if (stale()) send({ type: 'audio_end' });
-              else send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true } : { type: 'audio_end' });
+              if (stale()) send({ type: 'audio_end', lineId: lineUid });
+              else send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true, lineId: lineUid } : { type: 'audio_end', lineId: lineUid });
             }
           }
         } else if (v && !v.startsWith('device:') && say) {
@@ -946,8 +955,8 @@ export function attachVoiceServer(httpServer) {
           if (stale()) return { interrupted: true, sent };
           sent = true;
           audioBytesSent += audio.buffer.length;
-          send({ type: 'caption', role: 'assistant', text, final: true });
-          send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
+          send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+          send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
           sentAudio = true;
         } else if (serverTtsConfigured() && !String(voiceId ?? '').startsWith('device:') && say) {
           // Optional OpenAI-compatible server voice (off by default). A device
@@ -957,8 +966,8 @@ export function attachVoiceServer(httpServer) {
           if (audio) {
             sent = true;
             audioBytesSent += audio.buffer.length;
-            send({ type: 'caption', role: 'assistant', text, final: true });
-            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType });
+            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
             sentAudio = true;
           }
         }
@@ -969,7 +978,7 @@ export function attachVoiceServer(httpServer) {
         if (stale()) return { interrupted: true, sent };
         sent = true;
         audioFallbacks += 1; // no server audio for this line: the client speaks the caption
-        send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode) });
+        send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });
       }
       if (!playbackAcks) return { interrupted: false, sent };
       // Wait for the client to say it finished (or a generous safety timeout).
@@ -1125,12 +1134,14 @@ export function attachVoiceServer(httpServer) {
     // (passed in), not the shared `lang`: a newer turn may have flipped that
     // while this call was hanging up. Idle hang-ups pass nothing and use the
     // current language, which is the user's latest one.
-    async function hangUp(reason, line, langCode = lang.code) {
+    async function hangUp(reason, line, langCode = lang.code, { speakLine = line } = {}) {
       idle?.stop();
       busy = true;
       if (line) {
         history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
-        await speak(line, { langCode });
+        // The goodbye may already have been spoken (streamed first sentence):
+        // speakLine is only the part not yet heard, or null when it all was.
+        if (speakLine) await speak(speakLine, { langCode });
       }
       await saveCallSummary().catch(() => {});
       await userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
@@ -1156,14 +1167,22 @@ export function attachVoiceServer(httpServer) {
       await hangUp('idle', callLine('idleBye', lang.code));
     }
 
-    async function respond(text) {
+    async function respond(text, { sttLang = null } = {}) {
       const myTurn = ++turnSeq;
+      // One spoken reply, one line on the screen: the streamed first sentence
+      // and the rest share this id, so the client types one line, never two.
+      const lineId = `turn-${myTurn}`;
       // A newer turn arrived: this one answers nothing (the newer turn answers both).
       const isStale = () => myTurn !== turnSeq;
       idle?.userSpoke();
       idle?.pause();
       const before = lang.code;
-      lang = detectLanguage(text) ?? lang; // follow the language the user is speaking now
+      // The reply follows THIS turn only: the transcript's script/words first,
+      // then the language Whisper detected for this turn's audio. Never the
+      // weighted vote over earlier turns, never the saved language — a Hindi
+      // turn followed by an English turn is answered in English, at once.
+      // A turn too short to tell ("ok") keeps the call's language so far.
+      lang = turnLanguageFor({ text, sttLang }) ?? lang;
       // Pin this turn's language: a newer turn may flip the shared `lang`
       // while this reply is still being made, and the reply must stay in the
       // language of the message it answers.
@@ -1251,7 +1270,7 @@ export function attachVoiceServer(httpServer) {
         onSentence: (sentence) => {
           if (!preSpeak && !isStale()) {
             firstSentence = sentence;
-            preSpeak = speak(sentence, { langCode: turnLang.code, isStale });
+            preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId });
           }
         },
       });
@@ -1265,7 +1284,11 @@ export function attachVoiceServer(httpServer) {
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {
         await saveToChat('assistant', reply);
-        await hangUp('user_asked', reply, turnLang.code);
+        // The goodbye's first sentence may already have been spoken while
+        // streaming: hang up speaking only the part not yet heard, never
+        // the whole goodbye a second time.
+        const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
+        await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply });
         return;
       }
       // A newer turn may have arrived while the reply was being made or
@@ -1283,7 +1306,7 @@ export function attachVoiceServer(httpServer) {
       }
       // The first sentence already went out: speak only the rest of the reply.
       const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
-      const said = rest ? await speak(rest, { langCode: turnLang.code, isStale }) : pre;
+      const said = rest ? await speak(rest, { langCode: turnLang.code, isStale, lineId }) : pre;
       const anySent = Boolean(pre?.sent) || Boolean(said?.sent);
       if (isStale() && !anySent) {
         // Superseded while speaking, before a single caption or audio frame

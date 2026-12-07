@@ -22,6 +22,7 @@
  */
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
+import { detectLanguage } from './language.js';
 
 const STYLE_PROMPT = {
   hinglish: 'Haan bhai, main theek hoon. Mera naam hai. Ye bug report check karo aur batao kya scene hai.',
@@ -231,6 +232,43 @@ export function languageFromLive(live, liveLang = null) {
 }
 
 /**
+ * The style-prompt language for THIS turn, from the live bubble (what the
+ * user is saying right now): Devanagari -> 'hi', Hinglish words in Latin ->
+ * 'hinglish', plain English -> 'en'. Null when the bubble says nothing
+ * usable (the caller falls back to the call's language so far).
+ *
+ * This is the lock-in fix (Bhavesh, 2026-12-07 17:56 IST): the prompt used
+ * to follow the previous turn's language, so after Hindi turns an English
+ * turn was transcribed with a Hindi prompt and came back in Hindi. Now the
+ * prompt follows the words on screen for this turn; a switch to English
+ * takes effect on the very next turn.
+ */
+export function promptLanguageFromLive(live, liveLang = null) {
+  if (scriptOf(live) === 'devanagari') return 'hi';
+  const detected = detectLanguage(live);
+  if (detected?.code === 'hinglish') return 'hinglish';
+  if (detected?.code === 'en') return 'en';
+  if (String(liveLang ?? '').toLowerCase() === 'hi' && scriptOf(live) !== 'latin' && String(live ?? '').trim()) return 'hi';
+  return null;
+}
+
+/**
+ * The prompt biased the transcript into another script than the audio's own
+ * language: Whisper detected English but wrote Devanagari (a Hindi prompt
+ * on English speech), or detected Hindi but wrote confident English (an
+ * English prompt on Hindi speech). Returns the language to re-decode in
+ * ('en' | 'hi') or null. Hinglish (Hindi detected, Latin words) is normal
+ * and never a mismatch.
+ */
+export function scriptMismatchLang({ detected, text }) {
+  const lang = String(detected ?? '').toLowerCase();
+  const script = scriptOf(text);
+  if ((lang === 'english' || lang === 'en') && script === 'devanagari') return 'en';
+  if ((lang === 'hindi' || lang === 'hi') && script === 'latin' && detectLanguage(text)?.code === 'en') return 'hi';
+  return null;
+}
+
+/**
  * Bhavesh (2026-12-03): Hindi was shown live, then the sent message turned into
  * English. If Whisper's final text is in another script than the live words he
  * saw, the live words win (when there are real words, not a 1-word fragment).
@@ -249,7 +287,7 @@ export function pickFinalText({ final, live }) {
   return f;
 }
 
-export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '', language = null } = {}) {
+export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '', language = null, turnHint = null } = {}) {
   const provider = sttProvider();
   if (!provider || !buffer?.length) return null;
   if (provider === 'legacy') {
@@ -280,16 +318,41 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
     return { text: '', language: out.language };
   }
   if (language) {
-    return { text, language: language === 'hi' ? 'hindi' : language };
+    return { text, language: language === 'hi' ? 'hindi' : language === 'en' ? 'english' : language };
   }
-  const retry = languageRetry({ detected: out.language, text, userLanguage });
+  // The prompt's language leaked into the script (Whisper detected the
+  // audio's language but wrote it in the prompt's script): decode once more
+  // in the detected language, with a prompt in that language. Only when the
+  // retry really lands in the target script is it kept, so a Hindi turn is
+  // never replaced with phonetic English gibberish.
+  const mismatch = scriptMismatchLang({ detected: out.language, text });
+  if (mismatch) {
+    const again = await openaiTranscribe(buffer, {
+      mimeType,
+      language: mismatch,
+      prompt: sttPrompt({ userLanguage: mismatch, userName }),
+    });
+    if (!again.error && again.text) {
+      const againText = cleanTranscript(again.text, { audioBytes: buffer.length });
+      const fixed = mismatch === 'en' ? scriptOf(againText) !== 'devanagari' : scriptOf(againText) === 'devanagari';
+      if (againText && fixed) {
+        out = { ...again, language: mismatch === 'hi' ? 'hindi' : 'english' };
+        text = againText;
+      }
+    }
+  }
+  // A turn the live bubble already showed in English must never be retried
+  // as Hindi: Whisper mis-hearing English as Spanish (a Hindi lookalike)
+  // is re-decoded as English instead.
+  let retry = languageRetry({ detected: out.language, text, userLanguage });
+  if (retry && turnHint === 'en') retry = 'en';
   if (retry) {
     // Hindi heard as Turkish / written in Urdu script: decode once more as Hindi.
-    const again = await openaiTranscribe(buffer, { mimeType, language: retry, prompt });
+    const again = await openaiTranscribe(buffer, { mimeType, language: retry, prompt: sttPrompt({ userLanguage: retry, userName }) });
     if (!again.error && again.text) {
       const againText = cleanTranscript(again.text, { audioBytes: buffer.length });
       if (!againText) return { text: '', language: out.language };
-      out = { ...again, language: retry === 'hi' ? 'hindi' : retry };
+      out = { ...again, language: retry === 'hi' ? 'hindi' : retry === 'en' ? 'english' : retry };
       text = againText;
     }
   }

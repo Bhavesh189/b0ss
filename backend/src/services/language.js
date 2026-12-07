@@ -70,6 +70,46 @@ export function replyLanguageFor(text, fallbackSetting = 'en') {
   return detectLanguage(text) ?? { code: fallbackSetting, name: NAMES[fallbackSetting] ?? NAMES.en };
 }
 
+/** Whisper's reported language name -> ISO code (the names it actually returns). */
+const STT_CODE_OF_NAME = {
+  english: 'en', hindi: 'hi', urdu: 'ur', spanish: 'es', french: 'fr', german: 'de', italian: 'it',
+  portuguese: 'pt', russian: 'ru', arabic: 'ar', persian: 'fa', turkish: 'tr', bengali: 'bn',
+  punjabi: 'pa', marathi: 'mr', gujarati: 'gu', tamil: 'ta', telugu: 'te', kannada: 'kn',
+  malayalam: 'ml', nepali: 'ne', chinese: 'zh', japanese: 'ja', korean: 'ko',
+};
+/** A Whisper language name (or ISO code) -> ISO code, or null when unknown. */
+export function sttLanguageCode(name) {
+  const s = String(name ?? '').trim().toLowerCase();
+  if (!s) return null;
+  if (STT_CODE_OF_NAME[s]) return STT_CODE_OF_NAME[s];
+  if (/^[a-z]{2,3}$/.test(s)) return s;
+  return null;
+}
+
+/**
+ * The language of ONE spoken turn (Bhavesh, 2026-12-07 17:56 IST): the
+ * transcript of that turn rules first (script + words), then the language
+ * Whisper itself detected for that turn's audio. Never the weighted vote
+ * over earlier turns and never the saved language: a Hindi turn followed
+ * by an English turn is answered in English, on that very turn.
+ * Returns { code, name } or null when the turn says nothing usable (the
+ * caller keeps the call's language so far for a genuinely ambiguous turn
+ * like "ok"). Whisper reports Hinglish speech as 'hindi' with Latin text:
+ * Latin script + 'hindi' is Hinglish, Devanagari + 'hindi' is Hindi.
+ */
+export function turnLanguageFor({ text, sttLanguage = null } = {}) {
+  const fromText = detectLanguage(text);
+  if (fromText) return fromText;
+  const code = sttLanguageCode(sttLanguage);
+  if (!code) return null;
+  if (code === 'hi') {
+    return /[\u0900-\u097F]/.test(String(text ?? ''))
+      ? { code: 'hi', name: NAMES.hi }
+      : { code: 'hinglish', name: NAMES.hinglish };
+  }
+  return { code, name: NAMES[code] ?? code };
+}
+
 /** Short call lines, in the caller's current language. */
 const CALL_LINES = {
   checkIn: {

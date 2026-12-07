@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services';
-import { createSpeechSync } from './speechSync';
+import { createSpeechSync, appendLineText } from './speechSync';
 import { loadOutputId, loadSpeakerOn, saveOutputId, saveSpeakerOn } from './callDevice';
 import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } from './liveTurn';
 
@@ -20,6 +20,13 @@ import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } f
 const HOLD_FOR_VOICE_MS = 6000;
 /** One quick typewriter pass for a reply that was never spoken (2–3 s for a long one). */
 const typingPassMs = (text) => Math.min(3000, Math.max(600, String(text).length * 12));
+/**
+ * After a line's voice ends, the rest of the same reply may still be coming
+ * (the server speaks the first sentence, then the rest): the line stays on
+ * screen this long before it leaves for the transcript, or it would vanish
+ * and come back again.
+ */
+const END_GRACE_MS = 1500;
 
 export function useCallSession({ voiceId, chatId = null, language = 'en', ringId = null }) {
   const [phase, setPhase] = useState('connecting');
@@ -41,8 +48,19 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   const [seconds, setSeconds] = useState(0);
   const [endedByAgent, setEndedByAgent] = useState(false);
   // B0SS's line being spoken now, for the typewriter:
-  //   { text, startedAt, sync (speechSync.js, follows the voice), tick, done }
+  //   { text, lineId, startedAt, sync (speechSync.js, follows the voice), tick, done, ending, held, fallback }
   const [speech, setSpeech] = useState(null);
+  // The speech state is a small state machine driven by async socket events;
+  // a ref mirror keeps every handler looking at the latest line, so a
+  // caption that extends the line never re-types it and a late voice never
+  // restarts it.
+  const speechRef = useRef(null);
+  const updateSpeech = (next) => {
+    if (next !== speechRef.current) {
+      speechRef.current = next;
+      setSpeech(next);
+    }
+  };
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
   const [liveTurn, setLiveTurn] = useState(null);
@@ -54,7 +72,14 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   }, [liveTurn]);
   const sessionRef = useRef(null);
   const holdTimer = useRef(null);
-  useEffect(() => () => clearTimeout(holdTimer.current), []);
+  const endTimer = useRef(null);
+  useEffect(
+    () => () => {
+      clearTimeout(holdTimer.current);
+      clearTimeout(endTimer.current);
+    },
+    [],
+  );
   const voiceIdRef = useRef(voiceId);
   const isMutedRef = useRef(false);
   useEffect(() => {
@@ -65,26 +90,37 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
     let isActive = true;
     let session = null;
 
-    // A held line whose voice never starts (speech failed): one typewriter pass, then final
-    const holdLine = (text) => {
+    // A held line whose voice never starts (speech failed): one typewriter pass, then final.
+    // Captions of one spoken line (first sentence, then the rest) share a lineId:
+    // they extend the same line — words already shown stay shown, nothing re-types.
+    const holdLine = (text, lineId = null) => {
       const now = performance.now();
-      setSpeech((s) => (s && s.text === text && !s.done ? s : { text, startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true }));
+      const current = speechRef.current;
+      if (current && lineId && current.lineId === lineId) {
+        const full = appendLineText(current.text, text);
+        if (full === current.text) return; // duplicate caption: ignore, never re-type
+        clearTimeout(endTimer.current); // more of this line is coming: it is not done
+        if (current.sync.done) current.sync.revive(now);
+        current.sync.extendText(full);
+        updateSpeech({ ...current, text: full, done: false, ending: false, tick: current.tick + 1 });
+        return;
+      }
+      if (current && current.text === text && !current.done) return;
+      updateSpeech({ text, lineId, startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
       clearTimeout(holdTimer.current);
       holdTimer.current = setTimeout(() => {
         if (!isActive) return;
-        setSpeech((s) => {
-          if (!s || s.text !== text || !s.held || s.done) return s;
-          clearTimeout(holdTimer.current);
-          holdTimer.current = setTimeout(() => {
-            if (!isActive) return;
-            setSpeech((cur) => {
-              if (!cur || cur.text !== text || cur.done) return cur;
-              cur.sync.onEnd();
-              return { ...cur, done: true };
-            });
-          }, typingPassMs(text));
-          return { ...s, held: false, fallback: { at: performance.now(), ms: typingPassMs(text) }, tick: s.tick + 1 };
-        });
+        const s = speechRef.current;
+        if (!s || s.lineId !== lineId || !s.held || s.done) return;
+        clearTimeout(holdTimer.current);
+        holdTimer.current = setTimeout(() => {
+          if (!isActive) return;
+          const cur = speechRef.current;
+          if (!cur || cur.lineId !== lineId || cur.done) return;
+          cur.sync.onEnd();
+          updateSpeech({ ...cur, done: true });
+        }, typingPassMs(s.text));
+        updateSpeech({ ...s, held: false, fallback: { at: performance.now(), ms: typingPassMs(s.text) }, tick: s.tick + 1 });
       }, HOLD_FOR_VOICE_MS);
     };
 
@@ -99,35 +135,78 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         // B0SS's reply: its line is held (nothing shown yet) from the moment the
         // text arrives until the voice starts, so the full reply never flashes
         // up and then re-types. Words then appear only with the voice, once.
-        if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text);
+        if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text, event.lineId ?? null);
         // The user's own words: one live bubble, faded while talking, solid once sent
         if (event.role === 'user') setLiveTurn((state) => nextLiveTurn(state, event, Date.now()));
         if (event.final === false) setPartial({ role: event.role, text: event.text });
         else if (!event.text?.trim()) setPartial(null); // the turn was silence: its live line goes
         else if (event.text?.trim()) {
           setPartial(null);
-          setTranscript((lines) => [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text, createdAt: new Date().toISOString() }]);
+          setTranscript((lines) => {
+            // One spoken line, one transcript line: a second caption for the
+            // same lineId extends the last line instead of adding another.
+            if (event.role === 'assistant' && event.lineId) {
+              const last = lines.at(-1);
+              if (last?.role === 'assistant' && last.lineId === event.lineId) {
+                return [...lines.slice(0, -1), { ...last, text: appendLineText(last.text, event.text) }];
+              }
+            }
+            return [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text, lineId: event.lineId ?? null, createdAt: new Date().toISOString() }];
+          });
         }
       }
       else if (event.type === 'speech') {
         const now = performance.now();
         if (event.state === 'start') {
           clearTimeout(holdTimer.current);
-          // The held line (same text) becomes the spoken line: same row, fresh timing from now
-          setSpeech((s) => ({ text: event.text, startedAt: s && s.text === event.text && !s.done ? s.startedAt : now, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now }), tick: (s?.tick ?? 0) + 1, done: false }));
+          clearTimeout(endTimer.current);
+          const s = speechRef.current;
+          if (s && event.lineId && s.lineId === event.lineId) {
+            // The held line (same turn) becomes the spoken line: same sync,
+            // same words already shown — a late voice never re-types it.
+            if (s.sync.done) s.sync.revive(now);
+            if (s.fallback) {
+              // The fallback pass already typed some words: keep them shown.
+              const shownChars = Math.min(s.text.length, Math.round((s.text.length * (now - s.fallback.at)) / s.fallback.ms));
+              s.sync.revealUpTo(shownChars, now);
+            }
+            s.sync.setProgressMs(event.progressMs ?? null);
+            updateSpeech({ ...s, held: false, ending: false, done: false, fallback: undefined, tick: s.tick + 1 });
+          } else {
+            // A new line: fresh timing from now (keep startedAt only when the
+            // held line is the same text and not done).
+            const startedAt = s && s.text === event.text && !s.done ? s.startedAt : now;
+            updateSpeech({ text: event.text, lineId: event.lineId ?? null, startedAt, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
+          }
         } else if (event.state === 'progress') {
-          setSpeech((s) => {
-            if (!s || s.text !== event.text) return s;
-            if (event.boundary === 'start') s.sync.onStart(now);
-            else s.sync.onBoundary({ charIndex: event.charIndex, charLength: event.charLength, name: event.boundary }, now);
-            return { ...s, tick: s.tick + 1 };
-          });
+          const s = speechRef.current;
+          if (!s) return;
+          if (event.lineId && s.lineId && event.lineId !== s.lineId) return;
+          if (!event.lineId && s.text !== event.text) return;
+          if (event.boundary === 'start') {
+            // A fallback voice taking over mid-line resumes from the word it
+            // starts at; a fresh start begins at the first word.
+            if (event.charIndex > 0) s.sync.onResume(now, event.charIndex);
+            else s.sync.onStart(now);
+          } else s.sync.onBoundary({ charIndex: event.charIndex, charLength: event.charLength, name: event.boundary }, now);
+          updateSpeech({ ...s, tick: s.tick + 1 });
         } else if (event.state === 'end') {
-          setSpeech((s) => {
-            if (!s || s.text !== event.text) return s;
-            s.sync.onEnd(); // finished, failed or cut off: the whole line shows
-            return { ...s, done: true, interrupted: Boolean(event.interrupted) };
-          });
+          const s = speechRef.current;
+          if (!s) return;
+          if (event.lineId && s.lineId && event.lineId !== s.lineId) return;
+          if (!event.lineId && s.text !== event.text) return;
+          s.sync.onEnd(); // finished, failed or cut off: the whole line shows
+          // The rest of this line may still be coming (the server speaks the
+          // first sentence, then the rest): give it a moment before the line
+          // leaves the screen, or it would vanish and come back again.
+          clearTimeout(endTimer.current);
+          updateSpeech({ ...s, ending: true, tick: s.tick + 1 });
+          endTimer.current = setTimeout(() => {
+            if (!isActive) return;
+            const cur = speechRef.current;
+            if (!cur || cur.lineId !== s.lineId || !cur.ending) return;
+            updateSpeech({ ...cur, done: true, ending: false });
+          }, END_GRACE_MS);
         }
       } else if (event.type === 'chat' && event.chatId) setCreatedChatId(event.chatId);
       else if (event.type === 'hold') setIsHeld(Boolean(event.held));

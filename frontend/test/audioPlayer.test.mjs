@@ -21,6 +21,8 @@ class FakeAudio {
     this.src = src;
     this.muted = false;
     this.paused = false;
+    this.duration = 0; // seconds; the test sets it, like a real <audio>
+    this.currentTime = 0; // seconds played so far
     FakeAudio.created.push(this);
   }
   play() {
@@ -94,4 +96,65 @@ test('onPlayFailed runs before idle waiters resolve', async () => {
   // only then may the idle waiter resolve (so endAudioLineWhenPlayed's
   // speaking.kind guard sees 'device', not 'audio').
   assert.deepEqual(order, ['failed', 'idle']);
+});
+
+test('positionMs: finished chunks plus the chunk playing now, per line', () => {
+  FakeAudio.reset();
+  const player = createAudioPlayer({ AudioImpl: FakeAudio, onPlayFailed: () => {} });
+  player.enqueue('AAA', 'audio/mpeg', 'line-1');
+  const first = FakeAudio.created[0];
+  first.duration = 2;
+  first.currentTime = 0.5;
+  assert.equal(player.positionMs('line-1'), 500, 'the chunk playing now counts its played part');
+  assert.equal(player.positionMs('line-2'), 0, 'another line counts nothing');
+  first.end(); // 2000 ms of line-1 finished
+  assert.equal(player.positionMs('line-1'), 2000);
+  player.enqueue('BBB', 'audio/mpeg', 'line-1');
+  const second = FakeAudio.created[1];
+  second.duration = 3;
+  second.currentTime = 0.25;
+  assert.equal(player.positionMs('line-1'), 2250, 'finished chunks plus the new chunk');
+  player.stop();
+  assert.equal(player.positionMs('line-1'), 0, 'stop clears the played position');
+});
+
+test('playedMs on failure: the fallback speaks only the unplayed remainder', async () => {
+  FakeAudio.reset();
+  const failed = [];
+  const player = createAudioPlayer({ AudioImpl: FakeAudio, onPlayFailed: (reason, info) => failed.push({ reason, ...info }) });
+  player.enqueue('AAA', 'audio/mpeg', 'line-1');
+  const first = FakeAudio.created[0];
+  first.duration = 3;
+  first.currentTime = 1.2;
+  first.fail();
+  assert.deepEqual(failed, [{ reason: 'audio_error', lineId: 'line-1', playedMs: 1200 }]);
+});
+
+test('playedMs on failure counts chunks of the same line that already finished', () => {
+  FakeAudio.reset();
+  const failed = [];
+  const player = createAudioPlayer({ AudioImpl: FakeAudio, onPlayFailed: (reason, info) => failed.push({ reason, ...info }) });
+  player.enqueue('AAA', 'audio/mpeg', 'line-1');
+  const first = FakeAudio.created[0];
+  first.duration = 2;
+  first.end(); // 2000 ms of line-1 heard
+  player.enqueue('BBB', 'audio/mpeg', 'line-1');
+  const second = FakeAudio.created[1];
+  second.duration = 3;
+  second.currentTime = 0.5;
+  second.fail();
+  assert.deepEqual(failed, [{ reason: 'audio_error', lineId: 'line-1', playedMs: 2500 }]);
+});
+
+test('play_rejected reports playedMs from the current position', async () => {
+  FakeAudio.reset();
+  FakeAudio.failSrcs.add('data:audio/mpeg;base64,CCC');
+  const failed = [];
+  const player = createAudioPlayer({ AudioImpl: FakeAudio, onPlayFailed: (reason, info) => failed.push({ reason, ...info }) });
+  player.enqueue('CCC', 'audio/mpeg', 'line-2');
+  const el = FakeAudio.created[0];
+  el.duration = 4;
+  el.currentTime = 0.8; // set before the rejection microtask runs
+  await tick();
+  assert.deepEqual(failed, [{ reason: 'play_rejected', lineId: 'line-2', playedMs: 800 }]);
 });
