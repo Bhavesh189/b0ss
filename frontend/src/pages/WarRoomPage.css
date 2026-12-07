@@ -542,3 +542,231 @@
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
 }
+
+/* ---------- Findings tab ---------- */
+
+.findings {
+  display: grid;
+  gap: var(--space-4);
+  align-content: start;
+}
+
+.findings-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.findings-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.findings-chip:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.findings-chip.is-active {
+  color: var(--text);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.findings-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.findings-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  width: 100%;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.findings-item:hover {
+  border-color: var(--border-strong);
+}
+
+.findings-item.is-selected {
+  border-color: var(--accent);
+}
+
+.findings-item__label {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.findings-item__meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.findings-item__cvss strong {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.findings-item__target {
+  font-family: var(--font-mono);
+}
+
+/* CVSS calculator */
+
+.findings-calc {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.findings-calc__title {
+  font-size: var(--text-base);
+}
+
+.findings-calc__field {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.findings-calc__input {
+  height: var(--control-height);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  min-width: 0;
+  width: 100%;
+}
+
+.findings-calc__input:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.findings-calc__metrics {
+  display: grid;
+  gap: var(--space-2);
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+.findings-calc__metric {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.findings-calc__metric-label {
+  flex-shrink: 0;
+  width: 26px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.findings-calc__values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.findings-calc__value {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.findings-calc__value:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.findings-calc__value.is-active {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+
+.findings-calc__result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-height: 32px;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.findings-calc__score {
+  font-size: var(--text-xl);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.findings-calc__error {
+  font-size: var(--text-sm);
+  color: var(--danger);
+}
+
+/* Finding detail: CVSS + report preview */
+
+.findings-detail__cvss {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.findings-detail__vector {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+}
+
+.findings-detail__report {
+  max-height: 420px;
+  overflow: auto;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+}

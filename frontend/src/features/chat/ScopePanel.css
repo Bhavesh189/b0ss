@@ -1,0 +1,131 @@
+/* "In scope" strip under the chat header: quiet, one line, out of the way. */
+.scope-panel {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.scope-panel__strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: var(--space-2) var(--space-5);
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.scope-panel__strip:hover {
+  color: var(--text);
+}
+
+.scope-panel__summary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.scope-panel__program-name {
+  font-weight: var(--weight-medium);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scope-panel__chevron {
+  flex-shrink: 0;
+  transition: transform var(--duration-fast) ease;
+}
+
+.scope-panel__chevron--open {
+  flex-shrink: 0;
+  transform: rotate(180deg);
+  transition: transform var(--duration-fast) ease;
+}
+
+.scope-panel__details {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 0 var(--space-5) var(--space-3);
+}
+
+.scope-panel__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.scope-panel__asset {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.scope-panel__identifier {
+  font-weight: var(--weight-medium);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.scope-panel__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  color: var(--text-muted);
+}
+
+.scope-panel__type {
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+
+.scope-panel__severity {
+  color: var(--text-muted);
+}
+
+.scope-panel__program {
+  color: var(--text-muted);
+}
+
+.scope-panel__instruction {
+  flex-basis: 100%;
+  color: var(--text-muted);
+}
+
+.scope-panel__excluded {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.scope-panel__heading {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-muted);
+}
+
+@media (max-width: 760px) {
+  .scope-panel__strip,
+  .scope-panel__details {
+    padding-left: var(--space-3);
+    padding-right: var(--space-3);
+  }
+}

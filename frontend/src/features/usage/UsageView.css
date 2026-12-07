@@ -166,7 +166,7 @@
 
 .usage-hunts li {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: var(--space-3);
   min-height: 44px;
@@ -200,6 +200,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+.usage-hunts__cost {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
 @media (max-width: 560px) {
   .usage-view__numbers {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -214,7 +221,7 @@
   }
 
   .usage-hunts li {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
   }
 }
 

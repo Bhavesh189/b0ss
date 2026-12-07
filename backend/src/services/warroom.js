@@ -16,6 +16,7 @@
  */
 import { errors } from '../lib/errors.js';
 import { id } from '../lib/crypto.js';
+import { baseScore } from '../lib/cvss.js';
 import { userData } from '../storage/userData.js';
 import { readEvents } from '../storage/eventLog.js';
 
@@ -56,21 +57,39 @@ async function pickTarget(userId, nodes, { input, label, type, chatId }) {
   return recent?.target ?? 'unsorted';
 }
 
-function toNode(n) {
+/** Shared node shape for the War Room API (graph, findings list). */
+export function toNode(n) {
+  const isFinding = n.type === 'finding';
   return {
     id: n.id,
     type: n.type,
     label: n.label,
     target: n.target,
-    severity: n.type === 'finding' ? n.severity ?? 'info' : null,
+    severity: isFinding ? n.severity ?? 'info' : null,
     status: n.status ?? null,
     evidence: n.evidence ?? '',
     fileIds: n.fileIds ?? [],
     chatId: n.chatId ?? null,
     createdBy: n.createdBy ?? null,
+    cvssVector: isFinding ? n.cvssVector ?? null : null,
+    cvssScore: isFinding ? n.cvssScore ?? null : null,
+    cvssSeverity: isFinding ? n.cvssSeverity ?? null : null,
     createdAt: n.createdAt,
     updatedAt: n.updatedAt ?? n.createdAt,
   };
+}
+
+/**
+ * Validates an optional CVSS vector for a finding node. Returns the stored
+ * fields ({ cvssVector, cvssScore, cvssSeverity }) or null when no vector
+ * was given. An invalid vector is a validation error, never stored.
+ */
+function cvssFields(input) {
+  const raw = input?.cvssVector;
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || raw.length > 200) throw errors.validation('cvssVector must be a CVSS:3.1 vector string', { field: 'cvssVector' });
+  const scored = baseScore(raw);
+  return { cvssVector: scored.vector, cvssScore: scored.score, cvssSeverity: scored.severity };
 }
 
 /** Adds a node, or updates the existing one with the same type + label (agents repeat themselves). */
@@ -86,16 +105,19 @@ export async function addNode(userId, input, { chatId = null, createdBy = null }
   const existing = (await nodes.find((n) => n.type === type && n.label.toLowerCase() === label.toLowerCase() && n.target === target))[0];
   const evidence = clean(input.evidence, 4000);
   const fileIds = (Array.isArray(input.fileIds) ? input.fileIds : []).filter((f) => /^file_[A-Za-z0-9_-]+$/.test(f)).slice(0, 10);
+  // CVSS only applies to findings; other node types ignore the vector.
+  const cvss = type === 'finding' ? cvssFields(input) : null;
   if (existing) {
     const patch = { updatedAt: now };
     if (evidence) patch.evidence = evidence;
     if (severity) patch.severity = severity;
     if (input.status) patch.status = clean(input.status, 20);
     if (fileIds.length) patch.fileIds = [...new Set([...(existing.fileIds ?? []), ...fileIds])];
+    if (cvss) Object.assign(patch, cvss);
     return { node: toNode(await nodes.patch(existing.id, patch)), created: false };
   }
   if ((await nodes.all()).length >= MAX_NODES) throw errors.validation('The War Room graph is full. Delete old nodes first.', { field: 'label' });
-  const node = { id: id('node'), type, label, target, severity, status: type === 'finding' ? clean(input.status, 20) || 'suspected' : null, evidence, fileIds, chatId, createdBy, createdAt: now, updatedAt: now };
+  const node = { id: id('node'), type, label, target, severity, status: type === 'finding' ? clean(input.status, 20) || 'suspected' : null, evidence, fileIds, chatId, createdBy, createdAt: now, updatedAt: now, ...(cvss ?? {}) };
   await nodes.insert(node);
   // Optional parent: "this endpoint is on that host".
   if (input.parentId) await linkNodes(userId, { from: input.parentId, to: node.id, relation: type === 'finding' ? 'affects' : 'hosts' }).catch(() => {});

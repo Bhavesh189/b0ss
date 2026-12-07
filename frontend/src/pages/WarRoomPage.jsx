@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import AsyncContent from '../components/AsyncContent';
 import Button from '../components/Button';
 import IconButton from '../components/IconButton';
 import PageHeader from '../components/PageHeader';
 import Spinner from '../components/Spinner';
+import Markdown from '../components/markdown/Markdown';
 import { ROUTES } from '../config/app';
 import { useChats } from '../context/ChatsContext';
 import { useToast } from '../context/ToastContext';
@@ -13,7 +14,9 @@ import { t } from '../i18n';
 import { api } from '../services';
 import { formatShortDate, formatTime } from '../utils/date';
 import { errorMessage } from '../utils/errors';
+import { goToSafeUrl } from '../utils/url';
 import { layoutGraph } from '../features/warroom/layout';
+import { CVSS_METRICS, looseParseVector, parsePartialVector, setMetricInVector, draftReportMarkdown } from '../features/findings/cvss';
 import './WarRoomPage.css';
 
 /*
@@ -26,7 +29,7 @@ import './WarRoomPage.css';
   All of it is written by the agent's tools (add_graph_node, link_findings,
   propose_chain); nothing here is sample data.
 */
-const TABS = ['graph', 'chains', 'recon', 'timeline'];
+const TABS = ['graph', 'chains', 'recon', 'timeline', 'findings'];
 
 export default function WarRoomPage() {
   const [target, setTarget] = useState(null);
@@ -56,62 +59,66 @@ export default function WarRoomPage() {
     <div className="page warroom">
       <PageHeader title={t('warRoom.title')} subtitle={t('warRoom.subtitle')} />
 
-      <AsyncContent
-        isLoading={graph.isLoading && !graph.data}
-        error={graph.error}
-        onRetry={graph.reload}
-        isEmpty={data.targets.length === 0}
-        skeleton={{ count: 1, height: 360 }}
-        empty={{
-          title: t('warRoom.emptyTitle'),
-          description: t('warRoom.emptyBody'),
-          action: (
-            <Link className="warroom__start" to={ROUTES.home}>
-              {t('warRoom.startHunt')}
-            </Link>
-          ),
-        }}
-      >
-        {data.targets.length > 1 && (
-          <div className="warroom-targets" role="tablist" aria-label={t('warRoom.target')}>
-            {data.targets.map((tg) => (
-              <button
-                key={tg.target}
-                type="button"
-                role="tab"
-                aria-selected={target === tg.target}
-                className="warroom-target"
-                onClick={() => {
-                  setTarget(tg.target);
-                  setSelected(null);
-                }}
-              >
-                {tg.worst && <span className={`sev-dot sev-dot--${tg.worst}`} aria-hidden="true" />}
-                <span className="warroom-target__name">{tg.target}</span>
-                <span className="warroom-target__count">{tg.findings}</span>
-              </button>
-            ))}
-          </div>
-        )}
+      <div className="segmented segmented--tabs page-tabs warroom-tabs" role="tablist">
+        {TABS.map((id) => (
+          <button key={id} type="button" role="tab" aria-selected={tab === id} className="segmented__item" onClick={() => setTab(id)}>
+            {t(`warRoom.tabs.${id}`)}
+          </button>
+        ))}
+      </div>
 
-        <div className="segmented segmented--tabs page-tabs warroom-tabs" role="tablist">
-          {TABS.map((id) => (
-            <button key={id} type="button" role="tab" aria-selected={tab === id} className="segmented__item" onClick={() => setTab(id)}>
-              {t(`warRoom.tabs.${id}`)}
-            </button>
-          ))}
-        </div>
+      {tab === 'findings' ? (
+        <FindingsTab />
+      ) : (
+        <AsyncContent
+          isLoading={graph.isLoading && !graph.data}
+          error={graph.error}
+          onRetry={graph.reload}
+          isEmpty={data.targets.length === 0}
+          skeleton={{ count: 1, height: 360 }}
+          empty={{
+            title: t('warRoom.emptyTitle'),
+            description: t('warRoom.emptyBody'),
+            action: (
+              <Link className="warroom__start" to={ROUTES.home}>
+                {t('warRoom.startHunt')}
+              </Link>
+            ),
+          }}
+        >
+          {data.targets.length > 1 && (
+            <div className="warroom-targets" role="tablist" aria-label={t('warRoom.target')}>
+              {data.targets.map((tg) => (
+                <button
+                  key={tg.target}
+                  type="button"
+                  role="tab"
+                  aria-selected={target === tg.target}
+                  className="warroom-target"
+                  onClick={() => {
+                    setTarget(tg.target);
+                    setSelected(null);
+                  }}
+                >
+                  {tg.worst && <span className={`sev-dot sev-dot--${tg.worst}`} aria-hidden="true" />}
+                  <span className="warroom-target__name">{tg.target}</span>
+                  <span className="warroom-target__count">{tg.findings}</span>
+                </button>
+              ))}
+            </div>
+          )}
 
-        {tab === 'graph' && (
-          <div className={`warroom-graph-wrap${selectedNode ? ' has-detail' : ''}`}>
-            <AttackGraph data={data} target={target ?? data.targets[0]?.target} selected={selected} onSelect={setSelected} />
-            {selectedNode && <NodeDetail node={selectedNode} onClose={() => setSelected(null)} onRemoved={(id) => { removeNode(id); setSelected(null); }} />}
-          </div>
-        )}
-        {tab === 'chains' && <Chains chains={data.chains} nodes={data.nodes} onChange={updateChain} onPick={(id) => { setSelected(id); setTab('graph'); }} />}
-        {tab === 'recon' && <ReconMap data={data} onPick={(id) => { setSelected(id); setTab('graph'); }} />}
-        {tab === 'timeline' && <HuntTimeline nodes={data.nodes} />}
-      </AsyncContent>
+          {tab === 'graph' && (
+            <div className={`warroom-graph-wrap${selectedNode ? ' has-detail' : ''}`}>
+              <AttackGraph data={data} target={target ?? data.targets[0]?.target} selected={selected} onSelect={setSelected} />
+              {selectedNode && <NodeDetail node={selectedNode} onClose={() => setSelected(null)} onRemoved={(id) => { removeNode(id); setSelected(null); }} />}
+            </div>
+          )}
+          {tab === 'chains' && <Chains chains={data.chains} nodes={data.nodes} onChange={updateChain} onPick={(id) => { setSelected(id); setTab('graph'); }} />}
+          {tab === 'recon' && <ReconMap data={data} onPick={(id) => { setSelected(id); setTab('graph'); }} />}
+          {tab === 'timeline' && <HuntTimeline nodes={data.nodes} />}
+        </AsyncContent>
+      )}
     </div>
   );
 }
@@ -385,4 +392,293 @@ function HuntTimeline({ nodes }) {
       )}
     </div>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Findings tab: the finding nodes as a list (severity filter, detail panel
+// with CVSS + report preview) and a CVSS v3.1 calculator. Nothing here is
+// sample data: with no findings the list is empty.
+
+const FINDING_SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
+
+function FindingsTab() {
+  const [severity, setSeverity] = useState('all');
+  const [selectedId, setSelectedId] = useState(null);
+  const [vector, setVector] = useState('');
+  const calcInputRef = useRef(null);
+  const list = useAsync(() => api.findings.list({ severity: severity === 'all' ? undefined : severity }), [severity]);
+  const items = list.data?.items ?? [];
+  const selected = items.find((f) => f.id === selectedId) ?? null;
+
+  const useInCalculator = (value) => {
+    setVector(value);
+    calcInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    calcInputRef.current?.focus();
+  };
+
+  return (
+    <div className="findings">
+      <CvssCalculator vector={vector} onVectorChange={setVector} inputRef={calcInputRef} />
+
+      <div className="findings-filters" role="group" aria-label={t('warRoom.legend')}>
+        {['all', ...FINDING_SEVERITIES].map((s) => (
+          <button key={s} type="button" aria-pressed={severity === s} className={`findings-chip${severity === s ? ' is-active' : ''}`} onClick={() => { setSeverity(s); setSelectedId(null); }}>
+            {s !== 'all' && <span className={`sev-dot sev-dot--${s}`} aria-hidden="true" />}
+            {s === 'all' ? t('warRoom.findings.filterAll') : t(`warRoom.severity.${s}`)}
+          </button>
+        ))}
+      </div>
+
+      <AsyncContent
+        isLoading={list.isLoading && !list.data}
+        error={list.error}
+        onRetry={list.reload}
+        isEmpty={items.length === 0}
+        skeleton={{ count: 3, height: 64 }}
+        empty={{ title: t('warRoom.findings.emptyTitle'), description: t('warRoom.findings.emptyBody') }}
+      >
+        <ul className="findings-list">
+          {items.map((f) => (
+            <li key={f.id}>
+              <button type="button" className={`findings-item${selectedId === f.id ? ' is-selected' : ''}`} onClick={() => setSelectedId(selectedId === f.id ? null : f.id)} aria-pressed={selectedId === f.id}>
+                <span className={`sev-badge sev-badge--${f.severity}`}>{t(`warRoom.severity.${f.severity}`)}</span>
+                <span className="findings-item__label">{f.label}</span>
+                <span className="findings-item__meta">
+                  {f.cvssScore != null ? (
+                    <span className="findings-item__cvss">
+                      {t('warRoom.findings.scoreLabel')}: <strong>{f.cvssScore.toFixed(1)}</strong>
+                    </span>
+                  ) : (
+                    <span>{t('warRoom.findings.notScored')}</span>
+                  )}
+                  {f.target && <span className="findings-item__target">{f.target}</span>}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </AsyncContent>
+
+      {selected && <FindingDetail finding={selected} onClose={() => setSelectedId(null)} onUseVector={useInCalculator} />}
+    </div>
+  );
+}
+
+/*
+  CVSS v3.1 calculator: type (or build) a vector, the server scores it.
+  The request is debounced and only sent once the vector parses loosely
+  client-side; a 400 from the API shows the API's own error text.
+*/
+function CvssCalculator({ vector, onVectorChange, inputRef }) {
+  const [result, setResult] = useState(null);
+  const [calcError, setCalcError] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const picked = parsePartialVector(vector);
+
+  useEffect(() => {
+    const trimmed = vector.trim();
+    if (!looseParseVector(trimmed)) {
+      setResult(null);
+      setCalcError(null);
+      setChecking(false);
+      return undefined;
+    }
+    setChecking(true);
+    let alive = true;
+    const timer = setTimeout(() => {
+      api.findings
+        .cvss(trimmed)
+        .then((r) => {
+          if (!alive) return;
+          setResult(r);
+          setCalcError(null);
+        })
+        .catch((e) => {
+          if (!alive) return;
+          setResult(null);
+          setCalcError(e);
+        })
+        .finally(() => {
+          if (alive) setChecking(false);
+        });
+    }, 400);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [vector]);
+
+  return (
+    <section className="card findings-calc" aria-label={t('warRoom.findings.calculatorTitle')}>
+      <h2 className="findings-calc__title">{t('warRoom.findings.calculatorTitle')}</h2>
+      <p className="warroom-muted">{t('warRoom.findings.calculatorBody')}</p>
+      <label className="findings-calc__field">
+        <span>{t('warRoom.findings.vectorLabel')}</span>
+        <input
+          ref={inputRef}
+          type="text"
+          value={vector}
+          onChange={(e) => onVectorChange(e.target.value)}
+          placeholder={t('warRoom.findings.vectorPlaceholder')}
+          spellCheck={false}
+          autoComplete="off"
+          className="findings-calc__input"
+        />
+      </label>
+      <p className="warroom-muted">{t('warRoom.findings.vectorHint')}</p>
+      <div className="findings-calc__metrics">
+        {CVSS_METRICS.map((m) => (
+          <div key={m.key} className="findings-calc__metric">
+            <span className="findings-calc__metric-label" title={m.label}>
+              {m.key}
+            </span>
+            <span className="findings-calc__values">
+              {m.values.map(([value, label]) => (
+                <button key={value} type="button" aria-pressed={picked[m.key] === value} className={`findings-calc__value${picked[m.key] === value ? ' is-active' : ''}`} onClick={() => onVectorChange(setMetricInVector(vector, m.key, value))} title={`${m.label}: ${label}`}>
+                  {value}
+                </button>
+              ))}
+            </span>
+          </div>
+        ))}
+      </div>
+      <div className="findings-calc__result" aria-live="polite">
+        {checking ? (
+          <Spinner />
+        ) : result ? (
+          <>
+            <span className="findings-calc__score">{result.score.toFixed(1)}</span>
+            <span className={`sev-badge sev-badge--${result.severity}`}>{t(`warRoom.severity.${result.severity}`)}</span>
+            <span className="warroom-muted">{result.vector}</span>
+          </>
+        ) : calcError ? (
+          <span className="findings-calc__error">{errorMessage(calcError)}</span>
+        ) : (
+          <span className="warroom-muted">{t('warRoom.findings.noScore')}</span>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function FindingDetail({ finding, onClose, onUseVector }) {
+  const toast = useToast();
+  const report = useAsync(() => loadReport(finding), [finding.id]);
+  const markdown = report.data?.markdown ?? '';
+  const isFile = report.data?.source === 'file';
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(markdown);
+      toast.success(t('warRoom.findings.copied'));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
+
+  const download = async () => {
+    try {
+      if (isFile) {
+        const { url } = await api.library.getDownloadUrl(report.data.fileId);
+        goToSafeUrl(url);
+      } else {
+        const blob = new Blob([markdown], { type: 'text/markdown' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `${finding.label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'finding'}.md`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
+
+  return (
+    <aside className="warroom-detail findings-detail" aria-label={finding.label}>
+      <div className="warroom-detail__head">
+        <span className="warroom-detail__type">{t('warRoom.types.finding')}</span>
+        <IconButton icon="close" size={16} label={t('warRoom.close')} onClick={onClose} />
+      </div>
+      <h2 className="warroom-detail__title">{finding.label}</h2>
+      <p className="warroom-detail__badges">
+        <span className={`sev-badge sev-badge--${finding.severity}`}>{t(`warRoom.severity.${finding.severity}`)}</span>
+        {finding.status && <span className="warroom-detail__status">{t(`warRoom.status.${finding.status}`) || finding.status}</span>}
+      </p>
+      {finding.target && (
+        <p className="warroom-detail__muted">
+          {t('warRoom.findings.target')}: {finding.target}
+        </p>
+      )}
+
+      <h3 className="warroom-detail__label">{t('warRoom.findings.scoreLabel')}</h3>
+      {finding.cvssVector ? (
+        <p className="findings-detail__cvss">
+          <span className="findings-calc__score">{finding.cvssScore.toFixed(1)}</span>
+          <span className={`sev-badge sev-badge--${finding.cvssSeverity}`}>{t(`warRoom.severity.${finding.cvssSeverity}`)}</span>
+          <code className="findings-detail__vector">{finding.cvssVector}</code>
+          <Button size="sm" variant="ghost" onClick={() => onUseVector(finding.cvssVector)}>
+            {t('warRoom.findings.openInCalculator')}
+          </Button>
+        </p>
+      ) : (
+        <p className="warroom-detail__muted">
+          {t('warRoom.findings.notScored')}{' '}
+          <button type="button" className="warroom-detail__link" onClick={() => onUseVector('CVSS:3.1/')}>
+            {t('warRoom.findings.openInCalculator')}
+          </button>
+        </p>
+      )}
+
+      <h3 className="warroom-detail__label">{t('warRoom.evidence')}</h3>
+      {finding.evidence ? <pre className="warroom-detail__evidence">{finding.evidence}</pre> : <p className="warroom-detail__muted">{t('warRoom.noEvidence')}</p>}
+
+      <h3 className="warroom-detail__label">{t('warRoom.findings.reportTitle')}</h3>
+      {report.isLoading ? (
+        <Spinner />
+      ) : report.error ? (
+        <p className="findings-calc__error">{errorMessage(report.error)}</p>
+      ) : (
+        <>
+          <p className="warroom-detail__muted">{isFile ? `${t('warRoom.findings.reportFile')}: ${report.data.name}` : t('warRoom.findings.reportDraft')}</p>
+          <div className="findings-detail__report">
+            <Markdown text={markdown} />
+          </div>
+          <div className="warroom-detail__actions">
+            <Button size="sm" variant="secondary" onClick={copy} disabled={!markdown}>
+              {t('warRoom.findings.copyMarkdown')}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={download} disabled={!markdown}>
+              {isFile ? t('warRoom.findings.downloadReport') : t('warRoom.findings.downloadMd')}
+            </Button>
+          </div>
+        </>
+      )}
+
+      <p className="warroom-detail__muted">{formatShortDate(finding.updatedAt ?? finding.createdAt)}</p>
+      {finding.chatId && (
+        <Link className="warroom-detail__link" to={ROUTES.chat(finding.chatId)}>
+          {t('warRoom.openHunt')}
+        </Link>
+      )}
+    </aside>
+  );
+}
+
+/*
+  Report preview for one finding: the first attached .md file wins
+  (previewed through the Library); anything else falls back to a draft
+  report built from the finding's own fields.
+*/
+async function loadReport(finding) {
+  for (const fileId of finding.fileIds ?? []) {
+    try {
+      const preview = await api.library.preview(fileId);
+      if (preview?.name?.toLowerCase().endsWith('.md')) return { source: 'file', name: preview.name, fileId, markdown: preview.text };
+    } catch {
+      // Not a previewable .md file — try the next attachment, else draft.
+    }
+  }
+  return { source: 'draft', markdown: draftReportMarkdown(finding) };
 }

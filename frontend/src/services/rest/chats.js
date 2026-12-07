@@ -23,6 +23,10 @@ export function createChatsApi(http) {
     // This hunt's spend so far (tokens + $), from the provider's usage events
     spend: (chatId) => http.get(`/chats/${chatId}/spend`),
 
+    // What this hunt may test: the hunt's program + linked programs + owned
+    // assets, and what is out of scope ({ assets, excluded, huntProgram, programs })
+    scope: (chatId) => http.get(`/chats/${chatId}/scope`),
+
     // A message typed while B0SS is still replying: folded into the running turn
     // (the open stream keeps showing the reply). Answers { message, folded }.
     queueMessage: (chatId, { content, attachmentIds = [], replyToId }) => http.post(`/chats/${chatId}/inputs`, { content, attachmentIds, replyToId }),

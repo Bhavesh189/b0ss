@@ -16,6 +16,7 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { authRoutes } from './routes/auth.js';
 import { accountRoutes } from './routes/account.js';
 import { fileRoutes, signedRoutes } from './routes/files.js';
+import { findingsRoutes } from './routes/findings.js';
 import { chatRoutes } from './routes/chats.js';
 import { agentRoutes } from './routes/agent.js';
 import { armoryRoutes } from './routes/armory.js';
@@ -85,6 +86,7 @@ export function createApp() {
   v1.use(showcaseRoutes()); // before accountRoutes: owns GET /feed now
   v1.use(accountRoutes());
   v1.use(fileRoutes());
+  v1.use(findingsRoutes());
   v1.use(chatRoutes());
   v1.use(agentRoutes());
   v1.use(armoryRoutes());

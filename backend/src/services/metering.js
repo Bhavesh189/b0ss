@@ -210,18 +210,25 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
   };
 
   const since = new Date(Date.now() - days * 24 * 3600 * 1000);
+  const monthStart = new Date(`${monthKey().slice(2)}-01T00:00:00.000Z`);
   const uid = oid(userId);
-  const [daily, hunts] = await Promise.all([
+  const [daily, hunts, monthCost] = await Promise.all([
     UsageEvent.aggregate([
       { $match: { userId: uid, createdAt: { $gte: since } } },
-      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, tokens: { $sum: '$tokens' } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' } } },
       { $sort: { _id: 1 } },
     ]),
     UsageEvent.aggregate([
       { $match: { userId: uid, chatId: { $ne: null }, createdAt: { $gte: since } } },
-      { $group: { _id: '$chatId', tokens: { $sum: '$tokens' }, lastAt: { $max: '$createdAt' } } },
+      { $group: { _id: '$chatId', tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' }, lastAt: { $max: '$createdAt' } } },
       { $sort: { lastAt: -1 } },
       { $limit: 10 },
+    ]),
+    // Cost this month, from the provider-priced events (not the counters, so
+    // it matches the daily/hunt breakdowns exactly).
+    UsageEvent.aggregate([
+      { $match: { userId: uid, createdAt: { $gte: monthStart } } },
+      { $group: { _id: null, costUsd: { $sum: '$costUsd' } } },
     ]),
   ]);
   return {
@@ -230,22 +237,24 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
     free: { monthly: config.FREE_MONTHLY_TOKENS, used: freeUsed, remaining: freeLeft },
     usedThisMonth,
     usedToday: today?.tokens ?? 0,
+    costThisMonth: round(monthCost[0]?.costUsd ?? 0),
     dailyCap: config.USER_DAILY_TOKEN_CAP || null,
     available,
     percentUsed,
     caps,
     unlimited: isAdminUser(user),
     daily: fillDays(daily, days),
-    hunts: hunts.map((h) => ({ chatId: h._id, tokens: h.tokens, lastAt: h.lastAt.toISOString() })),
+    hunts: hunts.map((h) => ({ chatId: h._id, tokens: h.tokens, costUsd: round(h.costUsd ?? 0), lastAt: h.lastAt.toISOString() })),
   };
 }
 
 function fillDays(rows, days) {
-  const map = new Map(rows.map((r) => [r._id, r.tokens]));
+  const map = new Map(rows.map((r) => [r._id, r]));
   const out = [];
   for (let i = days - 1; i >= 0; i -= 1) {
     const d = new Date(Date.now() - i * 24 * 3600 * 1000).toISOString().slice(0, 10);
-    out.push({ date: d, tokens: map.get(d) ?? 0 });
+    const row = map.get(d);
+    out.push({ date: d, tokens: row?.tokens ?? 0, costUsd: round(row?.costUsd ?? 0) });
   }
   return out;
 }

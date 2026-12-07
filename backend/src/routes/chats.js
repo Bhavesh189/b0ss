@@ -17,6 +17,7 @@ import { chatRunning, chatBusy, listJobs } from '../services/jobs.js';
 import { lastSeq } from '../storage/eventLog.js';
 import { huntSteps } from '../services/huntSteps.js';
 import { chatSpend } from '../services/metering.js';
+import { resolveScope } from '../services/scope.js';
 
 const idParam = z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
 const pageQuery = z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() });
@@ -49,6 +50,14 @@ export function chatRoutes() {
   r.get('/chats/:chatId/spend', validate({ params: idParam }), asyncHandler(async (req, res) => {
     await chats.getChatRecord(req.userId, req.params.chatId);
     res.json(await chatSpend(req.userId, req.params.chatId));
+  }));
+
+  // What this hunt may test: the hunt's program + linked programs + owned
+  // assets, and what is out of scope. The ownership check is the same one
+  // the steps route uses — another user's hunt is a 404, never their scope.
+  r.get('/chats/:chatId/scope', validate({ params: idParam }), asyncHandler(async (req, res) => {
+    await chats.getChatRecord(req.userId, req.params.chatId);
+    res.json(await resolveScope(req.userId, { chatId: req.params.chatId }));
   }));
 
   r.patch('/chats/:chatId', validate({ params: idParam, body: z.object({ title: z.string().trim().min(1).max(LIMITS.titleChars) }).strict() }), asyncHandler(async (req, res) => {

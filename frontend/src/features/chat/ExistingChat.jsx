@@ -8,6 +8,7 @@ import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { api } from '../../services';
 import { t } from '../../i18n';
 import ChatHeader from './ChatHeader';
+import ScopePanel from './ScopePanel';
 import DockedCards from './DockedCards';
 import Composer from './Composer';
 import HuntActivity from './HuntActivity';
@@ -62,11 +63,24 @@ export default function ExistingChat({ chatId }) {
   useEffect(() => {
     if (chat.status === 'ready') refreshSpend();
   }, [chat.status, refreshSpend]);
+  // This hunt's scope (program + assets), refreshed when a reply finishes —
+  // the agent may have verified a program during the turn. Nothing shows
+  // until the scope loads, and ScopePanel renders nothing when there is none.
+  const [scope, setScope] = useState(null);
+  const refreshScope = useCallback(() => {
+    api.chats.scope(chatId).then(setScope).catch(() => {});
+  }, [chatId]);
+  useEffect(() => {
+    if (chat.status === 'ready') refreshScope();
+  }, [chat.status, refreshScope]);
   const wasReplying = useRef(false);
   useEffect(() => {
-    if (wasReplying.current && !chat.isReplying) refreshSpend();
+    if (wasReplying.current && !chat.isReplying) {
+      refreshSpend();
+      refreshScope();
+    }
     wasReplying.current = chat.isReplying;
-  }, [chat.isReplying, refreshSpend]);
+  }, [chat.isReplying, refreshSpend, refreshScope]);
 
   const send = (payload) => {
     chat.send({ ...payload, replyTo });
@@ -77,6 +91,7 @@ export default function ExistingChat({ chatId }) {
   return (
     <section className="chat-page">
       <ChatHeader chatId={chatId} title={chat.chat?.title || t('chat.untitled')} canManage={chat.status === 'ready'} spend={spend} />
+      {chat.status === 'ready' && <ScopePanel scope={scope} />}
 
       <div className="chat-page__body" ref={containerRef}>
         {chat.status === 'loading' && (

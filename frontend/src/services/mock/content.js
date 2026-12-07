@@ -1,4 +1,5 @@
 // Goals, Feed and War Room for the dev mock API
+import { ApiError } from '../http/errors';
 import { clone, delay, mockId } from './utils';
 import { db, sortByNewest } from './db';
 
@@ -89,5 +90,22 @@ export const mockWarRoomApi = {
     db.warroom.nodes = db.warroom.nodes.filter((n) => n.id !== nodeId);
     db.warroom.edges = db.warroom.edges.filter((e) => e.from !== nodeId && e.to !== nodeId);
     db.warroom.chains = db.warroom.chains.filter((c) => !c.steps.includes(nodeId));
+  },
+};
+
+export const mockFindingsApi = {
+  async list({ severity, target, chatId } = {}) {
+    await delay();
+    let items = db.warroom.nodes.filter((n) => n.type === 'finding');
+    if (severity) items = items.filter((n) => (n.severity ?? 'info') === severity);
+    if (target) items = items.filter((n) => n.target === target);
+    if (chatId) items = items.filter((n) => n.chatId === chatId);
+    items.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    return clone({ items, nextCursor: null });
+  },
+  // No live backend in mock mode, so there is nothing to score with.
+  async cvss() {
+    await delay();
+    throw new ApiError({ code: 'not_live', status: 503, message: 'CVSS scoring needs the live backend.' });
   },
 };

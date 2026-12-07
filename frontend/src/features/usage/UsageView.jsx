@@ -4,17 +4,18 @@ import Icon from '../../components/Icon';
 import { ROUTES } from '../../config/app';
 import { t } from '../../i18n';
 import { formatShortDate } from '../../utils/date';
-import { formatTokens } from '../../utils/tokens';
+import { formatTokens, formatUsd } from '../../utils/tokens';
 import './UsageView.css';
 
 /*
   Token usage for one account (from GET /me/usage → tokens):
-  % used this month, used / remaining, a per-day chart and recent hunts with
-  what each cost. `compact` drops the chart + hunts (Settings → Usage).
+  % used this month, used / remaining, $ spent this month, a per-day chart
+  and recent hunts with what each cost. `compact` drops the chart + hunts
+  (Settings → Usage).
 */
 export default function UsageView({ tokens, compact = false }) {
   if (!tokens) return null;
-  const { percentUsed, usedThisMonth, available, balance, free, unlimited, daily = [], hunts = [], dailyCap, usedToday, caps } = tokens;
+  const { percentUsed, usedThisMonth, available, balance, free, unlimited, daily = [], hunts = [], dailyCap, usedToday, caps, costThisMonth } = tokens;
   const tone = unlimited ? 'ok' : percentUsed >= 90 ? 'danger' : percentUsed >= 70 ? 'warn' : 'ok';
 
   return (
@@ -38,6 +39,10 @@ export default function UsageView({ tokens, compact = false }) {
           <div>
             <dt>{t('usage.used')}</dt>
             <dd>{formatTokens(usedThisMonth)}</dd>
+          </div>
+          <div>
+            <dt>{t('usage.costThisMonth')}</dt>
+            <dd>{formatUsd(costThisMonth)}</dd>
           </div>
           <div>
             <dt>{t('usage.remaining')}</dt>
@@ -93,6 +98,7 @@ export default function UsageView({ tokens, compact = false }) {
                     </Link>
                     <span className="usage-hunts__date">{formatShortDate(hunt.lastAt)}</span>
                     <span className="usage-hunts__tokens">{formatTokens(hunt.tokens)}</span>
+                    <span className="usage-hunts__cost">{formatUsd(hunt.costUsd)}</span>
                   </li>
                 ))}
               </ul>
@@ -112,7 +118,7 @@ function DailyChart({ days }) {
   return (
     <div className="usage-chart" role="img" aria-label={t('usage.chartLabel', { total: formatTokens(total) })}>
       {days.map((day) => (
-        <span key={day.date} className="usage-chart__col" title={`${day.date}: ${day.tokens.toLocaleString('en-IN')} tokens`}>
+        <span key={day.date} className="usage-chart__col" title={`${day.date}: ${day.tokens.toLocaleString('en-IN')} tokens · ${formatUsd(day.costUsd)}`}>
           <span className="usage-chart__bar" style={{ height: `${Math.round((day.tokens / max) * 100)}%` }} />
         </span>
       ))}

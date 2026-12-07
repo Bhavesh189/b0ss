@@ -1,0 +1,54 @@
+/**
+ * /findings — the War Room findings list, plus a CVSS v3.1 calculator.
+ *   GET /findings        (the user's finding nodes, newest first)
+ *   GET /findings/cvss   (score a vector: ?vector=CVSS:3.1/...)
+ * Findings are per-user only: they are read from the caller's own graph
+ * nodes, never from another user's data.
+ */
+import { Router } from 'express';
+import { z } from 'zod';
+import { asyncHandler } from '../lib/errors.js';
+import { validate } from '../middleware/validate.js';
+import { parseLimit, pageArray, newestFirst } from '../lib/pagination.js';
+import { userData } from '../storage/userData.js';
+import { baseScore } from '../lib/cvss.js';
+import { toNode, SEVERITIES } from '../services/warroom.js';
+
+const segment = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
+
+export function findingsRoutes() {
+  const r = Router();
+
+  r.get('/findings', validate({
+    query: z.object({
+      severity: z.enum(SEVERITIES).optional(),
+      target: z.string().max(200).optional(),
+      chatId: segment.optional(),
+      limit: z.string().max(4).optional(),
+      cursor: z.string().max(500).optional(),
+    }),
+  }), asyncHandler(async (req, res) => {
+    const { severity, target, chatId, cursor, limit } = req.query;
+    let items = (await userData(req.userId).graphNodes.all()).filter((n) => n.type === 'finding');
+    if (severity) items = items.filter((n) => (n.severity ?? 'info') === severity);
+    if (target) items = items.filter((n) => n.target === target);
+    if (chatId) items = items.filter((n) => n.chatId === chatId);
+    items.sort((a, b) => newestFirst(`${a.createdAt}|${a.id}`, `${b.createdAt}|${b.id}`));
+    const page = pageArray(items, {
+      cursor,
+      limit: parseLimit(limit),
+      keyOf: (n) => `${n.createdAt}|${n.id}`,
+      compare: newestFirst,
+    });
+    res.json({ items: page.items.map(toNode), nextCursor: page.nextCursor });
+  }));
+
+  r.get('/findings/cvss', validate({
+    query: z.object({ vector: z.string().min(1).max(200) }),
+  }), asyncHandler(async (req, res) => {
+    const result = baseScore(req.query.vector);
+    res.json(result);
+  }));
+
+  return r;
+}
