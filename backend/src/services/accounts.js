@@ -13,7 +13,7 @@ import { freeMessagesLeft, accessMode, deviceHashFromReq } from './messageGate.j
 import { isAdminUser } from '../lib/controlToken.js';
 import { platformMode, isAdminEmail } from './platformState.js';
 import { autoBlockIfAbusive } from './abuse.js';
-import { recordActivity } from './activity.js';
+import { recordActivity, touchLastLogin } from './activity.js';
 import { safePictureUrl } from '../lib/pictureUrl.js';
 
 export { safePictureUrl };
@@ -367,6 +367,9 @@ export async function refresh(rawToken) {
   await session.save();
   const user = await User.findById(session.userId);
   if (!user) throw errors.unauthorized();
+  // A refresh proves the user is still here: keep "Last login" fresh, throttled
+  // to once per ~10 min (touchLastLogin never throws).
+  await touchLastLogin(user._id);
   return { token: signAccessToken(user._id, session._id), refreshToken: `${session._id}.${next}`, user: toUser(user) };
 }
 

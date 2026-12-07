@@ -114,6 +114,31 @@ export async function deleteUserActivity(userId) {
   await ActivityEvent.deleteMany({ userId });
 }
 
+/** A "seen again" touch may refresh lastLoginAt at most once per 10 minutes. */
+export const TOUCH_LOGIN_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Marks a user as seen again (token refresh, session restore): refreshes
+ * lastLoginAt + lastActiveAt, but at most once per TOUCH_LOGIN_WINDOW_MS, so
+ * a user who stays signed in keeps a fresh "Last login" without a write on
+ * every request. No activity event and no loginCount change — this is not a
+ * sign-in, just proof the user is still here. Never throws.
+ */
+export async function touchLastLogin(userId, { at = new Date() } = {}) {
+  if (!userId) return false;
+  try {
+    const cutoff = new Date(at.getTime() - TOUCH_LOGIN_WINDOW_MS);
+    const res = await User.updateOne(
+      { _id: userId, $or: [{ lastLoginAt: null }, { lastLoginAt: { $lt: cutoff } }] },
+      { $set: { lastLoginAt: at, lastActiveAt: at } },
+    );
+    return res.modifiedCount > 0;
+  } catch (err) {
+    logger.warn({ err: err.message }, 'last-login touch failed');
+    return false;
+  }
+}
+
 /* ------------------------------------------------------------------------ */
 /* Admin queries                                                            */
 /* ------------------------------------------------------------------------ */

@@ -11,9 +11,12 @@
  *      in the metering context and is capped by FREE_MESSAGE_TOKEN_BUDGET;
  *   1. the free monthly allowance (FREE_MONTHLY_TOKENS, 0 by default), then
  *   2. the purchased balance (User.credits = tokens bought with token packs).
- * Abuse guards on top: a per-user daily cap and a platform-wide monthly USD budget.
- * Admin accounts (Google-verified ADMIN_EMAILS) skip every limit; their usage
- * is still recorded for the Admin usage view.
+ * Abuse guards on top: lifetime free-token caps for unpaid users (abuse.js)
+ * and a platform-wide monthly USD budget. There is NO daily cap (Bhavesh,
+ * 2026-12-07): anyone with a bought or admin-granted balance may use their
+ * whole balance; spend safety stays via per-hunt spend caps and the balance
+ * itself. Admin accounts (Google-verified ADMIN_EMAILS) skip every limit;
+ * their usage is still recorded for the Admin usage view.
  *
  * Accuracy: money and token totals use ONLY the provider's `usage` numbers.
  * A call without usage is stored with usageReported: false and zero cost;
@@ -60,8 +63,6 @@ function oid(id) {
 export const budgetErrors = {
   noTokens: () =>
     new AppError(402, 'budget_exceeded', "You're out of tokens. Buy a token pack to keep hunting.", { reason: 'no_tokens', action: 'buy_tokens' }),
-  dailyCap: () =>
-    new AppError(402, 'budget_exceeded', "You've hit today's usage limit. It resets at midnight UTC.", { reason: 'daily_cap' }),
   platform: () =>
     new AppError(402, 'budget_exceeded', 'B0SS has reached its AI spending limit for this month. Please try again later.', { reason: 'platform_budget' }),
 };
@@ -86,10 +87,6 @@ export async function freeTokensUsedAllTime(userId) {
   return m?.freeTokens ?? 0;
 }
 
-/**
- * Throws budget_exceeded (HTTP 402, never logs the user out) when the user or
- * the platform may not spend more right now.
- */
 const dbReady = () => mongoose.connection.readyState === 1;
 
 export async function assertWithinBudget(userId, { free = currentMeter()?.free ?? false } = {}) {
@@ -110,10 +107,9 @@ export async function assertWithinBudget(userId, { free = currentMeter()?.free ?
     if ((platform?.costUsd ?? 0) >= config.PLATFORM_MONTHLY_BUDGET_USD) throw budgetErrors.platform();
   }
   if (!user) return;
-  if (config.USER_DAILY_TOKEN_CAP > 0) {
-    const today = await counter(userId, dayKey());
-    if ((today?.tokens ?? 0) >= config.USER_DAILY_TOKEN_CAP) throw budgetErrors.dailyCap();
-  }
+  // No daily cap (Bhavesh, 2026-12-07): a bought or admin-granted balance
+  // may be used in full, in one day or one hunt. Spend safety stays via the
+  // per-hunt spend caps and the balance itself.
   // The one free message: its own small cap is enforced by the agent loop.
   if (free) return;
   // Test mode: the test messages are all a non-admin gets; a balance opens nothing.
@@ -238,7 +234,6 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
     usedThisMonth,
     usedToday: today?.tokens ?? 0,
     costThisMonth: round(monthCost[0]?.costUsd ?? 0),
-    dailyCap: config.USER_DAILY_TOKEN_CAP || null,
     available,
     percentUsed,
     caps,

@@ -12,6 +12,7 @@ import { limits } from '../middleware/rateLimit.js';
 import * as accounts from '../services/accounts.js';
 import { saveAvatar } from '../services/files.js';
 import { getUsage } from '../services/usage.js';
+import { touchLastLogin } from '../services/activity.js';
 
 const email = z.string().trim().toLowerCase().email().max(254);
 const password = z.string().min(LIMITS.passwordMinChars, `must be at least ${LIMITS.passwordMinChars} characters`).max(LIMITS.passwordMaxChars);
@@ -66,7 +67,13 @@ export function authRoutes() {
     res.status(204).end();
   }));
 
-  r.get('/me', requireAuth(), (req, res) => res.json(accounts.toUser(req.user)));
+  // Session restore: the frontend's access tokens are long-lived and it never
+  // calls /auth/refresh, so this is the moment a returning user is seen again.
+  // Keeps "Last login" fresh, throttled to once per ~10 min (never throws).
+  r.get('/me', requireAuth(), asyncHandler(async (req, res) => {
+    await touchLastLogin(req.userId);
+    res.json(accounts.toUser(req.user));
+  }));
 
   r.patch('/me', requireAuth(), validate({ body: z.object({ name: name.optional(), email: email.optional() }).strict() }), asyncHandler(async (req, res) => {
     res.json(await accounts.updateProfile(req.user, req.body));

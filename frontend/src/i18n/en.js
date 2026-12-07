@@ -916,7 +916,6 @@ const en = {
     noHunts: 'No hunts used tokens yet.',
     noUsage: 'No usage yet.',
     untitled: 'Untitled hunt',
-    nearDailyCap: 'You are close to today\'s limit of {cap} tokens. It resets at midnight UTC.',
     outOfTokens: 'You\'re out of tokens',
   },
   shortcuts: {

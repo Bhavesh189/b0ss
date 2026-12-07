@@ -2,7 +2,7 @@
  * Spending control + token packs.
  *  - every AI call is metered from the provider's own token counts
  *  - free allowance first, then purchased tokens; out of tokens -> 402 budget_exceeded (not a logout)
- *  - daily cap and platform USD budget stop spending
+ *  - NO daily cap: a bought balance may be used in full in one day; the platform USD budget still stops spending
  *  - manual UPI: order + UPI link (only the UPI ID, exact amount), UTR submit -> pending,
  *    duplicate UTRs refused, India-only, admin approve credits exactly once, reject notifies
  *  - admin usage API is admin-only
@@ -75,14 +75,12 @@ test('out of tokens -> 402 recharge_required with a recharge action; the session
   assert.equal((await User.findById(bob.user.id).lean()).credits, 200);
 });
 
-test('daily cap and platform budget are hard stops', async () => {
+test('no daily cap: a paid balance may be used in full in one day; platform budget still stops spending', async () => {
   const carol = await signup('Carol');
   await User.updateOne({ _id: carol.user.id }, { $set: { credits: 10_000_000 } });
-  process.env.USER_DAILY_TOKEN_CAP = '5000';
-  reloadConfig();
-  await recordUsage({ userId: carol.user.id, model: 'mock-model', promptTokens: 5000, completionTokens: 1 });
-  await assert.rejects(assertWithinBudget(carol.user.id), (e) => e.code === 'budget_exceeded' && e.details.reason === 'daily_cap');
-  process.env.USER_DAILY_TOKEN_CAP = '0';
+  // Past the old 3,000,000/day cap — still allowed: there is no daily cap.
+  await recordUsage({ userId: carol.user.id, model: 'mock-model', promptTokens: 3_000_001, completionTokens: 0 });
+  await assertWithinBudget(carol.user.id);
   process.env.PLATFORM_MONTHLY_BUDGET_USD = '0.000001';
   reloadConfig();
   await assert.rejects(assertWithinBudget(carol.user.id), (e) => e.details.reason === 'platform_budget');

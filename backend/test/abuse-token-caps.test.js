@@ -1,6 +1,6 @@
 /**
  * Account abuse + token caps (Bhavesh, 2026-12-03):
- *  - guests get 15,000 free tokens in total, then the "Sign up with Google"
+ *  - guests get 20,000 free tokens in total, then the "Sign up with Google"
  *    card (Google only); free Google/email users get 50,000; one unpaid
  *    message may spend at most 25,000 tokens. Paid users and admins are exempt.
  *  - more than 3 accounts from one device: the new account is created blocked,
@@ -63,11 +63,11 @@ async function sendRaw(token, chatId, content) {
   return { status: res.status, body };
 }
 
-test('guest at the 15K token cap gets the Google-only card', async () => {
+test('guest at the 20K token cap gets the Google-only card', async () => {
   const guest = await request.post('/v1/auth/guest').send({ deviceId: newDevice() });
   assert.equal(guest.status, 200);
   const userId = guest.body.user.id;
-  await seedFreeTokens(userId, 15_000);
+  await seedFreeTokens(userId, 20_000);
   const chatId = await newChat(guest.body.token);
   const res = await sendRaw(guest.body.token, chatId, 'hunt example.com');
   assert.equal(res.status, 402);
@@ -87,7 +87,7 @@ test('guest at the 15K token cap gets the Google-only card', async () => {
 test('guest under the cap hunts normally', async () => {
   const guest = await request.post('/v1/auth/guest').send({ deviceId: newDevice() });
   assert.equal(guest.status, 200);
-  await seedFreeTokens(guest.body.user.id, 14_000);
+  await seedFreeTokens(guest.body.user.id, 19_000);
   const chatId = await newChat(guest.body.token);
   const events = await readStream(`/v1/chats/${chatId}/messages`, guest.body.token, { method: 'POST', body: { content: 'hello' } });
   assert.ok(events.some((e) => e.type === 'done'), `expected done, got ${events.map((e) => e.type)}`);
@@ -219,7 +219,7 @@ test('platform limits accept the new caps and reject bad values', async () => {
   const badDevice = await request.put('/v1/admin/platform/limits').set(auth(admin.token)).send({ maxAccountsPerDevice: 0 });
   assert.equal(badDevice.status, 400);
   // Restore the defaults Bhavesh approved.
-  const back = await request.put('/v1/admin/platform/limits').set(auth(admin.token)).send({ guestTokenCap: 15_000, freeTokenCap: 50_000, perMessageTokenCap: 25_000, maxAccountsPerDevice: 3 });
+  const back = await request.put('/v1/admin/platform/limits').set(auth(admin.token)).send({ guestTokenCap: 20_000, freeTokenCap: 50_000, perMessageTokenCap: 25_000, maxAccountsPerDevice: 3 });
   assert.equal(back.status, 200);
   assert.equal(back.body.maxAccountsPerDevice, 3);
   // Only admins may change limits.
@@ -280,13 +280,13 @@ test('blocked user: a voice turn gets the 403 AND the exchange is saved in the h
 });
 
 test('GET /me/usage carries the token-cap fields', async () => {
-  // Guest: 15K lifetime cap, 25K per message.
+  // Guest: 20K lifetime cap, 25K per message.
   const guest = await request.post('/v1/auth/guest').send({ deviceId: newDevice() });
   await seedFreeTokens(guest.body.user.id, 6_000);
   const guestUsage = await request.get('/v1/me/usage').set(auth(guest.body.token));
   assert.equal(guestUsage.status, 200);
   assert.deepEqual(guestUsage.body.tokens.caps, {
-    lifetime: { cap: 15_000, used: 6_000, remaining: 9_000 },
+    lifetime: { cap: 20_000, used: 6_000, remaining: 14_000 },
     perMessage: 25_000,
   });
   // Free email user: 50K lifetime cap.

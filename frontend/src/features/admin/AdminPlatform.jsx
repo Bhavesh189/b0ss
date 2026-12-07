@@ -32,7 +32,7 @@ export function normalizeState(raw) {
     mode: raw.mode === 'production' ? 'production' : 'test',
     testMessageLimit: num(raw.testMessageLimit, 10),
     freeMessageLimit: num(raw.freeMessageLimit, 5),
-    guestTokenCap: num(raw.guestTokenCap, 15000),
+    guestTokenCap: num(raw.guestTokenCap, 20000),
     freeTokenCap: num(raw.freeTokenCap, 50000),
     perMessageTokenCap: num(raw.perMessageTokenCap, 25000),
     maxAccountsPerDevice: num(raw.maxAccountsPerDevice, 3),

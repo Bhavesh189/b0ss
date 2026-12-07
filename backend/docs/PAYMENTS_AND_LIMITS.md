@@ -12,16 +12,21 @@ response) into `usageevents` (metadata only, 400-day TTL) and `usagecounters`.
 | Variable | Default | What |
 | --- | --- | --- |
 | `FREE_MONTHLY_TOKENS` | `100000` | Free tokens each account gets per calendar month (UTC) |
-| `USER_DAILY_TOKEN_CAP` | `3000000` | Abuse guard: max tokens per user per day, even with paid tokens |
 | `PLATFORM_MONTHLY_BUDGET_USD` | `10` | Whole-platform AI spend cap per month (estimated); `0` = no cap |
 | `AGENT_TOKEN_BUDGET_PER_HUNT` | `400000` | Max tokens one hunt turn may use |
 | `AI_PRICE_TABLE` | built in | JSON `{"model":{"input":0.3,"output":2.5}}`, USD per 1M tokens |
 | `ADMIN_EMAILS` | – | Admins are never charged and see Admin → Usage |
 
-Order of checks before every call: platform budget → admin bypass → daily cap →
-free allowance + bought tokens. A blocked call answers **402 `budget_exceeded`**
-with `details.reason` = `no_tokens` (UI shows "Buy tokens"), `daily_cap` or
+Order of checks before every call: platform budget → admin bypass →
+free allowance + bought tokens. There is **no daily cap** (Bhavesh,
+2026-12-07): anyone with a bought or admin-granted balance may use their
+whole balance in one day. A blocked call answers **402 `budget_exceeded`**
+with `details.reason` = `no_tokens` (UI shows "Buy tokens") or
 `platform_budget`. It never signs the user out.
+
+Lifetime free-token caps (production mode; Admin → Platform editable):
+guest 20,000 tokens total, free Google/email user 50,000 tokens total,
+25,000 tokens per unpaid message. Admins are unlimited.
 
 ## 2. Token packs (pay ₹X, get Y tokens)
 

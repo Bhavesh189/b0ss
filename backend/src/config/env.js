@@ -131,8 +131,6 @@ const schema = z.object({
   FREE_MESSAGE_PER_IP: str('true'),
   // New email/password or Google accounts one IP may create per hour.
   SIGNUP_MAX_PER_IP_PER_HOUR: int(5),
-  // Abuse guard: max tokens one account may use per UTC day, even with a big balance. 0 = no cap.
-  USER_DAILY_TOKEN_CAP: int(3_000_000),
   // Hard stop for the whole platform: estimated AI provider spend per calendar month, in USD. 0 = no cap.
   PLATFORM_MONTHLY_BUDGET_USD: z
     .string()

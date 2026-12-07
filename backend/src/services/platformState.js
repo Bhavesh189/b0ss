@@ -68,10 +68,12 @@ export const PlatformState = mongoose.models.PlatformState || mongoose.model('Pl
 
 export const DEFAULT_TEST_LIMIT = 10;
 export const MAX_TEST_LIMIT = 1000;
-// Token caps (Bhavesh, 2026-12-03, approved 13:14 IST). A small hunt message
-// measured ~16.6K tokens, so a guest gets about one short hunt and a free
-// Google user about three before they must sign up / recharge.
-export const DEFAULT_GUEST_TOKEN_CAP = 15_000;
+// Token caps (Bhavesh, 2026-12-03, guest raised to 20,000 on 2026-12-07).
+// A small hunt message measured ~16.6K tokens, so a guest gets about one
+// short hunt and a free Google user about three before they must sign up /
+// recharge. There is NO daily cap (Bhavesh, 2026-12-07): anyone with a
+// bought or admin-granted balance may use their whole balance.
+export const DEFAULT_GUEST_TOKEN_CAP = 20_000;
 export const DEFAULT_FREE_TOKEN_CAP = 50_000;
 export const DEFAULT_PER_MESSAGE_TOKEN_CAP = 25_000;
 export const DEFAULT_MAX_ACCOUNTS_PER_DEVICE = 3;
@@ -141,7 +143,7 @@ export const isTestMode = () => cache.mode === 'test';
 export const testMessageLimit = () => cache.testMessageLimit;
 /** Free messages per account in production: the panel's value, else GUEST_MESSAGE_LIMIT. */
 export const freeMessageLimit = () => cache.freeMessageLimit ?? Math.max(0, Number(config.GUEST_MESSAGE_LIMIT ?? 5));
-/** Lifetime free-token cap for guests (15,000 by default). */
+/** Lifetime free-token cap for guests (20,000 by default). */
 export const guestTokenCap = () => cache.guestTokenCap;
 /** Lifetime free-token cap for free (never recharged) Google/email users (50,000 by default). */
 export const freeTokenCap = () => cache.freeTokenCap;

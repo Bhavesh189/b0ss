@@ -57,6 +57,12 @@ function relative(iso) {
   return days < 31 ? `${days} d ago` : formatDate(iso);
 }
 
+/** Exact local date-time ("7 Dec 2026, 2:09 pm") for hovers and the detail view. */
+function exactDateTime(iso) {
+  if (!iso) return 'never';
+  return new Date(iso).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+}
+
 function describeEvent(e) {
   const base = EVENT_LABEL[e.type] ?? e.type;
   const bits = [];
@@ -295,10 +301,17 @@ export function UsersTab() {
     return () => clearTimeout(id);
   }, [q]);
 
-  const { data, error, loading } = useAdminFetch(
+  const { data, error, loading, reload } = useAdminFetch(
     () => api.adminAnalytics.users({ page, q: query, type, blocked: blockedOnly ? 'true' : '', limit: 25 }),
     [page, query, type, blockedOnly],
   );
+
+  // "Live": refresh every 30 s while the tab is visible, so Last login /
+  // Last active stay in sync with what users are actually doing.
+  useEffect(() => {
+    const id = setInterval(() => document.visibilityState === 'visible' && reload(), 30000);
+    return () => clearInterval(id);
+  }, [reload]);
 
   async function exportCsv() {
     setExporting(true);
@@ -364,6 +377,7 @@ export function UsersTab() {
         <Button size="sm" icon={<Icon name="download" size={15} />} isLoading={exporting} onClick={exportCsv}>
           Export CSV
         </Button>
+        <span className="aa-live">Live</span>
       </div>
       {exportError && <ErrorLine error={exportError} />}
       {error && <ErrorLine error={error} />}
@@ -377,6 +391,7 @@ export function UsersTab() {
             <span role="columnheader">Type</span>
             <span role="columnheader">Joined</span>
             <span role="columnheader">Last login</span>
+            <span role="columnheader">Last active</span>
             <span role="columnheader" className="aa-num">Logins</span>
             <span role="columnheader" className="aa-num">Messages</span>
             <span role="columnheader" className="aa-num">Hunts</span>
@@ -400,7 +415,8 @@ export function UsersTab() {
                 <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type]}</span>
               </span>
               <span role="cell" data-label="Joined">{formatDate(u.createdAt)}</span>
-              <span role="cell" data-label="Last login">{relative(u.lastLoginAt)}</span>
+              <span role="cell" data-label="Last login" title={exactDateTime(u.lastLoginAt)}>{relative(u.lastLoginAt)}</span>
+              <span role="cell" data-label="Last active" title={exactDateTime(u.lastActiveAt)}>{relative(u.lastActiveAt)}</span>
               <span role="cell" data-label="Logins" className="aa-num">{fmt(u.loginCount)}</span>
               <span role="cell" data-label="Messages" className="aa-num">{fmt(u.messageCount)}</span>
               <span role="cell" data-label="Hunts" className="aa-num">{fmt(u.huntCount)}</span>
@@ -562,7 +578,11 @@ export function UserDetail({ id, onBack, initialData = null }) {
             </div>
             <div>
               <dt>Last login</dt>
-              <dd>{relative(u.lastLoginAt)}</dd>
+              <dd title={relative(u.lastLoginAt)}>{exactDateTime(u.lastLoginAt)}</dd>
+            </div>
+            <div>
+              <dt>Last active</dt>
+              <dd title={relative(u.lastActiveAt)}>{exactDateTime(u.lastActiveAt)}</dd>
             </div>
             <div>
               <dt>Logins</dt>

@@ -6,7 +6,7 @@
  *   1. Token caps for unpaid users (production mode only). Lifetime FREE
  *      tokens, counted from the provider's own usage numbers
  *      (UsageCounter 'all'.freeTokens — paid tokens never count):
- *        guest                 15,000 tokens total
+ *        guest                 20,000 tokens total
  *        free Google/email     50,000 tokens total
  *        any unpaid message    25,000 tokens per turn (enforced in the agent
  *                              loop, services/agent.js)

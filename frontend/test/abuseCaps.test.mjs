@@ -113,7 +113,7 @@ test('Admin -> Platform shows the token caps and per-device limit', async () => 
   const html = renderToString(h(mod.PlatformTab, {
     initialState: {
       mode: 'production', testMessageLimit: 10, freeMessageLimit: 5,
-      guestTokenCap: 15000, freeTokenCap: 50000, perMessageTokenCap: 25000, maxAccountsPerDevice: 3,
+      guestTokenCap: 20000, freeTokenCap: 50000, perMessageTokenCap: 25000, maxAccountsPerDevice: 3,
       modeChangedAt: null, modeChangedBy: null, admins: [],
     },
   }));
@@ -121,7 +121,7 @@ test('Admin -> Platform shows the token caps and per-device limit', async () => 
   assert.match(html, /Free user token cap/);
   assert.match(html, /Per-message token cap/);
   assert.match(html, /Accounts per device/);
-  assert.match(html, /value="15000"/);
+  assert.match(html, /value="20000"/);
   assert.match(html, /value="50000"/);
   assert.match(html, /value="25000"/);
   assert.match(html, /value="3"/);
@@ -130,7 +130,7 @@ test('Admin -> Platform shows the token caps and per-device limit', async () => 
 test('Platform state defaults the caps when the server is older', async () => {
   const mod = await load('features/admin/AdminPlatform.jsx');
   const state = mod.normalizeState({ mode: 'production', testMessageLimit: 10, freeMessageLimit: 5, admins: [] });
-  assert.equal(state.guestTokenCap, 15000);
+  assert.equal(state.guestTokenCap, 20000);
   assert.equal(state.freeTokenCap, 50000);
   assert.equal(state.perMessageTokenCap, 25000);
   assert.equal(state.maxAccountsPerDevice, 3);
