@@ -41,10 +41,22 @@ export function playbookTools(playbook) {
 /**
  * The checklist for a hunt's scope. Assets beyond the cap and non-web assets
  * are reported as skipped, so the end reason can say what the list did not cover.
+ *
+ * Scope source (PayPal hunts, 2026-12-07): when the hunt has a verified
+ * program, the checklist is built ONLY from that program's in-scope assets.
+ * The old code took the first COVERAGE_MAX_ASSETS assets of the MERGED scope
+ * (linked programs, then the account's OWNED assets, then the hunt program
+ * last), so for a program hunt it nudged the agent to the account's own
+ * api.hackwithai.xyz — out of scope for the program — and every correct
+ * refusal burned a nudge until the hunt died at the cap. Owned assets are
+ * the checklist only for own-site hunts (no verified program).
  */
 export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_ASSETS } = {}) {
-  const assets = (scope?.assets ?? []).filter((a) => COVERAGE_ASSET_TYPES.includes(a.assetType ?? 'url'));
-  const skippedNonWeb = (scope?.assets ?? []).length - assets.length;
+  const all = scope?.assets ?? [];
+  const huntProgram = scope?.huntProgram ?? null;
+  const inProgram = huntProgram ? all.filter((a) => a.huntProgram) : all;
+  const assets = inProgram.filter((a) => COVERAGE_ASSET_TYPES.includes(a.assetType ?? 'url'));
+  const skippedNonWeb = inProgram.length - assets.length;
   const listed = assets.slice(0, maxAssets);
   const items = [];
   for (const asset of listed) {
@@ -59,7 +71,30 @@ export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_
       });
     }
   }
-  return { items, total: items.length, assets: listed.map((a) => a.identifier), skipped: { nonWeb: skippedNonWeb, overCap: assets.length - listed.length } };
+  return {
+    items,
+    total: items.length,
+    assets: listed.map((a) => a.identifier),
+    scopeSource: huntProgram ? 'hunt-program' : 'account',
+    huntProgram: huntProgram ? { name: huntProgram.name, url: huntProgram.url, platform: huntProgram.platform } : null,
+    skipped: {
+      nonWeb: skippedNonWeb,
+      overCap: assets.length - listed.length,
+      // Account assets left out because this hunt is scoped to its program.
+      accountAssets: huntProgram ? all.filter((a) => !a.huntProgram).map((a) => a.identifier) : [],
+    },
+  };
+}
+
+/** Whether a skipped (refused-out-of-scope / blocked) entry resolves an item's asset. */
+function skippedAssetMatches(entry, assetIdentifier) {
+  if (!entry?.asset || !assetIdentifier) return false;
+  return assetMatches({ identifier: assetIdentifier }, hostOf(entry.asset)) || hostOf(entry.asset) === hostOf(assetIdentifier) || String(entry.asset).toLowerCase() === String(assetIdentifier).toLowerCase();
+}
+
+/** Whether a checklist item is resolved by a skip (its asset was refused as out-of-scope or marked bot-walled). */
+export function skipForItem(item, skipped = []) {
+  return (skipped ?? []).find((s) => skippedAssetMatches(s, item.asset)) ?? null;
 }
 
 /** The target host of a tool call, for the tools that test an asset. */
@@ -144,39 +179,75 @@ export function isItemCovered(item, activity) {
   return consulted && tested;
 }
 
-/** Coverage of a checklist from the recorded activity. */
-export function coverageStatus(checklist, activity) {
-  const items = (checklist?.items ?? []).map((item) => ({ ...item, covered: isItemCovered(item, activity ?? []) }));
+/**
+ * Coverage of a checklist from the recorded activity, minus the assets the
+ * hunt skipped on purpose: an asset the model refused as out-of-scope, or
+ * one it marked blocked behind a bot wall, resolves its items (they are
+ * counted as `blocked`/`refused`, never as `covered`) so the guard moves to
+ * the next asset instead of nudging the same dead check forever. `complete`
+ * means nothing is left to test: covered + blocked + refused == total.
+ */
+export function coverageStatus(checklist, activity, skipped = []) {
+  const items = (checklist?.items ?? []).map((item) => {
+    const skip = skipForItem(item, skipped);
+    return { ...item, covered: !skip && isItemCovered(item, activity ?? []), blocked: skip?.reason === 'blocked' ? true : false, refused: skip?.reason === 'out-of-scope' ? true : false, skipReason: skip?.reason ?? null };
+  });
   const covered = items.filter((i) => i.covered).length;
-  const remaining = items.length - covered;
+  const blocked = items.filter((i) => i.blocked).length;
+  const refused = items.filter((i) => i.refused).length;
+  const remaining = items.length - covered - blocked - refused;
   return {
     total: items.length,
     covered,
+    blocked,
+    refused,
+    resolved: covered + blocked + refused,
     remaining,
     complete: remaining === 0,
-    next: items.find((i) => !i.covered) ?? null,
+    next: items.find((i) => !i.covered && !i.blocked && !i.refused) ?? null,
     assets: checklist?.assets ?? [],
-    skipped: checklist?.skipped ?? { nonWeb: 0, overCap: 0 },
+    scopeSource: checklist?.scopeSource ?? 'account',
+    huntProgram: checklist?.huntProgram ?? null,
+    skipped: checklist?.skipped ?? { nonWeb: 0, overCap: 0, accountAssets: [] },
     items,
   };
 }
 
 /** Fresh scope + checklist + status, for a guard decision mid-turn. */
-export async function checkCoverage(userId, chatId, activity) {
+export async function checkCoverage(userId, chatId, activity, skipped = []) {
   const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
-  return coverageStatus(buildCoverageChecklist(scope), activity ?? []);
+  return coverageStatus(buildCoverageChecklist(scope), activity ?? [], skipped ?? []);
+}
+
+/**
+ * Whether a final answer refuses the nudged asset as out-of-scope for this
+ * hunt's program (PayPal hunt 2: "That api.hackwithai.xyz target is outside
+ * the PayPal scope, so I'm skipping it"). The reply must name the asset's
+ * host and use out-of-scope language — a vague "can't test this" is not a
+ * refusal, so a lazy model cannot end a hunt by mumbling.
+ */
+const OUT_OF_SCOPE_RE = /out[- ]of[- ]scope|not in (the )?scope|outside (the )?.{0,40}scope/i;
+export function isOutOfScopeRefusal(text, assetIdentifier) {
+  const t = String(text ?? '');
+  if (!OUT_OF_SCOPE_RE.test(t)) return false;
+  const host = hostOf(assetIdentifier);
+  if (!host) return false;
+  return t.toLowerCase().includes(host) || t.toLowerCase().includes(String(assetIdentifier).toLowerCase());
 }
 
 /** The "continue" nudge: names the next uncovered playbook + asset concretely. */
 export function coverageNudgeText(status, { huntCompleteCalled = false } = {}) {
   const next = status.next;
+  const counts = [];
+  if (status.blocked) counts.push(`${status.blocked} blocked behind a bot wall`);
+  if (status.refused) counts.push(`${status.refused} refused as out-of-scope`);
   const head = huntCompleteCalled
-    ? `You called hunt_complete, but the coverage checklist is not complete yet — coverage ${status.covered}/${status.total}. Do not end the hunt here.`
-    : `Keep hunting — this hunt is not done yet. Coverage so far: ${status.covered}/${status.total} checks.`;
+    ? `You called hunt_complete, but the coverage checklist is not complete yet — coverage ${status.covered}/${status.total}${counts.length ? ` (${counts.join(', ')})` : ''}. Do not end the hunt here.`
+    : `Keep hunting — this hunt is not done yet. Coverage so far: ${status.covered}/${status.total} checks${counts.length ? ` (${counts.join(', ')})` : ''}.`;
   if (!next) return `${head} No uncovered check remains; call hunt_complete with the report written.`;
   return [
     `[system] ${head}`,
     `Next uncovered check: ${next.playbookId} on ${next.asset} — ${next.playbookName} (${next.checks} checks: ${next.checkTitles.join('; ')}).`,
-    `Call get_playbook for that class and target, then run its checks against that asset with your tools. Do not call hunt_complete and do not end your reply here until the coverage list is empty or you have tested the remaining items. If a check genuinely cannot apply to this asset, say why in one line and move to the next uncovered check.`,
+    `Call get_playbook for that class and target, then run its checks against that asset with your tools. Do not call hunt_complete and do not end your reply here until the coverage list is empty or you have tested the remaining items. If a check genuinely cannot apply to this asset, say why in one line and move to the next uncovered check. If an asset answers 403 / bot-wall (DataDome, Cloudflare) on every probe, call mark_asset_blocked for it instead of re-testing it. If an asset is outside this hunt's program scope, say so plainly with its name — the guard will drop it from the list instead of counting a nudge.`,
   ].join('\n');
 }

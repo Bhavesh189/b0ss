@@ -24,6 +24,7 @@ const {
   coverageStatus,
   coverageNudgeText,
   isItemCovered,
+  isOutOfScopeRefusal,
   toolActivityFromCall,
 } = await import('../src/services/huntCoverage.js');
 const { PLAYBOOKS } = await import('../src/services/playbooks.js');
@@ -158,6 +159,59 @@ test('status + nudge: next uncovered item is named in order; full coverage compl
   assert.equal(coverageStatus(buildCoverageChecklist({ assets: [] }), []).complete, true);
 });
 
+test('checklist: a verified hunt program scopes the list; owned assets only for own-site hunts', () => {
+  // PayPal hunts, 2026-12-07: the old code took the first 10 assets of the
+  // MERGED scope (owned first), so it nudged to the account's own
+  // api.hackwithai.xyz during a PayPal hunt. A program hunt lists program
+  // assets only; the owned asset is reported as left out, never listed.
+  const list = buildCoverageChecklist({
+    huntProgram: { name: 'PayPal', url: 'https://hackerone.com/paypal', platform: 'hackerone' },
+    assets: [
+      { identifier: 'api.hackwithai.xyz', assetType: 'url' },
+      { identifier: '*.paypal.com', assetType: 'wildcard', huntProgram: true },
+      { identifier: 'paypal.me', assetType: 'url', huntProgram: true },
+    ],
+  });
+  assert.equal(list.scopeSource, 'hunt-program');
+  assert.deepEqual(list.assets, ['*.paypal.com', 'paypal.me']);
+  assert.equal(list.total, 20);
+  assert.ok(list.items.every((i) => i.asset !== 'api.hackwithai.xyz'), 'no owned asset in the list');
+  assert.deepEqual(list.skipped.accountAssets, ['api.hackwithai.xyz']);
+  // No verified program: the owned assets ARE the list (own-site hunt).
+  const own = buildCoverageChecklist({ assets: [{ identifier: 'api.hackwithai.xyz', assetType: 'url' }] });
+  assert.equal(own.scopeSource, 'account');
+  assert.deepEqual(own.assets, ['api.hackwithai.xyz']);
+});
+
+test('coverage: blocked / refused assets resolve without counting as covered; next moves on', () => {
+  const list = buildCoverageChecklist({ assets: [{ identifier: 'a.example.com', assetType: 'url' }, { identifier: 'b.example.com', assetType: 'url' }] });
+  const status = coverageStatus(list, [], [{ asset: 'a.example.com', reason: 'blocked' }]);
+  assert.equal(status.blocked, 10);
+  assert.equal(status.covered, 0);
+  assert.equal(status.remaining, 10);
+  assert.equal(status.complete, false);
+  assert.equal(status.next.asset, 'b.example.com');
+  // Refusing the last asset completes the list with nothing covered.
+  const allSkipped = coverageStatus(list, [], [
+    { asset: 'a.example.com', reason: 'blocked' },
+    { asset: 'b.example.com', reason: 'out-of-scope' },
+  ]);
+  assert.equal(allSkipped.complete, true);
+  assert.equal(allSkipped.refused, 10);
+  assert.equal(allSkipped.next, null);
+  // A skip entry names the asset by host: a wildcard asset matches its subdomains.
+  const wild = buildCoverageChecklist({ assets: [{ identifier: '*.example.com', assetType: 'wildcard' }] });
+  assert.equal(coverageStatus(wild, [], [{ asset: 'app.example.com', reason: 'blocked' }]).blocked, 10);
+});
+
+test('refusal: only an out-of-scope reply naming the asset counts', () => {
+  assert.equal(isOutOfScopeRefusal('That api.hackwithai.xyz target is outside the PayPal scope, so I am skipping it', 'api.hackwithai.xyz'), true);
+  assert.equal(isOutOfScopeRefusal('api.hackwithai.xyz is out of scope for this program', 'api.hackwithai.xyz'), true);
+  assert.equal(isOutOfScopeRefusal('Nothing more to add.', 'api.hackwithai.xyz'), false);
+  assert.equal(isOutOfScopeRefusal('That host is outside the scope, skipping it', 'api.hackwithai.xyz'), false);
+  assert.equal(isOutOfScopeRefusal('That api.hackwithai.xyz check does not apply here', 'api.hackwithai.xyz'), false);
+});
+
 test('toolActivityFromCall: only testing tools map; the rest are null', () => {
   assert.equal(toolActivityFromCall('memory_search', { query: 'x' }), null);
   assert.equal(toolActivityFromCall('write_report', { title: 't' }), null);
@@ -232,6 +286,135 @@ test('guard: a model that never works ends on the nudge bound, report still writ
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
   assert.match(end.reason, /after 2 nudges/);
+});
+
+// ---- coverage-scope fix (2026-12-07): program scope, refusals, blocks,
+// empty replies, honest summary. Mock LLM only, no real AI calls. ----------
+
+test('guard: a verified program scopes the checklist — owned assets are never nudged', async () => {
+  const { saveHuntScope } = await import('../src/services/publicPrograms.js');
+  await addOwnedAsset(hunter.user.id, { identifier: 'api.hackwithai.xyz' });
+  const chatId = await newChat(hunter.token);
+  await saveHuntScope(hunter.user.id, chatId, {
+    platform: 'hackerone', handle: 'demo', name: 'Demo Program', url: 'https://hackerone.com/demo',
+    inScope: [{ identifier: '127.0.0.1', assetType: 'url' }],
+    outOfScope: [], rules: '',
+  });
+  const events = await readStream(`/v1/chats/${chatId}/messages`, hunter.token, {
+    body: { content: 'keep hunting guard test on the demo target', nonStop: true },
+    timeoutMs: 240000,
+  });
+  assert.ok(events.some((e) => e.type === 'done'), 'hunt finished');
+  await waitFor(async () => {
+    const r = await lastAssistant(hunter.token, chatId);
+    return r && /## Hunt finished/.test(r.content) ? r : null;
+  }, { label: 'final summary saved', timeoutMs: 120000 });
+  const reply = await lastAssistant(hunter.token, chatId);
+  assert.match(reply.content, /Coverage checklist complete/, 'hunt_complete accepted once program coverage was complete');
+  assert.doesNotMatch(reply.content, /hackwithai/, 'the owned asset never appears in the hunt');
+  const entries = await huntLog(admin.token, hunter.user.id, chatId);
+  const nudges = entries.filter((e) => e.kind === 'nudge');
+  assert.ok(nudges.length >= 9, `the guard nudged the hunt back repeatedly: ${nudges.length} nudges`);
+  assert.ok(nudges.every((e) => (e.next ?? '').includes('127.0.0.1')), 'every nudge named the program asset');
+  assert.ok(!nudges.some((e) => (e.next ?? '').includes('hackwithai')), 'no nudge ever named the owned asset');
+});
+
+test('guard: an out-of-scope refusal drops the asset without using a nudge', async () => {
+  const { saveHuntScope } = await import('../src/services/publicPrograms.js');
+  const chatId = await newChat(hunter.token);
+  await saveHuntScope(hunter.user.id, chatId, {
+    platform: 'hackerone', handle: 'demo', name: 'Demo Program', url: 'https://hackerone.com/demo',
+    inScope: [{ identifier: '127.0.0.1', assetType: 'url' }],
+    outOfScope: [], rules: '',
+  });
+  const events = await readStream(`/v1/chats/${chatId}/messages`, hunter.token, {
+    body: { content: 'coverage scope refusal test on the demo target', nonStop: true },
+    timeoutMs: 240000,
+  });
+  assert.ok(events.some((e) => e.type === 'done'), 'hunt finished');
+  await waitFor(async () => {
+    const r = await lastAssistant(hunter.token, chatId);
+    return r && /## Hunt finished/.test(r.content) ? r : null;
+  }, { label: 'final summary saved', timeoutMs: 120000 });
+  const reply = await lastAssistant(hunter.token, chatId);
+  assert.match(reply.content, /10 refused as out-of-scope/, 'end reason names the refused asset');
+  assert.doesNotMatch(reply.content, /Stopped after/, 'the hunt did not die on the nudge bound');
+  const entries = await huntLog(admin.token, hunter.user.id, chatId);
+  const skips = entries.filter((e) => e.kind === 'coverage-skip');
+  assert.equal(skips.length, 1, 'one coverage skip logged');
+  assert.equal(skips[0].reason, 'out-of-scope');
+  assert.equal(skips[0].asset, '127.0.0.1');
+  const nudges = entries.filter((e) => e.kind === 'nudge');
+  assert.equal(nudges.length, 1, 'only the first finish attempt used a nudge; the refusal used none');
+});
+
+test('guard: a bot-walled asset is marked blocked and coverage moves to the next asset', async () => {
+  const { saveHuntScope } = await import('../src/services/publicPrograms.js');
+  const chatId = await newChat(hunter.token);
+  await saveHuntScope(hunter.user.id, chatId, {
+    platform: 'hackerone', handle: 'demo', name: 'Demo Program', url: 'https://hackerone.com/demo',
+    inScope: [
+      { identifier: '127.0.0.1', assetType: 'url' },
+      { identifier: 'localhost', assetType: 'url' },
+    ],
+    outOfScope: [], rules: '',
+  });
+  const events = await readStream(`/v1/chats/${chatId}/messages`, hunter.token, {
+    body: { content: 'coverage blocked asset test on the demo target', nonStop: true },
+    timeoutMs: 240000,
+  });
+  assert.ok(events.some((e) => e.type === 'done'), 'hunt finished');
+  await waitFor(async () => {
+    const r = await lastAssistant(hunter.token, chatId);
+    return r && /## Hunt finished/.test(r.content) ? r : null;
+  }, { label: 'final summary saved', timeoutMs: 120000 });
+  const reply = await lastAssistant(hunter.token, chatId);
+  assert.match(reply.content, /Coverage checklist complete/, 'hunt_complete accepted once the remaining asset was covered');
+  const entries = await huntLog(admin.token, hunter.user.id, chatId);
+  const skips = entries.filter((e) => e.kind === 'coverage-skip');
+  assert.equal(skips.length, 1, 'one coverage skip logged');
+  assert.equal(skips[0].reason, 'blocked');
+  assert.equal(skips[0].asset, '127.0.0.1');
+  const nudges = entries.filter((e) => e.kind === 'nudge');
+  assert.ok(nudges.some((e) => (e.next ?? '').includes('localhost')), 'coverage moved to the next asset after the block');
+  assert.ok(!nudges.some((e) => (e.next ?? '').includes('hackwithai')), 'no nudge ever named the owned asset');
+});
+
+test('guard: consecutive empty replies end the hunt with an explicit reason, not nudges', async () => {
+  const chatId = await newChat(hunter.token);
+  const events = await readStream(`/v1/chats/${chatId}/messages`, hunter.token, {
+    body: { content: 'coverage empty reply test on the demo target', nonStop: true },
+    timeoutMs: 240000,
+  });
+  assert.ok(events.some((e) => e.type === 'done'), 'hunt finished');
+  await waitFor(async () => {
+    const r = await lastAssistant(hunter.token, chatId);
+    return r && /## Hunt finished/.test(r.content) ? r : null;
+  }, { label: 'final summary saved', timeoutMs: 120000 });
+  const reply = await lastAssistant(hunter.token, chatId);
+  assert.match(reply.content, /empty replies in a row/, 'end reason names the empty replies');
+  assert.match(reply.content, /finish reason: stop/, 'end reason names the provider finish reason');
+  assert.doesNotMatch(reply.content, /Stopped after/, 'no nudge was burned on empty replies');
+  const entries = await huntLog(admin.token, hunter.user.id, chatId);
+  const llm = entries.filter((e) => e.kind === 'llm');
+  assert.ok(llm.filter((e) => e.empty === true).length >= 2, 'the hunt log records the empty replies');
+  assert.ok(llm.every((e) => typeof e.finishReason === 'string'), 'every LLM call logs its finish reason');
+  assert.equal(entries.filter((e) => e.kind === 'nudge').length, 0, 'empty replies used no nudges');
+});
+
+test('summary: spend falls back to the turn’s own counted tokens when the usage events total 0', async () => {
+  // Hunt 1 said "0 tokens · $0.00" while the turn had really spent 1,747
+  // tokens / $0.0059: huntSpendForJob returns {tokens: 0} when no usage
+  // events exist for the job, and the old summary let that 0 win over the
+  // turn's own counted tokens. A job with no events must show the counts.
+  const { buildHuntSummary } = await import('../src/services/agent.js');
+  const chatId = await newChat(hunter.token);
+  const text = await buildHuntSummary(hunter.user.id, chatId, { _id: '000000000000000000000000' }, {
+    outcome: 'completed', reason: 'Scope exhausted.', findings: [], tokensUsed: 1747,
+    promptTokens: 522, completionTokens: 1225, steps: 6, calls: 7, phase: 0,
+  });
+  assert.match(text, /## Hunt finished/);
+  assert.match(text, /1\.7K tokens · \$0\.02 · 6 steps · 7 calls · 1 phase/, 'summary shows the turn’s real spend and counts');
 });
 
 test('teardown', async () => {

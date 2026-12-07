@@ -45,7 +45,8 @@ import { huntSpendForJob } from './metering.js';
 import { perMessageTokenCap } from './platformState.js';
 import { userData } from '../storage/userData.js';
 import { playbookPromptBlock } from './playbooks.js';
-import { checkCoverage, coverageNudgeText, toolActivityFromCall } from './huntCoverage.js';
+import { checkCoverage, coverageNudgeText, toolActivityFromCall, isOutOfScopeRefusal } from './huntCoverage.js';
+import { costUsd } from '../config/pricing.js';
 
 const WAITING = Symbol('waiting-for-user');
 
@@ -591,9 +592,15 @@ const formatTokens = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` :
 /**
  * Final summary of a non-stop hunt: every confirmed bug (War Room findings
  * for this hunt first, then reports written this turn), plus what it cost.
- * Spend comes from the provider's own usage events for this hunt's jobs.
+ * Spend comes from the provider's own usage events for this hunt's jobs —
+ * but when those events total 0 (a call whose usage the provider never
+ * reported is stored with 0 tokens), the turn's own counted tokens win:
+ * hunt 1's summary said "0 tokens · $0.00" while the turn had really spent
+ * 1,747 tokens / $0.0059. Steps are cumulative across phases (the old code
+ * passed the last phase's step counter, so hunt 2 said "6 steps" for 44
+ * calls); calls are the provider's call count for the hunt's jobs.
  */
-async function buildHuntSummary(userId, chatId, job, { outcome, reason, findings, tokensUsed, steps, phase }) {
+export async function buildHuntSummary(userId, chatId, job, { outcome, reason, findings, tokensUsed, promptTokens, completionTokens, steps, calls, phase }) {
   const spend = await huntSpendForJob(job).catch(() => null);
   const nodes = await userData(userId).graphNodes.find((n) => n.chatId === chatId && n.type === 'finding').catch(() => []);
   const seen = new Set();
@@ -617,15 +624,28 @@ async function buildHuntSummary(userId, chatId, job, { outcome, reason, findings
       budget: 'Hunt stopped — balance ran out',
       stopped: 'Hunt stopped',
     }[outcome] ?? 'Hunt finished';
-  const tokens = spend?.tokens ?? tokensUsed;
-  const usd = spend?.costUsd ?? null;
+  // The usage events are the source of truth when they have real totals;
+  // a 0 total means "not recorded", not "free" — fall back to the turn's
+  // own counted tokens and price them from its prompt/completion split.
+  const tokens = spend?.tokens > 0 ? spend.tokens : tokensUsed;
+  const usd = spend?.costUsd > 0 ? spend.costUsd : (promptTokens + completionTokens > 0 ? costUsd(pickModel('strong'), promptTokens ?? 0, completionTokens ?? 0) : null);
+  const callCount = spend?.calls > 0 ? spend.calls : calls;
   const parts = [
     `## ${outcomeText}`,
     reason ? String(reason).slice(0, 300) : '',
     lines.length ? `**Findings (${lines.length}):**\n${lines.join('\n')}` : 'No confirmed bugs found.',
-    `Spent: ${formatTokens(tokens)} tokens${usd != null ? ` · $${usd.toFixed(2)}` : ''} · ${steps} steps · ${phase + 1} phase${phase === 0 ? '' : 's'}.`,
+    `Spent: ${formatTokens(tokens)} tokens${usd != null ? ` · $${usd.toFixed(2)}` : ''} · ${steps} steps${callCount ? ` · ${callCount} calls` : ''} · ${phase + 1} phase${phase === 0 ? '' : 's'}.`,
   ];
   return parts.filter((p) => p !== '').join('\n\n');
+}
+
+/** End reason when the coverage checklist is complete (all items covered, blocked or refused as out-of-scope). */
+function coverageCompleteReason(coverage) {
+  if (coverage.total === 0) return 'Nothing in scope to test.';
+  const extra = [];
+  if (coverage.blocked) extra.push(`${coverage.blocked} blocked behind a bot wall`);
+  if (coverage.refused) extra.push(`${coverage.refused} refused as out-of-scope`);
+  return `Scope exhausted: all ${coverage.total} coverage checks resolved (coverage ${coverage.covered}/${coverage.total}${extra.length ? `, ${extra.join(', ')}` : ''}).`;
 }
 
 export async function runTurn(job) {
@@ -673,6 +693,20 @@ export async function runTurn(job) {
   let coverageActivity = checkpoint.coverageActivity ?? []; // { tool, host, playbookId?, command? } per settled tool call
   let nudges = checkpoint.nudges ?? 0; // consecutive nudges with no tool work
   let totalNudges = checkpoint.totalNudges ?? 0;
+  // Coverage-scope fix (Bhavesh, 2026-12-07): assets the hunt deliberately
+  // skipped — the model refused one as out-of-scope for this hunt's program,
+  // or marked one blocked behind a bot wall. { asset, reason, at }. They
+  // resolve their checklist items without counting as covered, and a refusal
+  // never consumes a nudge. Persisted like the rest of the guard state.
+  let coverageSkipped = checkpoint.coverageSkipped ?? [];
+  // Provider empty replies (hunt 1: 6 LLM calls, no text, no tools, never
+  // surfaced): consecutive count; 2 in a row end the hunt with an explicit
+  // reason instead of burning nudges on empty turns.
+  let emptyReplies = checkpoint.emptyReplies ?? 0;
+  // Cumulative counters for an honest end-of-hunt summary: `steps` resets
+  // at every phase boundary, so only these survive to the summary.
+  let totalSteps = checkpoint.totalSteps ?? 0;
+  let totalLlmCalls = checkpoint.totalLlmCalls ?? 0;
   let huntOutcome = null; // completed | phase_cap | budget | stopped — for the final summary
   // Gap 6: tokens the hunt's sub-agents spent, rolled up onto this job's
   // payload by deliverToParent. Refreshed from the job doc each loop
@@ -683,7 +717,20 @@ export async function runTurn(job) {
   let subagentTokens = 0;
   let subagentTokensAtPhaseStart = checkpoint.subagentTokensAtPhaseStart ?? 0;
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, subagentTokensAtPhaseStart });
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, coverageSkipped, emptyReplies, totalSteps, totalLlmCalls, subagentTokensAtPhaseStart });
+  // Guard decision with this hunt's skips applied: fresh scope + checklist,
+  // minus refused-out-of-scope / bot-walled assets.
+  const guardCoverage = () => checkCoverage(userId, chatId, coverageActivity, coverageSkipped);
+  // Records an asset the hunt is deliberately not testing, with the reason.
+  // Returns true when it was newly added (a repeat refusal of the same asset
+  // is not a new skip — the asset is already out of the list).
+  const addCoverageSkip = (asset, reason, detail = '') => {
+    const host = String(asset ?? '').trim();
+    if (!host) return false;
+    if (coverageSkipped.some((s) => String(s.asset ?? '').toLowerCase() === host.toLowerCase() && s.reason === reason)) return false;
+    coverageSkipped.push({ asset: host, reason, detail: String(detail ?? '').slice(0, 200), at: new Date().toISOString() });
+    return true;
+  };
   let lastSegment = null; // the newest reply bubble already saved in this turn
 
   // Text written so far becomes its own bubble, so what comes next (after a card,
@@ -761,7 +808,7 @@ export async function runTurn(job) {
       transcript.push({ role: 'user', content: `Sub-agent "${r.title}" finished: ${r.summary}` });
       coverageActivity = mergeSubagentCoverage(coverageActivity, r);
       if (nonStop && r.tested === false) {
-        const coverage = await checkCoverage(userId, chatId, coverageActivity);
+        const coverage = await guardCoverage();
         if (!coverage.complete) {
           transcript.push({ role: 'system', content: subagentEmptyNudgeText(r, coverage) });
           nudges += 1;
@@ -895,12 +942,21 @@ export async function runTurn(job) {
       promptTokens += res.usage?.prompt_tokens ?? 0;
       completionTokens += res.usage?.completion_tokens ?? 0;
       phaseTokens += (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0);
+      totalSteps += 1; // cumulative across phases — the summary's step count
+      totalLlmCalls += 1;
       await flushDelta();
+      // Empty completion (hunt 1, 2026-12-07): the provider answered with no
+      // text and no tool calls. Record the finish reason + empty flag in the
+      // hunt log — the old log kept neither, so six empty replies looked
+      // like six deliberate finishes. Surfaced, not silent (see below).
+      const emptyReply = !String(res.content ?? '').trim() && !res.toolCalls?.length;
       await appendHuntLog(userId, chatId, {
         kind: 'llm', jobId: String(job._id), phase, step: steps,
         model: res.model, tokens: (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0),
         promptTokens: res.usage?.prompt_tokens ?? 0, completionTokens: res.usage?.completion_tokens ?? 0,
         toolCalls: (res.toolCalls ?? []).map((tc) => tc.name),
+        finishReason: res.finishReason ?? null,
+        empty: emptyReply,
         reason: String(res.content ?? '').slice(0, 300),
         ...machineSnapshot(),
       });
@@ -908,6 +964,25 @@ export async function runTurn(job) {
       // This LLM call consumed the last tool round: those results are now
       // delivered, so nothing pending survives into the next turn.
       await clearPendingToolResults(userId, chatId).catch(() => {});
+
+      if (emptyReply) {
+        // An empty reply is not a finish attempt and not a stall: it burned
+        // no nudge. One retry (the provider may answer on the next call);
+        // a second consecutive empty reply ends the hunt with an explicit
+        // reason, so the hunt never dies as "5 nudges" on empty air.
+        emptyReplies += 1;
+        if (emptyReplies >= 2) {
+          const coverage = await guardCoverage();
+          huntOutcome = 'completed';
+          huntDoneReason = `The AI provider returned ${emptyReplies} empty replies in a row (finish reason: ${res.finishReason ?? 'unknown'}) — no text and no tool calls, so the hunt could not continue. Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.`;
+          await save();
+          break;
+        }
+        transcript.push({ role: 'system', content: '[system] Your last reply came back empty — no text and no tool calls. Reply again now: either continue the hunt with a tool call, or write the next progress update as text.' });
+        await save();
+        continue;
+      }
+      emptyReplies = 0;
 
       if (!res.toolCalls?.length) {
         // Final answer — unless the user wrote again meanwhile: then keep going
@@ -923,18 +998,34 @@ export async function runTurn(job) {
         // uncovered check. The nudge bound stops a model that refuses to
         // test from looping forever; the end reason says so, in the summary
         // and in the hunt log.
-        const coverage = await checkCoverage(userId, chatId, coverageActivity);
+        let coverage = await guardCoverage();
+        // Out-of-scope refusal (PayPal hunt 2, 2026-12-07): the model refused
+        // the nudged asset as outside this hunt's program scope. Drop that
+        // asset from the list and move on — the refusal must NOT consume a
+        // nudge, or the hunt dies at the cap on correct refusals.
+        if (coverage.next && isOutOfScopeRefusal(res.content, coverage.next.asset)) {
+          const refusedAsset = coverage.next.asset;
+          if (addCoverageSkip(refusedAsset, 'out-of-scope', res.content)) {
+            await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: refusedAsset, reason: 'out-of-scope', covered: coverage.covered, total: coverage.total, ...machineSnapshot() });
+            coverage = await guardCoverage();
+            if (coverage.complete) {
+              huntOutcome = 'completed';
+              huntDoneReason = coverageCompleteReason(coverage);
+              break;
+            }
+            transcript.push({ role: 'system', content: `[system] Noted: ${refusedAsset} is outside this hunt's program scope — dropped from the coverage list (this did not use a nudge).\n${coverageNudgeText(coverage)}` });
+            await save();
+            continue;
+          }
+        }
         if (coverage.complete) {
           huntOutcome = 'completed';
-          huntDoneReason =
-            coverage.total === 0
-              ? 'Nothing in scope to test.'
-              : `Scope exhausted: all ${coverage.total} coverage checks ran (coverage ${coverage.covered}/${coverage.total}).`;
+          huntDoneReason = coverageCompleteReason(coverage);
           break;
         }
         if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
           huntOutcome = 'completed';
-          huntDoneReason = `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}.`;
+          huntDoneReason = `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.`;
           break;
         }
         nudges += 1;
@@ -982,6 +1073,15 @@ export async function runTurn(job) {
         if (tc.name === 'write_report' && result?.ok) {
           reportWritten = true;
           ctx.reportWritten = true;
+        }
+        // Bot-walled asset (PayPal hunt 2: DataDome/Cloudflare 403 on every
+        // probe): the agent marked it blocked, so its checklist items resolve
+        // and the guard moves to the next asset. Marking is not testing —
+        // it never resets the nudge count.
+        if (tc.name === 'mark_asset_blocked' && result?.ok) {
+          if (addCoverageSkip(result.asset ?? args.target, 'blocked', result.reason ?? args.reason)) {
+            await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: result.asset ?? args.target, reason: 'blocked', detail: String(result.reason ?? args.reason ?? '').slice(0, 200), ...machineSnapshot() });
+          }
         }
         turnFiles = addTurnFiles(turnFiles, filesFromToolCall(tc.name, args, result));
         settled.push({ tc, result });
@@ -1046,16 +1146,16 @@ export async function runTurn(job) {
       // first — hunt_complete with open checks is a nudge, not an end.
       const done = results.find((r) => r.result?.huntComplete);
       if (done) {
-        const coverage = await checkCoverage(userId, chatId, coverageActivity);
+        const coverage = await guardCoverage();
         if (coverage.complete) {
           huntOutcome = 'completed';
-          huntDoneReason = done.result.reason ?? 'Scope exhausted.';
+          huntDoneReason = done.result.reason ?? coverageCompleteReason(coverage);
           await save();
           break;
         }
         if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
           huntOutcome = 'completed';
-          huntDoneReason = `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}.)`;
+          huntDoneReason = `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.)`;
           await save();
           break;
         }
@@ -1080,7 +1180,7 @@ export async function runTurn(job) {
     if (nonStop) {
       // The hunt ended (scope exhausted, phase cap, or the model ran dry):
       // finish with a summary of everything found and spent.
-      const summary = await buildHuntSummary(userId, chatId, job, { outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings, tokensUsed, promptTokens, completionTokens, steps, phase });
+      const summary = await buildHuntSummary(userId, chatId, job, { outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase });
       if (summary) replyText += `\n\n${summary}`;
       // Every hunt ends with a Library report, even when nothing was found
       // (and even when the agent forgot write_report): verified findings
@@ -1182,7 +1282,7 @@ export async function runTurn(job) {
       const summary = await buildHuntSummary(userId, chatId, job, {
         outcome: huntOutcome,
         reason: code === 'cancelled' ? 'You stopped the hunt.' : 'The balance ran out.',
-        findings, tokensUsed, promptTokens, completionTokens, steps, phase,
+        findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase,
       }).catch(() => '');
       if (summary) replyText += `\n\n${summary}`;
       // A hunt stopped early still ends with a Library report.

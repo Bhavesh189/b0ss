@@ -166,7 +166,7 @@ const TOOLS = {
  * emits no status / tool-chip events for them, so the avatar and status line
  * don't flash a step the user would read as noise.
  */
-export const QUIET_TOOLS = new Set(['react_to_message']);
+export const QUIET_TOOLS = new Set(['react_to_message', 'mark_asset_blocked']);
 export const isQuietTool = (name) => QUIET_TOOLS.has(String(name ?? ''));
 
 /** Readable fallback for tools without a builder: "submit_report" → "Submit report". */

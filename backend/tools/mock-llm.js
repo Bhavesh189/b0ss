@@ -173,6 +173,64 @@ function decide(messages) {
     kgCalls += 1;
     return { content: '', toolCalls: [{ id: `call_kg_done${kgCalls}`, name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Coverage checklist complete: every playbook ran against the asset.' }) }] };
   }
+  // Coverage-scope fix test (2026-12-07): the model answers with empty
+  // replies, no text and no tool calls — like PayPal hunt 1, whose six LLM
+  // calls were all empty and never surfaced. The guard must end the hunt
+  // with an explicit empty-reply reason, not burn nudges on empty air.
+  if (/coverage empty reply test/i.test(user)) {
+    return { content: '', toolCalls: [] };
+  }
+  // Coverage-scope fix test (2026-12-07): the model refuses the nudged
+  // asset as out-of-scope for the hunt's program (PayPal hunt 2). The
+  // guard must drop the asset from the list WITHOUT counting a nudge.
+  if (/coverage scope refusal test/i.test(user)) {
+    const nudged = messages.some((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    if (!nudged) return { content: 'Nothing more to add.', toolCalls: [] };
+    const refused = messages.some((m) => m.role === 'assistant' && /outside the .* scope/.test(String(m.content)));
+    if (!refused) return { content: 'That 127.0.0.1 target is outside the demo program scope, so I am skipping it and will keep hunting in-scope assets.', toolCalls: [] };
+    return { content: 'Nothing more to add.', toolCalls: [] };
+  }
+  // Coverage-scope fix test (2026-12-07): the model marks the nudged asset
+  // blocked behind a bot wall, then works the remaining program asset like
+  // the cooperative branch. The guard must move coverage to the next asset.
+  if (/coverage blocked asset test/i.test(user)) {
+    const nudged = messages.some((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    if (!nudged) return { content: 'Nothing more to add.', toolCalls: [] };
+    if (!hasToolCall(messages, 'mark_asset_blocked')) {
+      return { content: '', toolCalls: [{ id: 'call_cb1', name: 'mark_asset_blocked', arguments: JSON.stringify({ target: '127.0.0.1', reason: 'DataDome 403 on every probe' }) }] };
+    }
+    // Worked checks are keyed per (playbook, asset host): the same playbook
+    // must run once per asset, or the mock would keep calling hunt_complete
+    // for the second asset while its checks are still open.
+    const worked = new Set(
+      messages
+        .flatMap((m) => (m.role === 'assistant' ? (m.tool_calls ?? []) : []))
+        .filter((tc) => tc.function?.name === 'get_playbook')
+        .map((tc) => {
+          try {
+            const a = JSON.parse(tc.function.arguments);
+            return `${a.bugClass}@${new URL(a.target ?? '').hostname}`;
+          } catch {
+            return '';
+          }
+        }),
+    );
+    const nudge = [...messages].reverse().find((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    const match = nudge?.content?.match(/Next uncovered check: (\S+) on (\S+)/);
+    const nudgeHost = /localhost/.test(match?.[2] ?? '') ? 'localhost' : '127.0.0.1';
+    if (match && !worked.has(`${match[1]}@${nudgeHost}`)) {
+      // Work the check on the asset the nudge named: localhost assets are
+      // fetched on localhost (same mock target page, other host).
+      const target = nudgeHost === 'localhost' ? `http://localhost:${H1_PORT}/target-page` : TARGET;
+      kgCalls += 1;
+      return { content: '', toolCalls: [
+        { id: `call_cb_${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: match[1], target }) },
+        { id: `call_cb_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: target }) },
+      ] };
+    }
+    kgCalls += 1;
+    return { content: '', toolCalls: [{ id: `call_cb_done${kgCalls}`, name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Coverage checklist complete: every playbook ran against the asset.' }) }] };
+  }
   // Budget test (infinity round, steps 5c/5d): keep probing until the turn
   // dies on budget; the next turn must still see the last probe results
   // (re-delivered from the pending-results store, not re-probed).

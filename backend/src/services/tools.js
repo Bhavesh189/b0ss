@@ -376,6 +376,25 @@ export function buildTools(ctx) {
       { action: true },
     ),
 
+    tool(
+      'mark_asset_blocked',
+      'Mark one in-scope asset as blocked behind a bot wall (DataDome / Cloudflare 403 on every probe, captcha on every fetch) so the hunt moves to the next asset instead of re-testing a dead one. Only for an asset you actually probed and that answered with a bot wall every time — never for an asset you have not tried, and never to skip an asset that is merely hard. The guard drops the asset from the coverage checklist and logs the block.',
+      obj(
+        {
+          target: str('The blocked asset: host or URL, e.g. https://www.paypal.com or venmo.com'),
+          reason: str('What blocked it, e.g. "DataDome 403 on every probe" or "Cloudflare captcha on every fetch"'),
+          evidence: str('One line of what you saw: status codes / headers (optional)'),
+        },
+        ['target', 'reason'],
+      ),
+      async ({ target, reason, evidence }) => {
+        const { hostOf } = await import('./scope.js');
+        const host = hostOf(target);
+        if (!host) return { ok: false, code: 'bad_target', note: 'That does not look like a target host.' };
+        return { ok: true, asset: host, blocked: true, reason: String(reason ?? '').slice(0, 300), evidence: String(evidence ?? '').slice(0, 300), note: `Marked ${host} as blocked (${String(reason ?? '').slice(0, 120)}). The guard will move the hunt to the next uncovered asset.` };
+      },
+    ),
+
     // ---- memory / look-back ----
     tool(
       'memory_search',
