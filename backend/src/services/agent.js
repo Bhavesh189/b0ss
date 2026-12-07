@@ -25,7 +25,7 @@ import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, re
 import { agentMemoryBlock, postHuntPersist } from './agentMemory.js';
 import { hypothesisBlock, reflectPrompt, readHypotheses } from './reasoningLoop.js';
 import { resolveScope } from './scope.js';
-import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy } from './jobs.js';
+import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy, resumeJobDoc } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
 import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent, setMessageAttachments, setMessageChoices } from './chats.js';
 import { filesFromToolCall, addTurnFiles, buildMessageAttachments } from './messageFiles.js';
@@ -46,8 +46,12 @@ import { perMessageTokenCap } from './platformState.js';
 import { userData } from '../storage/userData.js';
 import { playbookPromptBlock, PLAYBOOKS } from './playbooks.js';
 import { SPECIALISTS, specialistById, buildSpecialistBrief } from './huntTeam.js';
-import { checkCoverage, coverageNudgeText, toolActivityFromCall, isOutOfScopeRefusal } from './huntCoverage.js';
+import { checkCoverage, coverageNudgeText, deeperPassNudgeText, toolActivityFromCall, isOutOfScopeRefusal } from './huntCoverage.js';
+import { openHuntItems, leadsBlock, nextLead, markTestedLeads } from './huntLeads.js';
 import { costUsd } from '../config/pricing.js';
+
+/** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
+export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
 
 const WAITING = Symbol('waiting-for-user');
 
@@ -86,6 +90,9 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     ``,
     `TOOLS: use them. Prefer facts over guesses: search memory and past hunts before acting (memory_search, read_past_messages, hunt_steps for what a hunt already did), keep notes in the workspace (file_write), and write findings as a report (write_report) when you have something solid. When you are done, reply with a clear summary.`,
     playbookPromptBlock(),
+    `RECON-TO-EXPLOIT (decide for yourself, no fixed order): start with recon on your own — subdomain_enum, http_probe, tls_check — then go deeper per target: analyze_js reads a page and its scripts for endpoints, leaked keys, source maps, hidden routes and telling comments; github_recon reads the target org's public code; wayback_urls finds archived URLs that may still live; discover_params finds parameters the app actually reads. Every artefact any of them extracts is saved as a lead for this hunt: follow it up later, or drop it with a reason. A leaked key or endpoint from JS is not trivia — use it: fetch that endpoint, verify that key read-only and non-destructively, per the program rules. Never misuse a leaked key, never use it to read another user's data.`,
+    `LEADS: your open leads are read back to you every phase — follow each one up, or drop it with a reason (drop_lead). A lead is a promise: an endpoint to fetch, a key to verify, a parameter to mutate, a comment hint to check. The hunt does not end while leads are open, even when the coverage checklist is complete — when that happens, go deeper: form a NEW hypothesis for the most promising open lead and test it.`,
+    `REQUEST / RESPONSE REASONING: for every request you make, read the FULL request you sent and the FULL response (status, every header, cookies, body). Before you mutate anything, say what you expect: "if I change this header to X, the server should …; if I change this parameter to Y, …". Then change ONE thing at a time — a header, the method, a parameter, the auth, the content-type, the encoding — and read the new response against your expectation. Record each hypothesis → test → outcome with record_hypothesis (confirmed / refuted) or drop_lead with a reason. Never guess from one probe: compare the baseline response with the mutated one.`,
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
     nonStop ? `SPECIALIST TEAM: spawn up to ${config.HUNT_SPECIALISTS_MAX} specialists early with spawn_specialist (one per family, pick the families that fit this target: ${SPECIALISTS.map((s) => s.id).join(', ')}); each specialist posts "what if I change this?" hypotheses to the shared board with post_lead. After specialists report, call list_leads, rank the board, escalate the strongest leads with escalate_lead, and chain small leads into bigger impact with chain_leads (recorded in the War Room). Specialist spend counts against this hunt's budget and caps; scope and program rules bind every specialist.` : '',
@@ -493,11 +500,19 @@ export async function compactHistory(messages) {
   if (estimateTokens(JSON.stringify(messages)) < config.AI_CONTEXT_TOKENS * 0.6) return messages;
   const { head, tail } = alignedTail(messages, 8);
   try {
+    // The head starts with the system prompt (12K+ chars), so a plain
+    // head.slice(0, 12000) is almost entirely system prompt and the summary
+    // never learns what the hunt was asked to do — long hunts compacted to
+    // "the user asked for recon". Always lead with the latest user
+    // instruction so the summary (and anything reading it later) keeps the
+    // hunt's goal.
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const summaryInput = `${lastUser ? `user: ${lastUser.content}\n` : ''}${head.map((m) => `${m.role}: ${m.content}`).join('\n')}`.slice(0, 12000);
     const res = await chatCompletions({
       model: pickModel('fast'),
       messages: [
         { role: 'system', content: 'Summarise this hunt conversation so far in under 300 words: what was asked, what tools ran, what was found, what is still open. Keep target names, findings and decisions exact.' },
-        { role: 'user', content: head.map((m) => `${m.role}: ${m.content}`).join('\n').slice(0, 12000) },
+        { role: 'user', content: summaryInput },
       ],
       temperature: 0,
       useCache: true,
@@ -624,6 +639,7 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
       completed: 'Hunt finished',
       phase_cap: 'Hunt paused at the phase limit',
       budget: 'Hunt stopped — balance ran out',
+      paused: 'Hunt paused — balance ran out',
       stopped: 'Hunt stopped',
     }[outcome] ?? 'Hunt finished';
   // The usage events are the source of truth when they have real totals;
@@ -712,6 +728,10 @@ export async function runTurn(job) {
   // resolve their checklist items without counting as covered, and a refusal
   // never consumes a nudge. Persisted like the rest of the guard state.
   let coverageSkipped = checkpoint.coverageSkipped ?? [];
+  // Hunter-depth round (Bhavesh, 2026-12-07): a non-stop hunt that paused
+  // because the balance ran out. { reason, at, phase, coverage, openLeads }.
+  // Set in the catch below, cleared when the hunt resumes after a recharge.
+  let pausedForBalance = checkpoint.pausedForBalance ?? null;
   // Provider empty replies (hunt 1: 6 LLM calls, no text, no tools, never
   // surfaced): consecutive count; 2 in a row end the hunt with an explicit
   // reason instead of burning nudges on empty turns.
@@ -730,10 +750,24 @@ export async function runTurn(job) {
   let subagentTokens = 0;
   let subagentTokensAtPhaseStart = checkpoint.subagentTokensAtPhaseStart ?? 0;
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, coverageSkipped, emptyReplies, totalSteps, totalLlmCalls, subagentTokensAtPhaseStart });
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, coverageSkipped, emptyReplies, totalSteps, totalLlmCalls, subagentTokensAtPhaseStart, pausedForBalance });
   // Guard decision with this hunt's skips applied: fresh scope + checklist,
   // minus refused-out-of-scope / bot-walled assets.
   const guardCoverage = () => checkCoverage(userId, chatId, coverageActivity, coverageSkipped);
+  // What is still open in this hunt: leads from the store + hypotheses from
+  // the hunt log. The guard reads this before it lets a hunt end.
+  const guardOpenItems = () => openHuntItems(userId, chatId);
+  // The guard's nudge: the most promising open lead first (deeper pass),
+  // else the next uncovered checklist item. Returns the nudge text plus
+  // whether it pointed at a lead (logged with the nudge).
+  const guardNudge = async (coverage, { huntCompleteCalled = false } = {}) => {
+    const open = await guardOpenItems();
+    if (open.count > 0) {
+      const lead = nextLead(open.leads);
+      return { text: deeperPassNudgeText(coverage, open, lead), lead: lead ? { id: lead.id, kind: lead.kind, target: lead.target } : null, openCount: open.count };
+    }
+    return { text: coverageNudgeText(coverage, { huntCompleteCalled }), lead: null, openCount: 0 };
+  };
   // Records an asset the hunt is deliberately not testing, with the reason.
   // Returns true when it was newly added (a repeat refusal of the same asset
   // is not a new skip — the asset is already out of the list).
@@ -876,6 +910,29 @@ export async function runTurn(job) {
       if (reactionNotes.length || pending.length || agentMemory) await save(); // checkpoint now, so a resumed job keeps the (already taken) note
     }
 
+    // Hunter-depth round: a hunt resumed after a balance pause is told so,
+    // and reminded of its open leads; a fresh turn in a hunt that already
+    // has leads is told about them too. A restored transcript otherwise keeps
+    // exactly what it had — no duplicate blocks on a crash re-claim.
+    if (pausedForBalance) {
+      const open = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
+      transcript.push({ role: 'system', content: `[system] This hunt paused because the balance ran out and has now resumed after a recharge/grant. Continue from where you left off — your phase, coverage and leads are unchanged. Keep hunting.` });
+      const block = leadsBlock(open.leads, open.hypotheses);
+      if (block) transcript.push({ role: 'system', content: block });
+      // The pause summary was already saved as a partial message when the
+      // hunt paused — start a fresh reply, or the final message would repeat it.
+      replyText = '';
+      pausedForBalance = null;
+      await save();
+    } else if (!checkpoint.messages) {
+      const open = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
+      const block = leadsBlock(open.leads, open.hypotheses);
+      if (block) {
+        transcript.push({ role: 'system', content: block });
+        await save();
+      }
+    }
+
     // A decision (approval / vault) or sub-agent result arrived while waiting: tell the agent and continue.
     const inbox = await takeInbox(job._id);
     if (inbox.decision) await applyDecision(inbox.decision);
@@ -921,6 +978,11 @@ export async function runTurn(job) {
         const phaseHyps = await readHypotheses(userId, scope.assets?.[0]?.identifier ?? '').catch(() => []);
         const hb = hypothesisBlock(phase, phaseHyps);
         if (hb) transcript.push({ role: 'system', content: hb });
+        // Hunter-depth round: the agent reads its open leads every phase —
+        // a lead found in phase 1 is still on the table in phase 5.
+        const phaseOpen = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
+        const lb = leadsBlock(phaseOpen.leads, phaseOpen.hypotheses);
+        if (lb) transcript.push({ role: 'system', content: lb });
         await appendHuntLog(userId, chatId, { kind: 'phase', jobId: String(job._id), phase, steps, tokensUsed, ...machineSnapshot() });
         await save();
         continue;
@@ -1021,30 +1083,42 @@ export async function runTurn(job) {
           if (addCoverageSkip(refusedAsset, 'out-of-scope', res.content)) {
             await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: refusedAsset, reason: 'out-of-scope', covered: coverage.covered, total: coverage.total, ...machineSnapshot() });
             coverage = await guardCoverage();
-            if (coverage.complete) {
+            // Hunter-depth round: the refusal may have completed the
+            // checklist, but open leads still block the end (see below).
+            const openAfterRefusal = await guardOpenItems();
+            if (coverage.complete && openAfterRefusal.count === 0) {
               huntOutcome = 'completed';
               huntDoneReason = coverageCompleteReason(coverage);
               break;
             }
-            transcript.push({ role: 'system', content: `[system] Noted: ${refusedAsset} is outside this hunt's program scope — dropped from the coverage list (this did not use a nudge).\n${coverageNudgeText(coverage)}` });
+            const nudgeAfterRefusal = await guardNudge(coverage);
+            transcript.push({ role: 'system', content: `[system] Noted: ${refusedAsset} is outside this hunt's program scope — dropped from the coverage list (this did not use a nudge).\n${nudgeAfterRefusal.text}` });
             await save();
             continue;
           }
         }
-        if (coverage.complete) {
+        // Hunter-depth round: coverage "complete" does NOT end the hunt
+        // while leads / hypotheses are still open — the agent goes deeper
+        // (a new hypothesis for the most promising open lead) instead of
+        // stopping on a finished checklist.
+        const open = await guardOpenItems();
+        if (coverage.complete && open.count === 0) {
           huntOutcome = 'completed';
           huntDoneReason = coverageCompleteReason(coverage);
           break;
         }
         if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
           huntOutcome = 'completed';
-          huntDoneReason = `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.`;
+          huntDoneReason = coverage.complete
+            ? `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with the coverage checklist complete but ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open (most promising: ${open.leads[0] ? `${open.leads[0].kind} ${open.leads[0].target}` : open.hypotheses[0]?.hypothesis ?? 'unknown'}). Coverage ${coverage.covered}/${coverage.total}.`
+            : `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.`;
           break;
         }
         nudges += 1;
         totalNudges += 1;
-        transcript.push({ role: 'system', content: coverageNudgeText(coverage) });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...machineSnapshot() });
+        const nudge = await guardNudge(coverage);
+        transcript.push({ role: 'system', content: nudge.text });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, ...machineSnapshot() });
         await save();
         continue;
       }
@@ -1135,6 +1209,18 @@ export async function runTurn(job) {
       // Persist this round now: if the turn dies on budget before the next
       // LLM call, the results are already durable for the next turn.
       await persistPendingToolResults(userId, chatId, settled).catch(() => {});
+      // Hunter-depth round: a lead this round tested is followed now, so the
+      // guard sees it closed without the agent having to say so. Only a
+      // call that reached its target counts (ok !== false, same rule as
+      // coverage) — a refused/failed call proved nothing about the lead.
+      const followedLeads = await markTestedLeads(
+        userId,
+        chatId,
+        settled.map(({ tc, result }) => ({ args: JSON.parse(tc.arguments || '{}'), ok: result?.ok !== false })),
+      ).catch(() => []);
+      for (const l of followedLeads) {
+        await appendHuntLog(userId, chatId, { kind: 'lead-followed', jobId: String(job._id), phase, leadId: l.id, leadKind: l.kind, target: l.target, ...machineSnapshot() }).catch(() => {});
+      }
 
       // A testing tool ran this round, so the hunt is still moving: the
       // consecutive-nudge count resets. hunt_complete and write_report do NOT
@@ -1160,7 +1246,11 @@ export async function runTurn(job) {
       const done = results.find((r) => r.result?.huntComplete);
       if (done) {
         const coverage = await guardCoverage();
-        if (coverage.complete) {
+        // Hunter-depth round: hunt_complete is accepted only when the
+        // checklist is complete AND nothing is still open (same rule as a
+        // final answer above) — otherwise the agent goes deeper.
+        const open = await guardOpenItems();
+        if (coverage.complete && open.count === 0) {
           huntOutcome = 'completed';
           huntDoneReason = done.result.reason ?? coverageCompleteReason(coverage);
           await save();
@@ -1168,14 +1258,17 @@ export async function runTurn(job) {
         }
         if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
           huntOutcome = 'completed';
-          huntDoneReason = `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.)`;
+          huntDoneReason = coverage.complete
+            ? `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open, coverage ${coverage.covered}/${coverage.total}.)`
+            : `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.)`;
           await save();
           break;
         }
         nudges += 1;
         totalNudges += 1;
-        transcript.push({ role: 'system', content: coverageNudgeText(coverage, { huntCompleteCalled: true }) });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, huntCompleteRejected: true, ...machineSnapshot() });
+        const nudge = await guardNudge(coverage, { huntCompleteCalled: true });
+        transcript.push({ role: 'system', content: nudge.text });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, huntCompleteRejected: true, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, ...machineSnapshot() });
         await save();
         continue;
       }
@@ -1287,13 +1380,83 @@ export async function runTurn(job) {
   } catch (err) {
     if (err.waiting) throw err; // re-thrown so the worker leaves the job `waiting`
     const code = err.code === 'cancelled' ? 'cancelled' : err.code ?? 'server';
+    // Hunter-depth round (Bhavesh, 2026-12-07): a non-stop hunt that runs out
+    // of balance PAUSES instead of failing. Phase, leads and coverage are
+    // already in the checkpoint, so it resumes from exactly here when the
+    // balance returns (resumePausedHunts, triggered by a top-up approve or
+    // an admin grant). The worker recognises the thrown code and leaves the
+    // job `paused` — no retry, no fail. The chat gets a clear message in
+    // the user's words, plus the usual summary and Library report.
+    const budgetEnded = ['budget_exceeded', 'recharge_required'].includes(code);
+    if (nonStop && budgetEnded) {
+      const coverage = await guardCoverage().catch(() => null);
+      const open = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
+      pausedForBalance = {
+        reason: code,
+        at: new Date().toISOString(),
+        phase,
+        coverage: coverage ? `${coverage.covered}/${coverage.total}` : null,
+        openLeads: open.count,
+      };
+      huntOutcome = 'paused';
+      const summary = await buildHuntSummary(userId, chatId, job, {
+        outcome: huntOutcome,
+        reason: 'The balance ran out. The hunt is paused — it resumes from here when you recharge or grant tokens.',
+        findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase,
+      }).catch(() => '');
+      if (summary) replyText += `\n\n${summary}`;
+      if (!reportWritten) {
+        const scopeNow = await resolveScope(userId, { chatId }).catch(() => null);
+        const { writeHuntReport, reportTargetFor } = await import('./verification.js').catch(() => ({}));
+        if (writeHuntReport) {
+          const target = reportTargetFor(scopeNow);
+          const report = await writeHuntReport(userId, chatId, {
+            title: target.title,
+            target: target.target,
+            scope: target.scope,
+            toolsUsed,
+            spend: `${formatTokens(tokensUsed)} tokens`,
+            phase,
+          }).catch(() => null);
+          if (report?.markdownPath) replyText += `\n\nFull hunt report saved to the Library: ${report.markdownPath}`;
+        }
+      }
+      await appendHuntLog(userId, chatId, { kind: 'paused', jobId: String(job._id), phase, outcome: 'paused', reason: code, findings: findings.length, tokensUsed, coverage: pausedForBalance.coverage, openLeads: open.count, ...machineSnapshot() }).catch(() => {});
+      postHuntPersist(userId, {
+        target: chat.title ?? null,
+        outcome: huntOutcome,
+        findings: findings.map((f) => `${f.severity ?? ''} ${f.label ?? ''}`.trim()).filter(Boolean),
+      }).catch((persistErr) => logger.debug({ err: persistErr.message }, 'agent memory persist failed'));
+      await save().catch(() => {});
+      // Stamp the marker at the job payload's top level too: resumePausedHunts
+      // finds paused hunts by querying payload.pausedForBalance, and the
+      // checkpoint copy alone (payload.checkpoint.pausedForBalance) would not
+      // match that query — without this the hunt would never auto-resume.
+      await Job.updateOne({ _id: job._id }, { $set: { 'payload.pausedForBalance': pausedForBalance } }).catch(() => {});
+      // The pause message itself, then the summary as its own partial bubble.
+      const pauseDetail = `Hunt ruka hai — phase ${phase + 1}, coverage ${pausedForBalance.coverage ?? '?'}, ${open.count} open lead${open.count === 1 ? '' : 's'}.`;
+      const pauseMessage = await addMessage(userId, chatId, { role: 'assistant', content: `${BALANCE_PAUSE_MESSAGE} — ${pauseDetail}`, meta: { paused: true } }).catch(() => null);
+      if (replyText) {
+        await addMessage(userId, chatId, { role: 'assistant', content: replyText, meta: { partial: true } }).catch(() => {});
+      }
+      await emitStatus(userId, chatId, 'idle');
+      // The stream ends with `done` carrying the pause message (the client
+      // shows it as the reply and closes cleanly — a pause is not an error,
+      // so no `error` event and no failure notification).
+      const seq = await lastSeq(userId, chatId).catch(() => 0);
+      const updatedChat = await touchChat(userId, chatId, { preview: pauseDetail }).catch(() => chat);
+      if (pauseMessage) await emit(userId, chatId, 'done', { message: pauseMessage, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
+      await publishUserEvent(userId, 'chat_status', { chatId, running: false });
+      await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'paused' } });
+      await logActivity(userId, { kind: 'turn_paused', chatId, error: code });
+      throw Object.assign(new AppError(402, 'hunt_paused_balance', 'The hunt paused — the balance ran out.'), { noRetry: true });
+    }
     // A hunt that stops early still ends with a summary and a Library
     // report (whatever findings/observations are already recorded). Budget
     // ends (balance ran out / recharge needed) always qualify — hunt 2 died
     // on budget as a normal turn and left no report at all. A user pressing
     // Stop only gets one for a non-stop hunt; a plain turn that is stopped
     // mid-reply keeps its partial reply as-is.
-    const budgetEnded = ['budget_exceeded', 'recharge_required'].includes(code);
     if ((nonStop && ['budget_exceeded', 'recharge_required', 'cancelled'].includes(code)) || (!nonStop && budgetEnded)) {
       huntOutcome = code === 'cancelled' ? 'stopped' : 'budget';
       const summary = await buildHuntSummary(userId, chatId, job, {
@@ -1520,6 +1683,48 @@ export async function cancelHunt(userId, chatId) {
   const { detachCardsFromStoppedHunt } = await import('./connectCards.js');
   await detachCardsFromStoppedHunt(userId, chatId).catch(() => {});
   await emit(userId, chatId, 'error', { error: { code: 'cancelled', message: 'Hunt stopped' } });
+}
+
+/**
+ * Auto-resume hunts that paused for balance (hunter-depth round, Bhavesh
+ * 2026-12-07). Called after a top-up approve or an admin grant credits the
+ * user (see payments.js). A paused hunt resumes only when the balance really
+ * is back (assertWithinBudget passes) and only when no newer turn already ran
+ * in that chat — a user who kept hunting with a fresh turn supersedes the
+ * paused one, which is then cancelled instead of resuming behind it.
+ * Never throws: a resume hiccup must not fail the payment that triggered it.
+ */
+export async function resumePausedHunts(userId, { source = 'recharge' } = {}) {
+  const paused = await Job.find({ userId, kind: 'turn', status: 'paused', 'payload.pausedForBalance': { $exists: true } }).sort({ createdAt: 1 }).lean();
+  const resumed = [];
+  for (const row of paused) {
+    const chatId = row.chatId;
+    const newer = chatId
+      ? await Job.exists({ userId, chatId, kind: 'turn', _id: { $ne: row._id }, createdAt: { $gt: row.createdAt }, status: { $in: ['queued', 'running', 'waiting', 'done'] } })
+      : null;
+    if (newer) {
+      await Job.updateOne({ _id: row._id }, { $set: { status: 'cancelled', finishedAt: new Date() } });
+      if (chatId) {
+        await appendHuntLog(userId, chatId, { kind: 'end', jobId: String(row._id), outcome: 'superseded', reason: 'A newer turn already ran in this hunt, so the paused hunt was not resumed.', ...machineSnapshot() }).catch(() => {});
+      }
+      continue;
+    }
+    try {
+      await assertWithinBudget(userId);
+    } catch {
+      continue; // still broke: stay paused, the next recharge tries again
+    }
+    const job = await Job.findById(row._id);
+    if (!job || job.status !== 'paused') continue;
+    await resumeJobDoc(job);
+    if (chatId) {
+      await appendHuntLog(userId, chatId, { kind: 'resumed', jobId: String(row._id), source, ...machineSnapshot() }).catch(() => {});
+    }
+    if (chatId) await publishUserEvent(userId, 'chat_status', { chatId, running: true }).catch(() => {});
+    resumed.push(String(row._id));
+  }
+  if (resumed.length) kickInlineWorker();
+  return resumed;
 }
 
 /**

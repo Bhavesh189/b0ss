@@ -52,6 +52,10 @@ function toolResultsText(messages) {
 function decide(messages) {
   const system = systemText(messages);
   const user = lastUserText(messages);
+  // Whole-transcript text: compaction drops the hunt's original user prompt
+  // (the summary replaces it), so branches for long hunts must match here,
+  // not on the last user message alone.
+  const transcriptText = messages.map((m) => String(m.content ?? '')).join('\n');
 
   if (system.includes('Extract durable facts')) {
     return { content: JSON.stringify(['Prefers reports in English with CVSS 3.1 scores', 'Uses HackerOne for bug bounty programs']), toolCalls: [] };
@@ -60,7 +64,14 @@ function decide(messages) {
     return { content: 'Recon on the target', toolCalls: [] };
   }
   if (system.includes('Summarise this hunt conversation')) {
-    return { content: 'Earlier: the user asked for recon; tools ran; findings were recorded.', toolCalls: [] };
+    // Compaction replaces the head (including the hunt's original prompt)
+    // with this summary, so echo the hunt's test tag into it — otherwise
+    // the mock loses which scripted branch to follow after compaction and
+    // the hunt stalls on the generic reply (hunter-depth round, 42-playbook
+    // hunts compact mid-hunt). The head arrives as the user message.
+    const headText = messages.find((m) => m.role === 'user')?.content ?? '';
+    const tag = ['hunter depth leads test', 'hunter depth pause test', 'keep hunting guard test', 'keep hunting guard stubborn test', 'hunter team test', 'non-stop hunt test', 'budget test'].find((t) => new RegExp(t, 'i').test(headText));
+    return { content: tag ? `Earlier: the user asked for ${tag} on the demo target; tools ran; findings were recorded.` : 'Earlier: the user asked for recon; tools ran; findings were recorded.', toolCalls: [] };
   }
   if (system.includes('You are B0SS, a bug bounty hunting agent, talking on a voice call')) {
     // Voice turns: hang up / mute on request, else a short spoken reply.
@@ -297,6 +308,87 @@ function decide(messages) {
     }
     kgCalls += 1;
     return { content: '', toolCalls: [{ id: `call_cb_done${kgCalls}`, name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Coverage checklist complete: every playbook ran against the asset.' }) }] };
+  }
+  // Hunter-depth test (2026-12-07): a non-stop hunt that keeps probing until
+  // the test account's balance runs out. The hunt must PAUSE (not fail) with
+  // the "balance khatam" chat message, then RESUME from its checkpoint when
+  // the test grants tokens — after the resume note, answer plainly and let
+  // the guard nudge (coverage is open) until the nudge bound ends it.
+  if (/hunter depth pause test/i.test(transcriptText)) {
+    if (messages.some((m) => m.role === 'system' && /has now resumed after a recharge/.test(String(m.content)))) {
+      return { content: 'Resumed after recharge — continuing the hunt.', toolCalls: [] };
+    }
+    btCalls += 1;
+    return { content: '', toolCalls: [{ id: `call_hd_p${btCalls}`, name: 'http_probe', arguments: JSON.stringify({ target: '127.0.0.1' }) }] };
+  }
+  // Hunter-depth test (2026-12-07): JS analysis plants leads, the checklist
+  // is worked, and the hunt must NOT end on coverage-complete while a lead
+  // is still open — the guard must nudge to the lead, which the model then
+  // follows (fetching it, using the leaked key for the key lead), until every
+  // lead is followed and hunt_complete is accepted.
+  if (/hunter depth leads test/i.test(transcriptText)) {
+    const JS_URL = `http://127.0.0.1:${H1_PORT}/app.js`;
+    if (!hasToolCall(messages, 'analyze_js')) {
+      return { content: '', toolCalls: [{ id: 'call_hd_l1', name: 'analyze_js', arguments: JSON.stringify({ url: JS_URL }) }] };
+    }
+    const toolCalls = messages.flatMap((m) => (m.role === 'assistant' ? (m.tool_calls ?? []) : []));
+    const fetchedTargets = new Set(
+      toolCalls.filter((tc) => tc.function?.name === 'http_fetch').map((tc) => {
+        try {
+          return JSON.parse(tc.function.arguments).url;
+        } catch {
+          return '';
+        }
+      }),
+    );
+    const usedKey = toolCalls.some((tc) => {
+      if (tc.function?.name !== 'http_fetch') return false;
+      try {
+        return /sk-test-[A-Za-z0-9]+/.test(tc.function.arguments);
+      } catch {
+        return false;
+      }
+    });
+    // The guard's deeper-pass nudge names the most promising open lead: follow it.
+    const deeper = [...messages].reverse().find((m) => m.role === 'system' && /Most promising open lead:/.test(String(m.content)));
+    const leadMatch = deeper?.content?.match(/Most promising open lead: \(([\w-]+)\) (\S+) —/);
+    if (leadMatch) {
+      const [, kind, target] = leadMatch;
+      const alreadyFollowed = kind === 'api-key' ? usedKey : fetchedTargets.has(target);
+      if (!alreadyFollowed) {
+        const key = (toolResultsText(messages).match(/"value":"(sk-test-[A-Za-z0-9]+)"/) ?? [])[1];
+        const args = { url: target };
+        if (kind === 'api-key' && key) args.headers = { Authorization: `Bearer ${key}` };
+        btCalls += 1;
+        return { content: '', toolCalls: [{ id: `call_hd_lf${btCalls}`, name: 'http_fetch', arguments: JSON.stringify(args) }] };
+      }
+    }
+    // No open lead named (or the named one is already followed): work the
+    // coverage checklist like the guard branch does.
+    const worked = new Set(
+      toolCalls
+        .filter((tc) => tc.function?.name === 'get_playbook')
+        .map((tc) => {
+          try {
+            return JSON.parse(tc.function.arguments).bugClass;
+          } catch {
+            return '';
+          }
+        }),
+    );
+    const nudged = messages.some((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    if (!nudged) return { content: 'Nothing more to add.', toolCalls: [] };
+    const nudge = [...messages].reverse().find((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
+    const match = nudge?.content?.match(/Next uncovered check: (\S+) on (\S+)/);
+    if (match && !worked.has(match[1])) {
+      kgCalls += 1;
+      return { content: '', toolCalls: [
+        { id: `call_hd_lc${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: match[1], target: TARGET }) },
+        { id: `call_hd_lc${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) },
+      ] };
+    }
+    kgCalls += 1;
+    return { content: '', toolCalls: [{ id: `call_hd_ldone${kgCalls}`, name: 'hunt_complete', arguments: JSON.stringify({ reason: 'Coverage checklist complete and every lead followed: JS endpoints, the test key and the archived hints were all tested.' }) }] };
   }
   // Budget test (infinity round, steps 5c/5d): keep probing until the turn
   // dies on budget; the next turn must still see the last probe results

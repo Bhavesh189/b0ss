@@ -27,6 +27,7 @@ import { config } from '../config/env.js';
 import { tokenPacks } from '../config/pricing.js';
 import { paymentMessage } from '../config/paymentMessages.js';
 import { AppError, errors } from '../lib/errors.js';
+import { logger } from '../lib/logger.js';
 import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
 import { WalletTransaction, Topup } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
@@ -276,6 +277,11 @@ export async function reviewPayment(admin, topupId, { decision, note }) {
     }
     await notifyUser(claimed.userId, 'approved', { tokens: claimed.credits.toLocaleString('en-IN') });
     await recordActivity(admin._id, 'payment_approved', { meta: { email: actorEmail, outcome: String(claimed._id) } });
+    // Hunter-depth round: a hunt that paused for balance resumes now that
+    // the balance is back. Fire-and-forget — a resume hiccup never fails
+    // the payment.
+    const { resumePausedHunts } = await import('./agent.js').catch(() => ({}));
+    if (resumePausedHunts) resumePausedHunts(String(claimed.userId), { source: 'topup_approved' }).catch((err) => logger.warn({ err: err.message }, 'resumePausedHunts failed after top-up approve'));
   } else {
     await WalletTransaction.updateMany({ topupId: claimed._id, status: 'pending' }, { $set: { status: 'failed', description: `${packName(claimed.packId)}: payment not verified` } });
     await notifyUser(claimed.userId, 'rejected');
@@ -313,5 +319,9 @@ export async function grantTokens(admin, userId, { amount }) {
   const { recordActivity } = await import('./activity.js');
   const targetEmail = String(target.googleEmail || target.email || '').toLowerCase();
   await recordActivity(admin._id, 'tokens_granted', { meta: { email: targetEmail, tokens: n } });
+  // Hunter-depth round: a hunt that paused for balance resumes now that the
+  // balance is back (same as the top-up approve path above).
+  const { resumePausedHunts } = await import('./agent.js').catch(() => ({}));
+  if (resumePausedHunts) resumePausedHunts(String(userId), { source: 'admin_grant' }).catch((err) => logger.warn({ err: err.message }, 'resumePausedHunts failed after admin grant'));
   return { userId: String(userId), granted: n, credits: updated?.credits ?? null };
 }

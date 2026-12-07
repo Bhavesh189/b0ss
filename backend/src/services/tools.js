@@ -106,13 +106,13 @@ export function buildTools(ctx) {
 
     tool(
       'http_fetch',
-      'Fetch a URL (GET/POST) and read the response. ONLY for in-scope targets — the scope guard rejects anything else. Use for recon: headers, robots.txt, API responses, page content.',
+      'Fetch a URL and read the response. ONLY for in-scope targets — the scope guard rejects anything else. The result echoes the FULL request you sent (method, URL, headers, body) next to the FULL response (status, headers, body), so you can reason about exactly what happened: for every request, say what you expect to change if you mutate one thing (a header, the method, a parameter, the auth, the content-type, the encoding), then test that one change and record the outcome with record_hypothesis. State-changing methods (PUT/PATCH/DELETE) are for your own test accounts and objects only — never destructive, never another user’s data, never outside the program’s rules.',
       obj(
         {
           url: str('Full URL to fetch'),
-          method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS'], description: 'Default GET' },
+          method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'], description: 'Default GET' },
           headers: { type: 'object', description: 'Extra request headers' },
-          body: str('Request body for POST'),
+          body: str('Request body for POST/PUT/PATCH'),
           vaultRef: str('Optional "vault:<id>" reference: a secret the user supplied via a Secure Vault card, sent as the Authorization header'),
         },
         ['url'],
@@ -126,7 +126,21 @@ export function buildTools(ctx) {
         }
         const res = await safeFetch(url, { method, headers: finalHeaders, body });
         const text = res.text();
-        return { ok: res.status < 400, status: res.status, headers: res.headers, body: text.slice(0, 20000), truncated: text.length > 20000 };
+        // Echo the full request next to the full response, so the agent can
+        // reason about exactly what it sent. Credential header VALUES are
+        // never echoed — the agent knows it used a vault ref or its own header.
+        const sentHeaders = { ...finalHeaders };
+        for (const k of Object.keys(sentHeaders)) {
+          if (/^(authorization|cookie)$/i.test(k)) sentHeaders[k] = '<redacted>';
+        }
+        return {
+          ok: res.status < 400,
+          status: res.status,
+          headers: res.headers,
+          body: text.slice(0, 20000),
+          truncated: text.length > 20000,
+          request: { method, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) },
+        };
       },
       { action: true },
     ),
@@ -378,6 +392,60 @@ export function buildTools(ctx) {
     ),
 
     tool(
+      'record_hypothesis',
+      'Record a hypothesis for this hunt ("this endpoint takes an id → test IDOR") so it is not forgotten: it is stored on the target and in the hunt log, and read back every phase. Use it for every idea you plan to test, then update it after the test (confirmed / refuted). A hypothesis that stays open blocks the hunt from ending on "coverage complete" — so record the outcome, or drop the lead with drop_lead.',
+      obj(
+        {
+          target: str('Target URL or host the hypothesis is about (optional — defaults to this hunt’s main target)'),
+          phase: str('Phase number, e.g. "1" (optional — defaults to the current phase)'),
+          hypothesis: str('One short hypothesis, e.g. "the reset token is predictable"'),
+          status: { type: 'string', enum: ['open', 'confirmed', 'refuted', 'dropped'], description: 'Default open' },
+          reason: str('Why it is confirmed / refuted / dropped (required when dropping — use drop_lead for that)'),
+        },
+        ['hypothesis'],
+      ),
+      async ({ target, phase, hypothesis, status = 'open', reason = null }) => {
+        const { recordHypothesis } = await import('./reasoningLoop.js');
+        const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
+        const t = target ?? scope.assets?.[0]?.identifier ?? chatId ?? 'target';
+        const p = phase ?? String(job?.payload?.checkpoint?.phase ?? 0);
+        const rec = await recordHypothesis(userId, { target: t, phase: p, hypothesis, status, reason, chatId });
+        return { ok: true, hypothesis: rec };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'drop_lead',
+      'Drop a lead or hypothesis you will not test further — with the reason, so you never re-test a dead end. Pass leadId to drop an extracted lead (from analyze_js / wayback_urls / discover_params — its id is in your leads list), or target + hypothesis to drop a hypothesis you recorded with record_hypothesis. The reason is required.',
+      obj(
+        {
+          leadId: str('Lead id, e.g. "lead_…" (for an extracted lead)'),
+          target: str('Target the hypothesis is about (for a recorded hypothesis)'),
+          hypothesis: str('The exact hypothesis text (for a recorded hypothesis)'),
+          reason: str('Why it is a dead end, e.g. "rate-limited after 3 attempts"'),
+          phase: str('Phase number (optional — defaults to the current phase)'),
+        },
+        ['reason'],
+      ),
+      async ({ leadId, target, hypothesis, reason, phase }) => {
+        if (leadId) {
+          const { dropLeadStore } = await import('./huntLeads.js');
+          const dropped = await dropLeadStore(userId, chatId, leadId, reason);
+          if (!dropped) return { ok: false, error: 'No open lead with that id.' };
+          return { ok: true, dropped };
+        }
+        const { dropLead } = await import('./reasoningLoop.js');
+        const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
+        const t = target ?? scope.assets?.[0]?.identifier ?? chatId ?? 'target';
+        const p = phase ?? String(job?.payload?.checkpoint?.phase ?? 0);
+        const rec = await dropLead(userId, { target: t, phase: p, hypothesis, reason, chatId });
+        return { ok: true, hypothesis: rec };
+      },
+      { action: true },
+    ),
+
+    tool(
       'mark_asset_blocked',
       'Mark one in-scope asset as blocked behind a bot wall (DataDome / Cloudflare 403 on every probe, captcha on every fetch) so the hunt moves to the next asset instead of re-testing a dead one. Only for an asset you actually probed and that answered with a bot wall every time — never for an asset you have not tried, and never to skip an asset that is merely hard. The guard drops the asset from the coverage checklist and logs the block.',
       obj(
@@ -394,6 +462,166 @@ export function buildTools(ctx) {
         if (!host) return { ok: false, code: 'bad_target', note: 'That does not look like a target host.' };
         return { ok: true, asset: host, blocked: true, reason: String(reason ?? '').slice(0, 300), evidence: String(evidence ?? '').slice(0, 300), note: `Marked ${host} as blocked (${String(reason ?? '').slice(0, 120)}). The guard will move the hunt to the next uncovered asset.` };
       },
+    ),
+
+    // ---- self-directed recon-to-exploit chain (hunter-depth round) ----
+    // The agent decides for itself which of these to use and in which order.
+    // Every artefact they extract is saved as a lead for this hunt (same-host
+    // only — a third-party endpoint is listed in the result, not stored, and
+    // the scope guard would refuse testing it anyway).
+    tool(
+      'analyze_js',
+      'Analyse the JavaScript of an in-scope page: fetches the page and its same-origin scripts, then extracts API endpoints, secret shapes (API keys, tokens), source-map references, hidden routes (/admin, /debug, …) and telling HTML/JS comments. Every same-host artefact is saved as a lead for this hunt — follow it up later (fetch the endpoint, verify a key read-only) or drop it with a reason. A leaked key is verified read-only and non-destructively, per the program rules, and reported — never misused, never used to read another user’s data.',
+      obj({ url: str('In-scope page URL, e.g. "https://app.example.com/"'), maxScripts: { type: 'integer', description: 'Same-origin scripts to read (default 8, max 20)' } }, ['url']),
+      async ({ url, maxScripts = 8 }) => {
+        await scopeTarget(url);
+        const out = await recon.analyzeJs(url, { maxScripts: Math.min(20, Math.max(1, Number(maxScripts) || 8)) });
+        if (!out.ok) return out;
+        const { addLead } = await import('./huntLeads.js');
+        const pageHost = hostOf(url);
+        let stored = 0;
+        const store = async (lead) => {
+          try {
+            await addLead(userId, chatId, lead);
+            stored += 1;
+          } catch {
+            /* a duplicate or malformed artefact never fails the analysis */
+          }
+        };
+        for (const e of out.endpoints) {
+          let full;
+          try {
+            full = new URL(e.value, url).toString();
+          } catch {
+            continue;
+          }
+          if (hostOf(full) !== pageHost) continue;
+          await store({ kind: 'endpoint', target: full, detail: `endpoint in JS (${e.where})`, source: 'analyze_js' });
+        }
+        for (const s of out.secrets) {
+          await store({ kind: 'api-key', target: url, detail: `possible ${s.pattern} in JS (${s.where})`, value: s.value, source: 'analyze_js' });
+        }
+        for (const c of out.comments) {
+          await store({ kind: 'comment', target: url, detail: c.value, source: 'analyze_js' });
+        }
+        for (const r of out.routes) {
+          let full;
+          try {
+            full = new URL(r.value, url).toString();
+          } catch {
+            continue;
+          }
+          if (hostOf(full) !== pageHost) continue;
+          await store({ kind: 'endpoint', target: full, detail: `hidden route in JS (${r.where})`, source: 'analyze_js' });
+        }
+        for (const sm of out.sourceMaps) {
+          let full;
+          try {
+            full = new URL(sm.value, url).toString();
+          } catch {
+            continue;
+          }
+          if (hostOf(full) !== pageHost) continue;
+          await store({ kind: 'url', target: full, detail: 'source map — fetch it for the original source', source: 'analyze_js' });
+        }
+        return { ...out, leadsStored: stored };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'github_recon',
+      'Public GitHub recon for the target organisation: lists its PUBLIC repositories (no login, no token) and skims their READMEs for endpoints and secret shapes. Public data only — never use a token, never touch a private repo. Pass the org name (the company behind the target) and a keyword to narrow the search. Code search needs a GitHub login, so it is not used.',
+      obj(
+        {
+          target: str('In-scope target the org belongs to, e.g. "https://example.com"'),
+          org: str('GitHub organisation/user name, e.g. "example"'),
+          keyword: str('Keyword to search public repos for (optional)'),
+        },
+        ['target', 'org'],
+      ),
+      async ({ target, org, keyword }) => {
+        await scopeTarget(target);
+        const out = await recon.githubRecon(target, { org, keyword });
+        if (!out.ok) return out;
+        const { addLead } = await import('./huntLeads.js');
+        const pageHost = hostOf(target);
+        let stored = 0;
+        for (const h of out.readmeHints ?? []) {
+          for (const e of h.endpoints ?? []) {
+            let full;
+            try {
+              full = new URL(e.value, `https://${pageHost}/`).toString();
+            } catch {
+              continue;
+            }
+            if (hostOf(full) !== pageHost || !/^https?:\/\//.test(e.value)) continue;
+            try {
+              await addLead(userId, chatId, { kind: 'endpoint', target: full, detail: `endpoint in ${h.repo} README`, source: 'github_recon', priority: 3 });
+              stored += 1;
+            } catch {
+              /* duplicates never fail the recon */
+            }
+          }
+          for (const s of h.secrets ?? []) {
+            try {
+              await addLead(userId, chatId, { kind: 'api-key', target: `https://github.com/${h.repo}`, detail: `possible ${s.pattern} in ${h.repo} README`, value: s.value, source: 'github_recon', priority: 3 });
+              stored += 1;
+            } catch {
+              /* duplicates never fail the recon */
+            }
+          }
+        }
+        return { ...out, leadsStored: stored };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'wayback_urls',
+      'Archived URLs for an in-scope host from the Wayback Machine’s public index: old pages, endpoints and files that may still be live. Each one is saved as a lead — fetch it to see if it still answers. Public index only; only URLs on the target host are ever returned.',
+      obj({ target: str('In-scope host or URL, e.g. "https://example.com"'), limit: { type: 'integer', description: 'Max archived URLs (default 50, max 200)' } }, ['target']),
+      async ({ target, limit = 50 }) => {
+        await scopeTarget(target);
+        const out = await recon.waybackUrls(target, { limit });
+        if (!out.ok) return out;
+        const { addLead } = await import('./huntLeads.js');
+        let stored = 0;
+        for (const u of out.urls) {
+          try {
+            await addLead(userId, chatId, { kind: 'url', target: u.url, detail: `archived URL, first seen ${u.firstSeen} (status ${u.status})`, source: 'wayback_urls', priority: 3 });
+            stored += 1;
+          } catch {
+            /* duplicates never fail the recon */
+          }
+        }
+        return { ...out, leadsStored: stored };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'discover_params',
+      'Discover parameters an in-scope page actually reads: parses its forms, links and scripts for parameter names, then probes each one with a harmless marker value (read-only GETs) and reports which ones changed the response. A parameter that changed the response is saved as a lead — test it next: what happens if you change its value? Only the target host is ever probed.',
+      obj({ target: str('In-scope URL, e.g. "https://example.com/search"'), probe: { type: 'boolean', description: 'Probe each parameter with a marker value (default true)' } }, ['target']),
+      async ({ target, probe = true }) => {
+        await scopeTarget(target);
+        const out = await recon.discoverParams(target, { probe });
+        if (!out.ok) return out;
+        const { addLead } = await import('./huntLeads.js');
+        let stored = 0;
+        for (const p of out.params ?? []) {
+          if (!p.changed) continue;
+          try {
+            await addLead(userId, chatId, { kind: 'param', target: out.target, detail: p.name, source: 'discover_params', ...(p.reflectsMarker ? { value: 'B0SSMARKER reflected in the response' } : {}) });
+            stored += 1;
+          } catch {
+            /* duplicates never fail the recon */
+          }
+        }
+        return { ...out, leadsStored: stored };
+      },
+      { action: true },
     ),
 
     // ---- memory / look-back ----

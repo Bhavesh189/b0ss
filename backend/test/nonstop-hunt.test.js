@@ -67,7 +67,15 @@ test('non-stop: keeps going, announces the finding, ends with a summary', async 
 });
 
 test('spend: the hunt cost real (mock) tokens and dollars', async () => {
-  const res = await request.get(`/v1/chats/${huntChat}/spend`).set(auth(hunter.token));
+  // The hunt's own loop calls are 2 (300 tokens); the third call is the
+  // fire-and-forget post-turn memory extraction, which lands under the hunt
+  // job a moment after the turn ends — so wait for the spend to settle
+  // instead of asserting the instant the previous test's summary appears.
+  const res = await waitFor(async () => {
+    const r = await request.get(`/v1/chats/${huntChat}/spend`).set(auth(hunter.token));
+    if (r.status !== 200) return null;
+    return r.body.current.tokens >= 450 ? r : null;
+  }, { timeoutMs: 30000, label: 'spend to settle at >= 450 tokens for the hunt job' });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.ok(res.body.current.tokens >= 450, `non-stop job spent its loop calls: ${JSON.stringify(res.body)}`);
   assert.ok(res.body.current.costUsd > 0, JSON.stringify(res.body));

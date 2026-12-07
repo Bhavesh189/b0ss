@@ -77,6 +77,33 @@ test('compactHistory: a long hunt compacts to a summary + an intact tail', async
   assert.notEqual(out[1]?.role, 'tool', 'tail never starts with a tool message');
 });
 
+test('compactHistory: the summary keeps the hunt goal even when the system prompt fills the head', async () => {
+  // The head starts with a 12K+ char system prompt, so without the fix the
+  // summarise input is all system prompt and the summary loses the goal
+  // (hunter-depth round: the mock then lost which hunt it was scripting and
+  // the hunt stalled at 27/42 with a generic reply).
+  const bigSystem = `You are B0SS. ${'hunt instructions '.repeat(800)}`;
+  const msgs = [
+    { role: 'system', content: bigSystem },
+    user('hello there'),
+    { role: 'assistant', content: 'Hi.' },
+    user('hunter depth leads test on the demo target'),
+  ];
+  const pad = 'x'.repeat(9000);
+  for (let r = 0; r < 12; r++) {
+    msgs.push(
+      { role: 'assistant', content: null, tool_calls: [tc(`g${r}a`, 'http_fetch'), tc(`g${r}b`, 'http_fetch')] },
+      tool(`g${r}a`, `body ${pad}`),
+      tool(`g${r}b`, `headers ${pad}`),
+    );
+  }
+  assert.ok(JSON.stringify(msgs).length / 4 > 38400, 'fixture is over the compaction threshold');
+  const out = await compactHistory(msgs);
+  assert.equal(out[0].role, 'system');
+  assert.match(out[0].content, /hunter depth leads test/, 'summary must carry the hunt goal');
+  assertToolGroupsIntact(out);
+});
+
 test('compactHistory: below the threshold the transcript is untouched', async () => {
   const msgs = [user('hi'), asst('f1', 'http_fetch'), tool('f1', 'ok')];
   const out = await compactHistory(msgs);

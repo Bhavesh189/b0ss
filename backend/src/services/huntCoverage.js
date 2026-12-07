@@ -128,8 +128,12 @@ function targetHost(name, args) {
   switch (name) {
     case 'http_fetch':
     case 'browser_open':
+    case 'analyze_js':
       return hostOf(args?.url);
     case 'http_probe':
+    case 'github_recon':
+    case 'wayback_urls':
+    case 'discover_params':
       return hostOf(args?.target);
     case 'dns_lookup':
     case 'port_scan':
@@ -140,6 +144,8 @@ function targetHost(name, args) {
     case 'get_playbook':
     case 'verify_finding':
     case 'record_observation':
+    case 'record_hypothesis':
+    case 'drop_lead':
       return hostOf(args?.target);
     case 'run_command': {
       // The binary is the tool (nuclei, ffuf, dalfox…); the target hides in its args.
@@ -164,12 +170,19 @@ export function toolActivityFromCall(name, args) {
       return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), reproduced: args?.reproduced === true };
     case 'http_fetch':
     case 'http_probe':
+    case 'analyze_js':
+    case 'discover_params':
     case 'dns_lookup':
     case 'subdomain_enum':
     case 'port_scan':
     case 'tls_check':
     case 'browser_open':
       return { tool: name, host: targetHost(name, args) };
+    case 'github_recon':
+    case 'wayback_urls':
+      // Public-index recon about the target (no live target interaction):
+      // recorded as activity, but it never counts as testing the asset.
+      return { tool: name, host: targetHost(name, args), reconOnly: true };
     case 'run_command':
       return { tool: name, command: String(args?.command ?? ''), host: targetHost(name, args) };
     default:
@@ -184,21 +197,24 @@ function testedAsset(activity, assetIdentifier) {
 
 /** Whether one checklist item is covered by the recorded activity. A test
  * counts for a playbook when it uses one of the playbook's tools — or one of
- * the universal recon tools (http_fetch / http_probe), which every playbook's
- * checks rely on for reading the target. Without the universal tools, a
- * playbook like subdomain-takeover (whose list has no http_fetch) could never
- * be covered by normal testing. */
+ * the universal recon tools (http_fetch / http_probe / analyze_js /
+ * discover_params), which every playbook's checks rely on for reading the
+ * target. Without the universal tools, a playbook like subdomain-takeover
+ * (whose list has no http_fetch) could never be covered by normal testing.
+ * Public-index recon (github_recon / wayback_urls) never counts: it reads an
+ * index, not the live target. */
 export function isItemCovered(item, activity) {
   const playbook = PLAYBOOKS.find((p) => p.id === item.playbookId);
   if (!playbook) return false;
   const tools = new Set(playbookTools(playbook));
-  const UNIVERSAL_TEST_TOOLS = new Set(['http_fetch', 'http_probe']);
+  const UNIVERSAL_TEST_TOOLS = new Set(['http_fetch', 'http_probe', 'analyze_js', 'discover_params']);
   let consulted = false;
   let tested = false;
   for (const act of activity) {
     if (!testedAsset(act, item.asset)) continue;
     if (act.tool === 'verify_finding' && act.reproduced && act.playbookId === item.playbookId) return true;
     if (act.tool === 'get_playbook' && act.playbookId === item.playbookId) consulted = true;
+    if (act.reconOnly) continue;
     const toolName = act.tool === 'run_command' ? act.command : act.tool;
     if (tools.has(toolName) || UNIVERSAL_TEST_TOOLS.has(toolName)) tested = true;
   }
@@ -276,4 +292,37 @@ export function coverageNudgeText(status, { huntCompleteCalled = false } = {}) {
     `Next uncovered check: ${next.playbookId} on ${next.asset} — ${next.playbookName} (${next.checks} checks: ${next.checkTitles.join('; ')}).`,
     `Call get_playbook for that class and target, then run its checks against that asset with your tools. Do not call hunt_complete and do not end your reply here until the coverage list is empty or you have tested the remaining items. If a check genuinely cannot apply to this asset, say why in one line and move to the next uncovered check. If an asset answers 403 / bot-wall (DataDome, Cloudflare) on every probe, call mark_asset_blocked for it instead of re-testing it. If an asset is outside this hunt's program scope, say so plainly with its name — the guard will drop it from the list instead of counting a nudge.`,
   ].join('\n');
+}
+
+/**
+ * The deeper-pass nudge (hunter-depth round): the coverage checklist is
+ * complete, but leads / hypotheses are still open — so the hunt is NOT done.
+ * Names the most promising open lead concretely and tells the agent to form a
+ * NEW hypothesis for it and test it, instead of ending on a finished checklist.
+ * `open` is { leads, hypotheses, count } from huntLeads.openHuntItems;
+ * `lead` is the top open lead (huntLeads.nextLead), or null when only
+ * hypotheses are open.
+ */
+export function deeperPassNudgeText(coverage, open, lead) {
+  const count = open.count;
+  const head = coverage.complete
+    ? `The coverage checklist is complete (${coverage.covered}/${coverage.total}), but the hunt is NOT done: ${count} lead${count === 1 ? '' : 's'} / ${count === 1 ? 'hypothesis is' : 'hypotheses are'} still open. Coverage complete never ends a hunt while leads are open — go deeper instead of stopping.`
+    : `Keep hunting — coverage is ${coverage.covered}/${coverage.total}, and ${count} lead${count === 1 ? '' : 's'} / ${count === 1 ? 'hypothesis is' : 'hypotheses are'} still open. Work the most promising lead first, before the next checklist item.`;
+  const lines = [`[system] ${head}`];
+  if (lead) {
+    lines.push(
+      `Most promising open lead: (${lead.kind}) ${lead.target} — ${lead.detail}${lead.source ? ` (found by ${lead.source})` : ''}.`,
+      `Form a NEW hypothesis for this lead right now (record_hypothesis): what do you expect to happen if you change one thing about it — a parameter, a header, the method, the auth? Then test exactly that with your tools and record the outcome (update the hypothesis confirmed / refuted, or drop_lead with a reason if it is a dead end). Do not call hunt_complete and do not end your reply until every open lead is followed up or dropped with a reason.`,
+    );
+  } else {
+    const first = (open.hypotheses ?? [])[0];
+    lines.push(
+      first ? `Most promising open hypothesis: ${first.hypothesis}${first.target ? ` (on ${first.target})` : ''}.` : 'Open hypotheses remain — work the most promising one next.',
+      `Test it with your tools now and record the outcome (record_hypothesis with status confirmed / refuted, or drop_lead with a reason). Do not call hunt_complete and do not end your reply until every open lead is followed up or dropped with a reason.`,
+    );
+  }
+  if ((open.leads ?? []).length > 1) {
+    lines.push(`Other open leads (${open.leads.length - 1} more): ${(open.leads ?? []).slice(1, 4).map((l) => `${l.kind} ${l.target}`).join('; ')}${open.leads.length > 4 ? '…' : ''}.`);
+  }
+  return lines.join('\n');
 }

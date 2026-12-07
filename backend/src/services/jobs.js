@@ -322,6 +322,13 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
         return;
       }
       if (fresh?.status === 'waiting') return; // handler paused for a user decision; leave it
+      // Hunter-depth round: a hunt that paused for balance is left `paused`
+      // (resumable from its checkpoint), never retried and never failed.
+      if (err?.code === 'hunt_paused_balance' || fresh?.status === 'paused') {
+        await Job.updateOne({ _id: job._id }, { $set: { status: 'paused', leaseOwner: null, leaseUntil: null } });
+        logger.info({ jobId: String(job._id) }, 'hunt paused for balance');
+        return;
+      }
       if (fresh?.cancelRequested) {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'cancelled', finishedAt: new Date() } });
         return;

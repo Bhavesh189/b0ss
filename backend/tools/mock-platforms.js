@@ -76,11 +76,26 @@ export function createHackerOneMock() {
       res.end('<html><head><title>Example target page</title></head><body><h1>Example target page</h1><p>server: nginx</p></body></html>');
       return;
     }
-    // Hunter-team round: the demo app bundle. Its planted comment is the
-    // small lead the Recon specialist picks up and posts to the board.
+    // Demo app bundle (merged fixture — both rounds plant artefacts here):
+    // the hunter-team Recon lead (TODO comment about the internal admin
+    // API) and the hunter-depth artefacts (hidden endpoint, leaked test
+    // key, source map). One handler only: a second /app.js handler below
+    // this one would shadow it and the depth bundle would never serve.
     if (url.pathname === '/app.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript' });
-      res.end('// B0SS demo app bundle\nwindow.__APP__ = { version: \'1.0.0\' };\n// TODO: internal API at /internal/api/v1/admin — debug endpoint, remove before prod\n//# sourceURL=/app.js\n');
+      res.end([
+        '// app.js — demo target bundle',
+        'window.__APP__ = { version: \'1.0.0\' };',
+        '// TODO: internal API at /internal/api/v1/admin — debug endpoint, remove before prod',
+        '// TODO: remove the /api/admin/debug endpoint before release',
+        'const API_BASE = "/api/v1";',
+        'const ADMIN_DEBUG = "/api/admin/debug";',
+        'const API_KEY = "sk-test-4f8a2c1e9b7d4a6f8e2c5a9b1d3f7a5c";',
+        'fetch(API_BASE + "/users/me").then((r) => r.json());',
+        'fetch("https://api.example.com/graphql", { method: "POST" });',
+        '//# sourceMappingURL=app.js.map',
+        '',
+      ].join('\n'));
       return;
     }
     if (url.pathname === '/protected') {
@@ -90,6 +105,31 @@ export function createHackerOneMock() {
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ profile: { username: 'tester', memberSince: 2024, reports: 3 } }));
+      return;
+    }
+    // The hidden endpoint from the fixture above: live in the mock, so a
+    // lead that names it can actually be followed up.
+    if (url.pathname === '/api/admin/debug') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ debug: true, env: 'test', note: 'debug endpoint (fixture)' }));
+      return;
+    }
+    // The other fixture paths analyze_js extracts (an API base, a user
+    // endpoint, the bundle's source map, a hidden /admin/ route): all live,
+    // so every lead the fixture plants can be followed up with a real fetch.
+    if (url.pathname === '/internal/' || url.pathname === '/internal/api/v1/admin') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, fixture: true, path: url.pathname }));
+      return;
+    }
+    if (url.pathname === '/api/v1' || url.pathname === '/users/me' || url.pathname === '/admin/') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, fixture: true, path: url.pathname }));
+      return;
+    }
+    if (url.pathname === '/app.js.map') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: 3, file: 'app.js', sources: ['app.ts'], mappings: '' }));
       return;
     }
     if (!url.pathname.startsWith('/v1/')) return json(res, 404, { errors: [{ status: '404' }] });
