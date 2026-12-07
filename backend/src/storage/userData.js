@@ -127,6 +127,7 @@ export function userData(userId) {
     graphNodes: c('warroom/nodes'),
     graphEdges: c('warroom/edges'),
     chains: c('warroom/chains'),
+    onboarding: c('onboarding'), // the first-run checklist's dismissed flag
     files: c('files'),
     memories: c('memory/items'),
     tasks: c('tasks'),

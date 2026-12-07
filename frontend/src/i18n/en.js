@@ -164,6 +164,17 @@ const en = {
     running: 'Running',
     scopeNote: 'Authorised, in-scope testing only.',
   },
+  onboarding: {
+    title: 'Get set up',
+    progress: '{done} of {total} done',
+    dismiss: 'Hide checklist',
+    showAgain: 'Show setup checklist',
+    account: { title: 'Create your account', hint: 'A full account keeps your hunts and findings across devices.', action: 'Create account' },
+    platform: { title: 'Link a bug bounty platform', hint: 'Connect HackerOne or Bugcrowd in Armory so hunts can read your programs.', action: 'Open Armory' },
+    hunt: { title: 'Run your first hunt', hint: 'Give B0SS an authorised target and it maps the attack surface.', action: 'Start a hunt' },
+    finding: { title: 'Record your first finding', hint: 'Findings B0SS records during a hunt land in the War Room.', action: 'Open War Room' },
+    wallet: { title: 'Add balance to your wallet', hint: 'Top up so hunts can keep running after the free messages.', action: 'Open wallet' },
+  },
   notifications: {
     empty: "You're all caught up. Finished hunts show up here.",
     markAll: 'Mark all read',

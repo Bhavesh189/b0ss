@@ -109,3 +109,26 @@ export const mockFindingsApi = {
     throw new ApiError({ code: 'not_live', status: 503, message: 'CVSS scoring needs the live backend.' });
   },
 };
+
+// Onboarding: derived from the same in-memory db as everything else in dev,
+// so a seeded account shows the steps its data already covers.
+let onboardingDismissed = false;
+
+export const mockOnboardingApi = {
+  async get() {
+    await delay();
+    const steps = [
+      { id: 'account', done: !db.user.isGuest },
+      { id: 'platform', done: Object.keys(db.armory.connections).length > 0 },
+      { id: 'hunt', done: db.chats.length > 0 },
+      { id: 'finding', done: db.warroom.nodes.some((n) => n.type === 'finding') },
+      { id: 'wallet', done: (db.account.wallet?.credits ?? 0) > 0 },
+    ];
+    return { dismissed: onboardingDismissed, steps, doneCount: steps.filter((s) => s.done).length, total: steps.length };
+  },
+  async dismiss(dismissed) {
+    await delay();
+    onboardingDismissed = dismissed === true;
+    return this.get();
+  },
+};

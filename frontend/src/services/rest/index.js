@@ -10,6 +10,7 @@ import { createConnectorsApi } from './connectors';
 import { createDataApi } from './data';
 import { createFeedApi } from './feed';
 import { createFindingsApi } from './findings';
+import { createOnboardingApi } from './onboarding';
 import { createGoalsApi } from './goals';
 import { createLibraryApi } from './library';
 import { createPermissionsApi } from './permissions';
@@ -49,6 +50,7 @@ export function createRestApi({ onUnauthorized } = {}) {
     library: createLibraryApi(http),
     warroom: createWarRoomApi(http),
     findings: createFindingsApi(http),
+    onboarding: createOnboardingApi(http),
     settings: createSettingsApi(http),
     connectors: createConnectorsApi(http),
     wallet: createWalletApi(http),

@@ -1016,6 +1016,7 @@ export function buildTools(ctx) {
         severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
         status: { type: 'string', enum: ['suspected', 'confirmed'] },
         evidence: str('Short evidence: request/response excerpt, what proves it'),
+        cvssVector: str('CVSS:3.1 vector for a finding, e.g. "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" — only when you can score the finding; omit otherwise. Ignored for non-findings.'),
         parentId: str('Node this one sits on (optional)'),
         fileIds: { type: 'array', items: { type: 'string' }, description: 'Library file ids with proof (optional)' },
       }, ['type', 'label']),
@@ -1029,7 +1030,7 @@ export function buildTools(ctx) {
           const sev = args.severity ? ` (${args.severity})` : '';
           await fireRingEvent(userId, chatId, 'finding', `I found something: ${args.label}${sev}. ${String(args.evidence ?? '').slice(0, 300)}`.trim());
         }
-        return { ok: true, created, node: { id: node.id, type: node.type, label: node.label, target: node.target, severity: node.severity } };
+        return { ok: true, created, node: { id: node.id, type: node.type, label: node.label, target: node.target, severity: node.severity, cvssVector: node.cvssVector ?? null, cvssScore: node.cvssScore ?? null, cvssSeverity: node.cvssSeverity ?? null } };
       },
     ),
     tool(

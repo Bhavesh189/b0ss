@@ -72,6 +72,8 @@ export function createStandbyApi() {
     library: { list: emptyPage, upload: notLive, remove: notLive, getDownloadUrl: notLive, preview: notLive, listWorkspace: async () => ({ path: '', breadcrumbs: [{ name: 'workspace', path: '' }], items: [], total: 0, nextCursor: null }), getWorkspaceDownloadUrl: notLive, previewWorkspace: notLive, getWorkspaceContent: notLive },
     warroom: { graph: async () => ({ targets: [], nodes: [], edges: [], chains: [] }), timeline: emptyList, setChainStatus: notLive, removeNode: notLive },
     findings: { list: emptyPage, cvss: notLive },
+    // Pre-launch there is no account to set up yet: an empty checklist.
+    onboarding: { get: async () => ({ dismissed: true, steps: [], doneCount: 0, total: 0 }), dismiss: notLive },
     settings: {
       get: async () => ({ ...DEFAULT_SETTINGS, ...readLocalSettings() }),
       async update(changes) {

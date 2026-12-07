@@ -4,6 +4,7 @@ import { env } from '../../config/env';
 import { useAuth } from '../../context/AuthContext';
 import { t } from '../../i18n';
 import { getGreeting } from '../../utils/date';
+import OnboardingChecklist from '../onboarding/OnboardingChecklist';
 import './HomeScreen.css';
 
 /*
@@ -30,6 +31,8 @@ export default function HomeScreen({ onStarter }) {
         </h1>
         <p className="home__subtitle">{t('home.subtitle')}</p>
       </div>
+
+      <OnboardingChecklist />
 
       <section className="home__section home__section--starters" aria-labelledby="home-starters">
         <h2 id="home-starters" className="home__label">

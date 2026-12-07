@@ -152,7 +152,8 @@ test('Admin page: each tab sits inside its own error boundary', async () => {
 test('Home screen shows starters and no recent hunts list', async () => {
   globalThis.__chats = [{ id: 'c1', title: 'Old hunt', updatedAt: new Date().toISOString(), status: 'idle' }];
   const mod = await load('features/chat/HomeScreen.jsx');
-  const html = renderToString(h(mod.default, { onStarter: () => {} }));
+  const { MemoryRouter } = await import('react-router-dom');
+  const html = renderToString(h(MemoryRouter, null, h(mod.default, { onStarter: () => {} })));
   assert.doesNotMatch(html, /Recent hunts/);
   assert.doesNotMatch(html, /Old hunt/);
   assert.doesNotMatch(html, /home__recent/);
