@@ -12,6 +12,7 @@
 import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
 import { edgeConfigured, edgeSpeech, edgeSpeechHedged, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
+import { groqTtsAvailable, groqSpeech, chunkForGroqTts, GROQ_TTS_VOICE } from './groqTts.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -905,12 +906,42 @@ export function attachVoiceServer(httpServer) {
       if (spokenLines.length > 4) spokenLines.shift();
       let sentAudio = false;
       let sent = false; // any caption or audio frame went out for this line
+      let ttsPath = null; // { provider, voice } of the voice that spoke this line (logged below, no text)
       try {
         const v = voiceForLanguage(voiceId, langCode);
         // Only the spoken version drops links, code and symbols; the caption keeps all.
         const say = speakable(text, langCode).slice(0, LIMITS.ttsChars);
         const edge = edgeVoiceFor(voiceId);
-        if (edge && say) {
+        // Groq Troy speaks English replies when the user picked no voice
+        // (Bhavesh, 2026-12-07 19:32 IST): Groq TTS is English + Arabic
+        // only, so Hindi/Hinglish stay on Edge Andrew/Brian, and a voice
+        // the user picked in Settings is never swapped. Replies over 200
+        // chars are chunked at sentence boundaries and spoken in order.
+        // A chunk that fails drops the partial Groq audio and Edge speaks
+        // the whole line instead — a line is never half Troy, half Andrew.
+        let groqSpoke = false;
+        if (langCode === 'en' && !voiceId && say && groqTtsAvailable()) {
+          const chunks = chunkForGroqTts(say);
+          const audios = [];
+          for (const chunk of chunks) {
+            if (stale()) return { interrupted: true, sent };
+            const audio = await groqSpeech(chunk, { timeoutMs: 15000 });
+            if (!audio) break;
+            audios.push(audio);
+          }
+          if (audios.length === chunks.length && audios.length > 0) {
+            groqSpoke = true;
+            sent = true;
+            for (const audio of audios) audioBytesSent += audio.buffer.length;
+            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+            audios.forEach((audio, i) => send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: i, last: i === audios.length - 1, lineId: lineUid }));
+            sentAudio = true;
+            ttsPath = { provider: 'groq-tts', voice: GROQ_TTS_VOICE };
+          } else if (audios.length > 0) {
+            logger.debug({ provider: 'groq-tts', chunks: audios.length, of: chunks.length }, 'groq tts partial, falling back to edge');
+          }
+        }
+        if (!groqSpoke && edge && say) {
           // B0SS's default voice (Andrew Multilingual). The first sentence is made
           // on its own so B0SS starts talking sooner; the rest follows while it
           // plays. Errors / no first audio within EDGE_TTS_TIMEOUT_MS: the client
@@ -941,6 +972,7 @@ export function attachVoiceServer(httpServer) {
             send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest, lineId: lineUid });
             sentAudio = true;
+            ttsPath = { provider: 'edge', voice: audio.voice || edge };
             if (rest) {
               // The rest of the line keeps the voice that spoke the first sentence.
               const more = await edgeSpeech(rest, { voice: audio.voice || edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
@@ -950,7 +982,7 @@ export function attachVoiceServer(httpServer) {
               else send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true, lineId: lineUid } : { type: 'audio_end', lineId: lineUid });
             }
           }
-        } else if (v && !v.startsWith('device:') && say) {
+        } else if (!groqSpoke && v && !v.startsWith('device:') && say) {
           const audio = await synthesize({ voiceId: v, text: say });
           if (stale()) return { interrupted: true, sent };
           sent = true;
@@ -958,7 +990,8 @@ export function attachVoiceServer(httpServer) {
           send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
           sentAudio = true;
-        } else if (serverTtsConfigured() && !String(voiceId ?? '').startsWith('device:') && say) {
+          ttsPath = { provider: v.split(':')[0], voice: v };
+        } else if (!groqSpoke && serverTtsConfigured() && !String(voiceId ?? '').startsWith('device:') && say) {
           // Optional OpenAI-compatible server voice (off by default). A device
           // voice the user picked always wins.
           const audio = await serverSpeech(say);
@@ -969,6 +1002,7 @@ export function attachVoiceServer(httpServer) {
             send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
             sentAudio = true;
+            ttsPath = { provider: 'server-tts', voice: config.TTS_VOICE };
           }
         }
       } catch {
@@ -979,7 +1013,11 @@ export function attachVoiceServer(httpServer) {
         sent = true;
         audioFallbacks += 1; // no server audio for this line: the client speaks the caption
         send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });
+        ttsPath = { provider: 'browser', voice: null };
       }
+      // Which voice spoke this line (provider + voice, never the text): the
+      // live probe greps the api log for the groq-tts path.
+      if (ttsPath) logger.info({ provider: ttsPath.provider, voice: ttsPath.voice, callId }, 'call tts path');
       if (!playbackAcks) return { interrupted: false, sent };
       // Wait for the client to say it finished (or a generous safety timeout).
       const result = await new Promise((resolve) => {

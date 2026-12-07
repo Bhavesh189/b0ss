@@ -96,6 +96,10 @@ function decide(messages) {
     if (/two sentences/i.test(user)) {
       return { content: 'Pehli baat ye hai ki sab theek hai. Dusri baat ye hai ki hunt chal raha hai.', toolCalls: [] };
     }
+    // Groq TTS round: a long English reply, so the call path chunks it.
+    if (/long english reply/i.test(user)) {
+      return { content: 'Sure, I can check that program for you in detail. First I will look at the scope and the assets listed there, then I will run a quick recon pass to map the attack surface and list the interesting endpoints. After that I will test the most promising endpoints one by one and report anything I find right away in the chat, so you can review each finding as it comes in.', toolCalls: [] };
+    }
     if (/speaking Hindi \(Devanagari script\) right now/.test(system)) return { content: 'ज़रूर, मैं देखता हूँ।', toolCalls: [] };
     if (/speaking Hinglish/.test(system)) return { content: 'Haan bilkul, main dekh raha hoon.', toolCalls: [] };
     return { content: 'Sure, I am on it.', toolCalls: [] };
