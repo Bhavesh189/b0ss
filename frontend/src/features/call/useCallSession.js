@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services';
-import { createSpeechSync, appendLineText } from './speechSync';
+import { createLiveTypedTracker, createSpeechSync, appendLineText } from './speechSync';
 import { loadOutputId, loadSpeakerOn, saveOutputId, saveSpeakerOn } from './callDevice';
 import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } from './liveTurn';
 
@@ -64,6 +64,16 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
   const [liveTurn, setLiveTurn] = useState(null);
+  // The replies B0SS already typed live on this call (first sentence, then
+  // the full reply): a saved copy of one must never animate again
+  // (typewriter-once; the tracker itself is pure — see speechSync.js).
+  // Only the latest line is kept — a new turn records its own line before
+  // its save arrives, so an earlier turn's words can never silence a later
+  // reply.
+  const typedTrackerRef = useRef(null);
+  if (typedTrackerRef.current === null) typedTrackerRef.current = createLiveTypedTracker();
+  /** True when this saved text is the reply already typed live on this call. */
+  const wasLiveTyped = useCallback((text) => typedTrackerRef.current.wasTyped(text), []);
   // "listening…" that never got words, or a sent bubble never saved: let it go
   useEffect(() => {
     if (!liveTurn || liveTurn.status === 'speaking') return undefined;
@@ -102,10 +112,12 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         clearTimeout(endTimer.current); // more of this line is coming: it is not done
         if (current.sync.done) current.sync.revive(now);
         current.sync.extendText(full);
+        typedTrackerRef.current.note(full);
         updateSpeech({ ...current, text: full, done: false, ending: false, tick: current.tick + 1 });
         return;
       }
       if (current && current.text === text && !current.done) return;
+      typedTrackerRef.current.note(text);
       updateSpeech({ text, lineId, startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
       clearTimeout(holdTimer.current);
       holdTimer.current = setTimeout(() => {
@@ -174,7 +186,10 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
             updateSpeech({ ...s, held: false, ending: false, done: false, fallback: undefined, tick: s.tick + 1 });
           } else {
             // A new line: fresh timing from now (keep startedAt only when the
-            // held line is the same text and not done).
+            // held line is the same text and not done). The voice arrived
+            // without a caption holding it: the line is still live-typed, so
+            // its saved copy must never animate either.
+            typedTrackerRef.current.note(event.text);
             const startedAt = s && s.text === event.text && !s.done ? s.startedAt : now;
             updateSpeech({ text: event.text, lineId: event.lineId ?? null, startedAt, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
           }
@@ -308,5 +323,5 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isHeld, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput };
+  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isHeld, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput, wasLiveTyped };
 }

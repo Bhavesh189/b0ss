@@ -1,7 +1,7 @@
 // Typewriter in step with the voice (features/call/speechSync.js)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSpeechSync, estimateWordStarts, wordSpans, appendLineText } from '../src/features/call/speechSync.js';
+import { createSpeechSync, estimateWordStarts, wordSpans, appendLineText, isSameSpokenLine, createLiveTypedTracker } from '../src/features/call/speechSync.js';
 
 const text = 'Recon is the first look at a target.';
 const upTo = (word) => text.indexOf(word) + word.length;
@@ -165,4 +165,97 @@ test('revealUpTo: words a fallback pass already typed stay shown', () => {
   assert.equal(sync.shownAt(200), upTo('the'), 'starting the voice does not restart the line');
   const starts = estimateWordStarts(text);
   assert.equal(sync.shownAt(200 + (starts[3] - starts[2])), upTo('first'));
+});
+
+test('revive after the line left the screen: a remounted typewriter resumes, never restarts at 0', () => {
+  // Live call, 2026-12-07: the first sentence finishes, the line goes done
+  // and leaves the screen; seconds later the rest revives it. TypedLine
+  // reads shownAt() on mount — it must come back with the first sentence
+  // already shown, not an empty line that types the reply a second time.
+  const first = 'Recon is the first look';
+  const full = 'Recon is the first look at a target.';
+  const sync = createSpeechSync(first, { now: 0 });
+  sync.onStart(0);
+  sync.onEnd(); // device voice finished the first sentence
+  assert.equal(sync.shownAt(2000), first.length, 'the finished line shows whole while it leaves');
+  sync.revive(5000); // caption 2, seconds later (grace long expired)
+  assert.equal(sync.extendText(full), true);
+  assert.equal(sync.shownAt(5000), first.length, 'the remounted line resumes from the first sentence');
+  assert.ok(sync.shownAt(5000) > 0, 'never 0 on remount');
+  assert.equal(sync.shownAt(100000), full.length, 'the rest types on from there');
+});
+
+test('isSameSpokenLine: the saved copy of a live-typed reply is the same reply', () => {
+  const first = 'Recon is the first look';
+  const full = 'Recon is the first look at a target.';
+  assert.equal(isSameSpokenLine(first, full), true, 'saved full reply extends the typed first sentence');
+  assert.equal(isSameSpokenLine(full, first), true, 'either direction counts');
+  assert.equal(isSameSpokenLine(full, full), true, 'identical texts match');
+  assert.equal(isSameSpokenLine('  Recon is the first look  ', full), true, 'surrounding space is ignored');
+  assert.equal(isSameSpokenLine('Something else entirely.', full), false, 'a different reply is not the same line');
+  assert.equal(isSameSpokenLine('Recon is the first look at another target.', full), false, 'same start, different ending: not the same line');
+  assert.equal(isSameSpokenLine('', full), false, 'empty never matches');
+  assert.equal(isSameSpokenLine(null, full), false);
+  assert.equal(isSameSpokenLine('Haan', 'Haan, bilkul sahi hai.'), true, 'a short first sentence still matches its reply');
+});
+
+test('real-call sequence: the reply types exactly once (Bhavesh, real call 2026-12-07)', () => {
+  // The bug: on a real call the reply typed fully, disappeared, then
+  // re-typed from the start. The sequence: caption 1 (first sentence) ->
+  // device-voice speech-end kills the live line -> the saved full reply
+  // arrives -> caption 2 revives the live line. Walk it through the units
+  // the fix actually uses (tracker + sync); the old code fails it — it had
+  // no tracker, and a remounted TypedLine restarted at 0.
+  const first = 'Recon is the first look';
+  const full = 'Recon is the first look at a target.';
+  let now = 0;
+  const tracker = createLiveTypedTracker({ now: () => now });
+  const sync = createSpeechSync(first, { now: 0 });
+
+  // Caption 1: the first sentence arrives and types with the voice.
+  tracker.note(first);
+  sync.onStart(0);
+  assert.equal(sync.shownAt(2000), first.length, 'the first sentence types out with the voice');
+
+  // Device-voice speech-end kills the live line after the first sentence —
+  // but the words stay shown while it leaves: never disappears mid-type.
+  sync.onEnd();
+  assert.equal(sync.shownAt(2500), first.length, 'the finished first sentence stays shown');
+
+  // The saved full reply arrives: it is the same reply, so it must never animate.
+  now = 3000;
+  assert.equal(tracker.wasTyped(full), true, 'saved full reply is the live-typed reply: no second pass');
+  assert.equal(tracker.wasTyped('Something else entirely.'), false, 'a different reply still animates');
+
+  // Caption 2 revives the live line: it resumes from the first sentence, never 0.
+  sync.revive(5000);
+  assert.equal(sync.extendText(full), true);
+  assert.equal(sync.shownAt(5000), first.length, 'the remounted line resumes from the first sentence');
+  assert.ok(sync.shownAt(5000) > 0, 'never 0 on remount');
+
+  // The rest types on from there, the shown count never goes backwards,
+  // and the finished text stays.
+  let last = first.length;
+  for (const t of [6000, 8000, 12000, 20000, 100000]) {
+    const shown = sync.shownAt(t);
+    assert.ok(shown >= last, `shown never goes backwards (${last} -> ${shown} at ${t}ms)`);
+    last = shown;
+  }
+  assert.equal(sync.shownAt(100000), full.length, 'the rest types on to the full reply');
+  assert.equal(sync.shownAt(200000), full.length, 'the finished reply stays');
+});
+
+test('createLiveTypedTracker: only the latest line counts, and only inside the window', () => {
+  let now = 0;
+  const tracker = createLiveTypedTracker({ now: () => now });
+  tracker.note('First reply here.');
+  tracker.note('Second reply here.');
+  assert.equal(tracker.wasTyped('First reply here.'), false, 'an earlier turn never silences a later reply');
+  assert.equal(tracker.wasTyped('Second reply here.'), true, 'the latest turn is the one that was typed');
+  now = 5 * 60 * 1000 + 1;
+  assert.equal(tracker.wasTyped('Second reply here.'), false, 'outside the window the saved copy animates again');
+  // Empty notes never record a line.
+  const fresh = createLiveTypedTracker({ now: () => 0 });
+  fresh.note('   ');
+  assert.equal(fresh.wasTyped('   '), false);
 });

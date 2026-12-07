@@ -325,6 +325,16 @@ function HuntOnCall({ chatId, call, assistantName }) {
   const messages = typing
     ? chat.messages.filter((m, i, all) => !(m.role === 'assistant' && i >= all.length - 2 && (m.content === typing || typing.startsWith(m.content) || m.content.startsWith(typing))))
     : chat.messages;
+  // A reply B0SS already typed live on this call never animates again from
+  // its saved copy: the saved full reply is the same reply, not a new one
+  // (the live line marked only its first sentence as revealed, so the
+  // typewriter would otherwise type the whole reply a second time). Only
+  // the last assistant message can be that copy — earlier ones decided
+  // their animation when they first rendered.
+  const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+  const shownMessages = lastAssistant && call.wasLiveTyped?.(lastAssistant.content)
+    ? messages.map((m) => (m === lastAssistant ? { ...m, animate: false } : m))
+    : messages;
   const live = liveLines(call, assistantName, messages);
   const last = messages.at(-1);
   const { containerRef } = useStickToBottom(`${messages.length}:${last?.content?.length ?? 0}:${live.key}`);
@@ -333,7 +343,7 @@ function HuntOnCall({ chatId, call, assistantName }) {
     <div className="call-chat__scroll" ref={containerRef}>
       {chat.status === 'ready' && (
         <MessageList
-          messages={messages}
+          messages={shownMessages}
           isReplying={chat.isReplying}
           hasEarlier={chat.hasEarlier}
           onLoadEarlier={chat.loadEarlier}
@@ -449,7 +459,10 @@ function CallLine({ role, who, text, isPartial = false }) {
  * reads it every frame.
  */
 function TypedLine({ speech, who }) {
-  const [shown, setShown] = useState(() => (prefersReducedMotion() ? speech.text.length : 0));
+  // A line that comes back (its second caption revives it after the first
+  // sentence) resumes from the words already shown — the sync object
+  // remembers them — instead of restarting at 0 and typing the reply again.
+  const [shown, setShown] = useState(() => (prefersReducedMotion() ? speech.text.length : speech.sync?.shownAt?.(performance.now()) ?? 0));
   // Typed live with the voice: its saved copy in the chat must not type again
   useEffect(() => {
     markRevealed({ text: speech.text });

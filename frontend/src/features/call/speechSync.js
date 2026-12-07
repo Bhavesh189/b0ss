@@ -215,3 +215,42 @@ export function appendLineText(prev, next) {
   if (a.endsWith(b)) return a;
   return `${a}${a.endsWith(' ') ? '' : ' '}${b}`;
 }
+
+/**
+ * Two texts are the same spoken line: one extends the other. The call's
+ * live line types the reply's first sentence, then the saved copy is the
+ * whole reply — same reply, so the saved copy must never animate again
+ * (see useCallSession's wasLiveTyped). Either direction counts: a saved
+ * copy can also be a prefix of the line still being typed.
+ */
+export function isSameSpokenLine(a, b) {
+  const x = String(a ?? '').trim();
+  const y = String(b ?? '').trim();
+  if (!x || !y) return false;
+  return x === y || x.startsWith(y) || y.startsWith(x);
+}
+
+/**
+ * The replies B0SS already typed live on this call (first sentence, then
+ * the full reply): a saved copy of one must never animate again
+ * (typewriter-once). Pure, no React, so the real-call sequence is
+ * unit-testable (test/speechSync.test.mjs). Only the latest line is kept —
+ * a new turn records its own line before its save arrives, so an earlier
+ * turn's words can never silence a later reply. `now` is injectable for
+ * tests; it defaults to the wall clock.
+ */
+export function createLiveTypedTracker({ windowMs = 5 * 60 * 1000, now = () => Date.now() } = {}) {
+  let latest = null; // { text, at }
+  return {
+    /** Record a line B0SS typed live (first sentence, then the full reply). */
+    note(text) {
+      const t = String(text ?? '').trim();
+      if (t) latest = { text: t, at: now() };
+    },
+    /** True when this saved text is the reply already typed live on this call. */
+    wasTyped(text) {
+      if (!latest || now() - latest.at > windowMs) return false;
+      return isSameSpokenLine(text, latest.text);
+    },
+  };
+}
