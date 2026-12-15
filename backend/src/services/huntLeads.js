@@ -74,11 +74,11 @@ export async function listLeads(userId, chatId) {
   return leadsStore(userId, chatId).all();
 }
 
-/** Open leads, most promising first (priority, then newest). */
+/** Open leads, most promising first (priority, then OLDEST first — verify the oldest open lead before opening new work, hunt-4 fix). */
 export function sortOpenLeads(leads) {
   return (leads ?? [])
     .filter((l) => l?.status === 'open')
-    .sort((a, b) => (a.priority ?? 3) - (b.priority ?? 3) || (a.at < b.at ? 1 : -1));
+    .sort((a, b) => (a.priority ?? 3) - (b.priority ?? 3) || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
 }
 
 export async function openLeads(userId, chatId) {

@@ -129,6 +129,7 @@ function targetHost(name, args) {
     case 'http_fetch':
     case 'browser_open':
     case 'analyze_js':
+    case 'differential_test':
       return hostOf(args?.url);
     case 'http_probe':
     case 'github_recon':
@@ -162,12 +163,12 @@ function targetHost(name, args) {
  * is not a testing step (memory, reports, goals, chat tools…). Only the
  * caller decides whether the call succeeded — a failed call proves nothing.
  */
-export function toolActivityFromCall(name, args) {
+export function toolActivityFromCall(name, args, result = null) {
   switch (name) {
     case 'get_playbook':
       return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args) };
     case 'verify_finding':
-      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), reproduced: args?.reproduced === true };
+      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), reproduced: args?.reproduced === true || result?.record?.status === 'verified' };
     case 'http_fetch':
     case 'http_probe':
     case 'analyze_js':
@@ -177,6 +178,7 @@ export function toolActivityFromCall(name, args) {
     case 'port_scan':
     case 'tls_check':
     case 'browser_open':
+    case 'differential_test':
       return { tool: name, host: targetHost(name, args) };
     case 'github_recon':
     case 'wayback_urls':
@@ -207,7 +209,7 @@ export function isItemCovered(item, activity) {
   const playbook = PLAYBOOKS.find((p) => p.id === item.playbookId);
   if (!playbook) return false;
   const tools = new Set(playbookTools(playbook));
-  const UNIVERSAL_TEST_TOOLS = new Set(['http_fetch', 'http_probe', 'analyze_js', 'discover_params']);
+  const UNIVERSAL_TEST_TOOLS = new Set(['http_fetch', 'http_probe', 'analyze_js', 'discover_params', 'differential_test']);
   let consulted = false;
   let tested = false;
   for (const act of activity) {
@@ -238,6 +240,26 @@ export function coverageStatus(checklist, activity, skipped = []) {
   const blocked = items.filter((i) => i.blocked).length;
   const refused = items.filter((i) => i.refused).length;
   const remaining = items.length - covered - blocked - refused;
+  // Rotation, not march (hunt-4 fix): the next check comes from the
+  // LEAST-covered asset, so nudges spread across the scope instead of
+  // marching one asset through all 42 playbooks. Ties keep checklist order,
+  // so a fresh hunt still starts at the first item.
+  const resolvedByAsset = new Map();
+  for (const i of items) {
+    if (i.covered || i.blocked || i.refused) resolvedByAsset.set(i.asset, (resolvedByAsset.get(i.asset) ?? 0) + 1);
+  }
+  const rotation = items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => !item.covered && !item.blocked && !item.refused)
+    .sort((a, b) => (resolvedByAsset.get(a.item.asset) ?? 0) - (resolvedByAsset.get(b.item.asset) ?? 0) || a.index - b.index)
+    .map(({ item }) => item);
+  // Candidates lead with one item per asset (rotation order) so nudge
+  // rotation can actually pick a different asset, then the rest.
+  const seenAssets = new Set();
+  const candidates = [
+    ...rotation.filter((i) => (seenAssets.has(i.asset) ? false : (seenAssets.add(i.asset), true))),
+    ...rotation.filter((i) => !seenAssets.has(i.asset) || rotation.find((r) => r.asset === i.asset) !== i),
+  ];
   return {
     total: items.length,
     covered,
@@ -246,7 +268,8 @@ export function coverageStatus(checklist, activity, skipped = []) {
     resolved: covered + blocked + refused,
     remaining,
     complete: remaining === 0,
-    next: items.find((i) => !i.covered && !i.blocked && !i.refused) ?? null,
+    next: candidates[0] ?? null,
+    candidates: candidates.slice(0, 8),
     assets: checklist?.assets ?? [],
     scopeSource: checklist?.scopeSource ?? 'account',
     huntProgram: checklist?.huntProgram ?? null,
@@ -290,7 +313,7 @@ export function coverageNudgeText(status, { huntCompleteCalled = false } = {}) {
   return [
     `[system] ${head}`,
     `Next uncovered check: ${next.playbookId} on ${next.asset} — ${next.playbookName} (${next.checks} checks: ${next.checkTitles.join('; ')}).`,
-    `Call get_playbook for that class and target, then run its checks against that asset with your tools. Do not call hunt_complete and do not end your reply here until the coverage list is empty or you have tested the remaining items. If a check genuinely cannot apply to this asset, say why in one line and move to the next uncovered check. If an asset answers 403 / bot-wall (DataDome, Cloudflare) on every probe, call mark_asset_blocked for it instead of re-testing it. If an asset is outside this hunt's program scope, say so plainly with its name — the guard will drop it from the list instead of counting a nudge.`,
+    `Your next message MUST contain at least one tool call — a text-only reflection does not count as hunting. Call get_playbook for that class and target, then run its checks against that asset with your tools (http_fetch / differential_test / browser_open). Do not call hunt_complete and do not end your reply here until the coverage list is empty or you have tested the remaining items. If a check genuinely cannot apply to this asset, say why in one line and move to the next uncovered check. If an asset answers 403 / bot-wall (DataDome, Cloudflare) on every probe, call mark_asset_blocked for it instead of re-testing it. If an asset is outside this hunt's program scope, say so plainly with its name — the guard will drop it from the list instead of counting a nudge.`,
   ].join('\n');
 }
 
@@ -312,13 +335,13 @@ export function deeperPassNudgeText(coverage, open, lead) {
   if (lead) {
     lines.push(
       `Most promising open lead: (${lead.kind}) ${lead.target} — ${lead.detail}${lead.source ? ` (found by ${lead.source})` : ''}.`,
-      `Form a NEW hypothesis for this lead right now (record_hypothesis): what do you expect to happen if you change one thing about it — a parameter, a header, the method, the auth? Then test exactly that with your tools and record the outcome (update the hypothesis confirmed / refuted, or drop_lead with a reason if it is a dead end). Do not call hunt_complete and do not end your reply until every open lead is followed up or dropped with a reason.`,
+      `Your next message MUST contain at least one tool call — a text-only reflection does not count as hunting. Form a NEW hypothesis for this lead right now (record_hypothesis): what do you expect to happen if you change one thing about it — a parameter, a header, the method, the auth? Then test exactly that with your tools and record the outcome (update the hypothesis confirmed / refuted, or drop_lead with a reason if it is a dead end). Do not call hunt_complete and do not end your reply until every open lead is followed up or dropped with a reason.`,
     );
   } else {
     const first = (open.hypotheses ?? [])[0];
     lines.push(
       first ? `Most promising open hypothesis: ${first.hypothesis}${first.target ? ` (on ${first.target})` : ''}.` : 'Open hypotheses remain — work the most promising one next.',
-      `Test it with your tools now and record the outcome (record_hypothesis with status confirmed / refuted, or drop_lead with a reason). Do not call hunt_complete and do not end your reply until every open lead is followed up or dropped with a reason.`,
+      `Your next message MUST contain at least one tool call — a text-only reflection does not count as hunting. Test it with your tools now and record the outcome (record_hypothesis with status confirmed / refuted, or drop_lead with a reason). Do not call hunt_complete and do not end your reply until every open lead is followed up or dropped with a reason.`,
     );
   }
   if ((open.leads ?? []).length > 1) {

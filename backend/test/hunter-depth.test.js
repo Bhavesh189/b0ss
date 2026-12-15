@@ -32,7 +32,7 @@ const { grantTokens } = await import('../src/services/payments.js');
 const admin = await signupAdmin('Depth Admin', 'hunt-admin@example.com');
 const adminDoc = await User.findById(admin.user.id);
 
-const H1_PORT = Number(process.env.TEST_PORT_BASE) + 1;
+const H1_PORT = Number(process.env.TEST_PORT_BASE || 11434) + 1;
 const TARGET = `http://127.0.0.1:${H1_PORT}/target-page`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

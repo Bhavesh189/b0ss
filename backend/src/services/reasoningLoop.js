@@ -171,10 +171,13 @@ export function hypothesisBlock(phase, hypotheses = [], { maxChars = HYPOTHESIS_
  * next — one short paragraph, no tool calls needed to produce it.
  */
 export function reflectPrompt(phase) {
+  // Stall fix (hunt 4, phase 6): the old wording invited a tool-free
+  // reflection paragraph, and the model repeated it for a whole phase.
+  // Reflection now happens THROUGH tool calls: record outcomes, then test.
   return (
-    `Phase ${String(phase)} boundary — reflect before you continue (one short paragraph in your reply, no extra tool calls): ` +
-    `which of your hypotheses from the last phase were confirmed, which were refuted, which leads did you drop and why, ` +
-    `and what is the single most promising untested lead to try next? ` +
-    `Record each dropped lead with its reason (drop_lead) so you never re-test a dead end.`
+    `Phase ${String(phase)} boundary — do NOT reply with a reflection paragraph. Your next message MUST contain at least one tool call. ` +
+    `First record the last phase's outcomes with tools: which hypotheses were confirmed, which were refuted, and drop each dead lead with its reason (drop_lead) so you never re-test a dead end. ` +
+    `Then, in the same turn, start testing the single most promising untested lead (get_playbook for its class, then http_fetch / differential_test / browser_open against it). ` +
+    `A text-only reply here counts as a stall and burns a keep-hunting nudge.`
   );
 }

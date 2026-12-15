@@ -132,17 +132,41 @@ async function closeBrowser(browser) {
  * title + visible text. The browser is always closed, even on timeout.
  * Returns { ok, url, title, text } or { ok:false, error|note }.
  */
-export async function renderPage({ url, waitMs = 2000 } = {}) {
+export async function renderPage({ url, waitMs = 2000, checkScope = null } = {}) {
   const target = String(url ?? '');
   let browser = null;
   try {
     await assertPublicHost(hostOf(target));
+    if (typeof checkScope === 'function') await checkScope(target);
     const launched = await launchChromium();
     if (launched.notInstalled) return { ok: false, note: 'The headless browser is not installed on this server. Use http_fetch instead.' };
     browser = launched.browser;
     const context = await browser.newContext({ userAgent: 'B0SS-Hunter/1.0 (authorised security research)' });
+    // Redirect gate (architecture upgrade): a navigation (incl. every
+    // redirect hop) is scope-checked before it leaves the browser, so a
+    // 302 cannot walk the render out of scope. Subresources (the page's own
+    // assets) are not testing targets and still load.
+    const refusedNav = [];
+    if (typeof checkScope === 'function') {
+      await context.route('**/*', async (route) => {
+        const req = route.request();
+        if (!req.isNavigationRequest()) return route.continue().catch(() => {});
+        try {
+          await checkScope(req.url());
+          await route.continue();
+        } catch (err) {
+          refusedNav.push({ url: req.url(), error: String(err.message ?? err).slice(0, 200) });
+          await route.abort().catch(() => {});
+        }
+      });
+    }
     const page = await context.newPage();
-    const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch((err) => {
+      if (refusedNav.length) throw new Error(`Refused: navigation to ${refusedNav[0].url} is out of scope (${refusedNav[0].error})`);
+      throw err;
+    });
+    if (refusedNav.length) throw new Error(`Refused: navigation to ${refusedNav[0].url} is out of scope (${refusedNav[0].error})`);
+    if (typeof checkScope === 'function') await checkScope(page.url());
     await page.waitForTimeout(Math.min(Number(waitMs) || 0, 10000));
     const text = (await page.evaluate(() => document.body?.innerText ?? '')).slice(0, 20000);
     return { ok: true, url: page.url(), status: response?.status() ?? null, title: await page.title(), text };

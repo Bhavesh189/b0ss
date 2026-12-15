@@ -109,6 +109,7 @@ const platformName = (p) => ({ hackerone: 'HackerOne', bugcrowd: 'Bugcrowd' })[S
 /** Tool → [state, label builder]. */
 const TOOLS = {
   web_search: ['searching', (a) => `Searching ${redact(a.query)}`],
+  differential_test: ['scanning', (a) => `A/B testing ${pageOf(a.url)}`],
   http_fetch: ['searching', (a) => `${a.method && a.method !== 'GET' ? `Sending ${a.method} to` : 'Fetching'} ${pageOf(a.url)}`],
   verify_ownership: ['thinking', (a) => (a.check ? `Checking ownership of ${hostOf(a.domain)}` : `Setting up ownership check for ${hostOf(a.domain)}`)],
   dns_lookup: ['recon', (a) => `Looking up DNS for ${hostOf(a.host)}`],

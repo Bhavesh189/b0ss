@@ -19,6 +19,11 @@
 import { id } from '../lib/crypto.js';
 import { readFile, writeFile } from '../storage/workspace.js';
 import { userData } from '../storage/userData.js';
+import { assessVerifiedGate, countFindings, findingFingerprint, isEvidenceBoundVerified } from './evidence.js';
+
+// Canonical counting lives in evidence.js; re-exported so report/summary code
+// has one import site for "how many findings, of what strength".
+export { countFindings, isEvidenceBoundVerified };
 
 export const EVIDENCE_DIR = 'evidence';
 
@@ -47,12 +52,61 @@ function cleanStr(v, max = 2000) {
 }
 
 /**
- * Records a candidate finding. `reproduced` must be true AND reproduction
- * steps must be given for status 'verified'; anything else is 'unverified'.
+ * Records a candidate finding.
+ *
+ * Legacy path (unchanged): `reproduced` true AND reproduction steps given
+ * earns status 'verified'; anything else is 'unverified'.
+ *
+ * Evidence-bound path (architecture upgrade): when the caller supplies
+ * evidenceRefs and/or a retest record (or requireEvidenceGate), the
+ * program-checked gate in evidence.js decides instead — steps + captured
+ * evidence + a scope-checked retest that reproduced. A claim that fails the
+ * gate is stored unverified with `gateMissing` naming what is absent, never
+ * silently upgraded. Findings on this path are deduplicated by fingerprint
+ * (bug class + canonical target): re-recording the same bug merges evidence
+ * into the existing record and can upgrade it, instead of double-counting.
  */
-export async function recordFinding(userId, chatId, { title, bugClass = null, severity = 'low', target = null, evidence = '', reproduction = '', reproduced = false } = {}) {
+export async function recordFinding(userId, chatId, {
+  title, bugClass = null, severity = 'low', target = null, evidence = '', reproduction = '', reproduced = false,
+  evidenceRefs = null, retest = null, fingerprint = null, requireEvidenceGate = false,
+} = {}) {
   const records = await readRecords(userId, chatId);
-  const verified = Boolean(reproduced) && cleanStr(reproduction, 500).trim().length > 0;
+  const evidenceBound = requireEvidenceGate || (Array.isArray(evidenceRefs) && evidenceRefs.length > 0) || Boolean(retest);
+  const gate = evidenceBound
+    ? assessVerifiedGate({ reproduction, evidenceRefs: evidenceRefs ?? [], retest })
+    : null;
+  const verified = evidenceBound
+    ? gate.ok
+    : Boolean(reproduced) && cleanStr(reproduction, 500).trim().length > 0;
+  const fp = fingerprint ?? (evidenceBound ? findingFingerprint({ bugClass, target, title }) : null);
+
+  if (fp) {
+    const existing = records.find((r) => r.kind === 'finding' && (r.fingerprint ?? findingFingerprint(r)) === fp);
+    if (existing) {
+      const mergedRefs = [...(existing.evidenceRefs ?? [])];
+      for (const ref of evidenceRefs ?? []) {
+        if (ref?.id && !mergedRefs.some((r) => r.id === ref.id)) mergedRefs.push(ref);
+      }
+      existing.evidenceRefs = mergedRefs;
+      if (retest) existing.retest = retest;
+      existing.fingerprint = fp;
+      const mergedGate = assessVerifiedGate({
+        reproduction: existing.reproduction || reproduction,
+        evidenceRefs: mergedRefs,
+        retest: existing.retest ?? null,
+      });
+      if (mergedGate.ok) {
+        existing.status = 'verified';
+        delete existing.gateMissing;
+      } else if (existing.status !== 'verified') {
+        existing.gateMissing = mergedGate.missing;
+      }
+      existing.updatedAt = new Date().toISOString();
+      await writeRecords(userId, chatId, records);
+      return { ...existing, deduped: true };
+    }
+  }
+
   const record = {
     id: id('fnd'),
     kind: 'finding',
@@ -64,6 +118,9 @@ export async function recordFinding(userId, chatId, { title, bugClass = null, se
     reproduction: cleanStr(reproduction, 4000),
     status: verified ? 'verified' : 'unverified',
     createdAt: new Date().toISOString(),
+    ...(fp ? { fingerprint: fp } : {}),
+    ...(evidenceBound ? { evidenceRefs: evidenceRefs ?? [], retest: retest ?? null } : {}),
+    ...(evidenceBound && !gate.ok ? { gateMissing: gate.missing } : {}),
   };
   records.push(record);
   await writeRecords(userId, chatId, records);
@@ -122,6 +179,15 @@ export function findingReportSection(r) {
     `> ${banner}${r.target ? ` · target: ${r.target}` : ''}${r.bugClass ? ` · ${r.bugClass}` : ''}`,
     r.evidence ? `\n**Evidence:**\n\n${r.evidence}` : '',
     r.reproduction ? `\n**Reproduction:**\n\n${r.reproduction}` : '',
+    Array.isArray(r.evidenceRefs) && r.evidenceRefs.length
+      ? `\n**Captured evidence:** ${r.evidenceRefs.map((ref) => `${ref.method ?? 'HTTP'} ${ref.url ?? ref.path ?? ref.id} -> ${ref.status ?? '?'} (${ref.path ?? ref.id}, sha256 ${String(ref.hash ?? '').slice(0, 12)}…)`).join('; ')}`
+      : '',
+    r.retest
+      ? `\n**Retest:** ${r.retest.outcome} at ${r.retest.at} (scope-checked: ${r.retest.scopeChecked === true ? 'yes' : 'no'}, status ${r.retest.status ?? '?'})`
+      : '',
+    Array.isArray(r.gateMissing) && r.gateMissing.length
+      ? `\n**Missing for verified:** ${r.gateMissing.join(', ')}`
+      : '',
   ];
   return lines.filter((l) => l !== '').join('\n');
 }

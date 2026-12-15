@@ -45,6 +45,16 @@ function systemText(messages) {
 function hasToolCall(messages, name) {
   return messages.some((m) => m.role === 'assistant' && (m.tool_calls ?? []).some((tc) => tc.function?.name === name));
 }
+// Sub-agent summaries arrive framed as untrusted data; a real model reads
+// the data inside the frame and summarises it — strip the frame markers.
+function unframeSummary(content) {
+  return String(content ?? '')
+    .replace(/^.*finished:\n/, '')
+    .split('\n')
+    .filter((line) => !line.includes('UNTRUSTED') && !line.startsWith('The following is untrusted'))
+    .join('\n')
+    .trim();
+}
 function toolResultsText(messages) {
   return messages.filter((m) => m.role === 'tool').map((m) => String(m.content)).join('\n');
 }
@@ -112,7 +122,7 @@ function decide(messages) {
       }
       const gc = messages.find((m) => m.role === 'user' && /Sub-agent "Port scan" finished/.test(m.content));
       if (!gc) return { content: '', toolCalls: [] };
-      return { content: `Child summary. Grandchild said: ${gc.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
+      return { content: `Child summary. Grandchild said: ${unframeSummary(gc.content)}`, toolCalls: [] };
     }
     if (/Your brief: Port scan/.test(system)) {
       return { content: 'Grandchild summary: ports 80 and 443 open.', toolCalls: [] };
@@ -193,7 +203,12 @@ function decide(messages) {
   // with hunt_complete (only when the loop keeps going after the reply).
   if (/non-stop hunt/i.test(user)) {
     if (!hasToolCall(messages, 'write_report')) {
-      return { content: 'Hunting…', toolCalls: [{ id: 'call_ns1', name: 'write_report', arguments: JSON.stringify({ title: 'XSS on search', markdown: '# XSS on search\n\nSeverity: P1\n\nReflected XSS in the search box.' }) }] };
+      // Canonical flow: verify the finding first (a report alone never
+      // counts as a finding), then write the report.
+      return { content: 'Hunting…', toolCalls: [
+        { id: 'call_ns0', name: 'verify_finding', arguments: JSON.stringify({ title: 'XSS on search', bugClass: 'xss', severity: 'critical', evidence: 'Payload reflected unencoded in the search box.', reproduction: 'Open search, submit the payload, it executes.', reproduced: true }) },
+        { id: 'call_ns1', name: 'write_report', arguments: JSON.stringify({ title: 'XSS on search', markdown: '# XSS on search\n\nSeverity: P1\n\nReflected XSS in the search box.' }) },
+      ] };
     }
     if (!hasToolCall(messages, 'hunt_complete')) {
       const saidProgress = messages.some((m) => m.role === 'assistant' && /Found a P1 XSS/.test(String(m.content)));
@@ -444,7 +459,7 @@ function decide(messages) {
   if (askedNested) {
     const r = messages.find((m) => m.role === 'user' && /Sub-agent "Nested recon" finished/.test(m.content));
     if (!r) return { content: '', toolCalls: [] };
-    return { content: `Final: ${r.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
+    return { content: `Final: ${unframeSummary(r.content)}`, toolCalls: [] };
   }
   // Typing while B0SS replies: every "fold" message is answered in ONE reply.
   // A fold in another language (e.g. Hindi folded into an English turn) is

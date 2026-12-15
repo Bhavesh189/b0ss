@@ -1,0 +1,347 @@
+/**
+ * Evidence-bound findings — proof, not attestation (architecture upgrade).
+ *
+ * A finding only earns "verified" the evidence-bound way when three things
+ * exist, all checked in code (assessVerifiedGate):
+ *   1. reproduction steps (text a human could follow),
+ *   2. at least one captured evidence artefact (request/response, credential-
+ *      redacted before it ever touches disk, content-hashed), and
+ *   3. a retest record: the bound request replayed through a scope check,
+ *      with the outcome recorded.
+ * Legacy records (reproduced flag + steps, no artefacts) still read back and
+ * still count as legacy-verified — see countFindings — so old hunts and the
+ * existing verify_finding tool keep working until the agent loop wires
+ * capture in. Nothing here weakens that path; it adds a stronger one.
+ *
+ * Artefacts live beside findings.json:
+ *   workspace/evidence/<chatId>/http/<evidenceId>.json
+ * (inside the per-user workspace, so Library/quota/wipe/export already cover
+ * them). Bodies are excerpt-capped; the hash covers the redacted artefact.
+ */
+import crypto from 'node:crypto';
+import { getStore, safeSegment } from '../storage/userData.js';
+import { errors } from '../lib/errors.js';
+import { id as newId } from '../lib/crypto.js';
+import { redactSecrets } from '../lib/redact.js';
+import { canonicalizeTarget, hashValue, normalizeRiskFamily, stableStringify } from './huntGraph.js';
+import { scopeCheckedFetch } from './brakes.js';
+import { assertQuota } from '../storage/workspace.js';
+
+export const EVIDENCE_CAPS = Object.freeze({
+  bodyChars: 32768, // per request/response excerpt stored
+  headerValueChars: 512,
+  headers: 64,
+  urlChars: 1024,
+});
+
+const SENSITIVE_HEADER_RE = /^(authorization|cookie|set-cookie|x-api-key|api-key|x-auth|proxy-authorization|x-csrf|x-xsrf|.*token.*|.*secret.*|.*password.*|.*session.*)$/i;
+const SENSITIVE_FIELD_RE = /(password|passwd|secret|token|api[_-]?key|authorization|cookie|session|otp|pin|cvv|card)/i;
+
+// ---------------------------------------------------------------------------
+// Redaction (pure) — credentials must never reach disk
+// ---------------------------------------------------------------------------
+
+export function redactHeaders(headers = {}) {
+  const out = {};
+  const entries = headers instanceof Map
+    ? [...headers.entries()]
+    : Array.isArray(headers)
+      ? headers.map((h) => (Array.isArray(h) ? h : [h?.name, h?.value]))
+      : Object.entries(headers ?? {});
+  for (const [rawName, rawValue] of entries.slice(0, EVIDENCE_CAPS.headers)) {
+    const name = String(rawName ?? '').toLowerCase().trim();
+    if (!name) continue;
+    out[name] = SENSITIVE_HEADER_RE.test(name)
+      ? '[redacted]'
+      : redactSecrets(String(rawValue ?? '')).slice(0, EVIDENCE_CAPS.headerValueChars);
+  }
+  return out;
+}
+
+/** URL with credentials and sensitive query values removed. */
+export function redactUrl(rawUrl) {
+  const raw = String(rawUrl ?? '');
+  try {
+    const url = new URL(raw);
+    url.username = '';
+    url.password = '';
+    for (const key of [...url.searchParams.keys()]) {
+      if (SENSITIVE_FIELD_RE.test(key)) url.searchParams.set(key, '[redacted]');
+    }
+    return redactSecrets(url.toString()).slice(0, EVIDENCE_CAPS.urlChars);
+  } catch {
+    return redactSecrets(raw).slice(0, EVIDENCE_CAPS.urlChars);
+  }
+}
+
+/** Body text with secret shapes and sensitive form/JSON fields masked. */
+export function redactBody(body) {
+  if (body == null) return '';
+  let text = Buffer.isBuffer(body) ? body.toString('utf8') : typeof body === 'string' ? body : stableStringify(body);
+  // JSON / form fields: "password": "x", password=x, "token":"x" …
+  text = text.replace(
+    /(["']?(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|session|otp)["']?\s*[:=]\s*["']?)([^"'\s,&}]+)/gi,
+    '$1[redacted]',
+  );
+  return redactSecrets(text);
+}
+
+function excerpt(body) {
+  const redacted = redactBody(body);
+  const bytes = Buffer.byteLength(typeof body === 'string' || Buffer.isBuffer(body) ? body : stableStringify(body ?? ''), 'utf8');
+  return {
+    text: redacted.slice(0, EVIDENCE_CAPS.bodyChars),
+    bytes,
+    truncated: redacted.length > EVIDENCE_CAPS.bodyChars,
+    // Hash of the REDACTED text: verifiable later without storing secrets.
+    sha256: crypto.createHash('sha256').update(redacted).digest('hex'),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Capture / read artefacts
+// ---------------------------------------------------------------------------
+
+export function evidenceDirRel(chatId) {
+  return `workspace/evidence/${safeSegment(chatId)}/http`;
+}
+
+function evidenceFile(userId, chatId, evidenceId) {
+  return getStore().userPath(userId, `${evidenceDirRel(chatId)}/${safeSegment(evidenceId)}.json`);
+}
+
+/**
+ * Persist one redacted request/response pair and return its reference.
+ * The ref is what a finding stores; the artefact is what a triager reads.
+ */
+export async function captureHttpEvidence(userId, chatId, {
+  request = {}, response = {}, tool = null, actor = null, at = null, note = null,
+} = {}) {
+  const evidenceId = newId('ev');
+  const capturedAt = at ? new Date(at).toISOString() : new Date().toISOString();
+  const artefact = {
+    id: evidenceId,
+    kind: 'http',
+    chatId: String(chatId),
+    capturedAt,
+    tool: tool ? String(tool).slice(0, 64) : null,
+    actor: actor ? String(actor).slice(0, 16) : null,
+    note: note ? String(note).slice(0, 500) : null,
+    request: {
+      method: String(request.method ?? 'GET').toUpperCase().slice(0, 10),
+      url: redactUrl(request.url ?? ''),
+      headers: redactHeaders(request.headers),
+      body: excerpt(request.body ?? ''),
+    },
+    response: {
+      status: Number.isFinite(response.status) ? response.status : null,
+      headers: redactHeaders(response.headers),
+      body: excerpt(response.body ?? response.text ?? ''),
+    },
+  };
+  artefact.hash = hashValue({ request: artefact.request, response: artefact.response });
+  await assertQuota(userId, Buffer.byteLength(JSON.stringify(artefact), 'utf8'));
+  const file = evidenceFile(userId, chatId, evidenceId);
+  await getStore().withLock(file, () => getStore().writeJsonFile(file, artefact));
+  return evidenceRef(artefact);
+}
+
+/** The small reference stored on a finding (no bodies). */
+export function evidenceRef(artefact) {
+  return {
+    id: artefact.id,
+    kind: artefact.kind ?? 'http',
+    path: `evidence/${artefact.chatId}/http/${artefact.id}.json`,
+    hash: artefact.hash,
+    method: artefact.request?.method ?? null,
+    url: artefact.request?.url ?? null,
+    status: artefact.response?.status ?? null,
+    actor: artefact.actor ?? null,
+    tool: artefact.tool ?? null,
+    capturedAt: artefact.capturedAt,
+  };
+}
+
+/** Read an artefact back and verify its content hash. */
+export async function readEvidence(userId, chatId, refOrId) {
+  const evidenceId = typeof refOrId === 'string' ? refOrId : refOrId?.id;
+  if (!evidenceId) throw errors.validation('An evidence id or reference is required');
+  const artefact = await getStore().readJsonFile(evidenceFile(userId, chatId, evidenceId), null).catch(() => null);
+  if (!artefact) return { ok: false, evidence: null, hashOk: false };
+  const recomputed = hashValue({ request: artefact.request, response: artefact.response });
+  return { ok: true, evidence: artefact, hashOk: recomputed === artefact.hash };
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprint + dedup (pure)
+// ---------------------------------------------------------------------------
+
+/**
+ * Stable identity of a finding: bug class + canonical asset (path templated,
+ * so /users/2 and /users/3 are the same IDOR) + parameter names. Title is
+ * only a fallback when there is no target, so rewording a title does not
+ * create a duplicate finding.
+ */
+export function findingFingerprint({ bugClass = null, target = null, title = null, method = null } = {}) {
+  const canon = target ? canonicalizeTarget(target, { method }) : null;
+  const family = normalizeRiskFamily(bugClass) ?? 'general';
+  const basis = canon
+    ? `${family}|${canon.key}`
+    : `${family}|title:${String(title ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120)}`;
+  return `fp_${hashValue(basis).slice(0, 24)}`;
+}
+
+function recordFingerprint(record) {
+  return record?.fingerprint ?? findingFingerprint(record ?? {});
+}
+
+const STRENGTH = (r) => (isEvidenceBoundVerified(r) ? 3 : r?.status === 'verified' ? 2 : r?.kind === 'finding' ? 1 : 0);
+
+/** One record per fingerprint, keeping the strongest (evidence-bound wins). */
+export function dedupeFindings(records = []) {
+  const byFingerprint = new Map();
+  for (const record of records ?? []) {
+    if (!record || record.kind === 'observation') continue;
+    const fp = recordFingerprint(record);
+    const existing = byFingerprint.get(fp);
+    if (!existing || STRENGTH(record) > STRENGTH(existing)) byFingerprint.set(fp, record);
+  }
+  return [...byFingerprint.values()];
+}
+
+// ---------------------------------------------------------------------------
+// The verified gate (pure assessment + scope-checked retest)
+// ---------------------------------------------------------------------------
+
+export function isEvidenceBoundVerified(record) {
+  return Boolean(
+    record?.kind === 'finding' &&
+    record?.status === 'verified' &&
+    Array.isArray(record.evidenceRefs) && record.evidenceRefs.length > 0 &&
+    record.retest?.scopeChecked === true &&
+    record.retest?.outcome === 'reproduced',
+  );
+}
+
+/**
+ * Program-checked gate. Returns { ok, missing[] } — never trusts a bare
+ * "reproduced: true" claim when evidence is being asserted.
+ */
+export function assessVerifiedGate({ reproduction = '', steps = null, evidenceRefs = [], retest = null } = {}) {
+  const missing = [];
+  const stepsText = String(steps ?? reproduction ?? '').trim();
+  if (!stepsText) missing.push('reproduction-steps');
+  const refs = (Array.isArray(evidenceRefs) ? evidenceRefs : []).filter((r) => r?.id && r?.hash);
+  if (!refs.length) missing.push('evidence');
+  if (!retest) missing.push('retest');
+  else {
+    if (retest.scopeChecked !== true) missing.push('retest-scope-check');
+    if (retest.outcome !== 'reproduced') missing.push('retest-reproduced');
+  }
+  return { ok: missing.length === 0, missing };
+}
+
+/**
+ * Replay a bound request through a scope check and record the outcome.
+ * `assertScope(userId, url, {chatId})` and `transport(url, opts)` are
+ * injectable for tests; by default the real scope guard + safeFetch are
+ * loaded lazily (keeps this module importable without Mongo).
+ * expect: { status?, bodyContains? } — what "reproduced" means for this bug.
+ * The retest evidence artefact is captured (redacted) either way.
+ */
+export async function performRetest(userId, chatId, {
+  request = {}, expect = {}, actor = null, assertScope = null, transport = null, capture = true,
+} = {}) {
+  const url = String(request.url ?? '');
+  if (!url) throw errors.validation('A retest needs the bound request URL');
+  const method = String(request.method ?? 'GET').toUpperCase();
+  if (transport) {
+    // Injected transport (tests / caller-owned fetch): scope first, always —
+    // a retest must never become an out-of-scope request. A scope refusal
+    // throws; it is never recorded as a mere retest "error".
+    const scopeCheck = assertScope ?? (async (uid, target, opts) => {
+      const scope = await import('./scope.js');
+      return scope.assertInScope(uid, target, opts);
+    });
+    await scopeCheck(userId, url, { chatId });
+  }
+  let response;
+  try {
+    if (transport) {
+      response = await transport(url, { method, headers: request.headers ?? {}, body: request.body });
+    } else {
+      // Default path: scope-checked fetch, so every redirect hop is checked
+      // before it is followed (safeFetch alone would not scope-check hops).
+      const scope = await import('./scope.js');
+      response = await scopeCheckedFetch(url, {
+        method,
+        headers: request.headers ?? {},
+        body: request.body,
+        assertScope: assertScope
+          ? (target) => assertScope(userId, target, { chatId })
+          : (target) => scope.assertInScope(userId, target, { chatId }),
+        // Raw transport: fetch() forbids TRACE, a legitimate retest method.
+        transport: (target, opts) => scope.rawHttpTransport(target, opts),
+      });
+    }
+  } catch (err) {
+    if (err?.code === 'forbidden') throw err; // out-of-scope hop: refuse, don't record
+    return {
+      at: new Date().toISOString(), scopeChecked: true, outcome: 'error',
+      method, url: redactUrl(url), status: null, actor,
+      error: String(err?.message ?? err).slice(0, 300), evidenceRef: null,
+    };
+  }
+  const bodyText = typeof response.body === 'string' ? response.body : response.text?.() ?? '';
+  const statusOk = expect.status == null || response.status === expect.status;
+  const bodyOk = !expect.bodyContains || bodyText.includes(String(expect.bodyContains));
+  const reproduced = statusOk && bodyOk;
+  const ref = capture
+    ? await captureHttpEvidence(userId, chatId, {
+        request, response: { status: response.status, headers: response.headers, body: bodyText },
+        tool: 'retest', actor, note: reproduced ? 'retest: reproduced' : 'retest: not reproduced',
+      })
+    : null;
+  return {
+    at: new Date().toISOString(),
+    scopeChecked: true,
+    outcome: reproduced ? 'reproduced' : 'not-reproduced',
+    method,
+    url: redactUrl(url),
+    status: response.status ?? null,
+    actor,
+    expect: { status: expect.status ?? null, bodyContains: expect.bodyContains ? String(expect.bodyContains).slice(0, 200) : null },
+    evidenceRef: ref,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Canonical counting (pure) — one definition of "how many findings"
+// ---------------------------------------------------------------------------
+
+/**
+ * The single counting helper reports/summaries should use. Distinguishes
+ * evidence-bound verified from legacy self-attested verified, and dedupes
+ * by fingerprint so the same bug recorded twice counts once.
+ */
+export function countFindings(records = []) {
+  const all = Array.isArray(records) ? records : [];
+  const findings = all.filter((r) => r?.kind === 'finding');
+  const observations = all.filter((r) => r?.kind === 'observation');
+  const verified = findings.filter((r) => r.status === 'verified');
+  const evidenceBound = verified.filter(isEvidenceBoundVerified);
+  const unique = dedupeFindings(findings);
+  const uniqueVerified = unique.filter((r) => r.status === 'verified');
+  return {
+    total: all.length,
+    findings: findings.length,
+    observations: observations.length,
+    verified: verified.length,
+    evidenceBoundVerified: evidenceBound.length,
+    legacyVerified: verified.length - evidenceBound.length,
+    unverified: all.length - verified.length,
+    uniqueFindings: unique.length,
+    uniqueVerified: uniqueVerified.length,
+    uniqueEvidenceBoundVerified: uniqueVerified.filter(isEvidenceBoundVerified).length,
+  };
+}

@@ -1,0 +1,708 @@
+/**
+ * Hunt graph — structured, program-computed hunt memory (architecture upgrade).
+ *
+ * One JSON document per hunt:  hunts/<chatId>/graph.json  inside the user's
+ * file storage (same split as leads/board: per-user files, never Mongo).
+ * Writes go through FsStore.withLock + atomic tmp/rename, so the API and the
+ * worker can both update it without losing writes.
+ *
+ * What lives here (all original B0SS design):
+ *  - Assets: hosts and endpoints, deduplicated by a canonical key computed in
+ *    code (host normalised, URL path segments that look like ids templated,
+ *    query reduced to sorted parameter NAMES — values never stored).
+ *  - Exploration nodes: intent / fact / hypothesis / finding, each anchored
+ *    to one or more asset keys, deduplicated by (kind, normalised text,
+ *    primary anchor). Every node carries bounded provenance.
+ *  - Hypothesis ledger: a hypothesis can only close (confirmed / refuted /
+ *    dropped / blocked) with a recorded reason; reopening also needs one.
+ *    The ledger is append-only per node, so "why did we stop chasing this?"
+ *    always has an answer.
+ *  - Coverage frontier: cells of asset x risk-family x actor
+ *    (unauth / A / B), capped. A phase FREEZES its denominator: the cell set
+ *    for that phase never changes afterwards, so "covered 37/120" stays
+ *    comparable across the phase even as new assets are discovered. New
+ *    work outside the frozen set is still recorded, it just does not move
+ *    that phase's denominator.
+ *  - Ingest: one settled tool round at a time (batched, idempotent by
+ *    roundId), extracting assets + test records with provenance.
+ *
+ * Integration contract for the agent loop (worker 2):
+ *   await ingestToolRound(userId, chatId, { roundId, phase, calls })
+ *   const brief = await graphBriefFor(userId, chatId, { phase })   // prompt block
+ *   const guard = await guardStateFor(userId, chatId, { phase })   // keep-hunting
+ *   await freezePhase(userId, chatId, { phase })                   // at phase start
+ * Pure helpers (canonicalize*, graphBrief, frontierStatus, guardState) take a
+ * graph document and never touch disk, so they are trivially unit-testable.
+ */
+import crypto from 'node:crypto';
+import { getStore, safeSegment } from '../storage/userData.js';
+import { errors } from '../lib/errors.js';
+import { id as newId } from '../lib/crypto.js';
+
+export const GRAPH_VERSION = 1;
+
+/** Actors a frontier cell can be tested as: no auth, test account A, test account B. */
+export const ACTORS = ['unauth', 'A', 'B'];
+
+/**
+ * Default risk families for the frontier. Deliberately coarser than the 42
+ * playbooks: the frontier is asset x family x actor, so family count is what
+ * keeps the denominator honest and bounded on a 1 GB VM. Callers may pass
+ * their own list (e.g. playbook ids) to freezePhase.
+ */
+export const DEFAULT_RISK_FAMILIES = [
+  'auth-session',
+  'access-control',
+  'injection',
+  'xss',
+  'ssrf-redirect',
+  'business-logic',
+  'info-disclosure',
+  'headers-config',
+  'api-exposure',
+  'file-handling',
+];
+
+export const NODE_KINDS = ['intent', 'fact', 'hypothesis', 'finding'];
+export const HYPOTHESIS_STATUSES = ['open', 'confirmed', 'refuted', 'dropped', 'blocked'];
+export const CELL_STATUSES = ['untested', 'tested', 'blocked', 'skipped'];
+
+// Bounded sizes — a hunt graph must never grow without limit (quota + RAM).
+export const GRAPH_CAPS = Object.freeze({
+  assets: 400,
+  nodes: 2000,
+  cells: 6000,
+  provenancePerNode: 20,
+  sourcesPerAsset: 10,
+  ledgerPerNode: 50,
+  ingestedRounds: 500,
+  textChars: 1000,
+  briefChars: 2000,
+});
+
+// ---------------------------------------------------------------------------
+// Canonicalisation (pure)
+// ---------------------------------------------------------------------------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_RE = /^[0-9a-f]{16,}$/i;
+const NUMERIC_RE = /^\d+$/;
+const TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
+
+/** One path segment -> its template form. Ids collapse; words stay. */
+export function templateSegment(segment) {
+  const seg = String(segment ?? '');
+  if (!seg) return seg;
+  // Keep a file extension readable: "12345.json" -> "{id}.json".
+  const dot = seg.lastIndexOf('.');
+  const stem = dot > 0 ? seg.slice(0, dot) : seg;
+  const ext = dot > 0 && /^[a-z0-9]{1,8}$/i.test(seg.slice(dot + 1)) ? seg.slice(dot) : '';
+  const base = ext ? stem : seg;
+  if (UUID_RE.test(base)) return `{uuid}${ext}`;
+  if (NUMERIC_RE.test(base)) return `{id}${ext}`;
+  if (HEX_RE.test(base)) return `{hex}${ext}`;
+  if (TOKEN_RE.test(base) && /\d/.test(base) && /[a-z]/i.test(base)) return `{token}${ext}`;
+  return seg;
+}
+
+/** "/users/42/posts/9f3a…" -> "/users/{id}/posts/{hex}". */
+export function templatePath(pathname) {
+  const raw = String(pathname ?? '/');
+  const parts = raw.split('/').filter((p) => p !== '');
+  if (!parts.length) return '/';
+  return `/${parts.map((p) => {
+    let decoded = p;
+    try { decoded = decodeURIComponent(p); } catch { /* keep raw */ }
+    return templateSegment(decoded);
+  }).join('/')}`;
+}
+
+/** Normalised hostname from a URL, bare host, host:port or wildcard. '' if none. */
+export function canonicalHost(input) {
+  const raw = String(input ?? '').trim().toLowerCase();
+  if (!raw) return '';
+  const bare = raw.replace(/^\*\./, '');
+  try {
+    const url = new URL(bare.includes('://') ? bare : `https://${bare}`);
+    return url.hostname.replace(/\.$/, '');
+  } catch {
+    return bare.split('/')[0].split(':')[0].replace(/\.$/, '');
+  }
+}
+
+/**
+ * Canonical form of a URL/host target. Query VALUES are dropped (they can
+ * carry tokens); only sorted parameter names survive. Returns null when the
+ * input has no usable host.
+ */
+export function canonicalizeTarget(input, { method = null } = {}) {
+  const raw = String(input ?? '').trim();
+  if (!raw) return null;
+  let url = null;
+  try {
+    url = new URL(raw.includes('://') ? raw : `https://${raw}`);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (!host) return null;
+  const pathTemplate = templatePath(url.pathname);
+  const params = [...new Set([...url.searchParams.keys()].map((k) => k.slice(0, 64)))].sort();
+  const isEndpoint = pathTemplate !== '/' || params.length > 0;
+  const m = method ? String(method).toUpperCase().slice(0, 10) : null;
+  // Method is recorded on the asset but never part of its identity: the same
+  // endpoint anchored from a bare URL and from a GET tool call must dedupe.
+  const key = isEndpoint
+    ? `endpoint:${host}${pathTemplate}${params.length ? `?${params.join('&')}` : ''}`
+    : `host:${host}`;
+  return { key, kind: isEndpoint ? 'endpoint' : 'host', host, pathTemplate, params, method: m };
+}
+
+/** Asset key for a target string (see canonicalizeTarget), or null. */
+export function assetKeyFor(input, opts = {}) {
+  return canonicalizeTarget(input, opts)?.key ?? null;
+}
+
+/** Slug for a risk family / bug class: "Access Control" -> "access-control". */
+export function normalizeRiskFamily(value) {
+  const slug = String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug ? slug.slice(0, 64) : null;
+}
+
+export function normalizeActor(value) {
+  const v = String(value ?? '').trim();
+  if (!v || /^(unauth|anonymous|none|no-?auth)$/i.test(v)) return 'unauth';
+  if (/^a$/i.test(v) || /^user[-_ ]?a$/i.test(v) || /^account[-_ ]?a$/i.test(v)) return 'A';
+  if (/^b$/i.test(v) || /^user[-_ ]?b$/i.test(v) || /^account[-_ ]?b$/i.test(v)) return 'B';
+  return null; // unknown actor label: caller decides (frontier only knows unauth/A/B)
+}
+
+/** Deterministic JSON (sorted keys) for hashing tool args / dedup keys. */
+export function stableStringify(value, depth = 0) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (depth > 8) return '"[deep]"';
+  if (Array.isArray(value)) return `[${value.map((v) => stableStringify(v, depth + 1)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1)}`).join(',')}}`;
+}
+
+export function hashValue(value) {
+  return crypto.createHash('sha256').update(typeof value === 'string' ? value : stableStringify(value)).digest('hex');
+}
+
+function cleanText(value, max = GRAPH_CAPS.textChars) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function nowIso(at) {
+  const d = at ? new Date(at) : new Date();
+  return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+}
+
+function boundedPush(list, entry, cap) {
+  list.push(entry);
+  if (list.length > cap) list.splice(0, list.length - cap);
+  return list;
+}
+
+// ---------------------------------------------------------------------------
+// Graph document (pure mutations on a plain object)
+// ---------------------------------------------------------------------------
+
+export function emptyGraph(chatId) {
+  const at = new Date().toISOString();
+  return {
+    version: GRAPH_VERSION,
+    chatId: String(chatId),
+    createdAt: at,
+    updatedAt: at,
+    assets: {}, // key -> asset
+    nodes: {}, // id -> exploration node
+    cells: {}, // cellKey -> frontier cell
+    phases: {}, // phase -> frozen denominator record
+    ingestedRounds: [], // roundIds, ring-capped (idempotent ingest)
+    counters: { toolCalls: 0, tests: 0 },
+  };
+}
+
+function ensureShape(doc, chatId) {
+  const base = emptyGraph(chatId);
+  if (!doc || typeof doc !== 'object') return base;
+  return {
+    ...base,
+    ...doc,
+    assets: doc.assets && typeof doc.assets === 'object' ? doc.assets : {},
+    nodes: doc.nodes && typeof doc.nodes === 'object' ? doc.nodes : {},
+    cells: doc.cells && typeof doc.cells === 'object' ? doc.cells : {},
+    phases: doc.phases && typeof doc.phases === 'object' ? doc.phases : {},
+    ingestedRounds: Array.isArray(doc.ingestedRounds) ? doc.ingestedRounds : [],
+    counters: { toolCalls: 0, tests: 0, ...(doc.counters ?? {}) },
+  };
+}
+
+/**
+ * Insert or refresh one asset in the document. Returns the asset, or null
+ * when the target is unusable / the asset cap is reached (existing assets
+ * always refresh — caps only refuse NEW entries).
+ */
+export function upsertAssetIn(graph, input, { method = null, source = null, at = null } = {}) {
+  const canon = typeof input === 'string' || input == null ? canonicalizeTarget(input, { method }) : input;
+  if (!canon?.key) return null;
+  const ts = nowIso(at);
+  const existing = graph.assets[canon.key];
+  if (existing) {
+    existing.lastSeenAt = ts;
+    existing.seenCount = (existing.seenCount ?? 1) + 1;
+    if (source && !existing.sources.includes(source)) boundedPush(existing.sources, String(source).slice(0, 64), GRAPH_CAPS.sourcesPerAsset);
+    // An endpoint also implies its host asset exists.
+    if (canon.kind === 'endpoint') upsertAssetIn(graph, canon.host, { source, at });
+    return existing;
+  }
+  if (Object.keys(graph.assets).length >= GRAPH_CAPS.assets) return null;
+  const asset = {
+    key: canon.key,
+    kind: canon.kind,
+    host: canon.host,
+    pathTemplate: canon.pathTemplate ?? '/',
+    params: canon.params ?? [],
+    method: canon.method ?? null,
+    firstSeenAt: ts,
+    lastSeenAt: ts,
+    seenCount: 1,
+    sources: source ? [String(source).slice(0, 64)] : [],
+  };
+  graph.assets[canon.key] = asset;
+  if (canon.kind === 'endpoint') upsertAssetIn(graph, canon.host, { source, at });
+  return asset;
+}
+
+function resolveAnchors(graph, anchors, { source = null, at = null } = {}) {
+  const keys = [];
+  for (const anchor of anchors ?? []) {
+    if (!anchor) continue;
+    // Anchors may be asset keys already, or raw targets to canonicalise.
+    const asset = graph.assets[anchor] ?? upsertAssetIn(graph, anchor, { source, at });
+    if (asset && !keys.includes(asset.key)) keys.push(asset.key);
+  }
+  return keys;
+}
+
+function nodeDedupKey(kind, text, anchorKeys) {
+  return hashValue(`${kind}|${cleanText(text).toLowerCase()}|${anchorKeys[0] ?? ''}`);
+}
+
+/**
+ * Add (or merge into) an exploration node. kind: intent|fact|hypothesis|finding.
+ * Anchors are asset keys or raw targets; at least one anchor is required for
+ * hypothesis/finding (a claim about nothing is not hunt state), intent/fact
+ * may be unanchored. Returns { node, created } or null at cap.
+ */
+export function addNodeIn(graph, { kind, text, anchors = [], status = null, severity = null, source = null, provenance = null, at = null } = {}) {
+  if (!NODE_KINDS.includes(kind)) throw errors.validation(`Unknown graph node kind: ${kind}`);
+  const clean = cleanText(text);
+  if (!clean) throw errors.validation('Graph node text is required');
+  const ts = nowIso(at);
+  const anchorKeys = resolveAnchors(graph, anchors, { source, at });
+  if ((kind === 'hypothesis' || kind === 'finding') && !anchorKeys.length) {
+    throw errors.validation(`A ${kind} node must be anchored to an asset (host or URL)`);
+  }
+  const dedupKey = nodeDedupKey(kind, clean, anchorKeys);
+  const existing = Object.values(graph.nodes).find((n) => n.dedupKey === dedupKey);
+  const prov = { at: ts, source: source ? String(source).slice(0, 64) : null, ...(provenance ?? {}) };
+  if (existing) {
+    existing.lastSeenAt = ts;
+    existing.seenCount = (existing.seenCount ?? 1) + 1;
+    for (const k of anchorKeys) if (!existing.anchors.includes(k)) existing.anchors.push(k);
+    boundedPush(existing.provenance, prov, GRAPH_CAPS.provenancePerNode);
+    return { node: existing, created: false };
+  }
+  if (Object.keys(graph.nodes).length >= GRAPH_CAPS.nodes) return null;
+  const node = {
+    id: newId('node'),
+    kind,
+    text: clean,
+    anchors: anchorKeys,
+    dedupKey,
+    status: kind === 'hypothesis' ? (HYPOTHESIS_STATUSES.includes(status) ? status : 'open') : (status ?? 'open'),
+    severity: severity ? String(severity).toLowerCase().slice(0, 16) : null,
+    createdAt: ts,
+    lastSeenAt: ts,
+    seenCount: 1,
+    provenance: [prov],
+    ledger: kind === 'hypothesis' ? [{ at: ts, from: null, to: 'open', reason: 'opened' }] : [],
+  };
+  graph.nodes[node.id] = node;
+  return { node, created: true };
+}
+
+function requireReason(reason, action) {
+  const clean = cleanText(reason, 500);
+  if (clean.length < 3) throw errors.validation(`A reason is required to ${action} a hypothesis (what did the test show?)`);
+  return clean;
+}
+
+/**
+ * Close a hypothesis. Mandatory reason — the ledger is the audit trail that
+ * stops the agent re-chasing refuted ideas or silently dropping live ones.
+ */
+export function closeHypothesisIn(graph, nodeId, { status, reason, at = null } = {}) {
+  const node = graph.nodes[nodeId];
+  if (!node || node.kind !== 'hypothesis') throw errors.notFound('Hypothesis');
+  if (!HYPOTHESIS_STATUSES.includes(status) || status === 'open') {
+    throw errors.validation(`Closing status must be one of: ${HYPOTHESIS_STATUSES.filter((s) => s !== 'open').join(', ')}`);
+  }
+  const cleanReason = requireReason(reason, 'close');
+  if (node.status !== 'open') return { node, changed: false }; // already closed: first close wins
+  const ts = nowIso(at);
+  boundedPush(node.ledger, { at: ts, from: node.status, to: status, reason: cleanReason }, GRAPH_CAPS.ledgerPerNode);
+  node.status = status;
+  node.closedAt = ts;
+  node.closeReason = cleanReason;
+  node.lastSeenAt = ts;
+  return { node, changed: true };
+}
+
+/** Reopen a closed hypothesis (new evidence). Reason mandatory, ledger kept. */
+export function reopenHypothesisIn(graph, nodeId, { reason, at = null } = {}) {
+  const node = graph.nodes[nodeId];
+  if (!node || node.kind !== 'hypothesis') throw errors.notFound('Hypothesis');
+  const cleanReason = requireReason(reason, 'reopen');
+  if (node.status === 'open') return { node, changed: false };
+  const ts = nowIso(at);
+  boundedPush(node.ledger, { at: ts, from: node.status, to: 'open', reason: cleanReason }, GRAPH_CAPS.ledgerPerNode);
+  node.status = 'open';
+  delete node.closedAt;
+  delete node.closeReason;
+  node.lastSeenAt = ts;
+  return { node, changed: true };
+}
+
+export function openHypotheses(graph) {
+  return Object.values(graph?.nodes ?? {})
+    .filter((n) => n.kind === 'hypothesis' && n.status === 'open')
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+
+// ---------------------------------------------------------------------------
+// Frontier (asset x risk-family x actor), frozen per phase
+// ---------------------------------------------------------------------------
+
+export function cellKeyFor(assetKey, riskFamily, actor) {
+  return `${assetKey}|${normalizeRiskFamily(riskFamily) ?? 'general'}|${normalizeActor(actor) ?? 'unauth'}`;
+}
+
+function ensureCell(graph, assetKey, riskFamily, actor, at = null) {
+  const key = cellKeyFor(assetKey, riskFamily, actor);
+  if (graph.cells[key]) return graph.cells[key];
+  if (Object.keys(graph.cells).length >= GRAPH_CAPS.cells) return null;
+  const cell = {
+    key,
+    assetKey,
+    riskFamily: normalizeRiskFamily(riskFamily) ?? 'general',
+    actor: normalizeActor(actor) ?? 'unauth',
+    status: 'untested',
+    outcome: null,
+    testCount: 0,
+    lastTool: null,
+    lastTestedAt: null,
+    createdAt: nowIso(at),
+  };
+  graph.cells[key] = cell;
+  return cell;
+}
+
+/**
+ * Freeze one phase's coverage denominator. First freeze wins: calling again
+ * for the same phase returns the existing record untouched, so the
+ * denominator can never drift mid-phase. Assets default to every asset known
+ * at freeze time (endpoints first — they are the testable surface), capped
+ * so asset x family x actor stays within maxCells.
+ */
+export function freezePhaseIn(graph, { phase, assetKeys = null, riskFamilies = DEFAULT_RISK_FAMILIES, actors = ACTORS, maxCells = GRAPH_CAPS.cells, at = null } = {}) {
+  const phaseKey = String(phase ?? 0);
+  if (graph.phases[phaseKey]) return { phase: graph.phases[phaseKey], frozen: false };
+  const families = [...new Set((riskFamilies ?? []).map(normalizeRiskFamily).filter(Boolean))];
+  const actorList = [...new Set((actors ?? []).map(normalizeActor).filter(Boolean))];
+  if (!families.length || !actorList.length) throw errors.validation('freezePhase needs at least one risk family and one actor');
+  const perAsset = families.length * actorList.length;
+  const maxAssets = Math.max(0, Math.floor(Math.min(maxCells, GRAPH_CAPS.cells) / perAsset));
+  const candidates = (assetKeys ?? Object.values(graph.assets)
+    .sort((a, b) => (a.kind === b.kind ? (b.seenCount ?? 0) - (a.seenCount ?? 0) : a.kind === 'endpoint' ? -1 : 1))
+    .map((a) => a.key)).filter((k) => graph.assets[k]);
+  const chosen = [...new Set(candidates)].slice(0, maxAssets);
+  const cellKeys = [];
+  for (const assetKey of chosen) {
+    for (const family of families) {
+      for (const actor of actorList) {
+        const cell = ensureCell(graph, assetKey, family, actor, at);
+        if (cell) cellKeys.push(cell.key);
+      }
+    }
+  }
+  const record = {
+    phase: phaseKey,
+    frozenAt: nowIso(at),
+    denominator: cellKeys.length,
+    cellKeys,
+    assetKeys: chosen,
+    riskFamilies: families,
+    actors: actorList,
+    truncatedAssets: Math.max(0, new Set(candidates).size - chosen.length),
+  };
+  graph.phases[phaseKey] = record;
+  return { phase: record, frozen: true };
+}
+
+/**
+ * Record one test against a frontier cell. Creates the asset/cell if needed
+ * (work outside a frozen denominator still counts as work — it just does not
+ * change that phase's total). outcome: free text, e.g. 'no-issue',
+ * 'interesting', 'confirmed', 'blocked'.
+ */
+export function recordTestIn(graph, { asset, assetKey = null, method = null, riskFamily = 'general', actor = 'unauth', outcome = 'tested', status = 'tested', tool = null, at = null } = {}) {
+  const resolved = assetKey && graph.assets[assetKey]
+    ? graph.assets[assetKey]
+    : upsertAssetIn(graph, asset ?? assetKey, { method, source: tool, at });
+  if (!resolved) return null;
+  const cell = ensureCell(graph, resolved.key, riskFamily, actor, at);
+  if (!cell) return null;
+  const ts = nowIso(at);
+  cell.status = CELL_STATUSES.includes(status) ? status : 'tested';
+  cell.outcome = cleanText(outcome, 200) || cell.outcome;
+  cell.testCount = (cell.testCount ?? 0) + 1;
+  cell.lastTool = tool ? String(tool).slice(0, 64) : cell.lastTool;
+  cell.lastTestedAt = ts;
+  graph.counters.tests += 1;
+  return cell;
+}
+
+/** Frontier progress. With a phase: only its frozen cells count. Without: all cells. */
+export function frontierStatus(graph, { phase = null, nextLimit = 8 } = {}) {
+  const frozen = phase == null ? null : graph?.phases?.[String(phase)] ?? null;
+  const keys = frozen ? frozen.cellKeys : Object.keys(graph?.cells ?? {});
+  const cells = keys.map((k) => graph.cells[k]).filter(Boolean);
+  const tested = cells.filter((c) => c.status === 'tested').length;
+  const blocked = cells.filter((c) => c.status === 'blocked').length;
+  const skipped = cells.filter((c) => c.status === 'skipped').length;
+  const untestedCells = cells.filter((c) => c.status === 'untested');
+  // Rotation, not march: least-covered asset first, then family/actor order.
+  const coveredByAsset = new Map();
+  for (const c of cells) if (c.status !== 'untested') coveredByAsset.set(c.assetKey, (coveredByAsset.get(c.assetKey) ?? 0) + 1);
+  const next = [...untestedCells]
+    .sort((a, b) => (coveredByAsset.get(a.assetKey) ?? 0) - (coveredByAsset.get(b.assetKey) ?? 0) || a.key.localeCompare(b.key))
+    .slice(0, nextLimit)
+    .map((c) => ({ key: c.key, assetKey: c.assetKey, riskFamily: c.riskFamily, actor: c.actor }));
+  const total = frozen ? frozen.denominator : cells.length;
+  return {
+    phase: frozen ? frozen.phase : null,
+    frozen: Boolean(frozen),
+    total,
+    tested,
+    blocked,
+    skipped,
+    resolved: tested + blocked + skipped,
+    remaining: untestedCells.length,
+    complete: total > 0 && untestedCells.length === 0,
+    next,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Tool-round ingest
+// ---------------------------------------------------------------------------
+
+const TARGET_ARG_KEYS = ['url', 'target', 'host', 'domain', 'endpoint'];
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>\\)\]]+/gi;
+
+/** Best-effort risk family for a tool call (explicit args win). */
+export function riskFamilyForCall(name, args = {}) {
+  const explicit = normalizeRiskFamily(args.riskFamily ?? args.family ?? null);
+  if (explicit) return explicit;
+  if (name === 'get_playbook' || name === 'verify_finding') return normalizeRiskFamily(args.bugClass) ?? 'general';
+  return null; // unknown: asset is recorded, no frontier cell is claimed
+}
+
+/**
+ * Ingest one settled tool round into the document. Idempotent by roundId.
+ * Result-text URLs are only ingested when their host is already known (a call
+ * target or an existing asset) unless allowNewHostsFromResults — web-search
+ * noise must not pollute the graph with out-of-scope hosts.
+ * Returns a small summary; never throws on malformed calls.
+ */
+export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls = [], at = null, allowNewHostsFromResults = false } = {}) {
+  const summary = { ingested: 0, skippedDuplicateRound: false, assets: 0, tests: 0, facts: 0 };
+  if (roundId && graph.ingestedRounds.includes(String(roundId))) {
+    summary.skippedDuplicateRound = true;
+    return summary;
+  }
+  const ts = nowIso(at);
+  const knownHosts = new Set(Object.values(graph.assets).map((a) => a.host));
+  for (const call of Array.isArray(calls) ? calls.slice(0, 100) : []) {
+    if (!call || typeof call !== 'object') continue;
+    const name = String(call.name ?? call.tool ?? 'tool').slice(0, 64);
+    const args = call.args && typeof call.args === 'object' ? call.args : {};
+    const ok = call.ok !== false && call.result?.ok !== false;
+    graph.counters.toolCalls += 1;
+    summary.ingested += 1;
+    const provenance = { tool: name, roundId: roundId ? String(roundId) : null, phase, argsHash: hashValue(args).slice(0, 16), ok };
+
+    let primaryAsset = null;
+    for (const key of TARGET_ARG_KEYS) {
+      if (typeof args[key] !== 'string' || !args[key]) continue;
+      const asset = upsertAssetIn(graph, args[key], { method: args.method ?? null, source: name, at: ts });
+      if (asset) {
+        summary.assets += 1;
+        knownHosts.add(asset.host);
+        primaryAsset ??= asset;
+      }
+      break; // first target-ish arg is the call's target
+    }
+
+    const family = riskFamilyForCall(name, args);
+    const actor = normalizeActor(args.actor ?? args.authAs ?? call.actor) ?? 'unauth';
+    // Consulting a playbook is not testing: it must not claim a frontier cell.
+    if (primaryAsset && family && ok && name !== 'get_playbook') {
+      const cell = recordTestIn(graph, {
+        assetKey: primaryAsset.key, riskFamily: family, actor,
+        outcome: call.outcome ?? 'tested', tool: name, at: ts,
+      });
+      if (cell) summary.tests += 1;
+    }
+
+    // URLs the tool reported back: same-host (known) endpoints are new surface.
+    const resultText = typeof call.result === 'string' ? call.result : stableStringify(call.result ?? '').slice(0, 20000);
+    const found = resultText.match(URL_IN_TEXT_RE) ?? [];
+    let added = 0;
+    for (const rawUrl of found) {
+      if (added >= 50) break;
+      const host = canonicalHost(rawUrl);
+      if (!host || (!allowNewHostsFromResults && !knownHosts.has(host))) continue;
+      const before = Object.keys(graph.assets).length;
+      const asset = upsertAssetIn(graph, rawUrl.replace(/[.,;]+$/, ''), { source: name, at: ts });
+      if (asset && Object.keys(graph.assets).length > before) { summary.assets += 1; added += 1; }
+    }
+
+    // A short, explicit observation from the caller becomes a fact node.
+    if (typeof call.fact === 'string' && call.fact.trim()) {
+      const addedNode = addNodeIn(graph, {
+        kind: 'fact', text: call.fact,
+        anchors: primaryAsset ? [primaryAsset.key] : [],
+        source: name, provenance, at: ts,
+      });
+      if (addedNode?.created) summary.facts += 1;
+    }
+  }
+  if (roundId) boundedPush(graph.ingestedRounds, String(roundId), GRAPH_CAPS.ingestedRounds);
+  graph.updatedAt = ts;
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Brief + guard (pure, prompt-sized)
+// ---------------------------------------------------------------------------
+
+/** Compact graph brief for prompt injection. Bounded by maxChars. */
+export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefChars } = {}) {
+  if (!graph) return '';
+  const assets = Object.values(graph.assets ?? {});
+  const nodes = Object.values(graph.nodes ?? {});
+  const frontier = frontierStatus(graph, { phase, nextLimit: 5 });
+  const open = openHypotheses(graph);
+  const findings = nodes.filter((n) => n.kind === 'finding');
+  const intents = nodes.filter((n) => n.kind === 'intent' && n.status === 'open');
+  const facts = nodes.filter((n) => n.kind === 'fact').slice(-5);
+  const lines = [
+    `[hunt graph] assets=${assets.length} nodes=${nodes.length} tests=${graph.counters?.tests ?? 0}` +
+      (frontier.total ? ` frontier=${frontier.resolved}/${frontier.total}${frontier.frozen ? ` (phase ${frontier.phase}, frozen)` : ''}` : ' frontier=not-frozen') +
+      ` open-hypotheses=${open.length} findings=${findings.length}`,
+  ];
+  const topAssets = [...assets].sort((a, b) => (b.seenCount ?? 0) - (a.seenCount ?? 0)).slice(0, 8);
+  if (topAssets.length) lines.push(`Assets: ${topAssets.map((a) => a.key.replace(/^(host|endpoint):/, '')).join(' · ')}`);
+  if (intents.length) lines.push(`Open intents: ${intents.slice(0, 4).map((n) => cleanText(n.text, 120)).join(' | ')}`);
+  if (open.length) {
+    lines.push('Open hypotheses (close each with a reason, or test it):');
+    for (const h of open.slice(0, 6)) lines.push(`- [${h.id}] ${cleanText(h.text, 160)}${h.anchors[0] ? ` @ ${h.anchors[0].replace(/^(host|endpoint):/, '')}` : ''}`);
+  }
+  if (facts.length) lines.push(`Recent facts: ${facts.map((f) => cleanText(f.text, 120)).join(' | ')}`);
+  if (frontier.next.length) {
+    lines.push(`Frontier next: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`);
+  }
+  const text = lines.join('\n');
+  return text.length <= maxChars ? text : `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/**
+ * Guard view for the keep-hunting decision: a hunt is only "done" when the
+ * frozen frontier is resolved AND no hypothesis is still open.
+ */
+export function guardState(graph, { phase = null } = {}) {
+  const frontier = frontierStatus(graph, { phase });
+  const open = openHypotheses(graph);
+  return {
+    frontier,
+    openHypotheses: open.map((n) => ({ id: n.id, text: n.text, anchors: n.anchors, createdAt: n.createdAt })),
+    openHypothesisCount: open.length,
+    complete: frontier.complete && open.length === 0,
+    hasWork: frontier.remaining > 0 || open.length > 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (locked, atomic, per-user/per-hunt file)
+// ---------------------------------------------------------------------------
+
+export function graphPath(userId, chatId) {
+  return getStore().userPath(userId, `hunts/${safeSegment(chatId)}/graph.json`);
+}
+
+export async function loadGraph(userId, chatId) {
+  const doc = await getStore().readJsonFile(graphPath(userId, chatId), null).catch(() => null);
+  return ensureShape(doc, chatId);
+}
+
+/** Locked read-modify-write. `mutator(graph)` may return a value. */
+export async function withHuntGraph(userId, chatId, mutator) {
+  const store = getStore();
+  const file = graphPath(userId, chatId);
+  return store.withLock(file, async () => {
+    const graph = ensureShape(await store.readJsonFile(file, null).catch(() => null), chatId);
+    const result = await mutator(graph);
+    graph.updatedAt = new Date().toISOString();
+    await store.writeJsonFile(file, graph);
+    return result;
+  });
+}
+
+export const upsertAsset = (userId, chatId, input, opts) =>
+  withHuntGraph(userId, chatId, (g) => upsertAssetIn(g, input, opts));
+
+export const recordIntent = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => addNodeIn(g, { ...opts, kind: 'intent' }));
+export const recordFact = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => addNodeIn(g, { ...opts, kind: 'fact' }));
+export const recordHypothesisNode = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => addNodeIn(g, { ...opts, kind: 'hypothesis' }));
+export const recordFindingNode = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => addNodeIn(g, { ...opts, kind: 'finding' }));
+
+export const closeHypothesis = (userId, chatId, nodeId, opts) =>
+  withHuntGraph(userId, chatId, (g) => closeHypothesisIn(g, nodeId, opts));
+export const reopenHypothesis = (userId, chatId, nodeId, opts) =>
+  withHuntGraph(userId, chatId, (g) => reopenHypothesisIn(g, nodeId, opts));
+
+export const freezePhase = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => freezePhaseIn(g, opts));
+export const recordTest = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => recordTestIn(g, opts));
+export const ingestToolRound = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => ingestToolRoundIn(g, opts));
+
+export async function graphBriefFor(userId, chatId, opts = {}) {
+  return graphBrief(await loadGraph(userId, chatId), opts);
+}
+export async function guardStateFor(userId, chatId, opts = {}) {
+  return guardState(await loadGraph(userId, chatId), opts);
+}
+export async function frontierStatusFor(userId, chatId, opts = {}) {
+  return frontierStatus(await loadGraph(userId, chatId), opts);
+}

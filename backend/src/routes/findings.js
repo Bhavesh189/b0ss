@@ -13,6 +13,7 @@ import { parseLimit, pageArray, newestFirst } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { baseScore } from '../lib/cvss.js';
 import { toNode, SEVERITIES } from '../services/warroom.js';
+import { listFindings, countFindings } from '../services/verification.js';
 
 const segment = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 
@@ -40,7 +41,16 @@ export function findingsRoutes() {
       keyOf: (n) => `${n.createdAt}|${n.id}`,
       compare: newestFirst,
     });
-    res.json({ items: page.items.map(toNode), nextCursor: page.nextCursor });
+    // Canonical counts (architecture upgrade): War Room nodes split by
+    // confirmed/suspected, plus — for one hunt — the evidence-store counts
+    // (verified / evidence-bound) that the hunt summary uses.
+    const summary = {
+      warRoomFindings: items.length,
+      confirmed: items.filter((n) => n.status === 'confirmed').length,
+      suspected: items.filter((n) => n.status !== 'confirmed').length,
+      ...(chatId ? { canonical: countFindings(await listFindings(req.userId, chatId).catch(() => [])) } : {}),
+    };
+    res.json({ items: page.items.map(toNode), nextCursor: page.nextCursor, summary });
   }));
 
   r.get('/findings/cvss', validate({

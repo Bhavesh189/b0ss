@@ -80,7 +80,8 @@ test('agent-defined specialist: free-form brief, summary merged into the parent,
   // copy, so the transcript is the proof it was fed back in).
   const parent = await Job.findOne({ kind: 'turn', chatId: chat }).sort({ createdAt: -1 }).lean();
   const merged = (parent.payload?.checkpoint?.messages ?? []).find(
-    (m) => m.role === 'user' && /Sub-agent "Subdomain scan" finished: Sub-agent summary: found 3 subdomains/.test(m.content),
+    // Architecture upgrade: the summary arrives framed as untrusted data.
+    (m) => m.role === 'user' && /Sub-agent "Subdomain scan" finished:/.test(m.content) && m.content.includes('UNTRUSTED_TOOL_OUTPUT') && /Sub-agent summary: found 3 subdomains/.test(m.content),
   );
   assert.ok(merged, 'sub-agent summary was merged into the parent transcript');
   // …and the child's spend rolled up onto the parent job.

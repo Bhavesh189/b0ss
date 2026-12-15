@@ -408,6 +408,7 @@ function FindingsTab() {
   const calcInputRef = useRef(null);
   const list = useAsync(() => api.findings.list({ severity: severity === 'all' ? undefined : severity }), [severity]);
   const items = list.data?.items ?? [];
+  const summary = list.data?.summary ?? null;
   const selected = items.find((f) => f.id === selectedId) ?? null;
 
   const useInCalculator = (value) => {
@@ -419,6 +420,14 @@ function FindingsTab() {
   return (
     <div className="findings">
       <CvssCalculator vector={vector} onVectorChange={setVector} inputRef={calcInputRef} />
+
+      {summary && (
+        <p className="findings-summary">
+          {t('warRoom.status.confirmed')}: <strong>{summary.confirmed}</strong>
+          {' · '}
+          {t('warRoom.status.suspected')}: <strong>{summary.suspected}</strong>
+        </p>
+      )}
 
       <div className="findings-filters" role="group" aria-label={t('warRoom.legend')}>
         {['all', ...FINDING_SEVERITIES].map((s) => (
@@ -451,6 +460,7 @@ function FindingsTab() {
                   ) : (
                     <span>{t('warRoom.findings.notScored')}</span>
                   )}
+                  {['suspected', 'confirmed'].includes(f.status) && <span className="findings-item__status">{t(`warRoom.status.${f.status}`)}</span>}
                   {f.target && <span className="findings-item__target">{f.target}</span>}
                 </span>
               </button>

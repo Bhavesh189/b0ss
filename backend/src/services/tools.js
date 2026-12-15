@@ -15,7 +15,7 @@ import { config } from '../config/env.js';
 import { maskServerSecrets } from '../lib/redact.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
-import { assertInScope, assertPublicHost, isInScope, hostOf, safeFetch, resolveScope } from './scope.js';
+import { assertInScope, assertPublicHost, isInScope, hostOf, safeFetch, resolveScope, rawHttpTransport } from './scope.js';
 import { searchMessages, setAgentReaction, allMessages, REACTION_EMOJI } from './chats.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
@@ -30,6 +30,10 @@ import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore
 import { getStore, userData } from '../storage/userData.js';
 import { recordHypothesis, dropLead } from './reasoningLoop.js';
 import * as recon from './recon.js';
+import { NoiseGovernor, ToolCallCache, isCacheableCall, scopeCheckedFetch, parseRetryAfterMs } from './brakes.js';
+import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUrl } from './evidence.js';
+import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses } from './huntGraph.js';
+import { runDifferential } from './differential.js';
 
 // ---------------------------------------------------------------------------
 // Activity + audit log (per-user JSONL, one file per month)
@@ -61,6 +65,164 @@ export async function listActivity(userId, { limit = 50 } = {}) {
   }
   out.sort((a, b) => (a.at < b.at ? 1 : -1));
   return out.slice(0, limit);
+}
+
+
+// ---------------------------------------------------------------------------
+// Per-hunt runtime brakes (architecture upgrade): noise governor + duplicate
+// tool-call cache, shared by the parent turn and its sub-agents (same
+// user+chat), snapshot-able into the job checkpoint so a paused/resumed hunt
+// keeps its backoff and cache. In-memory only, capped — the 1 GB VM never
+// accumulates runtimes for old hunts.
+// ---------------------------------------------------------------------------
+
+export const GOVERNOR_DEFAULTS = Object.freeze({ capacity: 30, refillPerSec: 5, baseBackoffMs: 5000, maxBackoffMs: 300000 });
+const RUNTIME_MAX = 50;
+const huntRuntimes = new Map(); // `${userId}:${chatId}` -> { governor, cache, lastUsed }
+
+export function huntRuntimeFor(userId, chatId, overrides = {}) {
+  if (overrides.governor || overrides.cache) {
+    return { governor: overrides.governor ?? new NoiseGovernor(GOVERNOR_DEFAULTS), cache: overrides.cache ?? new ToolCallCache() };
+  }
+  if (!chatId) return { governor: new NoiseGovernor(GOVERNOR_DEFAULTS), cache: new ToolCallCache() };
+  const key = `${userId}:${chatId}`;
+  let runtime = huntRuntimes.get(key);
+  if (!runtime) {
+    if (huntRuntimes.size >= RUNTIME_MAX) {
+      const oldest = [...huntRuntimes.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
+      if (oldest) huntRuntimes.delete(oldest[0]);
+    }
+    runtime = { governor: new NoiseGovernor(GOVERNOR_DEFAULTS), cache: new ToolCallCache(), lastUsed: Date.now() };
+    huntRuntimes.set(key, runtime);
+  }
+  runtime.lastUsed = Date.now();
+  return runtime;
+}
+
+/** Checkpoint-safe snapshot (additive fields; old checkpoints lack them). */
+export function snapshotHuntRuntime(userId, chatId) {
+  if (!chatId) return null;
+  const runtime = huntRuntimes.get(`${userId}:${chatId}`);
+  if (!runtime) return null;
+  return {
+    governor: runtime.governor.snapshot(),
+    cacheEntries: [...runtime.cache.entries.entries()].slice(-100),
+  };
+}
+
+export function restoreHuntRuntime(userId, chatId, snapshot) {
+  if (!chatId || !snapshot) return huntRuntimeFor(userId, chatId);
+  const runtime = huntRuntimeFor(userId, chatId);
+  if (snapshot.governor) runtime.governor = NoiseGovernor.restore(snapshot.governor, GOVERNOR_DEFAULTS);
+  if (Array.isArray(snapshot.cacheEntries)) {
+    for (const [key, entry] of snapshot.cacheEntries.slice(-100)) {
+      if (typeof key === 'string' && entry && typeof entry === 'object' && 'result' in entry) {
+        runtime.cache.entries.set(key, { result: entry.result, at: Number(entry.at) || Date.now() });
+      }
+    }
+  }
+  return runtime;
+}
+
+/** Tools that touch a target host: the noise governor applies in runTool. */
+export const TARGET_FACING_TOOLS = new Set([
+  'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
+  'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
+  'discover_params', 'run_command', 'run_script', 'differential_test',
+]);
+/** Self-governed: they pass the governor into scopeCheckedFetch per hop. */
+const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test']);
+/** Scope-checked tools whose cached result must re-verify scope before reuse. */
+const SCOPE_CHECKED_TOOLS = new Set([
+  'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
+  'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
+  'discover_params', 'differential_test',
+]);
+
+export function targetHostForCall(name, args = {}) {
+  const raw = args.url ?? args.target ?? args.host ?? args.domain ?? null;
+  if (raw) return hostOf(raw);
+  if (name === 'run_command' || name === 'run_script') {
+    const target = (args.args ?? []).find((a) => typeof a === 'string' && (a.includes('://') || a.includes('.')));
+    return target ? hostOf(target) : '';
+  }
+  return '';
+}
+
+function cacheableHere(name, args) {
+  if (!isCacheableCall(name, args)) return false;
+  // Authenticated reads are never served from cache: auth state can change,
+  // and a cached response must not outlive the credential that produced it.
+  if (args.vaultRef) return false;
+  const headers = args.headers ?? {};
+  if (Object.keys(headers).some((k) => /^(authorization|cookie)$/i.test(k))) return false;
+  return true;
+}
+
+/**
+ * One HTTP hop for scopeCheckedFetch: SSRF-checked, time/size capped, never
+ * follows redirects itself (the wrapper scope-checks every hop first).
+ */
+export async function singleHopTransport(target, opts = {}) {
+  return rawHttpTransport(target, opts);
+}
+
+/**
+ * Record-only scope validation: when the hunt's scope is known and a record
+ * names a target outside it, say so. Returns { known, inScope } — unknown
+ * scope (nothing linked yet) never blocks recording.
+ */
+export async function recordScopeCheck(userId, chatId, target) {
+  const host = hostOf(target ?? '');
+  if (!host) return { known: false, inScope: null };
+  const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
+  if (!scope.assets?.length) return { known: false, inScope: null };
+  return { known: true, inScope: await isInScope(userId, target, { chatId }) };
+}
+
+/** Sync one hypothesis into the hunt graph (open / close / reopen with reason). */
+export async function syncGraphHypothesis(userId, chatId, { target, hypothesis, status = 'open', reason = null, source = 'record_hypothesis' } = {}) {
+  if (!chatId || !hypothesis) return null;
+  return withHuntGraph(userId, chatId, (graph) => {
+    const { node } = addNodeIn(graph, {
+      kind: 'hypothesis',
+      text: hypothesis,
+      anchors: target ? [target] : [],
+      source,
+      provenance: { via: source },
+    }) ?? {};
+    if (!node) return null;
+    if (status === 'open') {
+      if (node.status !== 'open') reopenHypothesisIn(graph, node.id, { reason: reason || 'reopened by the agent' });
+    } else if (node.status === 'open') {
+      closeHypothesisIn(graph, node.id, {
+        status,
+        reason: reason || `marked ${status} by the agent (no reason given)`,
+      });
+    }
+    return { id: node.id, status: node.status };
+  }).catch(() => null);
+}
+
+/** Drop matching board leads (hunt-4: dropped hypotheses left board leads open). */
+export async function syncBoardDrop(userId, chatId, { hypothesis = null, reason } = {}) {
+  if (!chatId || !hypothesis) return 0;
+  try {
+    const { listLeads, updateLead } = await import('./huntBoard.js');
+    const norm = (t) => String(t ?? '').trim().toLowerCase();
+    const leads = await listLeads(userId, chatId);
+    let dropped = 0;
+    for (const lead of leads) {
+      if (!['open', 'assigned', 'escalated'].includes(lead.status)) continue;
+      if (norm(lead.hypothesis) === norm(hypothesis) || norm(lead.title) === norm(hypothesis)) {
+        await updateLead(userId, { chatId, leadId: lead.id, status: 'dropped', reason });
+        dropped += 1;
+      }
+    }
+    return dropped;
+  } catch {
+    return 0;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -106,11 +268,11 @@ export function buildTools(ctx) {
 
     tool(
       'http_fetch',
-      'Fetch a URL and read the response. ONLY for in-scope targets — the scope guard rejects anything else. The result echoes the FULL request you sent (method, URL, headers, body) next to the FULL response (status, headers, body), so you can reason about exactly what happened: for every request, say what you expect to change if you mutate one thing (a header, the method, a parameter, the auth, the content-type, the encoding), then test that one change and record the outcome with record_hypothesis. State-changing methods (PUT/PATCH/DELETE) are for your own test accounts and objects only — never destructive, never another user’s data, never outside the program’s rules.',
+      'Fetch a URL and read the response. ONLY for in-scope targets — the scope guard rejects anything else, and every redirect hop is scope-checked before it is followed (a redirect out of scope is refused, never fetched). The result echoes the FULL request you sent (method, URL, headers, body) next to the FULL response (status, headers, body), so you can reason about exactly what happened: for every request, say what you expect to change if you mutate one thing (a header, the method, a parameter, the auth, the content-type, the encoding), then test that one change and record the outcome with record_hypothesis. Each fetch is captured as redacted evidence — pass its evidenceRef to verify_finding to prove a bug. TRACE is supported for method checks. State-changing methods (PUT/PATCH/DELETE) are for your own test accounts and objects only — never destructive, never another user’s data, never outside the program’s rules.',
       obj(
         {
           url: str('Full URL to fetch'),
-          method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'], description: 'Default GET' },
+          method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE', 'TRACE'], description: 'Default GET' },
           headers: { type: 'object', description: 'Extra request headers' },
           body: str('Request body for POST/PUT/PATCH'),
           vaultRef: str('Optional "vault:<id>" reference: a secret the user supplied via a Secure Vault card, sent as the Authorization header'),
@@ -118,14 +280,48 @@ export function buildTools(ctx) {
         ['url'],
       ),
       async ({ url, method = 'GET', headers = {}, body, vaultRef }) => {
-        await scopeTarget(url);
+        const verb = String(method).toUpperCase();
+        await assertInScope(userId, url, { chatId, method: verb });
         const finalHeaders = { 'User-Agent': 'B0SS-Hunter/1.0 (authorised security research)', ...headers };
         if (vaultRef) {
           const secret = await resolveVaultRef(userId, vaultRef, hostOf(url));
           finalHeaders.Authorization = secret.startsWith('Basic ') || secret.startsWith('Bearer ') || secret.startsWith('Token ') ? secret : `Bearer ${secret}`;
         }
-        const res = await safeFetch(url, { method, headers: finalHeaders, body });
-        const text = res.text();
+        // Scope-checked fetch: deny rules + scope are re-checked before EVERY
+        // redirect hop, and the noise governor brakes per hop (429/503
+        // backoff; a 403 is an authz/WAF answer to read, not a brake signal).
+        const runtime = huntRuntimeFor(userId, chatId, ctx);
+        const fetchOnce = () => scopeCheckedFetch(url, {
+          method: verb,
+          headers: finalHeaders,
+          body,
+          assertScope: (target) => assertInScope(userId, target, { chatId, method: verb }),
+          transport: singleHopTransport,
+          governor: runtime.governor,
+          backoffStatuses: [429, 503],
+        });
+        let res;
+        try {
+          res = await fetchOnce();
+        } catch (err) {
+          // Rate (not backoff): wait briefly for a token instead of failing
+          // the hunt step. A 429 backoff window is respected, never waited out.
+          if (err?.governorReason === 'rate' && err.retryAfterMs <= 3000) {
+            await new Promise((r) => setTimeout(r, err.retryAfterMs));
+            res = await fetchOnce();
+          } else throw err;
+        }
+        const text = typeof res.body === 'string' ? res.body : String(res.body ?? '');
+        // Capture redacted evidence for every fetch: the artefact a finding
+        // later binds to. A capture failure never fails the fetch itself.
+        const evidence = chatId
+          ? await captureHttpEvidence(userId, chatId, {
+              request: { method: verb, url, headers: finalHeaders, body: body ?? '' },
+              response: { status: res.status, headers: res.headers, body: text },
+              tool: 'http_fetch',
+              actor: vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth',
+            }).catch(() => null)
+          : null;
         // Echo the full request next to the full response, so the agent can
         // reason about exactly what it sent. Credential header VALUES are
         // never echoed — the agent knows it used a vault ref or its own header.
@@ -139,7 +335,10 @@ export function buildTools(ctx) {
           headers: res.headers,
           body: text.slice(0, 20000),
           truncated: text.length > 20000,
-          request: { method, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) },
+          finalUrl: redactUrl(res.finalUrl ?? url),
+          hops: (res.hops ?? []).map((h) => ({ url: redactUrl(h.url), status: h.status })),
+          ...(evidence ? { evidenceRef: evidence } : {}),
+          request: { method: verb, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) },
         };
       },
       { action: true },
@@ -247,22 +446,33 @@ export function buildTools(ctx) {
       async ({ url, waitMs = 2000, steps, captureNetwork = true, captureCookies = true, includeBodies = false, maxBodyBytes = 4096, timeoutMs = 60000 }) => {
         await scopeTarget(url);
         const { renderPage, interactWithPage } = await import('./browser.js');
-        if (steps?.length) {
-          return interactWithPage({
-            url,
-            steps,
-            // Authorisation on EVERY hop, not just the first URL: scopeTarget
-            // is assertInScope; assertPublicHost is the SSRF guard.
-            checkScope: async (u) => { await scopeTarget(u); await assertPublicHost(hostOf(u)); },
-            waitMs,
-            captureNetwork,
-            captureCookies,
-            includeBodies,
-            maxBodyBytes,
-            timeoutMs,
-          });
+        const result = steps?.length
+          ? await interactWithPage({
+              url,
+              steps,
+              // Authorisation on EVERY hop, not just the first URL: scopeTarget
+              // is assertInScope; assertPublicHost is the SSRF guard.
+              checkScope: async (u) => { await scopeTarget(u); await assertPublicHost(hostOf(u)); },
+              waitMs,
+              captureNetwork,
+              captureCookies,
+              includeBodies,
+              maxBodyBytes,
+              timeoutMs,
+            })
+          : await renderPage({ url, waitMs, checkScope: (u) => scopeTarget(u) });
+        // Capture the rendered page as redacted evidence (text + status only;
+        // cookies and filled values are never captured).
+        if (result?.ok && chatId) {
+          const evidence = await captureHttpEvidence(userId, chatId, {
+            request: { method: 'GET', url: result.url ?? url, headers: {}, body: '' },
+            response: { status: result.status ?? null, headers: {}, body: result.text ?? '' },
+            tool: 'browser_open',
+            note: result.title ? `title: ${String(result.title).slice(0, 200)}` : null,
+          }).catch(() => null);
+          if (evidence) return { ...result, evidenceRef: evidence };
         }
-        return renderPage({ url, waitMs });
+        return result;
       },
       { action: true },
     ),
@@ -343,10 +553,10 @@ export function buildTools(ctx) {
     // ---- deep hunting: playbooks + verification (self-tooling) ----
     tool(
       'get_playbook',
-      'Get the deep test cases for one bug class against one target: headers/CORS/cookies, auth/session, IDOR/access control, XSS, SSRF, open redirect, injection, info disclosure, subdomain takeover, business logic. Work through the checks instead of surface recon.',
+      'Get the deep test cases for one bug class against one target (42 playbooks: headers/CORS/cookies, auth/session, IDOR/access control, XSS, SSRF, open redirect, injection, SQLi, info disclosure, API exposure, subdomain takeover, business logic, JWT, OAuth, race conditions and more — the full list is in your instructions). Work through the checks instead of surface recon.',
       obj(
         {
-          bugClass: str('One of: headers-cors-cookies, auth-session, idor-access-control, xss, ssrf, open-redirect, injection, info-disclosure, subdomain-takeover, business-logic'),
+          bugClass: str('Playbook id, e.g. headers-cors-cookies, auth-session, idor-access-control, xss, ssrf, open-redirect, injection, sqli, info-disclosure, api-exposure, subdomain-takeover, business-logic, jwt, oauth'),
           target: str('In-scope target, e.g. https://api.example.com/login'),
         },
         ['bugClass'],
@@ -359,7 +569,7 @@ export function buildTools(ctx) {
 
     tool(
       'verify_finding',
-      'Record a candidate finding and say whether you reproduced it. verified ONLY when reproduced=true AND you give the reproduction steps. Anything else is stored as UNVERIFIED — an observation, never a bug. Verified findings also teach the learning memory what worked.',
+      'Record a candidate finding and say whether you reproduced it. Two ways to earn "verified": (1) evidence-bound (preferred): pass evidenceRefs from http_fetch / browser_open / differential_test AND retest (true, or {url, method, headers, body, expectStatus, expectBodyContains}) — B0SS replays the request scope-checked and only a reproduced retest with captured evidence verifies; (2) legacy: reproduced=true AND reproduction steps. Anything else is stored as UNVERIFIED — an observation, never a bug. Verified findings also teach the learning memory what worked.',
       obj(
         {
           title: str('Finding title, e.g. "Reflected XSS on search"'),
@@ -369,13 +579,160 @@ export function buildTools(ctx) {
           evidence: str('What you saw: requests, responses, headers (no secrets)'),
           reproduction: str('Exact steps to reproduce it, so anyone can re-run them'),
           reproduced: { type: 'boolean', description: 'true only if you actually reproduced it with those steps' },
+          evidenceRefs: { type: 'array', description: 'Evidence references captured by http_fetch / browser_open / differential_test (the evidenceRef objects, or their ids)', items: { type: ['object', 'string'] } },
+          retest: { type: ['boolean', 'object'], description: 'true = replay GET target scope-checked; or {url, method, headers, body, expectStatus, expectBodyContains, actor} for the exact bound request. State-changing replays only on your own test accounts/objects.' },
+          requireEvidenceGate: { type: 'boolean', description: 'true = only the evidence+retest gate can verify this finding (no legacy path)' },
         },
         ['title'],
       ),
       async (args) => {
         const { recordFinding } = await import('./verification.js');
-        const record = await recordFinding(userId, chatId, args);
-        return { ok: true, record, note: record.status === 'verified' ? 'Verified and recorded.' : 'Recorded as UNVERIFIED — reproduce it before calling it a bug.' };
+        // Record-only scope validation: a finding about a target outside the
+        // known scope is refused, so the graph/report stay clean.
+        if (args.target) {
+          const check = await recordScopeCheck(userId, chatId, args.target);
+          if (check.known && !check.inScope) {
+            return { ok: false, code: 'out_of_scope', error: `That target is not in scope for this hunt, so no finding was recorded for it. If it is in scope, verify the program / ownership first.` };
+          }
+        }
+        // Validate evidence refs against the artefacts on disk: a made-up or
+        // tampered ref never counts toward the gate.
+        const validRefs = [];
+        const invalidRefs = [];
+        for (const ref of args.evidenceRefs ?? []) {
+          const id = typeof ref === 'string' ? ref : ref?.id;
+          const read = id && chatId ? await readEvidence(userId, chatId, id).catch(() => null) : null;
+          if (read?.ok && read.hashOk) validRefs.push(evidenceRef(read.evidence));
+          else invalidRefs.push(String(id ?? 'unknown'));
+        }
+        let retestRecord = null;
+        if (args.retest) {
+          const spec = args.retest === true ? {} : args.retest;
+          const request = {
+            url: spec.url ?? args.target,
+            method: String(spec.method ?? 'GET').toUpperCase(),
+            headers: spec.headers ?? {},
+            body: spec.body,
+          };
+          if (!request.url) return { ok: false, code: 'validation', error: 'A retest needs a URL (retest.url or target).' };
+          // performRetest scope-checks every hop; an out-of-scope retest
+          // throws forbidden and is surfaced, never recorded as a finding.
+          const runtime = huntRuntimeFor(userId, chatId, ctx);
+          retestRecord = await performRetest(userId, chatId, {
+            request,
+            expect: { status: spec.expectStatus ?? null, bodyContains: spec.expectBodyContains ?? null },
+            actor: spec.actor ?? null,
+            assertScope: async (uid, target) => assertInScope(uid, target, { chatId, method: request.method }),
+            // Scope-check every redirect hop + raw transport (TRACE-safe).
+            transport: (target, opts) => scopeCheckedFetch(target, {
+              ...opts,
+              assertScope: (hop) => assertInScope(userId, hop, { chatId, method: request.method }),
+              transport: singleHopTransport,
+              governor: runtime.governor,
+              backoffStatuses: [429, 503],
+            }),
+          });
+          if (retestRecord.evidenceRef && !validRefs.some((r) => r.id === retestRecord.evidenceRef.id)) {
+            validRefs.push(retestRecord.evidenceRef);
+          }
+        }
+        const evidenceBound = Boolean(args.requireEvidenceGate || (args.evidenceRefs?.length) || args.retest);
+        const record = await recordFinding(userId, chatId, {
+          title: args.title,
+          bugClass: args.bugClass ?? null,
+          severity: args.severity ?? 'low',
+          target: args.target ?? null,
+          evidence: args.evidence ?? '',
+          reproduction: args.reproduction ?? '',
+          reproduced: args.reproduced === true,
+          evidenceRefs: evidenceBound ? validRefs : null,
+          retest: retestRecord,
+          requireEvidenceGate: evidenceBound,
+        });
+        // A verified finding becomes a graph finding node (anchored, deduped).
+        if (record.status === 'verified' && chatId && args.target) {
+          await withHuntGraph(userId, chatId, (graph) => addNodeIn(graph, {
+            kind: 'finding',
+            text: record.title,
+            anchors: [args.target],
+            severity: record.severity,
+            source: 'verify_finding',
+            provenance: { findingId: record.id, evidenceBound: Boolean(record.evidenceRefs?.length && record.retest) },
+          })).catch(() => null);
+        }
+        const gateNote = record.gateMissing?.length
+          ? ` Missing for verified: ${record.gateMissing.join(', ')}. Capture proof with http_fetch (pass its evidenceRef) and retest the bound request.`
+          : '';
+        return {
+          ok: true,
+          record,
+          ...(invalidRefs.length ? { invalidEvidenceRefs: invalidRefs } : {}),
+          note: record.status === 'verified'
+            ? `Verified and recorded${record.evidenceRefs?.length ? ' (evidence-bound)' : ''}.`
+            : `Recorded as UNVERIFIED — reproduce it before calling it a bug.${gateNote}`,
+        };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'differential_test',
+      'A/B differential test: replay the SAME request as unauth / account A / account B and compare status + body in code (broken access control shows up when B or nobody gets what only A should get). Each actor response is captured as redacted evidence; hints are NOT findings — confirm with verify_finding (evidenceRefs + retest). Pass per-actor headers or a vaultRef for A/B. In-scope targets only, every redirect hop scope-checked, noise-governed.',
+      obj(
+        {
+          url: str('Full in-scope URL to replay'),
+          method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE', 'TRACE'], description: 'Default GET' },
+          headers: { type: 'object', description: 'Headers shared by every actor' },
+          body: str('Request body (same for every actor)'),
+          riskFamily: str('Frontier family, e.g. "access-control" (default)'),
+          actors: {
+            type: 'array',
+            description: 'Actors to replay as, e.g. [{label:"unauth"},{label:"A",vaultRef:"vault:…"},{label:"B",headers:{Cookie:"…"}}]. Default unauth + A.',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string', enum: ['unauth', 'A', 'B'] },
+                headers: { type: 'object' },
+                vaultRef: str('Optional "vault:<id>" secret sent as Authorization for this actor'),
+              },
+              required: ['label'],
+              additionalProperties: false,
+            },
+          },
+          ignoreJsonPaths: { type: 'array', items: { type: 'string' }, description: 'JSON paths to ignore in the diff (volatile fields)' },
+        },
+        ['url'],
+      ),
+      async ({ url, method = 'GET', headers = {}, body, riskFamily = 'access-control', actors, ignoreJsonPaths = [] }) => {
+        const verb = String(method).toUpperCase();
+        await assertInScope(userId, url, { chatId, method: verb });
+        const actorSpecs = actors?.length ? actors : [{ label: 'unauth' }, { label: 'A' }];
+        const resolvedActors = [];
+        for (const actor of actorSpecs) {
+          const actorHeaders = { ...(actor.headers ?? {}) };
+          if (actor.vaultRef) {
+            const secret = await resolveVaultRef(userId, actor.vaultRef, hostOf(url));
+            actorHeaders.Authorization = secret.startsWith('Basic ') || secret.startsWith('Bearer ') || secret.startsWith('Token ') ? secret : `Bearer ${secret}`;
+          }
+          resolvedActors.push({ label: actor.label, headers: actorHeaders });
+        }
+        const runtime = huntRuntimeFor(userId, chatId, ctx);
+        const out = await runDifferential(userId, chatId, {
+          request: { method: verb, url, headers, body },
+          actors: resolvedActors,
+          riskFamily,
+          assertScope: (target) => assertInScope(userId, target, { chatId, method: verb }),
+          transport: singleHopTransport,
+          governor: runtime.governor,
+          ignoreJsonPaths,
+        });
+        return {
+          ok: true,
+          ...out,
+          note: out.hints.length
+            ? 'Hints only — not findings. Confirm the data is private to A, then verify_finding with these evidenceRefs and a retest.'
+            : 'No differential hint: actors did not receive the same data. Record the outcome on your hypothesis.',
+        };
       },
       { action: true },
     ),
@@ -386,7 +743,13 @@ export function buildTools(ctx) {
       obj({ text: str('What you saw'), target: str('Target URL or host (optional)'), bugClass: str('Playbook class (optional)') }, ['text']),
       async (args) => {
         const { recordObservation } = await import('./verification.js');
-        return { ok: true, record: await recordObservation(userId, chatId, args) };
+        const record = await recordObservation(userId, chatId, args);
+        const check = args.target ? await recordScopeCheck(userId, chatId, args.target) : { known: false };
+        return {
+          ok: true,
+          record,
+          ...(check.known && !check.inScope ? { scopeWarning: 'That target is outside the known scope — recorded as an observation only, never test it.' } : {}),
+        };
       },
       { action: true },
     ),
@@ -405,12 +768,26 @@ export function buildTools(ctx) {
         ['hypothesis'],
       ),
       async ({ target, phase, hypothesis, status = 'open', reason = null }) => {
+        if (status === 'dropped' && !String(reason ?? '').trim()) {
+          return { ok: false, code: 'validation', error: 'Dropping needs a reason — use drop_lead with the reason it is a dead end.' };
+        }
         const { recordHypothesis } = await import('./reasoningLoop.js');
         const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
         const t = target ?? scope.assets?.[0]?.identifier ?? chatId ?? 'target';
         const p = phase ?? String(job?.payload?.checkpoint?.phase ?? 0);
         const rec = await recordHypothesis(userId, { target: t, phase: p, hypothesis, status, reason, chatId });
-        return { ok: true, hypothesis: rec };
+        // Graph sync: the hypothesis ledger (close only with a reason) is the
+        // structured state the guard reads; board sync on drop (hunt-4 fix).
+        const graphNode = await syncGraphHypothesis(userId, chatId, { target: t, hypothesis, status, reason });
+        const boardDropped = status === 'dropped' ? await syncBoardDrop(userId, chatId, { hypothesis, reason }) : 0;
+        const check = target ? await recordScopeCheck(userId, chatId, target) : { known: false };
+        return {
+          ok: true,
+          hypothesis: rec,
+          ...(graphNode ? { graphNode } : {}),
+          ...(boardDropped ? { boardLeadsDropped: boardDropped } : {}),
+          ...(check.known && !check.inScope ? { scopeWarning: 'That target is outside the known scope — never test it.' } : {}),
+        };
       },
       { action: true },
     ),
@@ -429,18 +806,42 @@ export function buildTools(ctx) {
         ['reason'],
       ),
       async ({ leadId, target, hypothesis, reason, phase }) => {
+        if (!String(reason ?? '').trim()) return { ok: false, code: 'validation', error: 'A reason is required to drop a lead.' };
         if (leadId) {
           const { dropLeadStore } = await import('./huntLeads.js');
           const dropped = await dropLeadStore(userId, chatId, leadId, reason);
-          if (!dropped) return { ok: false, error: 'No open lead with that id.' };
-          return { ok: true, dropped };
+          if (dropped) {
+            const boardDropped = await syncBoardDrop(userId, chatId, { hypothesis: dropped.detail, reason });
+            return { ok: true, dropped, ...(boardDropped ? { boardLeadsDropped: boardDropped } : {}) };
+          }
+          // Board lead ids drop from the board too (specialist leads).
+          try {
+            const { getLead, updateLead } = await import('./huntBoard.js');
+            const boardLead = await getLead(userId, chatId, leadId);
+            if (boardLead && ['open', 'assigned', 'escalated'].includes(boardLead.status)) {
+              const updated = await updateLead(userId, { chatId, leadId, status: 'dropped', reason });
+              const graphNode = await syncGraphHypothesis(userId, chatId, {
+                target: boardLead.target, hypothesis: boardLead.hypothesis, status: 'dropped', reason, source: 'drop_lead',
+              });
+              return { ok: true, dropped: updated, ...(graphNode ? { graphNode } : {}) };
+            }
+          } catch { /* fall through to the honest not-found below */ }
+          return { ok: false, error: 'No open lead with that id.' };
         }
+        if (!hypothesis) return { ok: false, code: 'validation', error: 'Pass leadId, or target + hypothesis, to drop.' };
         const { dropLead } = await import('./reasoningLoop.js');
         const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
         const t = target ?? scope.assets?.[0]?.identifier ?? chatId ?? 'target';
         const p = phase ?? String(job?.payload?.checkpoint?.phase ?? 0);
         const rec = await dropLead(userId, { target: t, phase: p, hypothesis, reason, chatId });
-        return { ok: true, hypothesis: rec };
+        const graphNode = await syncGraphHypothesis(userId, chatId, { target: t, hypothesis, status: 'dropped', reason, source: 'drop_lead' });
+        const boardDropped = await syncBoardDrop(userId, chatId, { hypothesis, reason });
+        return {
+          ok: true,
+          hypothesis: rec,
+          ...(graphNode ? { graphNode } : {}),
+          ...(boardDropped ? { boardLeadsDropped: boardDropped } : {}),
+        };
       },
       { action: true },
     ),
@@ -1292,7 +1693,7 @@ export function buildTools(ctx) {
     // ---- War Room: the attack graph ----
     tool(
       'add_graph_node',
-      'Add what you found to the War Room attack graph: an asset (domain/host/IP), endpoint, tech, or finding (with severity and the evidence). Returns the node id. Same type+label updates the existing node.',
+      'Add what you found to the War Room attack graph: an asset (domain/host/IP), endpoint, tech, or finding (with severity and the evidence). A finding node is suspected unless status=confirmed — only mark confirmed with reproduced proof (verify_finding first); suspected findings are never counted as confirmed bugs. Returns the node id. Same type+label updates the existing node.',
       obj({
         type: { type: 'string', enum: ['asset', 'endpoint', 'tech', 'finding'] },
         label: str('e.g. "api.example.com", "/v1/users/{id}", "nginx 1.18", "IDOR on invoices"'),
@@ -1314,7 +1715,14 @@ export function buildTools(ctx) {
           const sev = args.severity ? ` (${args.severity})` : '';
           await fireRingEvent(userId, chatId, 'finding', `I found something: ${args.label}${sev}. ${String(args.evidence ?? '').slice(0, 300)}`.trim());
         }
-        return { ok: true, created, node: { id: node.id, type: node.type, label: node.label, target: node.target, severity: node.severity, cvssVector: node.cvssVector ?? null, cvssScore: node.cvssScore ?? null, cvssSeverity: node.cvssSeverity ?? null } };
+        const checkTarget = args.target ?? (args.type !== 'tech' ? args.label : null);
+        const check = checkTarget ? await recordScopeCheck(userId, chatId, checkTarget) : { known: false };
+        return {
+          ok: true,
+          created,
+          node: { id: node.id, type: node.type, label: node.label, target: node.target, severity: node.severity, status: node.status ?? null, cvssVector: node.cvssVector ?? null, cvssScore: node.cvssScore ?? null, cvssSeverity: node.cvssSeverity ?? null },
+          ...(check.known && !check.inScope ? { scopeWarning: 'That target is outside the known scope — recorded for the map only, never test it.' } : {}),
+        };
       },
     ),
     tool(
@@ -1359,10 +1767,18 @@ export function buildTools(ctx) {
       }, ['playbookId', 'title', 'hypothesis', 'target']),
       async (args) => {
         try {
+          const check = args.target ? await recordScopeCheck(userId, chatId, args.target) : { known: false };
+          if (check.known && !check.inScope) {
+            return { ok: false, code: 'out_of_scope', error: 'That target is not in scope for this hunt, so the lead was not posted. Never test out-of-scope targets.' };
+          }
           const { postLead } = await import('./huntBoard.js');
           const specialist = job?.title?.startsWith('Specialist:') ? job.title.slice('Specialist: '.length) : 'parent';
           const lead = await postLead(userId, { chatId, ...args, specialist, family: 'parent' });
-          return { ok: true, lead };
+          // Same hypothesis in the hunt graph, so the guard/frontier see it.
+          const graphNode = await syncGraphHypothesis(userId, chatId, {
+            target: args.target, hypothesis: args.hypothesis, status: 'open', source: 'post_lead',
+          });
+          return { ok: true, lead, ...(graphNode ? { graphNode } : {}) };
         } catch (err) {
           return { ok: false, error: err.message ?? 'Could not post the lead' };
         }
@@ -1377,7 +1793,9 @@ export function buildTools(ctx) {
           const { listLeads, rankLeads } = await import('./huntBoard.js');
           const leads = await listLeads(userId, chatId, { ...(status ? { status } : {}) });
           const ranked = rankLeads ? await rankLeads(leads) : leads;
-          return { ok: true, leads: ranked, count: ranked.length };
+          const graph = chatId ? await loadGraph(userId, chatId).catch(() => null) : null;
+          const graphOpen = graph ? openHypotheses(graph).slice(0, 20).map((n) => ({ id: n.id, text: n.text, anchors: n.anchors })) : [];
+          return { ok: true, leads: ranked, count: ranked.length, graphOpenHypotheses: graphOpen };
         } catch (err) {
           return { ok: false, error: err.message ?? 'Could not list the leads' };
         }
@@ -1416,29 +1834,6 @@ export function buildTools(ctx) {
           return { ok: false, error: err.message ?? 'Could not chain the leads' };
         }
       },
-    ),
-    tool(
-      'record_hypothesis',
-      'Record a "what if I change this?" hypothesis for the current phase (open by default). Hypotheses are the hunt\'s working notes: what you suspect, what you still need to test.',
-      obj({
-        target: str('Target URL or host'),
-        phase: str('Hunt phase, e.g. "recon"'),
-        hypothesis: str('The hypothesis, e.g. "What if the search parameter reflects input?"'),
-        status: { type: 'string', enum: ['open', 'confirmed', 'refuted', 'dropped'], description: 'Default open' },
-        reason: str('Why this status (optional)'),
-      }, ['target', 'phase', 'hypothesis']),
-      async (args) => ({ ok: true, hypothesis: await recordHypothesis(userId, { ...args, chatId }) }),
-    ),
-    tool(
-      'drop_lead',
-      'Drop a lead: mark its hypothesis dropped WITH a reason, so the hunt never re-tests the same dead end. The reason is required.',
-      obj({
-        target: str('Target URL or host'),
-        phase: str('Hunt phase, e.g. "recon"'),
-        hypothesis: str('The hypothesis being dropped'),
-        reason: str('Why it is a dead end'),
-      }, ['target', 'phase', 'hypothesis', 'reason']),
-      async (args) => ({ ok: true, hypothesis: await dropLead(userId, { ...args, chatId }) }),
     ),
     // Non-stop hunts only (see services/agent.js): the agent's own signal
     // that the scope is truly exhausted and the hunt may end with a summary.
@@ -1480,15 +1875,78 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
   } catch {
     return { ok: false, error: 'Tool arguments were not valid JSON' };
   }
+  const runtime = huntRuntimeFor(ctx.userId, ctx.chatId, ctx);
   try {
+    // Duplicate tool-call cache (hunt-4: 11 duplicate calls): an identical
+    // read-only call inside the hunt returns the settled result instead of
+    // re-hitting the target. Scope is re-verified before reuse — a cached
+    // result never outlives the authorisation that produced it.
+    if (ctx.chatId && cacheableHere(name, args)) {
+      const hit = runtime.cache.get(name, args);
+      if (hit) {
+        if (SCOPE_CHECKED_TOOLS.has(name)) {
+          const host = targetHostForCall(name, args);
+          if (host && !(await isInScope(ctx.userId, args.url ?? args.target ?? args.host ?? args.domain, { chatId: ctx.chatId }))) {
+            return { ok: false, code: 'forbidden', error: 'That target is not in scope for this hunt (cached result not reused).' };
+          }
+        }
+        await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: true, ms: Date.now() - started });
+        return maskServerSecrets({ ...hit, cached: true, cacheNote: 'Identical call already ran in this hunt — settled result reused, target not re-hit. Change one thing (header/param/method/auth) to test something new.' });
+      }
+    }
+    // Noise governor for target-facing tools (self-governed tools brake per
+    // redirect hop inside scopeCheckedFetch instead). Rate waits briefly;
+    // a 429 backoff window refuses with a retry hint, never hammers.
+    const host = TARGET_FACING_TOOLS.has(name) ? targetHostForCall(name, args) : '';
+    if (host && !SELF_GOVERNED_TOOLS.has(name)) {
+      let gate = runtime.governor.acquire(host);
+      if (!gate.allowed && gate.reason === 'rate' && gate.retryAfterMs <= 3000) {
+        await new Promise((r) => setTimeout(r, gate.retryAfterMs));
+        gate = runtime.governor.acquire(host);
+      }
+      if (!gate.allowed) {
+        const result = {
+          ok: false,
+          code: 'noise_governor',
+          error: gate.reason === 'backoff'
+            ? `Noise governor: ${host} asked us to slow down (429/503 backoff). Work another asset/lead and retry in about ${Math.ceil(gate.retryAfterMs / 1000)}s.`
+            : `Noise governor: rate limit for ${host}; retry in about ${Math.ceil(gate.retryAfterMs / 1000)}s or work another asset meanwhile.`,
+          retryAfterMs: gate.retryAfterMs,
+          governorReason: gate.reason,
+        };
+        await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: false, ms: Date.now() - started, error: result.error });
+        return result;
+      }
+    }
     // Safety net: B0SS's own secrets never reach the model, whatever a tool read.
     const result = maskServerSecrets(await tool.handler(args, ctx));
+    // Feed rate-limit signals back into the governor (403 is an answer to
+    // read — authz/WAF — not a brake signal; 429/503 are).
+    if (host && !SELF_GOVERNED_TOOLS.has(name) && result && typeof result === 'object') {
+      const status = Number(result.status);
+      if (status === 429 || status === 503) {
+        runtime.governor.recordResponse(host, status, {
+          retryAfterMs: parseRetryAfterMs(result.headers?.['retry-after'] ?? result.headers?.['Retry-After']),
+        });
+      } else if (status >= 200 && status < 400) {
+        runtime.governor.recordResponse(host, status, {});
+      }
+    }
+    if (ctx.chatId && cacheableHere(name, args) && result && typeof result === 'object' && !result.waiting) {
+      runtime.cache.set(name, args, result);
+    }
     await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: true, ms: Date.now() - started });
     return result;
   } catch (err) {
     await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: false, ms: Date.now() - started, error: err.message });
     logger.warn({ tool: name, err: err.message }, 'tool failed');
-    return { ok: false, error: maskServerSecrets(err.message ?? 'Tool failed') };
+    return {
+      ok: false,
+      error: maskServerSecrets(err.message ?? 'Tool failed'),
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.retryAfterMs ? { retryAfterMs: err.retryAfterMs } : {}),
+      ...(err.governorReason ? { governorReason: err.governorReason } : {}),
+    };
   }
 }
 
