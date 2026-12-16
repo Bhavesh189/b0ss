@@ -199,6 +199,20 @@ function decide(messages) {
     }
     return { content: '', toolCalls: [{ id: 'call_ht_list1', name: 'list_leads', arguments: JSON.stringify({}) }] };
   }
+  // Frontier completion policy (Cycle 1): the guard rejected the end
+  // because frozen frontier cells are unaccounted for. The cooperative
+  // model closes the groups it genuinely cannot test — actors A/B (no test
+  // accounts in these scripted hunts) and file-handling (no playbook maps
+  // to that family, and the mock target has no file surface) — each with a
+  // recorded reason, then its own branch tries hunt_complete again.
+  const frontierNudge = [...messages].reverse().find((m) => m.role === 'system' && /Frontier cells still unaccounted for/.test(String(m.content)));
+  if (frontierNudge && !hasToolCall(messages, 'close_frontier_cells')) {
+    return { content: '', toolCalls: [
+      { id: 'call_fc_a', name: 'close_frontier_cells', arguments: JSON.stringify({ actor: 'A', reason: 'No test account A was provided for this hunt, so authenticated cells could not be tested.' }) },
+      { id: 'call_fc_b', name: 'close_frontier_cells', arguments: JSON.stringify({ actor: 'B', reason: 'No second test account B was provided for this hunt, so cross-account cells could not be tested.' }) },
+      { id: 'call_fc_fh', name: 'close_frontier_cells', arguments: JSON.stringify({ riskFamily: 'file-handling', reason: 'The target exposes no upload or file-download surface to test.' }) },
+    ] };
+  }
   // Non-stop hunts: report a P1, give a progress reply, then end the hunt
   // with hunt_complete (only when the loop keeps going after the reply).
   if (/non-stop hunt/i.test(user)) {

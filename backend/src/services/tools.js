@@ -32,7 +32,7 @@ import { recordHypothesis, dropLead } from './reasoningLoop.js';
 import * as recon from './recon.js';
 import { NoiseGovernor, ToolCallCache, isCacheableCall, scopeCheckedFetch, parseRetryAfterMs } from './brakes.js';
 import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUrl } from './evidence.js';
-import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses } from './huntGraph.js';
+import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus } from './huntGraph.js';
 import { runDifferential } from './differential.js';
 
 // ---------------------------------------------------------------------------
@@ -1841,8 +1841,39 @@ export function buildTools(ctx) {
     ...(job?.payload?.nonStop
       ? [
           tool(
+            'close_frontier_cells',
+            'Close a group of hunt-graph frontier cells (asset x risk family x actor) WITHOUT testing them, with the reason recorded on every closed cell. Use ONLY where the group genuinely cannot apply or cannot be tested: e.g. actor B when no second test account was provided, a risk family the asset has no surface for (no file handling, no API), or an asset that is bot-walled (status blocked). Name the group with at least one selector — asset (host closes the host and its endpoints), riskFamily, and/or actor. Tested cells are never rewritten. Untested frontier cells block hunt_complete, so every cell must end up tested or closed here with a concrete reason — never close cells just because they are hard or slow.',
+            obj(
+              {
+                asset: str('Asset selector: host (closes host + endpoint cells) or endpoint URL (optional)'),
+                riskFamily: str('Risk-family selector, e.g. file-handling, access-control, business-logic (optional)'),
+                actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Actor selector (optional)' },
+                status: { type: 'string', enum: ['skipped', 'blocked'], description: 'skipped = does not apply here; blocked = cannot be tested (bot wall, no access). Default skipped.' },
+                reason: str('Why this group was not tested — recorded on every closed cell, e.g. "no second test account was provided for this hunt"'),
+              },
+              ['reason'],
+            ),
+            async ({ asset, riskFamily, actor, status, reason }) => {
+              try {
+                const out = await closeFrontierCells(userId, chatId, { asset, riskFamily, actor, status: status ?? 'skipped', reason, by: 'agent' });
+                if (!out.matched) {
+                  return { ok: false, code: 'no_match', error: 'No frontier cells matched that selector — check the asset / riskFamily / actor against the frontier cells in your hunt graph brief.' };
+                }
+                const frontier = frontierStatus(await loadGraph(userId, chatId));
+                return {
+                  ok: true,
+                  ...out,
+                  frontier: { total: frontier.total, accounted: frontier.accounted, unresolved: frontier.unresolved },
+                  note: `Closed ${out.closed} frontier cell(s)${out.backfilled ? ` and recorded the reason on ${out.backfilled} previously reason-less close(s)` : ''} as ${out.status}: ${out.reason}. ${frontier.unresolved} cell(s) still unaccounted for.`,
+                };
+              } catch (err) {
+                return { ok: false, code: 'validation', error: err.message ?? 'Could not close those frontier cells' };
+              }
+            },
+          ),
+          tool(
             'hunt_complete',
-            'End a non-stop hunt: call this ONLY when you have tested everything in scope and there is nothing left worth trying, and you have written the hunt report with write_report first (confirmed findings with proof, plus unverified observations labelled as such — or "no confirmed bugs" when there are none). The hunt then ends with a final summary of all findings.',
+            'End a non-stop hunt: call this ONLY when you have tested everything in scope and there is nothing left worth trying, every hunt-graph frontier cell is tested or closed with a recorded reason (close_frontier_cells), and you have written the hunt report with write_report first (confirmed findings with proof, plus unverified observations labelled as such — or "no confirmed bugs" when there are none). The guard rejects hunt_complete while coverage, leads, hypotheses, or frontier cells are still open. The hunt then ends with a final summary of all findings.',
             obj({ reason: str('Why the hunt is done: what was tested, what is left (nothing), and how many findings were confirmed') }, ['reason']),
             async ({ reason }) => ({
               ok: true,

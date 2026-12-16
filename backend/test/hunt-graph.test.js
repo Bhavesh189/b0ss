@@ -23,6 +23,7 @@ const {
   freezePhaseIn, recordTestIn, frontierStatus, ingestToolRoundIn,
   graphBrief, guardState, loadGraph, ingestToolRound, recordHypothesisNode,
   closeHypothesis, freezePhase, recordTest, guardStateFor,
+  closeFrontierCellsIn, closeFrontierCells, frontierBlocksCompletion, frontierNudgeText,
 } = await import('../src/services/huntGraph.js');
 
 const USER = '0123456789abcdef01234567';
@@ -101,8 +102,10 @@ test('frontier: frozen denominator never drifts, rotation picks least-covered as
   assert.equal(status.remaining, 24, 'outside-set test does not resolve frozen cells');
   recordTestIn(g, { asset: 'https://a.example.com/login', riskFamily: 'xss', actor: 'unauth', outcome: 'no-issue' });
   status = frontierStatus(g, { phase: 1 });
-  assert.equal(status.tested, 1);
-  assert.equal(status.remaining, 23);
+  // Endpoint test rolls up to its parent host cell (Cycle 1), so both the
+  // endpoint cell and the host cell for xss/unauth are tested.
+  assert.equal(status.tested, 2);
+  assert.equal(status.remaining, 22);
   assert.ok(!status.next[0].assetKey.includes('a.example.com/login') || status.next[0].riskFamily !== 'xss');
 });
 
@@ -177,4 +180,153 @@ test('persistence: per-user/per-hunt file, locked wrappers round-trip', async ()
   // Another hunt of the same user is a different graph.
   const other = await loadGraph(USER, chat());
   assert.equal(Object.keys(other.assets).length, 0);
+});
+
+// ---- Cycle 1: coverage-frontier completion policy -------------------------
+// A frozen cell is accounted for only when tested or closed WITH a recorded
+// reason. Untested cells and legacy reason-less closes block completion.
+
+test('frontier policy: untested cells block completion; recorded group closes unblock', () => {
+  const g = emptyGraph('c1');
+  upsertAssetIn(g, 'https://api.example.com/login');
+  freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['auth-session', 'access-control'], actors: ['unauth', 'A', 'B'] });
+  let status = frontierStatus(g, { phase: 1 });
+  assert.equal(status.total, 6);
+  assert.equal(status.unresolved, 6);
+  assert.equal(status.complete, false);
+  assert.equal(frontierBlocksCompletion(status), true, 'shallow completion is blocked');
+  assert.equal(guardState(g, { phase: 1 }).complete, false);
+
+  // Test the unauth cells; A/B remain unaccounted and still block.
+  recordTestIn(g, { assetKey: 'host:api.example.com', riskFamily: 'auth-session', actor: 'unauth', outcome: 'no-issue' });
+  recordTestIn(g, { assetKey: 'host:api.example.com', riskFamily: 'access-control', actor: 'unauth', outcome: 'no-issue' });
+  status = frontierStatus(g, { phase: 1 });
+  assert.equal(status.accounted, 2);
+  assert.equal(status.unresolved, 4);
+  assert.equal(frontierBlocksCompletion(status), true);
+
+  // Close actor groups with recorded reasons: the legitimate exit.
+  const closedA = closeFrontierCellsIn(g, { phase: 1, actor: 'A', reason: 'no test account A was provided for this hunt' });
+  assert.equal(closedA.closed, 2);
+  const closedB = closeFrontierCellsIn(g, { phase: 1, actor: 'B', reason: 'no second test account B was provided for this hunt' });
+  assert.equal(closedB.closed, 2);
+  status = frontierStatus(g, { phase: 1 });
+  assert.equal(status.closedWithReason, 4);
+  assert.equal(status.accounted, 6);
+  assert.equal(status.unresolved, 0);
+  assert.equal(status.complete, true);
+  assert.equal(frontierBlocksCompletion(status), false);
+  assert.equal(guardState(g, { phase: 1 }).complete, true, 'legitimate completion path works');
+  const cell = g.cells['host:api.example.com|auth-session|B'];
+  assert.equal(cell.status, 'skipped');
+  assert.match(cell.closeReason, /no second test account B/);
+  assert.equal(cell.closedBy, 'agent');
+  assert.ok(cell.closedAt);
+});
+
+test('frontier policy: close requires a reason and a selector; tested cells are never rewritten', () => {
+  const g = emptyGraph('c1');
+  upsertAssetIn(g, 'https://api.example.com/login');
+  freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['xss'], actors: ['unauth', 'A'] });
+  assert.throws(() => closeFrontierCellsIn(g, { actor: 'A', reason: '' }), /reason is required/);
+  assert.throws(() => closeFrontierCellsIn(g, { reason: 'closing everything because done' }), /without a selector/);
+  assert.throws(() => closeFrontierCellsIn(g, { actor: 'admin', reason: 'no admin account' }), /Unknown actor/);
+  assert.throws(() => closeFrontierCellsIn(g, { actor: 'A', status: 'tested', reason: 'trust me' }), /only be closed as blocked or skipped/);
+
+  recordTestIn(g, { assetKey: 'host:api.example.com', riskFamily: 'xss', actor: 'unauth', outcome: 'no-issue' });
+  const out = closeFrontierCellsIn(g, { asset: 'api.example.com', reason: 'host retired mid-hunt, DNS gone' });
+  assert.equal(out.matched, 2);
+  assert.equal(out.closed, 1, 'only the untested cell closes');
+  assert.equal(out.testedUntouched, 1, 'tested work stays tested');
+  assert.equal(g.cells['host:api.example.com|xss|unauth'].status, 'tested');
+  assert.equal(g.cells['host:api.example.com|xss|unauth'].closeReason, null);
+
+  // First recorded reason wins.
+  const again = closeFrontierCellsIn(g, { actor: 'A', reason: 'a different story' });
+  assert.equal(again.alreadyClosed, 1);
+  assert.match(g.cells['host:api.example.com|xss|A'].closeReason, /host retired/);
+});
+
+test('frontier policy: legacy reason-less closes do not complete; reason backfill repairs them', () => {
+  const g = emptyGraph('c1');
+  upsertAssetIn(g, 'https://api.example.com/login');
+  freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['xss'], actors: ['unauth'] });
+  // Simulate a pre-policy graph document: skipped with no reason recorded.
+  const cell = g.cells['host:api.example.com|xss|unauth'];
+  cell.status = 'skipped';
+  delete cell.closeReason;
+  let status = frontierStatus(g, { phase: 1 });
+  assert.equal(status.resolved, 1, 'historical display meaning kept');
+  assert.equal(status.closedWithoutReason, 1);
+  assert.equal(status.unresolved, 1);
+  assert.equal(status.complete, false, 'a reason-less skip is not accounted for');
+  assert.equal(frontierBlocksCompletion(status), true);
+  assert.equal(status.next[0].status, 'skipped', 'nudge surface names the unexplained close');
+
+  const out = closeFrontierCellsIn(g, { asset: 'api.example.com', reason: 'no reflected-input surface on this host' });
+  assert.equal(out.backfilled, 1);
+  status = frontierStatus(g, { phase: 1 });
+  assert.equal(status.complete, true);
+  assert.equal(frontierBlocksCompletion(status), false);
+});
+
+test('frontier policy: no frozen frontier keeps old semantics; hypotheses still block independently', () => {
+  const g = emptyGraph('c1');
+  assert.equal(frontierBlocksCompletion(frontierStatus(g, { phase: 9 })), false, 'nothing frozen, nothing blocks');
+  assert.equal(frontierBlocksCompletion(null), false, 'unreadable graph never traps a hunt');
+  upsertAssetIn(g, 'https://api.example.com/login');
+  freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['xss'], actors: ['unauth'] });
+  const { node } = addNodeIn(g, { kind: 'hypothesis', text: 'reflected q param', anchors: ['api.example.com'] });
+  closeFrontierCellsIn(g, { actor: 'unauth', reason: 'static host, no parameters anywhere' });
+  assert.equal(frontierStatus(g, { phase: 1 }).complete, true);
+  assert.equal(guardState(g, { phase: 1 }).complete, false, 'open hypothesis still blocks on its own');
+  closeHypothesisIn(g, node.id, { status: 'refuted', reason: 'q is encoded on every route' });
+  assert.equal(guardState(g, { phase: 1 }).complete, true);
+});
+
+test('frontier policy: host selector closes endpoint cells; phase scope is respected; nudge names exits', async () => {
+  const g = emptyGraph('c1');
+  upsertAssetIn(g, 'https://api.example.com/users/1');
+  freezePhaseIn(g, { phase: 1, riskFamilies: ['access-control'], actors: ['B'] });
+  // host + endpoint assets => 2 cells.
+  assert.equal(frontierStatus(g, { phase: 1 }).total, 2);
+  const out = closeFrontierCellsIn(g, { phase: 1, asset: 'api.example.com', status: 'blocked', reason: 'bot wall 403 on every probe' });
+  assert.equal(out.closed, 2, 'host group includes its endpoint cells');
+  assert.equal(frontierStatus(g, { phase: 1 }).complete, true);
+
+  const nudge = frontierNudgeText(
+    { total: 30, unresolved: 7, phase: '2', next: [{ assetKey: 'host:api.example.com', riskFamily: 'access-control', actor: 'B', status: 'untested' }] },
+    { phase: 2, huntCompleteCalled: true },
+  );
+  assert.match(nudge, /Frontier cells still unaccounted for/);
+  assert.match(nudge, /close_frontier_cells/);
+  assert.match(nudge, /api\.example\.com \[access-control\/B\]/);
+
+  // Persistence wrapper round-trips through the locked file store.
+  const chatId = chat();
+  await freezePhase(USER, chatId, { phase: 1, assetKeys: [], riskFamilies: ['xss'], actors: ['unauth'] }).catch(() => null);
+  const persisted = await closeFrontierCells(USER, chatId, { actor: 'B', reason: 'no account B in this hunt' });
+  assert.equal(persisted.matched, 0, 'no cells frozen yet: honest zero, no invented close');
+});
+
+test('frontier policy: endpoint tests roll up to the frozen host cell', () => {
+  const g = emptyGraph('c1');
+  upsertAssetIn(g, 'api.example.com');
+  freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['xss'], actors: ['unauth'] });
+  assert.equal(frontierStatus(g, { phase: 1 }).unresolved, 1);
+  // Real testing hits an endpoint URL, not the bare host.
+  recordTestIn(g, { asset: 'https://api.example.com/search?q=1', riskFamily: 'xss', actor: 'unauth', outcome: 'no-issue', tool: 'http_fetch' });
+  const status = frontierStatus(g, { phase: 1 });
+  assert.equal(status.tested, 1, 'host cell resolved by the endpoint test');
+  assert.equal(status.complete, true);
+  assert.equal(g.cells['endpoint:api.example.com/search?q|xss|unauth'].status, 'tested');
+});
+
+test('frontier policy: freeze inherits endpoint tests recorded before the freeze', () => {
+  const g = emptyGraph('c1');
+  recordTestIn(g, { asset: 'https://api.example.com/search?q=1', riskFamily: 'xss', actor: 'unauth', outcome: 'no-issue', tool: 'http_fetch' });
+  freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['xss'], actors: ['unauth', 'B'] });
+  const status = frontierStatus(g, { phase: 1 });
+  assert.equal(status.tested, 1, 'unauth host cell inherited the endpoint test');
+  assert.equal(status.unresolved, 1, 'actor B still unaccounted');
 });

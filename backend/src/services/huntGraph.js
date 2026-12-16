@@ -22,7 +22,12 @@
  *    for that phase never changes afterwards, so "covered 37/120" stays
  *    comparable across the phase even as new assets are discovered. New
  *    work outside the frozen set is still recorded, it just does not move
- *    that phase's denominator.
+ *    that phase's denominator. Completion policy (Cycle 1): a frozen cell
+ *    is accounted for only when it was TESTED or closed (blocked/skipped)
+ *    WITH a recorded reason — see closeFrontierCellsIn. Untested cells and
+ *    legacy reason-less closes block hunt completion in the agent guard;
+ *    "we chose not to test this" must be an explicit, recorded decision
+ *    per cell/group, never silent absence.
  *  - Ingest: one settled tool round at a time (batched, idempotent by
  *    roundId), extracting assets + test records with provenance.
  *
@@ -405,6 +410,9 @@ function ensureCell(graph, assetKey, riskFamily, actor, at = null) {
     testCount: 0,
     lastTool: null,
     lastTestedAt: null,
+    closeReason: null,
+    closedBy: null,
+    closedAt: null,
     createdAt: nowIso(at),
   };
   graph.cells[key] = cell;
@@ -435,7 +443,24 @@ export function freezePhaseIn(graph, { phase, assetKeys = null, riskFamilies = D
     for (const family of families) {
       for (const actor of actorList) {
         const cell = ensureCell(graph, assetKey, family, actor, at);
-        if (cell) cellKeys.push(cell.key);
+        if (!cell) continue;
+        cellKeys.push(cell.key);
+        // A host cell frozen AFTER endpoint testing on that host inherits
+        // the tested state (same family/actor): the work already happened,
+        // the denominator just did not exist yet when it did.
+        if (cell.status === 'untested' && graph.assets[assetKey]?.kind === 'host') {
+          const host = graph.assets[assetKey].host;
+          const prior = Object.values(graph.cells).find((c) =>
+            c.key !== cell.key && c.status === 'tested' && c.riskFamily === family && c.actor === actor &&
+            graph.assets[c.assetKey]?.host === host);
+          if (prior) {
+            cell.status = 'tested';
+            cell.outcome = prior.outcome;
+            cell.testCount = prior.testCount ?? 1;
+            cell.lastTool = prior.lastTool;
+            cell.lastTestedAt = prior.lastTestedAt;
+          }
+        }
       }
     }
   }
@@ -458,6 +483,11 @@ export function freezePhaseIn(graph, { phase, assetKeys = null, riskFamilies = D
  * (work outside a frozen denominator still counts as work — it just does not
  * change that phase's total). outcome: free text, e.g. 'no-issue',
  * 'interesting', 'confirmed', 'blocked'.
+ *
+ * Endpoint tests roll up to the parent host cell (same family/actor): a
+ * phase freezes host assets from the scope checklist, while real testing
+ * hits endpoint URLs — without the rollup the frozen host cells could
+ * never resolve and the completion policy would block every hunt.
  */
 export function recordTestIn(graph, { asset, assetKey = null, method = null, riskFamily = 'general', actor = 'unauth', outcome = 'tested', status = 'tested', tool = null, at = null } = {}) {
   const resolved = assetKey && graph.assets[assetKey]
@@ -467,16 +497,60 @@ export function recordTestIn(graph, { asset, assetKey = null, method = null, ris
   const cell = ensureCell(graph, resolved.key, riskFamily, actor, at);
   if (!cell) return null;
   const ts = nowIso(at);
-  cell.status = CELL_STATUSES.includes(status) ? status : 'tested';
-  cell.outcome = cleanText(outcome, 200) || cell.outcome;
-  cell.testCount = (cell.testCount ?? 0) + 1;
-  cell.lastTool = tool ? String(tool).slice(0, 64) : cell.lastTool;
-  cell.lastTestedAt = ts;
+  const finalStatus = CELL_STATUSES.includes(status) ? status : 'tested';
+  const mark = (c) => {
+    c.status = finalStatus;
+    if (c.status === 'tested') {
+      // Real work supersedes an earlier close: the cell is accounted for by
+      // the test itself, and a stale close reason must not linger as if the
+      // cell were still waived.
+      c.closeReason = null;
+      c.closedBy = null;
+      c.closedAt = null;
+    }
+    c.outcome = cleanText(outcome, 200) || c.outcome;
+    c.testCount = (c.testCount ?? 0) + 1;
+    c.lastTool = tool ? String(tool).slice(0, 64) : c.lastTool;
+    c.lastTestedAt = ts;
+  };
+  mark(cell);
+  if (resolved.kind === 'endpoint' && resolved.host) {
+    // Roll up only into an EXISTING host cell (a frozen denominator cell):
+    // creating host cells for every endpoint test would double graph size
+    // for no decision value. freezePhaseIn inherits pre-freeze endpoint
+    // tests when it creates the host cell.
+    const hostCell = graph.cells[cellKeyFor(`host:${resolved.host}`, riskFamily, actor)];
+    if (hostCell && hostCell.key !== cell.key) mark(hostCell);
+  }
   graph.counters.tests += 1;
   return cell;
 }
 
-/** Frontier progress. With a phase: only its frozen cells count. Without: all cells. */
+/** A cell closed without testing (blocked/skipped). */
+export function cellClosedWithoutTest(cell) {
+  return cell?.status === 'blocked' || cell?.status === 'skipped';
+}
+
+/**
+ * A cell is ACCOUNTED FOR when it was tested, or closed with a recorded
+ * reason. A legacy blocked/skipped cell with no reason is not accounted
+ * for: nobody recorded why it was not tested, so completion must not
+ * silently inherit that decision.
+ */
+export function cellAccountedFor(cell) {
+  if (!cell) return false;
+  if (cell.status === 'tested') return true;
+  return cellClosedWithoutTest(cell) && cleanText(cell.closeReason, 500).length >= 3;
+}
+
+/**
+ * Frontier progress. With a phase: only its frozen cells count. Without: all cells.
+ * `resolved`/`remaining` keep their historical display meaning (any
+ * non-untested cell / untested cells); `accounted`/`unresolved` are the
+ * completion-policy numbers: tested + closed-with-reason, and everything
+ * else (untested + legacy reason-less closes). `complete` follows the
+ * policy, so a frontier of reason-less skips is NOT complete.
+ */
 export function frontierStatus(graph, { phase = null, nextLimit = 8 } = {}) {
   const frozen = phase == null ? null : graph?.phases?.[String(phase)] ?? null;
   const keys = frozen ? frozen.cellKeys : Object.keys(graph?.cells ?? {});
@@ -485,13 +559,21 @@ export function frontierStatus(graph, { phase = null, nextLimit = 8 } = {}) {
   const blocked = cells.filter((c) => c.status === 'blocked').length;
   const skipped = cells.filter((c) => c.status === 'skipped').length;
   const untestedCells = cells.filter((c) => c.status === 'untested');
+  const closedWithReason = cells.filter((c) => cellClosedWithoutTest(c) && cellAccountedFor(c)).length;
+  const closedWithoutReason = cells.filter((c) => cellClosedWithoutTest(c) && !cellAccountedFor(c)).length;
+  const unresolvedCells = cells.filter((c) => !cellAccountedFor(c));
   // Rotation, not march: least-covered asset first, then family/actor order.
+  // Untested cells lead; legacy reason-less closes follow so the agent can
+  // record why they were closed (or test them) instead of inheriting them.
   const coveredByAsset = new Map();
   for (const c of cells) if (c.status !== 'untested') coveredByAsset.set(c.assetKey, (coveredByAsset.get(c.assetKey) ?? 0) + 1);
-  const next = [...untestedCells]
-    .sort((a, b) => (coveredByAsset.get(a.assetKey) ?? 0) - (coveredByAsset.get(b.assetKey) ?? 0) || a.key.localeCompare(b.key))
+  const next = [...unresolvedCells]
+    .sort((a, b) =>
+      (a.status === 'untested' ? 0 : 1) - (b.status === 'untested' ? 0 : 1) ||
+      (coveredByAsset.get(a.assetKey) ?? 0) - (coveredByAsset.get(b.assetKey) ?? 0) ||
+      a.key.localeCompare(b.key))
     .slice(0, nextLimit)
-    .map((c) => ({ key: c.key, assetKey: c.assetKey, riskFamily: c.riskFamily, actor: c.actor }));
+    .map((c) => ({ key: c.key, assetKey: c.assetKey, riskFamily: c.riskFamily, actor: c.actor, status: c.status }));
   const total = frozen ? frozen.denominator : cells.length;
   return {
     phase: frozen ? frozen.phase : null,
@@ -500,11 +582,120 @@ export function frontierStatus(graph, { phase = null, nextLimit = 8 } = {}) {
     tested,
     blocked,
     skipped,
+    closedWithReason,
+    closedWithoutReason,
+    accounted: tested + closedWithReason,
+    unresolved: unresolvedCells.length,
     resolved: tested + blocked + skipped,
     remaining: untestedCells.length,
-    complete: total > 0 && untestedCells.length === 0,
+    complete: total > 0 && unresolvedCells.length === 0,
     next,
   };
+}
+
+/**
+ * Whether this frontier blocks hunt completion. Only a frozen, non-empty
+ * denominator blocks: hunts from before the frontier existed (or with no
+ * in-scope assets to freeze) keep their old completion semantics, and a
+ * missing frontier (graph unreadable) never traps a hunt.
+ */
+export function frontierBlocksCompletion(frontier) {
+  return Boolean(frontier?.total > 0 && frontier.unresolved > 0);
+}
+
+/**
+ * Close frontier cells WITHOUT testing them, with a mandatory recorded
+ * reason — the explicit alternative to testing. Selectors pick a group:
+ * asset (host/URL/asset key; a host matches its endpoint cells too),
+ * riskFamily, actor, and/or explicit cellKeys. At least one selector is
+ * required, so there is no blanket "close everything" call: every close
+ * names the group it applies to and why (e.g. actor B — "no second test
+ * account was provided for this hunt").
+ *
+ * Only untested cells transition. Tested cells are never rewritten (work
+ * already done stays work done); a cell already closed WITH a reason
+ * keeps its first reason; a legacy reason-less close gets the reason
+ * backfilled. With `phase`, only that phase's frozen cells are eligible.
+ */
+export function closeFrontierCellsIn(graph, {
+  phase = null, asset = null, assetKey = null, riskFamily = null, actor = null,
+  cellKeys = null, status = 'skipped', reason = null, by = 'agent', at = null,
+} = {}) {
+  const cleanReason = cleanText(reason, 500);
+  if (cleanReason.length < 3) {
+    throw errors.validation('A reason is required to close frontier cells without testing them (why does this group not apply, or what blocks it?)');
+  }
+  if (status !== 'blocked' && status !== 'skipped') {
+    throw errors.validation('Frontier cells can only be closed as blocked or skipped; tested cells are earned by testing');
+  }
+  const family = riskFamily == null ? null : normalizeRiskFamily(riskFamily);
+  if (riskFamily != null && !family) throw errors.validation(`Unknown risk family: ${riskFamily}`);
+  const actorNorm = actor == null ? null : normalizeActor(actor);
+  if (actor != null && !actorNorm) throw errors.validation(`Unknown actor: ${actor} (frontier actors are unauth, A, B)`);
+  const keySet = Array.isArray(cellKeys) && cellKeys.length ? new Set(cellKeys.map(String)) : null;
+  let assetHost = null;
+  let exactAssetKey = null;
+  if (assetKey) {
+    exactAssetKey = String(assetKey);
+  } else if (asset) {
+    const canon = canonicalizeTarget(asset);
+    if (!canon) throw errors.validation(`That does not look like a target host or URL: ${asset}`);
+    // A bare host closes the host's whole group (host + endpoint cells);
+    // a URL with a path closes only that endpoint's cells.
+    if (canon.kind === 'endpoint') exactAssetKey = canon.key;
+    else assetHost = canon.host;
+  }
+  if (!keySet && !exactAssetKey && !assetHost && !family && !actorNorm) {
+    throw errors.validation('Name the group to close: asset, riskFamily, actor, or cellKeys — frontier cells cannot be closed in bulk without a selector');
+  }
+  const frozen = phase == null ? null : graph?.phases?.[String(phase)] ?? null;
+  const eligible = frozen ? new Set(frozen.cellKeys) : null;
+  const ts = nowIso(at);
+  const out = { matched: 0, closed: 0, backfilled: 0, alreadyClosed: 0, testedUntouched: 0, status, reason: cleanReason };
+  for (const cell of Object.values(graph.cells ?? {})) {
+    if (eligible && !eligible.has(cell.key)) continue;
+    if (keySet && !keySet.has(cell.key)) continue;
+    if (exactAssetKey && cell.assetKey !== exactAssetKey) continue;
+    if (assetHost && graph.assets?.[cell.assetKey]?.host !== assetHost) continue;
+    if (family && cell.riskFamily !== family) continue;
+    if (actorNorm && cell.actor !== actorNorm) continue;
+    out.matched += 1;
+    if (cell.status === 'tested') { out.testedUntouched += 1; continue; }
+    if (cellClosedWithoutTest(cell)) {
+      if (cellAccountedFor(cell)) { out.alreadyClosed += 1; continue; }
+      cell.closeReason = cleanReason;
+      cell.closedBy = String(by ?? 'agent').slice(0, 64);
+      cell.closedAt = ts;
+      out.backfilled += 1;
+      continue;
+    }
+    cell.status = status;
+    cell.closeReason = cleanReason;
+    cell.closedBy = String(by ?? 'agent').slice(0, 64);
+    cell.closedAt = ts;
+    out.closed += 1;
+  }
+  graph.updatedAt = ts;
+  return out;
+}
+
+/**
+ * The guard nudge when coverage/leads/hypotheses are done but frontier
+ * cells are still unaccounted for. Names concrete next cells and the two
+ * legitimate exits: test them, or close the group with a recorded reason.
+ */
+export function frontierNudgeText(frontier, { phase = null, huntCompleteCalled = false } = {}) {
+  const head = huntCompleteCalled
+    ? `You called hunt_complete, but the hunt graph frontier is not accounted for yet — ${frontier.unresolved} of ${frontier.total} frozen cells (phase ${phase ?? frontier.phase ?? '?'}) were neither tested nor closed with a recorded reason. Do not end the hunt here.`
+    : `Keep hunting — the coverage checklist is done, but the hunt graph frontier is not accounted for yet: ${frontier.unresolved} of ${frontier.total} frozen cells (phase ${phase ?? frontier.phase ?? '?'}) were neither tested nor closed with a recorded reason.`;
+  const nextCells = (frontier.next ?? []).slice(0, 5)
+    .map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}${c.status && c.status !== 'untested' ? `, ${c.status} without a recorded reason` : ''}]`)
+    .join(' · ');
+  return [
+    `[system] ${head}`,
+    nextCells ? `Frontier cells still unaccounted for (next): ${nextCells}.` : null,
+    `Your next message MUST contain at least one tool call. Either test the next cells with your tools (http_fetch / differential_test / browser_open, as the named actor), or — only where a group genuinely cannot apply, e.g. no test account B was provided, the asset has no such surface, or it is bot-walled — close that group with close_frontier_cells (asset / riskFamily / actor selector) and the concrete reason. The reason is recorded on every closed cell; never close cells just because they are hard or slow. Do not call hunt_complete until every frontier cell is tested or closed with a reason.`,
+  ].filter(Boolean).join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -613,7 +804,7 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
   const facts = nodes.filter((n) => n.kind === 'fact').slice(-5);
   const lines = [
     `[hunt graph] assets=${assets.length} nodes=${nodes.length} tests=${graph.counters?.tests ?? 0}` +
-      (frontier.total ? ` frontier=${frontier.resolved}/${frontier.total}${frontier.frozen ? ` (phase ${frontier.phase}, frozen)` : ''}` : ' frontier=not-frozen') +
+      (frontier.total ? ` frontier=${frontier.accounted}/${frontier.total} accounted${frontier.frozen ? ` (phase ${frontier.phase}, frozen)` : ''}${frontier.unresolved ? `, ${frontier.unresolved} unaccounted (test or close with a reason)` : ''}` : ' frontier=not-frozen') +
       ` open-hypotheses=${open.length} findings=${findings.length}`,
   ];
   const topAssets = [...assets].sort((a, b) => (b.seenCount ?? 0) - (a.seenCount ?? 0)).slice(0, 8);
@@ -633,7 +824,8 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
 
 /**
  * Guard view for the keep-hunting decision: a hunt is only "done" when the
- * frozen frontier is resolved AND no hypothesis is still open.
+ * frozen frontier is accounted for (tested or closed with a reason) AND
+ * no hypothesis is still open.
  */
 export function guardState(graph, { phase = null } = {}) {
   const frontier = frontierStatus(graph, { phase });
@@ -643,7 +835,7 @@ export function guardState(graph, { phase = null } = {}) {
     openHypotheses: open.map((n) => ({ id: n.id, text: n.text, anchors: n.anchors, createdAt: n.createdAt })),
     openHypothesisCount: open.length,
     complete: frontier.complete && open.length === 0,
-    hasWork: frontier.remaining > 0 || open.length > 0,
+    hasWork: frontier.unresolved > 0 || open.length > 0,
   };
 }
 
@@ -694,6 +886,8 @@ export const freezePhase = (userId, chatId, opts) =>
   withHuntGraph(userId, chatId, (g) => freezePhaseIn(g, opts));
 export const recordTest = (userId, chatId, opts) =>
   withHuntGraph(userId, chatId, (g) => recordTestIn(g, opts));
+export const closeFrontierCells = (userId, chatId, opts) =>
+  withHuntGraph(userId, chatId, (g) => closeFrontierCellsIn(g, opts));
 export const ingestToolRound = (userId, chatId, opts) =>
   withHuntGraph(userId, chatId, (g) => ingestToolRoundIn(g, opts));
 

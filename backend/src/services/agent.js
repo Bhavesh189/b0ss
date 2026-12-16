@@ -47,7 +47,7 @@ import { userData } from '../storage/userData.js';
 import { playbookPromptBlock, PLAYBOOKS } from './playbooks.js';
 import { SPECIALISTS, specialistById, buildSpecialistBrief } from './huntTeam.js';
 import { checkCoverage, coverageNudgeText, deeperPassNudgeText, toolActivityFromCall, isOutOfScopeRefusal, buildCoverageChecklist } from './huntCoverage.js';
-import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn } from './huntGraph.js';
+import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText } from './huntGraph.js';
 import { frameUntrusted, untrustedFramingRule } from './brakes.js';
 import { openHuntItems, leadsBlock, nextLead, markTestedLeads } from './huntLeads.js';
 import { costUsd } from '../config/pricing.js';
@@ -95,7 +95,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `RECON-TO-EXPLOIT (decide for yourself, no fixed order): start with recon on your own — subdomain_enum, http_probe, tls_check — then go deeper per target: analyze_js reads a page and its scripts for endpoints, leaked keys, source maps, hidden routes and telling comments; github_recon reads the target org's public code; wayback_urls finds archived URLs that may still live; discover_params finds parameters the app actually reads. Every artefact any of them extracts is saved as a lead for this hunt: follow it up later, or drop it with a reason. A leaked key or endpoint from JS is not trivia — use it: fetch that endpoint, verify that key read-only and non-destructively, per the program rules. Never misuse a leaked key, never use it to read another user's data.`,
     `LEADS: your open leads are read back to you every phase — follow each one up, or drop it with a reason (drop_lead). A lead is a promise: an endpoint to fetch, a key to verify, a parameter to mutate, a comment hint to check. The hunt does not end while leads are open, even when the coverage checklist is complete — when that happens, go deeper: form a NEW hypothesis for the most promising open lead and test it.`,
     `UNTRUSTED CONTENT: ${untrustedFramingRule()}`,
-    `EVIDENCE + GRAPH: http_fetch / browser_open / differential_test capture redacted evidence and return an evidenceRef — pass those refs to verify_finding with a retest to earn an evidence-bound verified finding; a write_report is a report, never a finding, and suspected War Room nodes do not count as confirmed bugs. Use differential_test (unauth / A / B replay) for access-control checks. Your hunt graph brief (assets, frontier, open hypotheses) is read back every phase: close every hypothesis with a reason (confirmed / refuted / drop_lead) or test it — open hypotheses block the hunt from ending. Identical read-only tool calls are cached inside the hunt, and a noise governor brakes per-host rate (429 backoff): when braked, work another asset instead of retrying.`,
+    `EVIDENCE + GRAPH: http_fetch / browser_open / differential_test capture redacted evidence and return an evidenceRef — pass those refs to verify_finding with a retest to earn an evidence-bound verified finding; a write_report is a report, never a finding, and suspected War Room nodes do not count as confirmed bugs. Use differential_test (unauth / A / B replay) for access-control checks. Your hunt graph brief (assets, frontier, open hypotheses) is read back every phase: close every hypothesis with a reason (confirmed / refuted / drop_lead) or test it — open hypotheses block the hunt from ending. Frontier cells (asset x risk family x actor) also block the end: every frozen cell must be tested, or closed as a group with close_frontier_cells and a concrete recorded reason (e.g. no test account B was provided, the asset has no such surface) — never close cells just because they are hard. Identical read-only tool calls are cached inside the hunt, and a noise governor brakes per-host rate (429 backoff): when braked, work another asset instead of retrying.`,
     `REQUEST / RESPONSE REASONING: for every request you make, read the FULL request you sent and the FULL response (status, every header, cookies, body). Before you mutate anything, say what you expect: "if I change this header to X, the server should …; if I change this parameter to Y, …". Then change ONE thing at a time — a header, the method, a parameter, the auth, the content-type, the encoding — and read the new response against your expectation. Record each hypothesis → test → outcome with record_hypothesis (confirmed / refuted) or drop_lead with a reason. Never guess from one probe: compare the baseline response with the mutated one.`,
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
@@ -961,9 +961,11 @@ export async function runTurn(job) {
   // the hunt log. The guard reads this before it lets a hunt end.
   // Open work = extracted leads + hunt-log hypotheses + GRAPH open
   // hypotheses (deduped by text — record_hypothesis writes both stores).
-  // The frozen frontier is read for the nudge/brief; completion still
-  // requires coverage complete + nothing open, so existing paused hunts and
-  // coverage semantics are unchanged.
+  // Frontier completion policy (Cycle 1): frozen frontier cells that were
+  // neither tested nor closed with a recorded reason ALSO block the end —
+  // coverage-complete alone no longer ends a hunt shallow. Hunts with no
+  // frozen frontier (pre-frontier checkpoints, nothing in scope) keep the
+  // old semantics, and an unreadable graph never traps a hunt.
   const guardOpenItems = async () => {
     const open = await openHuntItems(userId, chatId);
     let graphHypotheses = [];
@@ -977,7 +979,29 @@ export async function runTurn(job) {
       frontier = guardState(graph, { phase }).frontier;
     } catch { /* graph is advisory state; never break the guard */ }
     const hypotheses = [...open.hypotheses, ...graphHypotheses];
-    return { leads: open.leads, hypotheses, graphHypotheses, frontier, count: open.leads.length + hypotheses.length };
+    return {
+      leads: open.leads, hypotheses, graphHypotheses, frontier,
+      frontierOpen: frontierBlocksCompletion(frontier) ? frontier.unresolved : 0,
+      count: open.leads.length + hypotheses.length,
+    };
+  };
+  // The one completion predicate, shared by final answers, out-of-scope
+  // refusals, and hunt_complete: checklist complete, nothing open, and
+  // every frozen frontier cell tested or closed with a recorded reason.
+  const huntMayComplete = (coverage, open) =>
+    coverage.complete && open.count === 0 && !frontierBlocksCompletion(open.frontier);
+  // An asset the hunt deliberately will not test (bot wall / out of scope)
+  // closes its frontier cells with that same recorded reason, so the
+  // frontier policy and the coverage skip never disagree. Never throws.
+  const closeFrontierForAsset = async (asset, status, reason) => {
+    if (!chatId || !asset) return null;
+    try {
+      return await withHuntGraph(userId, chatId, (graph) =>
+        closeFrontierCellsIn(graph, { asset, status, reason: String(reason ?? '').slice(0, 500) || status, by: 'guard' }));
+    } catch (err) {
+      logger.debug({ err: err.message }, 'frontier close for skipped asset failed');
+      return null;
+    }
   };
   // The guard's nudge: the oldest most-promising open lead first (deeper
   // pass), else the least-covered uncovered checklist item, rotating assets
@@ -989,11 +1013,16 @@ export async function runTurn(job) {
     if (chosen) lastNudgeAsset = chosen.asset;
     const rotated = chosen && chosen !== coverage.next ? { ...coverage, next: chosen } : coverage;
     const frontierLine = open.frontier?.total
-      ? `\nHunt graph frontier (phase ${phase}, frozen): ${open.frontier.resolved}/${open.frontier.total} cells resolved${open.frontier.next?.length ? `; next cells: ${open.frontier.next.slice(0, 3).map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}` : ''}.`
+      ? `\nHunt graph frontier (phase ${phase}, frozen): ${open.frontier.accounted}/${open.frontier.total} cells accounted for (tested or closed with a reason)${open.frontier.unresolved ? `, ${open.frontier.unresolved} unaccounted` : ''}${open.frontier.next?.length ? `; next cells: ${open.frontier.next.slice(0, 3).map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}` : ''}.`
       : '';
     if (open.count > 0) {
       const lead = nextLead(open.leads);
       return { text: deeperPassNudgeText(rotated, open, lead) + frontierLine, lead: lead ? { id: lead.id, kind: lead.kind, target: lead.target } : null, openCount: open.count };
+    }
+    // Checklist done, nothing open — but frontier cells remain: the nudge
+    // is about the frontier, with its two legitimate exits named.
+    if (coverage.complete && frontierBlocksCompletion(open.frontier)) {
+      return { text: frontierNudgeText(open.frontier, { phase, huntCompleteCalled }), lead: null, openCount: 0 };
     }
     return { text: coverageNudgeText(rotated, { huntCompleteCalled }) + frontierLine, lead: null, openCount: 0 };
   };
@@ -1319,11 +1348,14 @@ export async function runTurn(job) {
           const refusedAsset = coverage.next.asset;
           if (addCoverageSkip(refusedAsset, 'out-of-scope', res.content)) {
             await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: refusedAsset, reason: 'out-of-scope', covered: coverage.covered, total: coverage.total, ...machineSnapshot() });
+            // The refused asset's frontier cells close with the same
+            // recorded reason — out of scope is a decision, not an omission.
+            await closeFrontierForAsset(refusedAsset, 'skipped', `Out of scope for this hunt's program: ${String(res.content ?? '').slice(0, 300)}`);
             coverage = await guardCoverage();
             // Hunter-depth round: the refusal may have completed the
-            // checklist, but open leads still block the end (see below).
+            // checklist, but open leads / frontier cells still block the end.
             const openAfterRefusal = await guardOpenItems();
-            if (coverage.complete && openAfterRefusal.count === 0) {
+            if (huntMayComplete(coverage, openAfterRefusal)) {
               huntOutcome = 'completed';
               huntDoneReason = coverageCompleteReason(coverage);
               break;
@@ -1337,9 +1369,10 @@ export async function runTurn(job) {
         // Hunter-depth round: coverage "complete" does NOT end the hunt
         // while leads / hypotheses are still open — the agent goes deeper
         // (a new hypothesis for the most promising open lead) instead of
-        // stopping on a finished checklist.
+        // stopping on a finished checklist. Frontier policy: unaccounted
+        // frozen cells block the end the same way.
         const open = await guardOpenItems();
-        if (coverage.complete && open.count === 0) {
+        if (huntMayComplete(coverage, open)) {
           huntOutcome = 'completed';
           huntDoneReason = coverageCompleteReason(coverage);
           break;
@@ -1347,15 +1380,15 @@ export async function runTurn(job) {
         if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
           huntOutcome = 'completed';
           huntDoneReason = coverage.complete
-            ? `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with the coverage checklist complete but ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open (most promising: ${open.leads[0] ? `${open.leads[0].kind} ${open.leads[0].target}` : open.hypotheses[0]?.hypothesis ?? 'unknown'}). Coverage ${coverage.covered}/${coverage.total}.`
-            : `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.`;
+            ? `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with the coverage checklist complete but ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open${open.frontierOpen ? ` and ${open.frontierOpen} frontier cells unaccounted for (neither tested nor closed with a reason)` : ''} (most promising: ${open.leads[0] ? `${open.leads[0].kind} ${open.leads[0].target}` : open.hypotheses[0]?.hypothesis ?? 'unknown'}). Coverage ${coverage.covered}/${coverage.total}.`
+            : `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}${open.frontierOpen ? `, ${open.frontierOpen} frontier cells unaccounted for` : ''}.`;
           break;
         }
         nudges += 1;
         totalNudges += 1;
         const nudge = await guardNudge(coverage);
         transcript.push({ role: 'system', content: nudge.text });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, ...machineSnapshot() });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
         await save();
         continue;
       }
@@ -1406,6 +1439,15 @@ export async function runTurn(job) {
           if (addCoverageSkip(result.asset ?? args.target, 'blocked', result.reason ?? args.reason)) {
             await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: result.asset ?? args.target, reason: 'blocked', detail: String(result.reason ?? args.reason ?? '').slice(0, 200), ...machineSnapshot() });
           }
+          // Its frontier cells close as blocked with the same reason.
+          await closeFrontierForAsset(result.asset ?? args.target, 'blocked', `Blocked behind a bot wall: ${String(result.reason ?? args.reason ?? '').slice(0, 300)}`);
+        }
+        // Closing frontier cells with a recorded reason is real progress
+        // toward a legitimate end, so it resets the consecutive-nudge
+        // count like testing does (mark_asset_blocked above does not —
+        // that rule is older and stays).
+        if (tc.name === 'close_frontier_cells' && result?.ok && (result.closed > 0 || result.backfilled > 0)) {
+          roundDidCoverageWork = true;
         }
         turnFiles = addTurnFiles(turnFiles, filesFromToolCall(tc.name, args, result));
         settled.push({ tc, result });
@@ -1494,9 +1536,10 @@ export async function runTurn(job) {
         const coverage = await guardCoverage();
         // Hunter-depth round: hunt_complete is accepted only when the
         // checklist is complete AND nothing is still open (same rule as a
-        // final answer above) — otherwise the agent goes deeper.
+        // final answer above) — otherwise the agent goes deeper. Frontier
+        // policy: unaccounted frozen cells reject hunt_complete too.
         const open = await guardOpenItems();
-        if (coverage.complete && open.count === 0) {
+        if (huntMayComplete(coverage, open)) {
           huntOutcome = 'completed';
           huntDoneReason = done.result.reason ?? coverageCompleteReason(coverage);
           await save();
@@ -1505,8 +1548,8 @@ export async function runTurn(job) {
         if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
           huntOutcome = 'completed';
           huntDoneReason = coverage.complete
-            ? `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open, coverage ${coverage.covered}/${coverage.total}.)`
-            : `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.)`;
+            ? `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open${open.frontierOpen ? `, ${open.frontierOpen} frontier cells unaccounted for (neither tested nor closed with a reason)` : ''}, coverage ${coverage.covered}/${coverage.total}.)`
+            : `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}${open.frontierOpen ? `, ${open.frontierOpen} frontier cells unaccounted for` : ''}.)`;
           await save();
           break;
         }
@@ -1514,7 +1557,7 @@ export async function runTurn(job) {
         totalNudges += 1;
         const nudge = await guardNudge(coverage, { huntCompleteCalled: true });
         transcript.push({ role: 'system', content: nudge.text });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, huntCompleteRejected: true, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, ...machineSnapshot() });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), huntCompleteRejected: true, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
         await save();
         continue;
       }

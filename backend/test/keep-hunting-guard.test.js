@@ -269,9 +269,16 @@ test('guard: an early finish is nudged back until the checklist is complete', as
   assert.equal(playbooks.length, PLAYBOOKS.length, 'every playbook was actually consulted before the hunt ended');
   const fetches = entries.filter((e) => e.kind === 'tool' && e.tool === 'http_fetch');
   assert.equal(fetches.length, PLAYBOOKS.length, 'every playbook was actually tested before the hunt ended');
+  // Frontier completion policy (Cycle 1): coverage-complete alone did not
+  // end the hunt — the untestable frontier groups (actors A/B, file
+  // handling) were closed with recorded reasons first.
+  const frontierCloses = entries.filter((e) => e.kind === 'tool' && e.tool === 'close_frontier_cells');
+  assert.ok(frontierCloses.length >= 2, `frontier groups closed with reasons before completion: ${frontierCloses.length}`);
+  assert.ok(nudges.some((e) => (e.frontierOpen ?? 0) > 0), 'a nudge named unaccounted frontier cells');
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
   assert.match(end.reason, /Coverage checklist complete/);
+  assert.doesNotMatch(end.reason, /accepted after \d+ nudges/, 'hunt completed legitimately, not on the nudge bound');
 });
 
 test('guard: a model that never works ends on the nudge bound, report still written', async () => {
