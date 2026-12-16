@@ -50,7 +50,8 @@ import { checkCoverage, coverageNudgeText, deeperPassNudgeText, toolActivityFrom
 import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText } from './huntGraph.js';
 import { frameUntrusted, untrustedFramingRule } from './brakes.js';
 import { openHuntItems, leadsBlock, nextLead, markTestedLeads, listLeads, openHuntHypotheses, sortOpenLeads } from './huntLeads.js';
-import { authzNudgeText, discoverFromAssetsIn, syncLeadsIn } from './authzMatrix.js';
+import { authzNudgeText, authzNext, blindFeederFor, discoverFromAssetsIn, syncLeadsIn } from './authzMatrix.js';
+import { generateIntents, completionPredicate, planSummary } from './huntPlan.js';
 import { buildPriorityContext } from './huntPriority.js';
 import { listLeads as listBoardLeads } from './huntBoard.js';
 import { listFindings } from './verification.js';
@@ -720,6 +721,57 @@ export async function priorityContextFor(userId, chatId, { coverageActivity = []
 }
 
 /**
+ * Cycle 7 planner SHADOW: generate deterministic intents from current hunt
+ * state into graph.plan (under withHuntGraph's lock only) and log what the
+ * planner would assign, plus how the future completionPredicate reads.
+ * Shadow means exactly that: nothing is assigned, executed, prompted or
+ * blocked from this — huntMayComplete, nudges, scope/governor/spend/
+ * evidence/submission brakes are all unchanged. The ledger is the evidence
+ * base for the supervisor cycle that will assign/check/replan for real.
+ * Never throws; a shadow failure must never break a hunt.
+ */
+export async function shadowPlanIntents(userId, chatId, sources = {}, { epoch = null, completion = {} } = {}) {
+  if (!chatId) return null;
+  try {
+    const out = await withHuntGraph(userId, chatId, (graph) => {
+      const generated = generateIntents(sources, {
+        plan: graph.plan,
+        epoch: Number.isInteger(epoch) ? epoch : null,
+      });
+      return {
+        generated: generated.intents.length,
+        candidates: generated.candidates,
+        skipped: generated.skipped.length,
+        byKind: generated.byKind,
+        intents: generated.intents.slice(0, 20).map((i) => ({
+          id: i.id, kind: i.kind, title: i.title, priorityScore: i.priorityScore,
+        })),
+        summary: planSummary(graph.plan),
+        completion: completionPredicate({ ...completion, plan: graph.plan }),
+      };
+    });
+    // Log only when the planner actually added work — guard reads repeat,
+    // and dedup already keeps the ledger stable between them.
+    if (out.generated > 0) {
+      await appendHuntLog(userId, chatId, {
+        kind: 'plan-shadow', shadow: true, epoch,
+        newIntents: out.generated, candidates: out.candidates, skipped: out.skipped,
+        byKind: out.byKind, intents: out.intents,
+        activeIntents: out.summary.active,
+        boardOpenShadowCount: completion.boardOpen ?? null,
+        completionComplete: out.completion.complete,
+        completionBlockers: out.completion.blockers.map((b) => b.code),
+        note: 'shadow only: intents generated/logged, execution and completion unchanged',
+      }).catch(() => {});
+    }
+    return out;
+  } catch (err) {
+    logger.debug({ err: err.message }, 'planner shadow failed; hunt unaffected');
+    return { generated: 0, candidates: 0, skipped: 0, byKind: {}, intents: [], summary: null, completion: null, error: err.message };
+  }
+}
+
+/**
  * Freeze one phase's graph frontier, seeded from the coverage checklist
  * assets (hunt-program filtered, capped). First freeze wins per phase, so
  * resumes/paused checkpoints never move a denominator. Never throws.
@@ -1098,7 +1150,7 @@ export async function runTurn(job) {
   // coverage-complete alone no longer ends a hunt shallow. Hunts with no
   // frozen frontier (pre-frontier checkpoints, nothing in scope) keep the
   // old semantics, and an unreadable graph never traps a hunt.
-  const guardOpenItems = async () => {
+  const guardOpenItems = async (coverage = null) => {
     const open = await openHuntItems(userId, chatId);
     let graphHypotheses = [];
     let frontier = null;
@@ -1118,18 +1170,74 @@ export async function runTurn(job) {
       }
     } catch { /* graph is advisory state; never break the guard */ }
     const hypotheses = [...open.hypotheses, ...graphHypotheses];
+    // Cycle 7 planner shadow, beside the guard: board leads are learned
+    // and SHADOW-counted here first, and deterministic intents are
+    // generated/logged from frontier next (priorityContext-ordered),
+    // authzNext (leak cells carry their blind feeder), extracted + board
+    // leads, open hypotheses, coverage candidates and findings. This is
+    // observation only — count and huntMayComplete below are UNCHANGED,
+    // so board leads / active intents do not block today's hunt. They do
+    // block huntPlan.completionPredicate, the future supervisor gate;
+    // flipping the live gate before a supervisor assigns/checks/replans
+    // would trap hunts on work nobody runs.
+    const boardLeads = (chatId ? await listBoardLeads(userId, chatId).catch(() => []) : [])
+      .filter((l) => ['open', 'assigned', 'escalated'].includes(l.status));
+    const findings = chatId ? await listFindings(userId, chatId).catch(() => []) : [];
+    let authzNextList = [];
+    try {
+      if (graph) {
+        authzNextList = authzNext(graph, { limit: 8 }).map((cell) => ({
+          ...cell,
+          feeder: cell.state === 'leak' ? blindFeederFor(graph, cell.resourceKey, cell.actor) : null,
+        }));
+      }
+    } catch { /* shadow source only; never break the guard */ }
+    const nearComplete = Boolean(coverage?.complete)
+      && open.leads.length === 0 && hypotheses.length === 0 && boardLeads.length === 0
+      && !frontierBlocksCompletion(frontier) && !authzBlockers?.blocks;
+    const planShadow = await shadowPlanIntents(userId, chatId, {
+      phase, frontier, authzNext: authzNextList,
+      extractedLeads: sortOpenLeads(open.leads, priorityContext),
+      boardLeads, hypotheses, coverage, findings,
+      scopeAssets: coverage?.assets ?? [],
+      // Widen before declaring done, and report once coverage is complete:
+      // both are shadow intents this cycle, not instructions to the model.
+      reconWiden: nearComplete
+        ? { anchors: coverage.assets ?? [], reason: 'coverage, frontier, leads and hypotheses exhausted — widen recon before completion' }
+        : null,
+      reportNeeded: Boolean(coverage?.complete && !reportWritten),
+    }, {
+      epoch: phase,
+      completion: {
+        coverage, frontier,
+        authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
+        extractedOpen: open.leads.length,
+        boardOpen: boardLeads.length,
+        hypothesesOpen: hypotheses.length,
+        findings, reportWritten,
+      },
+    });
     return {
       leads: sortOpenLeads(open.leads, priorityContext),
       hypotheses, graphHypotheses, frontier, priorityContext,
       frontierOpen: frontierBlocksCompletion(frontier) ? frontier.unresolved : 0,
       authz: authzBlockers,
       authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
+      // Shadow only (Cycle 7): counted/logged, never added to count and
+      // never read by huntMayComplete this cycle.
+      boardLeads, boardOpenCount: boardLeads.length,
+      shadowBoardLeadCount: boardLeads.length,
+      planShadow, planCompletion: planShadow?.completion ?? null,
       count: open.leads.length + hypotheses.length,
     };
   };
   // The one completion predicate, shared by final answers, out-of-scope
   // refusals, and hunt_complete: checklist complete, nothing open, and
   // every frozen frontier cell tested or closed with a recorded reason.
+  // Cycle 7: deliberately UNCHANGED — board leads and planner intents are
+  // shadow-counted/logged only until the supervisor cycle can assign,
+  // check and replan them (huntPlan.completionPredicate already includes
+  // both, plus vacuous-scope and widen/replan guards).
   const huntMayComplete = (coverage, open) =>
     coverage.complete && open.count === 0 && !frontierBlocksCompletion(open.frontier)
     && !open.authz?.blocks;
@@ -1151,7 +1259,7 @@ export async function runTurn(job) {
   // so the same asset is never nudged twice running. Frontier state rides
   // along so the planner sees the frozen denominator.
   const guardNudge = async (coverage, { huntCompleteCalled = false } = {}) => {
-    const open = await guardOpenItems();
+    const open = await guardOpenItems(coverage);
     const chosen = chooseNudgeNext(coverage, lastNudgeAsset);
     if (chosen) lastNudgeAsset = chosen.asset;
     const rotated = chosen && chosen !== coverage.next ? { ...coverage, next: chosen } : coverage;
@@ -1514,7 +1622,7 @@ export async function runTurn(job) {
             coverage = await guardCoverage();
             // Hunter-depth round: the refusal may have completed the
             // checklist, but open leads / frontier cells still block the end.
-            const openAfterRefusal = await guardOpenItems();
+            const openAfterRefusal = await guardOpenItems(coverage);
             if (huntMayComplete(coverage, openAfterRefusal)) {
               huntOutcome = 'completed';
               huntDoneReason = coverageCompleteReason(coverage);
@@ -1531,7 +1639,7 @@ export async function runTurn(job) {
         // (a new hypothesis for the most promising open lead) instead of
         // stopping on a finished checklist. Frontier policy: unaccounted
         // frozen cells block the end the same way.
-        const open = await guardOpenItems();
+        const open = await guardOpenItems(coverage);
         if (huntMayComplete(coverage, open)) {
           huntOutcome = 'completed';
           huntDoneReason = coverageCompleteReason(coverage);
@@ -1705,7 +1813,7 @@ export async function runTurn(job) {
         // checklist is complete AND nothing is still open (same rule as a
         // final answer above) — otherwise the agent goes deeper. Frontier
         // policy: unaccounted frozen cells reject hunt_complete too.
-        const open = await guardOpenItems();
+        const open = await guardOpenItems(coverage);
         if (huntMayComplete(coverage, open)) {
           huntOutcome = 'completed';
           huntDoneReason = done.result.reason ?? coverageCompleteReason(coverage);
@@ -1846,7 +1954,7 @@ export async function runTurn(job) {
     const budgetEnded = ['budget_exceeded', 'recharge_required'].includes(code);
     if (nonStop && budgetEnded) {
       const coverage = await guardCoverage().catch(() => null);
-      const open = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
+      const open = await guardOpenItems(coverage).catch(() => ({ leads: [], hypotheses: [], count: 0 }));
       pausedForBalance = {
         reason: code,
         at: new Date().toISOString(),

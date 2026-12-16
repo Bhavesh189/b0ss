@@ -1,0 +1,1155 @@
+/**
+ * Planner intent ledger + deterministic planner (Cycle 7, SHADOW only).
+ *
+ * Bhavesh's architecture: the planner thinks and creates workers, a manager
+ * assigns and checks their work, the planner replans from what came back,
+ * and the hunt never stops on a model's say-so. The audit found the opposite
+ * today: the parent LLM is planner + worker + judge in one, a bounded nudge
+ * count converts refusal into "completed", board leads do not block the end,
+ * graph intent nodes have no lifecycle, and an empty scope can complete
+ * vacuously.
+ *
+ * This cycle is deliberately shadow-safe and additive — NO execution
+ * behaviour flips:
+ *  - This module is pure (no I/O, no LLM, no tool calls). It turns hunt state
+ *    that already exists (frontier next cells, authz matrix next cells,
+ *    extracted + board leads, open hypotheses, coverage candidates,
+ *    findings) into explicit work intents with a lifecycle, and it defines
+ *    the completion predicate a future supervisor will enforce.
+ *  - The ledger lives additively as graph.plan in the per-hunt graph.json
+ *    (graph version stays 1), written only under huntGraph.withHuntGraph's
+ *    lock. Legacy graphs backfill an empty plan.
+ *  - agent.js generates + logs intents beside the keep-hunting guard and
+ *    shadow-counts board leads; huntMayComplete is UNCHANGED this cycle.
+ *    Board leads and active intents block only completionPredicate (the
+ *    future gate), never today's hunt — flipping that before a supervisor
+ *    exists to assign/check/replan would trap hunts on work nobody runs.
+ *  - Brakes are untouched: scope, governor, spend, evidence and submission
+ *    approval rules neither move nor weaken. An intent is a plan record,
+ *    never permission to test anything.
+ *
+ * Lifecycle (transitionIntent enforces it; illegal moves throw):
+ *   queued -> assigned -> running -> review -> accepted -> done
+ *                                          \-> rejected -> requeued -> queued
+ *   queued/assigned/running/requeued -> blocked | deferred | dropped
+ *   blocked -> queued | deferred | dropped
+ *   deferred -> queued | blocked | dropped
+ *   rejected -> dropped
+ * blocked/deferred require a reason (deferred also a deferUntil); dropped
+ * requires a reason AND a basis (attempts exhausted, or inapplicable —
+ * including refuted / out-of-scope). done/dropped are terminal.
+ *
+ * Dedup: an intent's dedupKey hashes kind + anchors + cellKeys + leadRef +
+ * playbook/family/actor + the normalised MUTATION. A non-terminal intent
+ * with the same key suppresses regeneration; so does a dropped or refuted
+ * intent, including after it is pruned into the ledger (tombstone). A done
+ * intent does NOT suppress: if the source is still open after "done", the
+ * planner replans it — that is the never-stops property. A changed mutation
+ * is a different key and therefore new work.
+ */
+import crypto from 'node:crypto';
+import { errors } from '../lib/errors.js';
+
+export const PLAN_VERSION = 1;
+
+export const INTENT_KINDS = [
+  'frontier-cell', 'authz-cell', 'lead', 'hypothesis', 'coverage',
+  'recon-widen', 'verify', 'blind', 'chain', 'report',
+];
+
+export const INTENT_STATUSES = [
+  'queued', 'assigned', 'running', 'review', 'accepted', 'rejected',
+  'requeued', 'blocked', 'deferred', 'done', 'dropped',
+];
+
+/** Terminal: no outgoing transitions. Everything else is active work. */
+export const TERMINAL_STATUSES = ['done', 'dropped'];
+export const ACTIVE_STATUSES = INTENT_STATUSES.filter((s) => !TERMINAL_STATUSES.includes(s));
+
+/** The lifecycle table. transitionIntent is the only way to move. */
+export const INTENT_TRANSITIONS = Object.freeze({
+  queued: ['assigned', 'blocked', 'deferred', 'dropped'],
+  assigned: ['running', 'blocked', 'deferred', 'dropped'],
+  running: ['review', 'blocked', 'deferred', 'dropped'],
+  review: ['accepted', 'rejected'],
+  accepted: ['done'],
+  rejected: ['requeued', 'dropped'],
+  requeued: ['queued', 'blocked', 'deferred', 'dropped'],
+  blocked: ['queued', 'deferred', 'dropped'],
+  deferred: ['queued', 'blocked', 'dropped'],
+  done: [],
+  dropped: [],
+});
+
+/**
+ * Bounded sizes — a plan must never grow without limit (quota + RAM).
+ * intents: hard admission cap (active work is never silently pruned to fit;
+ *   generation refuses new intents at the cap instead).
+ * historyPerIntent / reviews: ring-trimmed to the newest entries.
+ * ledger: terminal-pruning tombstones (dedup memory for dropped/refuted).
+ */
+export const PLAN_CAPS = Object.freeze({
+  intents: 1000,
+  historyPerIntent: 20,
+  reviews: 500,
+  ledger: 1000,
+});
+
+export const DEFAULT_MAX_ATTEMPTS = 3;
+
+/** Deterministic cost estimates per kind (planning hints, not spend caps). */
+const ESTIMATES = {
+  'frontier-cell': { estTokens: 4000, estRequests: 6 },
+  'authz-cell': { estTokens: 4000, estRequests: 4 },
+  lead: { estTokens: 5000, estRequests: 6 },
+  hypothesis: { estTokens: 5000, estRequests: 6 },
+  coverage: { estTokens: 6000, estRequests: 8 },
+  'recon-widen': { estTokens: 8000, estRequests: 12 },
+  verify: { estTokens: 6000, estRequests: 6 },
+  blind: { estTokens: 5000, estRequests: 4 },
+  chain: { estTokens: 8000, estRequests: 8 },
+  report: { estTokens: 6000, estRequests: 0 },
+};
+
+const KIND_BASE_PRIORITY = {
+  blind: 95, chain: 88, verify: 82, 'authz-cell': 75, lead: 68,
+  hypothesis: 62, 'frontier-cell': 55, coverage: 48, 'recon-widen': 35, report: 25,
+};
+
+// ---------------------------------------------------------------------------
+// Small pure helpers (no huntGraph import: huntGraph imports this module)
+// ---------------------------------------------------------------------------
+
+function clean(value, max = 500) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+function cleanList(values, maxItems = 12, maxChars = 300) {
+  const out = [];
+  for (const v of Array.isArray(values) ? values : values == null ? [] : [values]) {
+    const s = clean(v, maxChars);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+function nowIso(at) {
+  const d = at ? new Date(at) : new Date();
+  return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+}
+function clampScore(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
+}
+function hash(text) {
+  return crypto.createHash('sha256').update(String(text)).digest('hex');
+}
+/** Mutation identity: case/space/punctuation-insensitive, word-sensitive. */
+export function normalizeMutation(value) {
+  return clean(value, 500).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function boundedPush(list, entry, cap) {
+  list.push(entry);
+  if (list.length > cap) list.splice(0, list.length - cap);
+  return list;
+}
+const asArray = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]);
+const countOf = (v) => (Array.isArray(v) ? v.length : Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
+
+// ---------------------------------------------------------------------------
+// Plan document shape
+// ---------------------------------------------------------------------------
+
+export function emptyPlan() {
+  return {
+    version: PLAN_VERSION,
+    epoch: 0,
+    intents: {}, // id -> intent
+    reviews: [], // manager accept/reject records, ring-capped
+    ledger: [], // terminal tombstones for dedup after pruning
+    lastReplan: null, // { at, epoch, candidates, newIntents, skipped, byKind }
+    lastWiden: null, // { at, epoch, newIntents }
+  };
+}
+
+/** Normalise a plan document in place (legacy/malformed shapes backfill). */
+export function ensurePlan(plan) {
+  const p = plan && typeof plan === 'object' ? plan : emptyPlan();
+  p.version = PLAN_VERSION;
+  p.epoch = Number.isInteger(p.epoch) && p.epoch >= 0 ? p.epoch : 0;
+  if (Array.isArray(p.intents)) {
+    const byId = {};
+    for (const intent of p.intents) if (intent?.id) byId[intent.id] = intent;
+    p.intents = byId;
+  }
+  if (!p.intents || typeof p.intents !== 'object') p.intents = {};
+  if (!Array.isArray(p.reviews)) p.reviews = [];
+  if (!Array.isArray(p.ledger)) p.ledger = [];
+  if (!p.lastReplan || typeof p.lastReplan !== 'object') p.lastReplan = null;
+  if (!p.lastWiden || typeof p.lastWiden !== 'object') p.lastWiden = null;
+  if (p.reviews.length > PLAN_CAPS.reviews) p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
+  if (p.ledger.length > PLAN_CAPS.ledger) p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
+  return p;
+}
+
+/** Additive backfill on a graph document: graph.plan, version stays 1. */
+export function ensurePlanIn(graph) {
+  if (!graph.plan || typeof graph.plan !== 'object') graph.plan = emptyPlan();
+  return ensurePlan(graph.plan);
+}
+
+export function activeIntents(plan) {
+  return Object.values(ensurePlan(plan).intents)
+    .filter((i) => ACTIVE_STATUSES.includes(i.status));
+}
+
+export function planSummary(plan) {
+  const p = ensurePlan(plan);
+  const byStatus = {};
+  const byKind = {};
+  let active = 0;
+  for (const intent of Object.values(p.intents)) {
+    byStatus[intent.status] = (byStatus[intent.status] ?? 0) + 1;
+    byKind[intent.kind] = (byKind[intent.kind] ?? 0) + 1;
+    if (ACTIVE_STATUSES.includes(intent.status)) active += 1;
+  }
+  return {
+    version: p.version, epoch: p.epoch,
+    intents: Object.keys(p.intents).length, active,
+    terminal: Object.keys(p.intents).length - active,
+    byStatus, byKind,
+    reviews: p.reviews.length, ledger: p.ledger.length,
+    lastReplan: p.lastReplan, lastWiden: p.lastWiden,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Intent construction + dedup identity
+// ---------------------------------------------------------------------------
+
+/**
+ * Dedup identity of a unit of work. Title/priority/estimates are NOT part of
+ * it (rewording a title is not new work); the mutation IS (changing a
+ * different parameter/header/method/actor is new work).
+ */
+export function dedupKeyFor(intent = {}) {
+  const material = [
+    clean(intent.kind, 40),
+    [...cleanList(intent.anchors, 20, 300)].sort().join(','),
+    [...cleanList(intent.cellKeys, 20, 300)].sort().join(','),
+    intent.leadRef ? `${clean(intent.leadRef.store, 40)}:${clean(intent.leadRef.id, 120)}` : '',
+    clean(intent.playbookId, 80),
+    clean(intent.family, 80).toLowerCase(),
+    clean(intent.actor, 40),
+    normalizeMutation(intent.mutation),
+    // Hypothesis work is identified by the hypothesis itself when no lead
+    // reference carries it; other kinds carry identity in anchors/cells.
+    intent.kind === 'hypothesis' ? clean(intent.hypothesis, 500).toLowerCase() : '',
+    intent.sourceRef ? `${clean(intent.sourceRef.store, 40)}:${clean(intent.sourceRef.id, 160)}` : '',
+  ].join('|');
+  return `${clean(intent.kind, 40) || 'intent'}_${hash(material).slice(0, 24)}`;
+}
+
+/**
+ * One intent, every field present. Deterministic id when a plan is given:
+ * derived from the dedup key plus how many intents with that key the plan
+ * (and its ledger) already holds, so a replanned-after-done intent never
+ * overwrites the finished one.
+ */
+export function createIntent(partial = {}, { plan = null, at = null, epoch = null, createdBy = null } = {}) {
+  const kind = clean(partial.kind, 40);
+  if (!INTENT_KINDS.includes(kind)) throw errors.validation(`Unknown intent kind: ${partial.kind}`);
+  const ts = nowIso(at ?? partial.createdAt);
+  const dedupKey = partial.dedupKey ? clean(partial.dedupKey, 120) : dedupKeyFor({ ...partial, kind });
+  let id = partial.id ? clean(partial.id, 120) : null;
+  if (!id) {
+    let n = 1;
+    if (plan) {
+      const p = ensurePlan(plan);
+      n += Object.values(p.intents).filter((i) => i.dedupKey === dedupKey).length;
+      n += p.ledger.filter((e) => e.dedupKey === dedupKey).length;
+    }
+    id = `intent_${dedupKey.split('_').slice(1).join('_').slice(0, 16)}_${n}`;
+  }
+  const estimates = ESTIMATES[kind] ?? { estTokens: 5000, estRequests: 6 };
+  const creator = clean(createdBy ?? partial.createdBy ?? 'planner', 80) || 'planner';
+  const status = INTENT_STATUSES.includes(partial.status) ? partial.status : 'queued';
+  const intent = {
+    id,
+    dedupKey,
+    kind,
+    title: clean(partial.title, 200) || `${kind} work`,
+    hypothesis: partial.hypothesis ? clean(partial.hypothesis, 500) : null,
+    anchors: cleanList(partial.anchors, 20, 300),
+    cellKeys: cleanList(partial.cellKeys, 20, 300),
+    leadRef: partial.leadRef?.id
+      ? { store: clean(partial.leadRef.store, 40) || 'extracted', id: clean(partial.leadRef.id, 120) }
+      : null,
+    sourceRef: partial.sourceRef?.id
+      ? { store: clean(partial.sourceRef.store, 40) || 'planner', id: clean(partial.sourceRef.id, 160) }
+      : null,
+    playbookId: partial.playbookId ? clean(partial.playbookId, 80) : null,
+    family: partial.family ? clean(partial.family, 80).toLowerCase() : null,
+    actor: partial.actor ? clean(partial.actor, 40) : null,
+    mutation: clean(partial.mutation, 500) || `work the ${kind} intent`,
+    expectedSignal: clean(partial.expectedSignal, 500) || 'a recorded outcome that confirms or refutes the hypothesis',
+    successCriteria: cleanList(partial.successCriteria, 8, 400).length
+      ? cleanList(partial.successCriteria, 8, 400)
+      : ['outcome recorded with evidence, or closed with a concrete reason'],
+    evidenceRequired: cleanList(partial.evidenceRequired, 8, 300).length
+      ? cleanList(partial.evidenceRequired, 8, 300)
+      : ['tool result or evidenceRef for the test that was run'],
+    priorityScore: clampScore(partial.priorityScore, KIND_BASE_PRIORITY[kind] ?? 50),
+    priorityReasons: cleanList(partial.priorityReasons, 6, 160),
+    estTokens: Number.isFinite(Number(partial.estTokens)) && partial.estTokens != null
+      ? Math.max(0, Math.round(Number(partial.estTokens))) : estimates.estTokens,
+    estRequests: Number.isFinite(Number(partial.estRequests)) && partial.estRequests != null
+      ? Math.max(0, Math.round(Number(partial.estRequests))) : estimates.estRequests,
+    status,
+    attempts: Number.isInteger(partial.attempts) && partial.attempts > 0 ? partial.attempts : 0,
+    maxAttempts: Number.isInteger(partial.maxAttempts) && partial.maxAttempts > 0
+      ? partial.maxAttempts : DEFAULT_MAX_ATTEMPTS,
+    assignee: partial.assignee ? clean(partial.assignee, 120) : null,
+    leaseUntil: partial.leaseUntil ? nowIso(partial.leaseUntil) : null,
+    deferUntil: partial.deferUntil ? nowIso(partial.deferUntil) : null,
+    deferReason: partial.deferReason ? clean(partial.deferReason, 500) : null,
+    statusReason: partial.statusReason ? clean(partial.statusReason, 500) : null,
+    createdBy: creator,
+    epoch: Number.isInteger(epoch) ? epoch
+      : Number.isInteger(partial.epoch) ? partial.epoch
+        : plan ? ensurePlan(plan).epoch : 0,
+    parentIntentId: partial.parentIntentId ? clean(partial.parentIntentId, 120) : null,
+    source: clean(partial.source, 60) || kind,
+    history: Array.isArray(partial.history) && partial.history.length
+      ? partial.history.slice(-PLAN_CAPS.historyPerIntent)
+      : [{ at: ts, from: null, to: status, by: creator, reason: 'generated' }],
+    result: partial.result && typeof partial.result === 'object' ? partial.result : null,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  return intent;
+}
+
+/** Whether an existing intent/ledger entry suppresses regeneration. */
+function suppressesRegeneration(entry) {
+  if (!entry) return false;
+  if (entry.status === 'dropped') return true;
+  if (entry.result?.outcome === 'refuted' || entry.outcome === 'refuted') return true;
+  // Non-terminal work already covers this unit. Done work does not: a source
+  // still open after done is replanned (planner never stops).
+  return ACTIVE_STATUSES.includes(entry.status);
+}
+
+function ledgerEntryFor(intent, at, reason = null) {
+  return {
+    dedupKey: intent.dedupKey,
+    intentId: intent.id,
+    kind: intent.kind,
+    status: intent.status,
+    outcome: intent.result?.outcome ?? null,
+    reason: clean(reason ?? intent.statusReason ?? intent.deferReason, 500) || null,
+    at: nowIso(at),
+  };
+}
+
+function recordLedger(plan, intent, at, reason = null) {
+  const p = ensurePlan(plan);
+  if (p.ledger.some((e) => e.intentId === intent.id && e.status === intent.status)) return;
+  boundedPush(p.ledger, ledgerEntryFor(intent, at, reason), PLAN_CAPS.ledger);
+}
+
+/**
+ * Enforce caps: history/reviews/ledger ring-trimmed; terminal intents over
+ * the intent cap are pruned oldest-first into the ledger (tombstone keeps
+ * dropped/refuted dedup alive). Active intents are never pruned to fit —
+ * if active work alone exceeds the cap, overCap reports it honestly and
+ * generation admits nothing new until it drains.
+ */
+export function prunePlan(plan, { at = null } = {}) {
+  const p = ensurePlan(plan);
+  for (const intent of Object.values(p.intents)) {
+    if (Array.isArray(intent.history) && intent.history.length > PLAN_CAPS.historyPerIntent) {
+      intent.history.splice(0, intent.history.length - PLAN_CAPS.historyPerIntent);
+    }
+  }
+  if (p.reviews.length > PLAN_CAPS.reviews) p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
+  if (p.ledger.length > PLAN_CAPS.ledger) p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
+  let pruned = 0;
+  const excess = Object.keys(p.intents).length - PLAN_CAPS.intents;
+  if (excess > 0) {
+    const terminal = Object.values(p.intents)
+      .filter((i) => TERMINAL_STATUSES.includes(i.status))
+      .sort((a, b) => String(a.updatedAt ?? a.createdAt).localeCompare(String(b.updatedAt ?? b.createdAt))
+        || String(a.id).localeCompare(String(b.id)));
+    for (const intent of terminal.slice(0, excess)) {
+      recordLedger(p, intent, at, 'pruned-terminal');
+      delete p.intents[intent.id];
+      pruned += 1;
+    }
+  }
+  return {
+    pruned,
+    intents: Object.keys(p.intents).length,
+    overCap: Math.max(0, Object.keys(p.intents).length - PLAN_CAPS.intents),
+    ledger: p.ledger.length,
+    reviews: p.reviews.length,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle transitions
+// ---------------------------------------------------------------------------
+
+function requireReason(reason, action) {
+  const text = clean(reason, 500);
+  if (text.length < 3) throw errors.validation(`A reason is required to ${action} an intent`);
+  return text;
+}
+
+/**
+ * Move one intent through the lifecycle. Two call shapes:
+ *   transitionIntent(plan, intentId, to, opts)  — ledger-aware (reviews +
+ *     dropped/refuted tombstones recorded on the plan)
+ *   transitionIntent(intent, to, opts)          — bare intent
+ * Illegal moves throw validation and change nothing.
+ *
+ * opts: { by, reason, assignee, leaseUntil, deferUntil, result,
+ *         inapplicable, refuted, dropKind, at }
+ *  - assigned: assignee required (opts or already on the intent)
+ *  - running: attempts increments
+ *  - review: a result (opts.result or existing) is required — the manager
+ *    checks work, not claims
+ *  - accepted/rejected: a review record is appended (plan shape);
+ *    rejected requires a reason
+ *  - blocked: reason required; deferred: reason + deferUntil required
+ *  - dropped: reason + basis (attempts >= maxAttempts, or inapplicable /
+ *    refuted / dropKind in attempts-exhausted|inapplicable|refuted|
+ *    out-of-scope|duplicate)
+ */
+export function transitionIntent(planOrIntent, intentIdOrTo, toOrOpts = {}, maybeOpts = {}) {
+  let plan = null;
+  let intent = null;
+  let to = null;
+  let opts = {};
+  if (planOrIntent && typeof planOrIntent === 'object' && planOrIntent.intents) {
+    plan = ensurePlan(planOrIntent);
+    intent = plan.intents[intentIdOrTo] ?? null;
+    if (!intent) throw errors.notFound('Intent');
+    to = toOrOpts;
+    opts = maybeOpts ?? {};
+  } else {
+    intent = planOrIntent;
+    to = intentIdOrTo;
+    opts = toOrOpts ?? {};
+  }
+  if (!intent || typeof intent !== 'object') throw errors.validation('An intent is required');
+  if (!INTENT_STATUSES.includes(to)) throw errors.validation(`Unknown intent status: ${to}`);
+  const from = intent.status;
+  const allowed = INTENT_TRANSITIONS[from] ?? [];
+  if (!allowed.includes(to)) {
+    throw errors.validation(
+      `Illegal intent transition ${from} -> ${to} (allowed from ${from}: ${allowed.join(', ') || 'none — terminal'})`,
+    );
+  }
+  const ts = nowIso(opts.at);
+  const by = clean(opts.by ?? 'manager', 120) || 'manager';
+  let reason = opts.reason ? clean(opts.reason, 500) : null;
+
+  // Validate everything before mutating, so a throw changes nothing.
+  if (to === 'assigned' && !clean(opts.assignee ?? intent.assignee, 120)) {
+    throw errors.validation('An assignee is required to assign an intent');
+  }
+  if (to === 'review' && !(opts.result ?? intent.result)) {
+    throw errors.validation('A result is required to submit an intent for review (the manager checks work, not claims)');
+  }
+  if (to === 'rejected') reason = requireReason(reason, 'reject');
+  if (to === 'blocked') reason = requireReason(reason, 'block');
+  if (to === 'deferred') {
+    reason = requireReason(reason, 'defer');
+    if (!opts.deferUntil || Number.isNaN(new Date(opts.deferUntil).getTime())) {
+      throw errors.validation('A deferUntil time is required to defer an intent');
+    }
+    if (opts.at && new Date(opts.deferUntil).getTime() <= new Date(ts).getTime()) {
+      throw errors.validation('deferUntil must be in the future');
+    }
+  }
+  if (to === 'dropped') {
+    reason = requireReason(reason, 'drop');
+    const basis = (intent.attempts ?? 0) >= (intent.maxAttempts ?? DEFAULT_MAX_ATTEMPTS)
+      || opts.inapplicable === true || opts.refuted === true
+      || ['attempts-exhausted', 'inapplicable', 'refuted', 'out-of-scope', 'duplicate'].includes(opts.dropKind);
+    if (!basis) {
+      throw errors.validation(
+        'Dropping an intent requires attempts exhausted or an inapplicable/refuted basis — work is not dropped for being hard',
+      );
+    }
+  }
+
+  if (opts.result && typeof opts.result === 'object') {
+    intent.result = {
+      outcome: clean(opts.result.outcome, 60) || null,
+      summary: clean(opts.result.summary, 1000) || null,
+      evidenceRefs: asArray(opts.result.evidenceRefs).slice(0, 20),
+      ...(opts.result.carriedReason ? { carriedReason: clean(opts.result.carriedReason, 500) } : {}),
+    };
+  }
+  if (to === 'assigned') {
+    intent.assignee = clean(opts.assignee ?? intent.assignee, 120);
+    intent.leaseUntil = opts.leaseUntil ? nowIso(opts.leaseUntil) : intent.leaseUntil ?? null;
+  }
+  if (to === 'running') intent.attempts = (intent.attempts ?? 0) + 1;
+  if (to === 'queued') {
+    // Back in the queue (requeue cycle / unblocked / defer expired): the old
+    // lease and defer no longer apply; the assignee is released.
+    intent.assignee = null;
+    intent.leaseUntil = null;
+    intent.deferUntil = null;
+    intent.deferReason = null;
+  }
+  if (to === 'blocked' || to === 'deferred') {
+    intent.deferReason = reason;
+    if (to === 'deferred') intent.deferUntil = nowIso(opts.deferUntil);
+  }
+  if (reason) intent.statusReason = reason;
+  intent.status = to;
+  intent.updatedAt = ts;
+  if (!Array.isArray(intent.history)) intent.history = [];
+  boundedPush(intent.history, { at: ts, from, to, by, reason }, PLAN_CAPS.historyPerIntent);
+
+  if (plan && (to === 'accepted' || to === 'rejected')) {
+    boundedPush(plan.reviews, {
+      intentId: intent.id, at: ts, by, decision: to, reason,
+      resultOutcome: intent.result?.outcome ?? null,
+    }, PLAN_CAPS.reviews);
+  }
+  if (plan && (to === 'dropped' || intent.result?.outcome === 'refuted')) {
+    recordLedger(plan, intent, ts, reason);
+  }
+  return intent;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic planner: hunt state -> candidate intents (pure)
+// ---------------------------------------------------------------------------
+
+const TESTING_TOOLS = ['http_fetch', 'http_probe', 'differential_test', 'browser_open', 'run_command', 'analyze_js', 'discover_params'];
+const SEVERITY_PRIORITY = { critical: 92, high: 82, medium: 70, low: 58, info: 45 };
+
+function findingClass(f) {
+  if (f?.verificationClass) return clean(f.verificationClass, 60);
+  if (f?.blindCheck?.outcome === 'passed') return 'evidence-verified';
+  const hasEvidence = asArray(f?.evidenceRefs).length > 0;
+  if (hasEvidence && f?.retest?.outcome === 'reproduced') return 'evidence-candidate';
+  if (f?.status === 'verified') return 'legacy-verified';
+  return 'suspected';
+}
+function findingRefOf(f) {
+  const id = f?.fingerprint ?? f?.id ?? null;
+  return id ? { store: 'finding', id: String(id) } : null;
+}
+function anchorOf(target) {
+  const t = clean(target, 300);
+  return t ? [t] : [];
+}
+
+/**
+ * Build candidate intent partials from every deterministic source. Order is
+ * stable; generateIntents ranks by priorityScore (stable within a score, so
+ * frontier/coverage priorityContext order survives).
+ */
+function candidatePartials(sources) {
+  const out = [];
+  const push = (partial) => { if (partial) out.push(partial); };
+
+  // Frontier next cells (frontierStatus with priorityContext upstream).
+  const frontierNext = asArray(sources.frontierNext ?? sources.frontier?.next ?? sources.frontierStatus?.next);
+  for (const cell of frontierNext.slice(0, 32)) {
+    if (!cell?.key && !cell?.assetKey) continue;
+    const family = clean(cell.riskFamily ?? cell.family, 80).toLowerCase() || 'general';
+    const actor = clean(cell.actor, 40) || 'unauth';
+    push({
+      kind: 'frontier-cell', source: 'frontier',
+      title: `Test ${family} on ${clean(cell.assetKey, 160)} as ${actor}`,
+      hypothesis: `The ${family} surface of ${clean(cell.assetKey, 160)} misbehaves for actor ${actor} when one variable changes`,
+      anchors: anchorOf(cell.assetKey),
+      cellKeys: cell.key ? [cell.key] : [`${cell.assetKey}|${family}|${actor}`],
+      family, actor,
+      mutation: `test ${family} as ${actor} changing one variable at a time`,
+      expectedSignal: 'response differs from the baseline in a way the family predicts, or a clean negative',
+      successCriteria: [
+        'cell tested with a testing tool as the named actor, outcome recorded',
+        'or cell closed with a recorded reason (close_frontier_cells) where the group cannot apply',
+      ],
+      evidenceRequired: ['testing tool result against the asset', 'evidenceRef when the response is interesting'],
+      priorityScore: cell.priorityScore ?? KIND_BASE_PRIORITY['frontier-cell'],
+      priorityReasons: [...asArray(cell.priorityReasons), 'frontier-unaccounted'],
+    });
+  }
+
+  // Authz matrix next cells. Leak -> blind (blind feeder rides along);
+  // suspected/unknown -> authz-cell differential work.
+  const authzNext = asArray(sources.authzNext ?? sources.authz?.next);
+  for (const cell of authzNext.slice(0, 16)) {
+    if (!cell?.resourceKey) continue;
+    const actor = clean(cell.actor, 40) || 'unauth';
+    const target = `${clean(cell.host, 160)}${clean(cell.pathTemplate, 200)}`;
+    const feeder = cell.feeder ?? cell.blindFeeder ?? null;
+    if (cell.state === 'leak') {
+      push({
+        kind: 'blind', source: 'authz-leak',
+        title: `Blind-check authz leak ${clean(cell.method, 10) || 'GET'} ${target} as ${actor}`,
+        hypothesis: `Actor ${actor} receives the owner's data from ${target} (matrix leak, unverified until blind passes)`,
+        anchors: anchorOf(`endpoint:${target}`),
+        cellKeys: [`${cell.resourceKey}|${actor}`],
+        sourceRef: { store: 'authz', id: cell.resourceKey },
+        family: 'access-control', actor, playbookId: 'idor-access-control',
+        mutation: `blind treatment control pair as ${actor} with a marker only the owner data carries`,
+        expectedSignal: 'marker present in treatment, absent from the code-built control',
+        successCriteria: [
+          'verify_finding blind treatment/control pair run and outcome recorded (passed or failed)',
+          'leak never called a finding before the blind pair passes',
+        ],
+        evidenceRequired: [
+          ...(feeder?.evidenceRefs?.length ? [`feeder evidenceRefs: ${feeder.evidenceRefs.map((r) => r?.id ?? r).join(', ')}`] : []),
+          'bound captured evidence for the treatment request',
+          'blind treatment/control evidence pair',
+        ],
+        priorityScore: 95,
+        priorityReasons: ['authz-leak-unverified', ...(feeder ? ['blind-feeder-ready'] : [])],
+      });
+    } else {
+      push({
+        kind: 'authz-cell', source: 'authz',
+        title: `Resolve authz cell ${clean(cell.method, 10) || 'GET'} ${target} as ${actor} (${clean(cell.state, 30) || 'unknown'})`,
+        hypothesis: `Actor ${actor} can reach ${target} beyond the expected ${clean(cell.expected, 30) || 'unknown'} access`,
+        anchors: anchorOf(`endpoint:${target}`),
+        cellKeys: [`${cell.resourceKey}|${actor}`],
+        sourceRef: { store: 'authz', id: cell.resourceKey },
+        family: 'access-control', actor, playbookId: 'idor-access-control',
+        mutation: `differential replay as ${actor} against the owner baseline changing only the actor`,
+        expectedSignal: 'denied (401/403/login/empty) or owner data returned to the wrong actor',
+        successCriteria: [
+          'cell classified allowed/denied/leak/suspected from a fresh observation',
+          'or cell closed with a recorded reason',
+        ],
+        evidenceRequired: ['differential_test observation for the named actor'],
+        priorityScore: cell.state === 'suspected' ? 86 : 66,
+        priorityReasons: [`authz-${clean(cell.state, 30) || 'unknown'}`, ...(cell.stale ? ['stale-observation'] : [])],
+      });
+    }
+  }
+
+  // Extracted open leads (huntLeads store).
+  const extracted = asArray(sources.extractedLeads ?? sources.leads)
+    .filter((l) => l && (l.status == null || l.status === 'open'));
+  for (const lead of extracted.slice(0, 32)) {
+    const mutationByKind = {
+      endpoint: 'fetch the endpoint then mutate one parameter header or method',
+      url: 'fetch the url then mutate one parameter header or method',
+      param: `mutate the ${clean(lead.detail, 80)} parameter value and compare against baseline`,
+      'api-key': 'verify the key read-only and non-destructively per program rules',
+      comment: 'fetch the source file and test what the comment reveals',
+      hypothesis: 'test the hypothesis changing one variable at a time',
+    };
+    push({
+      kind: 'lead', source: 'lead-extracted',
+      title: `Follow ${clean(lead.kind, 40) || 'lead'} lead on ${clean(lead.target, 160)}`,
+      hypothesis: clean(lead.detail, 500) || 'this lead leads to testable surface',
+      anchors: anchorOf(lead.target),
+      leadRef: lead.id ? { store: 'extracted', id: lead.id } : null,
+      mutation: lead.mutation ? clean(lead.mutation, 500) : mutationByKind[lead.kind] ?? mutationByKind.hypothesis,
+      expectedSignal: 'the lead confirms as testable surface or is refuted by a recorded test',
+      successCriteria: [
+        'lead followed up with a testing tool and outcome recorded',
+        'or lead dropped with a concrete reason',
+      ],
+      evidenceRequired: ['testing tool result against the lead target'],
+      priorityScore: lead.priorityScore ?? (lead.priority === 1 ? 78 : lead.priority === 2 ? 66 : 54),
+      priorityReasons: [...asArray(lead.priorityReasons), `extracted-${clean(lead.kind, 40) || 'lead'}`],
+    });
+  }
+
+  // Board leads (huntBoard store): open / assigned / escalated. Shadow-
+  // counted by the guard this cycle; the predicate already blocks on them.
+  const board = asArray(sources.boardLeads)
+    .filter((l) => l && ['open', 'assigned', 'escalated'].includes(l.status ?? 'open'));
+  for (const lead of board.slice(0, 32)) {
+    push({
+      kind: 'lead', source: 'lead-board',
+      title: clean(lead.title, 200) || `Board lead on ${clean(lead.target, 160)}`,
+      hypothesis: clean(lead.hypothesis, 500) || 'board hypothesis is testable',
+      anchors: anchorOf(lead.target),
+      leadRef: lead.id ? { store: 'board', id: lead.id } : null,
+      playbookId: lead.playbookId || null,
+      family: lead.family || null,
+      mutation: lead.mutation ? clean(lead.mutation, 500)
+        : `test the board hypothesis on ${clean(lead.target, 160)} changing one variable at a time`,
+      expectedSignal: 'the hypothesised change produces the predicted response difference, or a clean refutation',
+      successCriteria: [
+        'hypothesis tested with a testing tool and outcome recorded on the board',
+        'or lead refuted/dropped with a concrete reason',
+      ],
+      evidenceRequired: ['testing tool result', 'evidenceRef when the response is interesting'],
+      priorityScore: Math.min(100,
+        (SEVERITY_PRIORITY[lead.severityGuess] ?? 55) + (lead.status === 'escalated' ? 8 : 0)),
+      priorityReasons: [
+        `board-${lead.status ?? 'open'}`,
+        ...(lead.severityGuess ? [`severity-guess-${lead.severityGuess}`] : []),
+        ...(lead.assignee ? [`board-assignee-${clean(lead.assignee, 60)}`] : []),
+      ],
+    });
+  }
+
+  // Open hypotheses: graph ledger nodes + hunt-log hypotheses. The same
+  // hypothesis in both stores dedups to one intent (same dedupKey).
+  const hypotheses = [
+    ...asArray(sources.graphHypotheses).map((h) => ({ h, store: 'graph' })),
+    ...asArray(sources.logHypotheses ?? sources.hypotheses).map((h) => ({ h, store: 'log' })),
+  ].filter(({ h }) => h && (h.status == null || h.status === 'open'));
+  for (const { h, store } of hypotheses.slice(0, 32)) {
+    const text = clean(h.text ?? h.hypothesis, 500);
+    if (!text) continue;
+    const anchors = cleanList(h.anchors ?? anchorOf(h.target), 20, 300);
+    push({
+      kind: 'hypothesis', source: `hypothesis-${store}`,
+      title: `Test hypothesis: ${text.slice(0, 140)}`,
+      hypothesis: text,
+      anchors,
+      mutation: h.mutation ? clean(h.mutation, 500)
+        : `test the hypothesis on ${anchors[0] ?? 'the target'} changing one variable at a time`,
+      expectedSignal: 'response matches the hypothesis prediction, or refutes it cleanly',
+      successCriteria: [
+        'hypothesis closed confirmed/refuted/dropped with a recorded reason',
+        'confirmation carries captured evidence, never a bare claim',
+      ],
+      evidenceRequired: ['testing tool result for the mutated request'],
+      priorityScore: h.priorityScore ?? KIND_BASE_PRIORITY.hypothesis,
+      priorityReasons: [`hypothesis-${store}-open`],
+    });
+  }
+
+  // Coverage candidates. Success REQUIRES a testing tool against the asset:
+  // get_playbook alone never satisfies a coverage intent (the audit's
+  // shallow-coverage finding, encoded in the criteria).
+  const coverage = sources.coverage ?? sources.coverageStatus ?? null;
+  const candidates = asArray(sources.coverageCandidates ?? coverage?.candidates
+    ?? (coverage?.next ? [coverage.next] : []))
+    .filter((c) => c && !c.covered && !c.blocked && !c.refused);
+  for (const item of candidates.slice(0, 16)) {
+    const tools = cleanList(item.tools, 12, 60).filter((t) => TESTING_TOOLS.includes(t));
+    push({
+      kind: 'coverage', source: 'coverage',
+      title: `Cover ${clean(item.playbookId, 80)} on ${clean(item.asset, 160)}`,
+      hypothesis: `${clean(item.playbookName ?? item.playbookId, 120)} checks find a weakness on ${clean(item.asset, 160)}`,
+      anchors: anchorOf(item.asset),
+      playbookId: item.playbookId || null,
+      family: item.family || null,
+      mutation: `run the ${clean(item.playbookId, 80)} checks against ${clean(item.asset, 160)} with a testing tool`,
+      expectedSignal: 'a check produces an interesting response, or every check is a clean negative',
+      successCriteria: [
+        `playbook consulted AND a testing tool (${(tools.length ? tools : TESTING_TOOLS.slice(0, 4)).join(' / ')}) run against the asset`,
+        'get_playbook alone does NOT satisfy this intent',
+        'interesting responses recorded as leads/hypotheses with evidence',
+      ],
+      evidenceRequired: ['testing tool result against the asset (not a playbook read)'],
+      priorityScore: item.priorityScore ?? KIND_BASE_PRIORITY.coverage,
+      priorityReasons: [...asArray(item.priorityReasons), 'coverage-uncovered'],
+    });
+  }
+
+  // Findings: candidate -> blind, legacy -> evidence upgrade, suspected ->
+  // verify, evidence-verified + open lead -> chain.
+  const findings = asArray(sources.findings).slice(0, 32);
+  const confirmed = [];
+  for (const f of findings) {
+    if (!f || f.kind === 'observation') continue;
+    const cls = findingClass(f);
+    const title = clean(f.title, 160) || 'finding';
+    if (cls === 'evidence-verified') { confirmed.push(f); continue; }
+    if (cls === 'evidence-candidate') {
+      push({
+        kind: 'blind', source: 'finding-candidate',
+        title: `Blind-check candidate: ${title}`,
+        hypothesis: `${title} reproduces under a blind treatment/control pair`,
+        anchors: anchorOf(f.target),
+        sourceRef: findingRefOf(f),
+        playbookId: f.bugClass || null,
+        mutation: 'blind treatment control pair with a marker only the vulnerable response carries',
+        expectedSignal: 'marker present in treatment, absent from the code-built control',
+        successCriteria: [
+          'blind pair run and outcome recorded (passed promotes, failed refutes/downgrades)',
+          'or candidate carried with a concrete reason why blind cannot run yet',
+        ],
+        evidenceRequired: ['bound captured evidence', 'blind treatment/control evidence pair'],
+        priorityScore: 95,
+        priorityReasons: ['evidence-candidate-blind-missing'],
+      });
+    } else if (cls === 'legacy-verified') {
+      push({
+        kind: 'verify', source: 'finding-legacy',
+        title: `Upgrade legacy finding to evidence: ${title}`,
+        hypothesis: `${title} reproduces with captured evidence, a scope-checked retest and a blind pair`,
+        anchors: anchorOf(f.target),
+        sourceRef: findingRefOf(f),
+        playbookId: f.bugClass || null,
+        mutation: 'reproduce capturing evidence then scope-checked retest then blind pair',
+        expectedSignal: 'evidence-bound reproduction, or the legacy claim refutes under capture',
+        successCriteria: [
+          'finding becomes evidence-verified, or is downgraded/refuted with a recorded reason',
+          'legacy-verified is never reported as confirmed meanwhile',
+        ],
+        evidenceRequired: ['captured evidenceRef', 'scope-checked retest', 'blind treatment/control pair'],
+        priorityScore: 82,
+        priorityReasons: ['legacy-verified-no-captured-proof'],
+      });
+    } else {
+      push({
+        kind: 'verify', source: 'finding-suspected',
+        title: `Verify suspected finding: ${title}`,
+        hypothesis: `${title} reproduces with captured evidence`,
+        anchors: anchorOf(f.target),
+        sourceRef: findingRefOf(f),
+        playbookId: f.bugClass || null,
+        mutation: 'reproduce the suspected behaviour capturing evidence changing one variable at a time',
+        expectedSignal: 'reproduced with evidence, or refuted by a clean negative',
+        successCriteria: [
+          'promoted through the evidence gate, or refuted/dropped with a recorded reason',
+        ],
+        evidenceRequired: ['captured evidenceRef for the reproduction'],
+        priorityScore: SEVERITY_PRIORITY[f.severity] ?? 65,
+        priorityReasons: ['suspected-unverified'],
+      });
+    }
+  }
+  // Chain: a confirmed finding plus an open lead may combine into bigger
+  // impact. Board leads first (escalated before open), then extracted.
+  const chainLeads = [
+    ...board.filter((l) => l.status === 'escalated'),
+    ...board.filter((l) => l.status !== 'escalated'),
+    ...extracted,
+  ].slice(0, 3);
+  for (const f of confirmed.slice(0, 8)) {
+    for (const lead of chainLeads) {
+      const leadTitle = clean(lead.title ?? lead.detail, 140) || clean(lead.target, 140);
+      push({
+        kind: 'chain', source: 'finding-chain',
+        title: `Chain confirmed "${clean(f.title, 100)}" with lead "${leadTitle.slice(0, 80)}"`,
+        hypothesis: `Combining the confirmed finding with this lead produces impact beyond either alone`,
+        anchors: [...anchorOf(f.target), ...anchorOf(lead.target)],
+        leadRef: lead.id ? { store: board.includes(lead) ? 'board' : 'extracted', id: lead.id } : null,
+        sourceRef: findingRefOf(f),
+        playbookId: f.bugClass || lead.playbookId || null,
+        family: lead.family || null,
+        mutation: `use the confirmed finding as the first step then apply the lead mutation on ${clean(lead.target, 160)}`,
+        expectedSignal: 'the chained sequence reaches data or action neither step reaches alone',
+        successCriteria: [
+          'chain demonstrated with evidence per step, or refuted with a recorded reason',
+          'chain recorded in the War Room when it holds',
+        ],
+        evidenceRequired: ['evidenceRef per chain step'],
+        priorityScore: 88,
+        priorityReasons: ['confirmed-plus-open-lead'],
+      });
+    }
+  }
+
+  // Recon widen: explicit signal only (the supervisor/guard decides when
+  // the known surface is exhausted; the planner never widens endlessly).
+  const widen = sources.reconWiden ?? sources.widen ?? null;
+  if (widen) {
+    const w = widen === true ? {} : widen;
+    const anchors = cleanList(w.anchors ?? w.assets ?? sources.scopeAssets, 20, 300);
+    push({
+      kind: 'recon-widen', source: 'recon-widen',
+      title: 'Widen recon beyond the known surface',
+      hypothesis: clean(w.reason, 400)
+        || 'unmapped surface (subdomains, archived URLs, JS endpoints, parameters) still exists in scope',
+      anchors,
+      mutation: w.mutation ? clean(w.mutation, 500)
+        : 'subdomain enum wayback urls analyze js and discover params on the in-scope anchors',
+      expectedSignal: 'new assets/endpoints/leads recorded, or widening exhausted with a recorded reason',
+      successCriteria: [
+        'new surface recorded as assets/leads/hypotheses for the next replan',
+        'or widening closed with a concrete reason (nothing new found, scope exhausted)',
+      ],
+      evidenceRequired: ['recon tool results for the widened anchors'],
+      priorityScore: w.priorityScore ?? KIND_BASE_PRIORITY['recon-widen'],
+      priorityReasons: ['widen-before-completion'],
+    });
+  }
+
+  // Report: explicit signal only. A report is not a submission — approval
+  // brakes for sending anything outside are unchanged.
+  const report = sources.report ?? null;
+  if (sources.reportNeeded === true || report?.needed === true) {
+    const anchors = cleanList(report?.anchors ?? sources.scopeAssets, 20, 300);
+    push({
+      kind: 'report', source: 'report',
+      title: 'Write the hunt report',
+      hypothesis: 'the hunt state is complete enough to report honestly by verification class',
+      anchors,
+      mutation: 'write the report separating evidence-verified candidate legacy and suspected',
+      expectedSignal: 'a report file whose counts match the canonical finding classes',
+      successCriteria: [
+        'report written with honest verification classes (candidate/legacy never called confirmed)',
+        'report only — no submission without the existing approval flow',
+      ],
+      evidenceRequired: ['canonical findings list by verification class'],
+      priorityScore: KIND_BASE_PRIORITY.report,
+      priorityReasons: ['report-not-written'],
+    });
+  }
+
+  // Explicit proposed intents (a future LLM planner's proposals land here
+  // and get the same dedup/caps/lifecycle as deterministic ones).
+  for (const proposed of asArray(sources.proposedIntents).slice(0, 32)) {
+    if (!proposed || !INTENT_KINDS.includes(proposed.kind)) continue;
+    push({ ...proposed, source: proposed.source ?? 'proposed' });
+  }
+
+  return out;
+}
+
+/**
+ * Generate intents from hunt-state sources.
+ *
+ *   generateIntents(sources, { plan, epoch, at, createdBy, maxNew })
+ *     -> { intents, skipped, candidates, byKind, summary }
+ *
+ * With a plan, new intents are inserted into it (callers persist under the
+ * graph lock) and plan.lastReplan/lastWiden are stamped; without one, the
+ * call is a pure preview (batch-internal dedup still applies). Skipped
+ * entries carry { dedupKey, kind, reason } with reason one of
+ * duplicate-active | dropped-or-refuted | cap.
+ */
+export function generateIntents(sources = {}, { plan = null, epoch = null, at = null, createdBy = 'planner', maxNew = 64 } = {}) {
+  const ts = nowIso(at);
+  const p = plan ? ensurePlan(plan) : null;
+  if (p) prunePlan(p, { at: ts });
+  const planEpoch = Number.isInteger(epoch) ? epoch
+    : Number.isInteger(sources.epoch) ? sources.epoch
+      : Number.isInteger(sources.phase) ? sources.phase
+        : p ? p.epoch : 0;
+  if (p && planEpoch > p.epoch) p.epoch = planEpoch;
+
+  const partials = candidatePartials(sources ?? {})
+    .map((partial, index) => ({ partial, index, score: clampScore(partial.priorityScore, KIND_BASE_PRIORITY[partial.kind] ?? 50) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map(({ partial }) => partial);
+
+  const existingByKey = new Map();
+  if (p) {
+    for (const intent of Object.values(p.intents)) {
+      const list = existingByKey.get(intent.dedupKey) ?? [];
+      list.push(intent);
+      existingByKey.set(intent.dedupKey, list);
+    }
+    for (const entry of p.ledger) {
+      const list = existingByKey.get(entry.dedupKey) ?? [];
+      list.push(entry);
+      existingByKey.set(entry.dedupKey, list);
+    }
+  }
+
+  const intents = [];
+  const skipped = [];
+  const seenBatch = new Set();
+  let widenNew = 0;
+  for (const partial of partials) {
+    const dedupKey = dedupKeyFor(partial);
+    if (seenBatch.has(dedupKey)) {
+      skipped.push({ dedupKey, kind: partial.kind, reason: 'duplicate-active' });
+      continue;
+    }
+    seenBatch.add(dedupKey);
+    const existing = existingByKey.get(dedupKey) ?? [];
+    const suppressor = existing.find(suppressesRegeneration);
+    if (suppressor) {
+      skipped.push({
+        dedupKey, kind: partial.kind,
+        reason: suppressor.status === 'dropped' || suppressor.result?.outcome === 'refuted' || suppressor.outcome === 'refuted'
+          ? 'dropped-or-refuted' : 'duplicate-active',
+      });
+      continue;
+    }
+    // New intents are inserted as they are created, so the plan size
+    // already includes this batch.
+    if (intents.length >= Math.max(0, maxNew)
+      || (p && Object.keys(p.intents).length >= PLAN_CAPS.intents)) {
+      skipped.push({ dedupKey, kind: partial.kind, reason: 'cap' });
+      continue;
+    }
+    const intent = createIntent(partial, { plan: p, at: ts, epoch: planEpoch, createdBy });
+    // createIntent counts same-key intents already in the plan for its id;
+    // intents created earlier in this batch with a done predecessor share
+    // the key only via the batch set, so ids stay unique.
+    intents.push(intent);
+    if (intent.kind === 'recon-widen') widenNew += 1;
+    if (p) p.intents[intent.id] = intent;
+  }
+
+  const byKind = {};
+  for (const intent of intents) byKind[intent.kind] = (byKind[intent.kind] ?? 0) + 1;
+  if (p) {
+    p.lastReplan = {
+      at: ts, epoch: planEpoch, candidates: partials.length,
+      newIntents: intents.length, skipped: skipped.length, byKind,
+    };
+    if (sources.reconWiden ?? sources.widen) {
+      p.lastWiden = { at: ts, epoch: planEpoch, newIntents: widenNew };
+    }
+    prunePlan(p, { at: ts });
+  }
+  return {
+    intents, skipped, candidates: partials.length, byKind,
+    summary: p ? planSummary(p) : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Completion predicate (the future supervisor gate; pure truth table)
+// ---------------------------------------------------------------------------
+
+function epochAccounted(epoch) {
+  // { total, unresolved } | { total, accounted } | { cellKeys } + cells map
+  // handled by the caller; here: a frozen epoch with a real denominator and
+  // nothing unaccounted.
+  const total = countOf(epoch?.total ?? epoch?.denominator);
+  if (total <= 0) return false;
+  if (epoch.unresolved != null) return countOf(epoch.unresolved) === 0;
+  if (epoch.accounted != null) return countOf(epoch.accounted) >= total;
+  if (epoch.complete != null) return epoch.complete === true;
+  return false;
+}
+
+function epochsFromGraph(graph) {
+  const phases = Object.values(graph?.phases ?? {});
+  const cells = graph?.cells ?? {};
+  return phases.map((phase) => {
+    const keys = asArray(phase.cellKeys);
+    const unresolved = keys.filter((k) => {
+      const cell = cells[k];
+      if (!cell) return true;
+      if (cell.status === 'tested') return false;
+      return !((cell.status === 'blocked' || cell.status === 'skipped')
+        && clean(cell.closeReason, 500).length >= 3);
+    }).length;
+    return { phase: phase.phase, total: phase.denominator ?? keys.length, unresolved };
+  });
+}
+
+function candidateResolved(f) {
+  if (findingClass(f) !== 'evidence-candidate') return true;
+  const blind = f?.blindCheck?.outcome ?? f?.blindOutcome ?? null;
+  if (blind === 'passed' || blind === 'failed') return true;
+  const carried = clean(f?.carriedReason ?? f?.blindCarriedReason ?? f?.carriedWithReason, 500);
+  return carried.length >= 3;
+}
+
+/**
+ * Whether a hunt may complete under the planner architecture. Pure.
+ *
+ * state: {
+ *   coverage: { complete, total, remaining } (or coverageComplete/Total),
+ *   scopeAssets | scopeTotal,               // vacuous-scope guard
+ *   frozenEpochs: [{ total, unresolved }]   // or frontier / graph
+ *   authz: { count } | authzOpen,
+ *   extractedLeads | leadsOpen, boardLeads | boardOpen,  // BOTH stores
+ *   hypotheses | hypothesesOpen,
+ *   plan | intents | activeIntents,         // no active intents
+ *   findings,                               // candidates blind-resolved/carried
+ *   lastWiden: { newIntents }, lastReplan: { newIntents },
+ *   reportWritten | report: { written },
+ * }
+ * Counts default to 0 when omitted; coverage, frozen epochs, widen/replan
+ * and the report must be explicitly satisfied. An empty scope NEVER
+ * completes: coverage total 0 (however "complete") is a blocker.
+ *
+ * Returns { complete, blockers: [{ code, count, detail }], checks }.
+ */
+export function completionPredicate(state = {}) {
+  const s = state ?? {};
+  const blockers = [];
+  const block = (code, count, detail) => blockers.push({ code, count, detail });
+
+  const coverage = s.coverage ?? s.coverageStatus ?? null;
+  const coverageTotal = countOf(coverage?.total ?? s.coverageTotal);
+  const coverageComplete = coverage ? coverage.complete === true && countOf(coverage.remaining) === 0
+    : s.coverageComplete === true;
+  const scopeTotal = countOf(s.scopeTotal ?? s.scopeAssets ?? coverage?.assets);
+  if (coverageTotal <= 0) {
+    block('vacuous-scope', 0, 'coverage denominator is empty — an empty scope never completes');
+  } else if (!coverageComplete) {
+    block('coverage-incomplete', countOf(coverage?.remaining), 'coverage checklist is not complete');
+  }
+  if (scopeTotal <= 0 && coverageTotal <= 0) {
+    // Already covered by vacuous-scope; kept explicit in checks.
+  }
+
+  const epochs = asArray(s.frozenEpochs ?? s.epochs
+    ?? (s.frontier ? [s.frontier] : null)
+    ?? (s.graph ? epochsFromGraph(s.graph) : null)
+    ?? (s.plan?.graph ? epochsFromGraph(s.plan.graph) : null));
+  const frozenTotal = epochs.reduce((sum, e) => sum + countOf(e?.total ?? e?.denominator), 0);
+  const frozenUnresolved = epochs.reduce((sum, e) => sum + countOf(e?.unresolved), 0);
+  if (!epochs.length || frozenTotal <= 0) {
+    block('frozen-epochs-missing', 0, 'no frozen frontier epoch with a real denominator');
+  } else if (!epochs.every(epochAccounted)) {
+    block('frozen-epochs-unaccounted', frozenUnresolved,
+      'frozen frontier cells neither tested nor closed with a recorded reason');
+  }
+
+  const authzOpen = countOf(s.authzOpen ?? s.authz?.count ?? s.authzBlockers?.count ?? s.authz);
+  if (authzOpen > 0) block('authz-open', authzOpen, 'authorization matrix cells block completion');
+
+  const extractedOpen = countOf(s.extractedOpen ?? s.leadsOpen
+    ?? asArray(s.extractedLeads ?? s.leads).filter((l) => l?.status == null || l.status === 'open'));
+  if (extractedOpen > 0) block('extracted-leads-open', extractedOpen, 'extracted leads still open');
+  const boardOpen = countOf(s.boardOpen ?? s.boardLeadsOpen
+    ?? asArray(s.boardLeads).filter((l) => ['open', 'assigned', 'escalated'].includes(l?.status ?? 'open')));
+  if (boardOpen > 0) block('board-leads-open', boardOpen, 'board leads still open/assigned/escalated');
+
+  const hypothesesOpen = countOf(s.hypothesesOpen
+    ?? asArray(s.hypotheses).filter((h) => h?.status == null || h.status === 'open'));
+  if (hypothesesOpen > 0) block('hypotheses-open', hypothesesOpen, 'hypotheses still open');
+
+  const plan = s.plan && typeof s.plan === 'object' && s.plan.intents ? ensurePlan(s.plan) : null;
+  const active = s.activeIntents != null ? countOf(s.activeIntents)
+    : plan ? activeIntents(plan).length
+      : asArray(s.intents).filter((i) => ACTIVE_STATUSES.includes(i?.status)).length;
+  if (active > 0) block('active-intents', active, 'planner intents still active (queued/assigned/running/review/blocked/deferred/…)');
+
+  const unresolvedCandidates = asArray(s.findings).filter((f) => !candidateResolved(f)).length
+    + countOf(s.unresolvedCandidates);
+  if (unresolvedCandidates > 0) {
+    block('candidates-unresolved', unresolvedCandidates,
+      'evidence-candidates neither blind-resolved nor carried with a reason');
+  }
+
+  const lastWiden = s.lastWiden ?? plan?.lastWiden ?? null;
+  const lastReplan = s.lastReplan ?? plan?.lastReplan ?? null;
+  const widenNew = lastWiden ? countOf(lastWiden.newIntents) : null;
+  const replanNew = lastReplan ? countOf(lastReplan.newIntents) : null;
+  if (widenNew == null && replanNew == null) {
+    block('widen-replan-not-run', 0, 'no widen/replan pass has run yet');
+  } else if ((widenNew ?? 0) > 0 || (replanNew ?? 0) > 0) {
+    block('widen-replan-new-work', (widenNew ?? 0) + (replanNew ?? 0),
+      'the last widen/replan produced new intents — work them, then replan again');
+  }
+
+  const reportWritten = s.reportWritten === true || s.report?.written === true;
+  if (!reportWritten) block('report-not-written', 0, 'hunt report not written');
+
+  return {
+    complete: blockers.length === 0,
+    blockers,
+    checks: {
+      coverageTotal, coverageComplete, scopeTotal,
+      frozenEpochs: epochs.length, frozenTotal, frozenUnresolved,
+      authzOpen, extractedOpen, boardOpen, hypothesesOpen,
+      activeIntents: active, unresolvedCandidates,
+      lastWidenNewIntents: widenNew, lastReplanNewIntents: replanNew,
+      reportWritten,
+    },
+  };
+}

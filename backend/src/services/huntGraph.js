@@ -30,6 +30,10 @@
  *    per cell/group, never silent absence.
  *  - Ingest: one settled tool round at a time (batched, idempotent by
  *    roundId), extracting assets + test records with provenance.
+ *  - Planner intent ledger (Cycle 7, graph.plan, huntPlan.js): deterministic
+ *    work intents with a lifecycle, generated in shadow beside the guard.
+ *    Written only through withHuntGraph's lock; nothing executes from it
+ *    and it does not block completion yet.
  *
  * Integration contract for the agent loop (worker 2):
  *   await ingestToolRound(userId, chatId, { roundId, phase, calls })
@@ -49,6 +53,7 @@ import {
 import {
   authzBrief, authzCompletionBlockers, discoverFromAssetsIn, emptyAuthz, ensureAuthz,
 } from './authzMatrix.js';
+import { emptyPlan, ensurePlanIn } from './huntPlan.js';
 
 export const GRAPH_VERSION = 1;
 
@@ -235,6 +240,10 @@ export function emptyGraph(chatId) {
     counters: { toolCalls: 0, tests: 0 },
     // Cycle 5: additive authorization matrix (version stays 1).
     authz: emptyAuthz(),
+    // Cycle 7: additive planner intent ledger (version stays 1). Shadow
+    // only this cycle — generated/logged beside the guard, never executed
+    // from and never blocking completion (see huntPlan.js).
+    plan: emptyPlan(),
   };
 }
 
@@ -252,8 +261,11 @@ function ensureShape(doc, chatId) {
     counters: { toolCalls: 0, tests: 0, ...(doc.counters ?? {}) },
     // Legacy graphs have no authz: backfill an empty matrix in place.
     authz: doc.authz && typeof doc.authz === 'object' ? doc.authz : emptyAuthz(),
+    // Legacy graphs have no plan: backfill an empty intent ledger in place.
+    plan: doc.plan && typeof doc.plan === 'object' ? doc.plan : emptyPlan(),
   };
   ensureAuthz(shaped); // normalise actors/resources/cells sub-shape
+  ensurePlanIn(shaped); // normalise intents/reviews/ledger sub-shape
   return shaped;
 }
 
