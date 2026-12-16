@@ -40,8 +40,10 @@ import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { publishUserEvent } from './userEvents.js';
 import { detectLanguage } from './language.js';
-import { appendHuntLog, machineSnapshot } from './huntLog.js';
-import { huntSpendForJob } from './metering.js';
+import { appendHuntLog, appendHuntLogs, machineSnapshot } from './huntLog.js';
+import { resolveHuntEntry, normalizeHuntOptions, hasTargetContext } from './huntEntry.js';
+import { tickLogEvents, supervisorStatus, reportAppendix } from './huntObservability.js';
+import { huntSpendForJob, spendByRoleForChat, currentMeter } from './metering.js';
 import { perMessageTokenCap } from './platformState.js';
 import { userData } from '../storage/userData.js';
 import { playbookPromptBlock, PLAYBOOKS } from './playbooks.js';
@@ -194,7 +196,7 @@ export function accountNameLine(userName, { email = null, calledName = null } = 
 // Turn entry point (called from the chats route)
 // ---------------------------------------------------------------------------
 
-export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null, replyToId = null, nonStop = false }, { deviceHash = null } = {}) {
+export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null, replyToId = null, nonStop = undefined, huntOptions = undefined }, { deviceHash = null } = {}) {
   const chat = await getChatRecord(userId, chatId);
   // Reply to a message: checked (400) before anything is used or written; the
   // quote is taken from the stored message, never from the client.
@@ -243,6 +245,53 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     throw err;
   }
 
+  // Cycle 12 entry: a genuine hunt command ("hack kar de") defaults
+  // non-stop ON only with verified scope/target context behind it; an
+  // explicit toggle (true/false) always wins. Button replies (Start
+  // hunt / Not now), program-link messages awaiting that choice,
+  // specialist/sub-agent requests and test-labelled turns keep their
+  // pre-Cycle-12 normal-turn semantics. Scope verification + free/test
+  // gates unchanged: this only picks the mode, and the free message
+  // never goes non-stop.
+  const entryScope = await resolveScope(userId, { chatId }).catch(() => null);
+  const priorNonStop = regenerateOf
+    ? await Job.findOne({ userId, chatId, kind: 'turn' }).sort({ createdAt: -1 }).lean()
+      .then((j) => (j?.payload?.nonStop ? true : undefined)).catch(() => undefined)
+    : undefined;
+  // Answering pending choice buttons? The reply text is system-generated
+  // (tools.js choices), so it must not read as a typed hunt command.
+  const awaitingChoice = !regenerateOf && await allMessages(userId, chatId)
+    .then((list) => {
+      const last = [...list].reverse().find((m) => m.role === 'assistant');
+      const said = String(content ?? '').trim().toLowerCase();
+      return Boolean(last?.choices?.length
+        && last.choices.some((c) => String(c.reply ?? '').trim().toLowerCase() === said));
+    })
+    .catch(() => false);
+  const entry = resolveHuntEntry({
+    content: regenerateOf ? '' : content,
+    nonStop: regenerateOf ? priorNonStop : nonStop,
+    verifiedProgram: Boolean(entryScope?.huntProgram),
+    verifiedScope: Boolean(entryScope?.assets?.length),
+    targetContext: hasTargetContext(content, entryScope?.assets ?? []),
+    awaitingChoice,
+    freeTurn: Boolean(gate.free),
+  });
+  const entryNonStop = entry.nonStop;
+  const entryOptions = normalizeHuntOptions(huntOptions ?? {});
+  if (Object.keys(entryOptions).length) {
+    await withHuntGraph(userId, chatId, (graph) => {
+      const sup = ensureSupervisor(graph.plan);
+      sup.options = { ...sup.options, ...entryOptions };
+      return sup.options;
+    }).catch(() => null);
+  }
+  await appendHuntLog(userId, chatId, {
+    kind: 'hunt-entry', nonStop: entryNonStop, source: entry.source,
+    strong: entry.intent.strong, verb: entry.intent.verb,
+    ...(Object.keys(entryOptions).length ? { options: entryOptions } : {}),
+  }).catch(() => {});
+
   let userMessage = null;
 
   if (active && !regenerateOf) {
@@ -253,13 +302,27 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     await appendEvent(userId, chatId, 'user_message', { message: userMessage, folded: true });
     await touchChat(userId, chatId, { preview: content.slice(0, 120) });
     await recordActivity(userId, 'message_sent', { meta: { chatId, via: 'chat' } });
+    // Toggle race: an explicit toggle/options (or a fresh "hack kar de")
+    // while a turn is running updates that turn instead of being lost.
+    if (nonStop !== undefined || entryNonStop || Object.keys(entryOptions).length) {
+      await Job.updateOne(
+        { _id: active._id, status: { $in: ['queued', 'running', 'waiting'] } },
+        {
+          $set: {
+            ...(nonStop !== undefined || entryNonStop
+              ? { 'payload.nonStop': entryNonStop, 'payload.entrySource': entry.source } : {}),
+            ...(Object.keys(entryOptions).length ? { 'payload.huntOptions': entryOptions } : {}),
+          },
+        },
+      ).catch(() => null);
+    }
     if (await foldIntoTurn(active, userMessage.id)) {
       await publishUserEvent(userId, 'chat_status', { chatId, running: true });
       kickInlineWorker();
       return { job: active, userMessage, folded: true };
     }
     // The turn finished in the meantime: this message starts the next one.
-    const job = await enqueueJob(userId, { kind: 'turn', chatId, title: `Hunt: ${chat.title || content.slice(0, 60)}`, payload: { chatId, userMessageId: userMessage.id, ...(gate.free ? { freeTurn: true } : {}), ...(nonStop ? { nonStop: true } : {}) } });
+    const job = await enqueueJob(userId, { kind: 'turn', chatId, title: `Hunt: ${chat.title || content.slice(0, 60)}`, payload: { chatId, userMessageId: userMessage.id, ...(gate.free ? { freeTurn: true } : {}), ...(entryNonStop ? { nonStop: true } : {}), entrySource: entry.source, ...(Object.keys(entryOptions).length ? { huntOptions: entryOptions } : {}) } });
     await publishUserEvent(userId, 'chat_status', { chatId, running: true });
     kickInlineWorker();
     return { job, userMessage, folded: false };
@@ -286,7 +349,7 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     kind: 'turn',
     chatId,
     title: `Hunt: ${chat.title || content.slice(0, 60)}`,
-    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf), ...(gate.free ? { freeTurn: true } : {}), ...(nonStop ? { nonStop: true } : {}) },
+    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf), ...(gate.free ? { freeTurn: true } : {}), ...(entryNonStop ? { nonStop: true } : {}), entrySource: entry.source, ...(Object.keys(entryOptions).length ? { huntOptions: entryOptions } : {}) },
   });
   await publishUserEvent(userId, 'chat_status', { chatId, running: true });
   kickInlineWorker();
@@ -435,6 +498,26 @@ export async function reviewAndApplySubagentResult(userId, chatId, rawResult) {
       ...(applied.pool ? { pool: applied.pool } : {}),
       ...machineSnapshot(),
     }).catch(() => {});
+    // Cycle 12 lifecycle kinds (ids/codes only).
+    await appendHuntLogs(userId, chatId, [
+      {
+        kind: 'intent-reviewed', intentId: result.intentId, jobId: result.jobId,
+        verdict: review.verdict, codes: review.codes,
+        status: intent?.status ?? null,
+      },
+      ...(review.verdict === 'reject-requeue' || review.verdict === 'escalate'
+        ? [{ kind: 'intent-requeued', intentId: result.intentId, verdict: review.verdict, codes: review.codes }]
+        : []),
+      ...(review.verdict === 'drop'
+        ? [{ kind: 'intent-dropped', intentId: result.intentId, verdict: review.verdict, codes: review.codes }]
+        : []),
+      ...(applied.action?.escalationIntent
+        ? [{ kind: 'intent-created', intentId: applied.action.escalationIntent.id, intentKind: applied.action.escalationIntent.kind, createdBy: 'manager' }]
+        : []),
+      ...(applied.pool
+        ? [{ kind: 'worker-retired', intentId: result.intentId, workerId: applied.pool.workerId, generation: applied.pool.generation, retireReason: applied.pool.retireReason }]
+        : []),
+    ]).catch(() => {});
     if (applied.pool) {
       await appendHuntLog(userId, chatId, {
         kind: 'worker-pool-retire', intentId: result.intentId, jobId: result.jobId,
@@ -1245,6 +1328,16 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
     || replanState.widenEpochs.length > 0)
     ? `Planner replan: ${replanState.totalAccepted} proposal(s) accepted as hypothesis intents · ${replanState.totalDiscarded} discarded by code validation${Object.keys(replanState.discardedReasons).length ? ` (${Object.entries(replanState.discardedReasons).map(([k, v]) => `${k} ${v}`).join(', ')})` : ''} · ${replanState.widenEpochs.length} widen epoch(s)${replanState.widenEpochs.some((w) => w.denominator > 0) ? ` (denominators ${replanState.widenEpochs.filter((w) => w.denominator > 0).map((w) => w.denominator).join(', ')})` : ''}.`
     : '';
+  // Cycle 12 appendix: intents/verdicts/spend-by-role/predicate from
+  // recorded state (never model text), appended to every hunt summary.
+  const appendix = chatId
+    ? await Promise.all([
+      loadGraph(userId, chatId).catch(() => null),
+      spendByRoleForChat(userId, chatId).catch(() => null),
+    ]).then(([graph, spendByRole]) => (graph?.plan
+      ? reportAppendix({ plan: graph.plan, spendByRole, outcome })
+      : '')).catch(() => '')
+    : '';
   const parts = [
     `## ${outcomeText}`,
     reason ? String(reason).slice(0, 300) : '',
@@ -1253,6 +1346,7 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
     poolBlock,
     replanBlock,
     `Spent: ${formatTokens(tokens)} tokens${usd != null ? ` · $${usd.toFixed(2)}` : ''} · ${steps} steps${callCount ? ` · ${callCount} calls` : ''} · ${phase + 1} phase${phase === 0 ? '' : 's'}.`,
+    appendix,
   ];
   return parts.filter((p) => p !== '').join('\n\n');
 }
@@ -1623,7 +1717,24 @@ export async function runTurn(job) {
     }
     const freshOwner = await User.findById(userId, { isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1 }).lean().catch(() => owner);
     const admin = isAdminUser(freshOwner);
-    const remainingTokens = admin ? Infinity : Math.max(0, freshOwner?.credits ?? 0);
+    // Cycle 12 per-hunt options + user pause, read fresh each tick from
+    // the graph (options API) merged over the job payload (entry).
+    const tickSup = open.graph?.plan ? ensureSupervisor(open.graph.plan) : null;
+    const huntOptions = normalizeHuntOptions({
+      ...(job.payload?.huntOptions ?? {}),
+      ...(tickSup?.options?.budgetCapTokens != null ? { budgetCapTokens: tickSup.options.budgetCapTokens } : {}),
+      ...(tickSup?.options?.workerCap != null ? { workerCap: tickSup.options.workerCap } : {}),
+    });
+    const freshJobNow = await Job.findById(job._id, { 'payload.pausedByUser': 1 }).lean().catch(() => null);
+    const pausedByUser = Boolean(freshJobNow?.payload?.pausedByUser)
+      || tickSup?.control?.state === 'paused-by-user';
+    const capRemaining = huntOptions.budgetCapTokens
+      ? Math.max(0, huntOptions.budgetCapTokens - (tokensUsed + subagentTokens))
+      : Infinity;
+    const remainingTokens = Math.min(
+      admin ? Infinity : Math.max(0, freshOwner?.credits ?? 0),
+      capRemaining,
+    );
     const envelope = budgetEnvelope({
       remainingTokens,
       phaseBudget: budget,
@@ -1718,6 +1829,8 @@ export async function runTurn(job) {
             raw = await chatCompletions({
               messages: input.messages, model: pickModel('strong'),
               maxTokens: gate.maxTokens, temperature: 0,
+              // Spend-by-role: the planner call is tagged planner, once.
+              meter: { ...(currentMeter() ?? {}), role: 'planner' },
             });
           } catch (err) {
             providerError = err?.message ?? String(err);
@@ -1797,8 +1910,12 @@ export async function runTurn(job) {
     const decision = await withHuntGraph(userId, chatId, (graph) => {
       const plan = graph.plan;
       const sup = ensureSupervisor(plan);
+      const epochBefore = sup.epoch;
       sup.tick += 1;
       sup.epoch = Math.floor(phase / epochSize);
+      sup.lastTick = new Date().toISOString();
+      if (huntOptions.budgetCapTokens != null) sup.options.budgetCapTokens = huntOptions.budgetCapTokens;
+      if (huntOptions.workerCap != null) sup.options.workerCap = huntOptions.workerCap;
       const progress = recordProgress(plan, open.vector, { tokens: tokensUsed + subagentTokens });
       // Widen attempt finished: exhausted only if it mapped no new
       // assets/leads/hypotheses; new surface resets the widen signal.
@@ -1868,6 +1985,10 @@ export async function runTurn(job) {
         reviewQueue: [...firstPass.reviewQueue, ...secondPass.reviewQueue],
         exhausted: [...firstPass.exhausted, ...secondPass.exhausted],
         generated: generated.intents.length,
+        generatedIntents: generated.intents.map((i) => ({ id: i.id, kind: i.kind, createdBy: i.createdBy })),
+        epochChanged: sup.epoch !== epochBefore,
+        huntOptions,
+        pausedByUser,
         queued: queued.map((i) => ({ ...i })),
         activeCount: active.length,
         gateIntentIds: [...sup.gateIntentIds],
@@ -1877,8 +1998,30 @@ export async function runTurn(job) {
         pool: poolSummary(plan),
         poolActions: poolReconcile.actions,
       };
+      // Cycle 12: last predicate/envelope for the status API + War Room.
+      sup.lastPredicate = {
+        complete: predicate.complete,
+        blockers: predicate.blockers.map((b) => ({ code: b.code, count: b.count })),
+        checks: predicate.checks,
+      };
+      sup.lastEnvelope = {
+        envelope: envelope.envelope === Infinity ? 'unlimited' : envelope.envelope,
+        remainingTokens: envelope.remainingTokens === Infinity ? 'unlimited' : envelope.remainingTokens,
+        reservations: Object.fromEntries(Object.entries(envelope.reservations)
+          .map(([k, v]) => [k, v === Infinity ? 'unlimited' : v])),
+        low: envelope.low,
+      };
+      base.statusSnapshot = supervisorStatus({
+        plan, predicate, envelope, options: huntOptions, running: true,
+        outcome: sup.outcome, control: sup.control,
+      });
+      if (pausedByUser && !predicate.complete) {
+        sup.lastAction = 'paused-by-user';
+        return { ...base, action: 'paused-by-user', assign: [] };
+      }
       if (predicate.complete) {
         sup.outcome = 'completed';
+        sup.lastAction = 'complete';
         return { ...base, action: 'complete', assign: [] };
       }
       if (cov.total === 0) {
@@ -1945,6 +2088,7 @@ export async function runTurn(job) {
         pausedIntentId: supervisorState.pausedIntentId ?? sup.budget.pausedIntentId,
         familyForIntent: (intent) => specialistForIntent(intent) ?? 'general',
         cacheHosts: coverageActivity.map((a) => a.host).filter(Boolean),
+        userWorkerCap: huntOptions.workerCap ?? null,
         ...rotation,
       });
       // Defer governor-braked intents in the ledger with runAfter;
@@ -2142,6 +2286,26 @@ export async function runTurn(job) {
         if (nudge?.text) transcript.push({ role: 'system', content: nudge.text });
       }
     }
+    // Cycle 12 lifecycle kinds + chat status derived from supervisor
+    // state only (enums/counts — model text can never spoof it).
+    await appendHuntLogs(userId, chatId, tickLogEvents({
+      epoch: decision.epoch, tick: decision.tick, phase,
+      generated: decision.generatedIntents ?? [],
+      assigned: assignedJobs,
+      reconcileActions: decision.reconcileActions ?? [],
+      poolActions: decision.poolActions ?? [],
+      stall: decision.stall ?? (stallKind ? { kind: stallKind } : null),
+      recovery: decision.recovery,
+      budgetPause: decision.action === 'paused-budget'
+        ? { pausedIntentId: decision.pausedIntentId ?? supervisorState.pausedIntentId, reasonCode: huntOptions.budgetCapTokens && capRemaining <= 0 ? 'budget-cap' : 'envelope-low' }
+        : null,
+      epochChanged: decision.epochChanged === true,
+      outcome: decision.action,
+    })).catch(() => {});
+    if (decision.statusSnapshot?.chat) {
+      const chatStatus = decision.statusSnapshot.chat;
+      await emitStatus(userId, chatId, chatStatus.state, chatStatus.label, chatStatus.action).catch(() => {});
+    }
     await appendHuntLog(userId, chatId, {
       kind: 'supervisor-tick', jobId: String(job._id), phase,
       tick: decision.tick, epoch: decision.epoch, action: decision.action,
@@ -2200,6 +2364,14 @@ export async function runTurn(job) {
   // Returns true when the caller should break the loop (terminal outcome
   // recorded in huntOutcome/huntDoneReason).
   const applySupervisorDecision = async (decision) => {
+    if (decision.action === 'paused-by-user') {
+      supervisorState.controlState = 'paused-by-user';
+      await save();
+      throw Object.assign(
+        new AppError(409, 'hunt_paused_user', 'The hunt paused — you paused it. Resume it and it continues from here.'),
+        { noRetry: true },
+      );
+    }
     if (decision.action === 'complete') {
       huntOutcome = 'completed';
       huntDoneReason = huntDoneReason
@@ -2287,6 +2459,19 @@ export async function runTurn(job) {
     if (message) lastSegment = message;
     await emit(userId, chatId, eventType, { message });
     return message;
+  };
+
+  // The supervisor summary APPENDS to the parent's own reply, never
+  // replaces it: if the parent's last substantive text was closed as
+  // its own bubble (gate wait, folded message), fold it back in front
+  // of the summary so the final message still carries the parent's
+  // chain impact / refusal / specialist result, not just tallies.
+  const preserveParentReply = () => {
+    const segment = String(lastSegment?.content ?? '').trim();
+    const current = replyText.trim();
+    if (segment && !current.includes(segment)) {
+      replyText = current ? `${segment}\n\n${current}` : segment;
+    }
   };
 
   // The user linked the platform this hunt was waiting for: B0SS says so at once
@@ -2485,6 +2670,14 @@ export async function runTurn(job) {
     for (;; steps += 1) {
       const freshJob = await Job.findById(job._id).lean();
       if (freshJob?.cancelRequested || freshJob?.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+      if (freshJob?.payload?.pausedByUser) {
+        supervisorState.controlState = 'paused-by-user';
+        await save().catch(() => {});
+        throw Object.assign(
+          new AppError(409, 'hunt_paused_user', 'The hunt paused — you paused it. Resume it and it continues from here.'),
+          { noRetry: true },
+        );
+      }
       // Gap 6: what the hunt's sub-agents spent since this turn started (they
       // roll it up onto this job while it waits on them).
       subagentTokens = freshJob?.payload?.subagentTokens ?? 0;
@@ -2928,7 +3121,8 @@ export async function runTurn(job) {
       // The hunt ended (scope exhausted, phase cap, or the model ran dry):
       // finish with a summary of everything found and spent.
       const summary = await buildHuntSummary(userId, chatId, job, { outcome: huntOutcome ?? 'completed', reason: huntDoneReason, findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase });
-      if (summary) replyText += `\n\n${summary}`;
+      preserveParentReply();
+      if (summary) replyText += `${replyText.trim() ? '\n\n' : ''}${summary}`;
       // Hunter-team round: which playbooks this hunt actually consulted.
       const coverageEntry = playbookCoverageEntry(coverageActivity);
       await appendHuntLog(userId, chatId, { ...coverageEntry, jobId: String(job._id), phase, ...machineSnapshot() });
@@ -3032,6 +3226,28 @@ export async function runTurn(job) {
     // Paused-gate (Cycle 9): vault/approval/submission gate exhausted, or
     // the provider stayed down past the supervisor ceiling. Visible
     // pause with summary + report, job left `paused`, never failed.
+    if (code === 'hunt_paused_user') {
+      huntOutcome = 'paused-by-user';
+      supervisorState.controlState = 'paused-by-user';
+      await save().catch(() => {});
+      await appendHuntLog(userId, chatId, { kind: 'hunt-control', action: 'paused-by-user', jobId: String(job._id), phase, tokensUsed }).catch(() => {});
+      preserveParentReply();
+      const pauseMessage = await addMessage(userId, chatId, {
+        role: 'assistant',
+        content: 'Hunt paused by you. Resume it from the War Room plan panel (or the hunt controls) and it continues from here — paused, not finished.',
+        meta: { paused: true, byUser: true },
+      }).catch(() => null);
+      if (replyText) {
+        await addMessage(userId, chatId, { role: 'assistant', content: replyText, meta: { partial: true } }).catch(() => {});
+      }
+      await emitStatus(userId, chatId, 'idle');
+      const seq = await lastSeq(userId, chatId).catch(() => 0);
+      const updatedChat = await touchChat(userId, chatId, { preview: 'Hunt paused by you' }).catch(() => chat);
+      if (pauseMessage) await emit(userId, chatId, 'done', { message: pauseMessage, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
+      await publishUserEvent(userId, 'chat_status', { chatId, running: false });
+      await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'paused-by-user' } });
+      throw err;
+    }
     if (nonStop && code === 'hunt_paused_gate') {
       huntOutcome = 'paused-gate';
       const gateReason = err.gateReason ?? err.message ?? 'Waiting on a gate.';
@@ -3039,7 +3255,8 @@ export async function runTurn(job) {
         outcome: huntOutcome, reason: gateReason,
         findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase,
       }).catch(() => '');
-      if (summary) replyText += `\n\n${summary}`;
+      preserveParentReply();
+      if (summary) replyText += `${replyText.trim() ? '\n\n' : ''}${summary}`;
       if (!reportWritten) {
         const scopeNow = await resolveScope(userId, { chatId }).catch(() => null);
         const { writeHuntReport, reportTargetFor } = await import('./verification.js').catch(() => ({}));
@@ -3091,7 +3308,8 @@ export async function runTurn(job) {
         reason: 'The balance ran out. The hunt is paused-budget — it resumes the same intent from here when you recharge or grant tokens.',
         findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase,
       }).catch(() => '');
-      if (summary) replyText += `\n\n${summary}`;
+      preserveParentReply();
+      if (summary) replyText += `${replyText.trim() ? '\n\n' : ''}${summary}`;
       if (!reportWritten) {
         const scopeNow = await resolveScope(userId, { chatId }).catch(() => null);
         const { writeHuntReport, reportTargetFor } = await import('./verification.js').catch(() => ({}));
@@ -3109,6 +3327,7 @@ export async function runTurn(job) {
         }
       }
       await appendHuntLog(userId, chatId, { kind: 'paused', jobId: String(job._id), phase, outcome: 'paused-budget', reason: code, pausedIntentId: pausedForBalance.pausedIntentId, findings: findings.length, tokensUsed, coverage: pausedForBalance.coverage, openLeads: open.count, ...machineSnapshot() }).catch(() => {});
+      await appendHuntLog(userId, chatId, { kind: 'budget-pause', jobId: String(job._id), phase, pausedIntentId: pausedForBalance.pausedIntentId, reasonCode: code }).catch(() => {});
       postHuntPersist(userId, {
         target: chat.title ?? null,
         outcome: huntOutcome,
@@ -3151,7 +3370,8 @@ export async function runTurn(job) {
         reason: code === 'cancelled' ? 'You stopped the hunt.' : 'The balance ran out.',
         findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase,
       }).catch(() => '');
-      if (summary) replyText += `\n\n${summary}`;
+      preserveParentReply();
+      if (summary) replyText += `${replyText.trim() ? '\n\n' : ''}${summary}`;
       // A hunt stopped early still ends with a Library report.
       if (!reportWritten) {
         const scopeNow = await resolveScope(userId, { chatId }).catch(() => null);

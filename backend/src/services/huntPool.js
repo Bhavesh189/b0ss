@@ -162,6 +162,9 @@ export function desiredWorkers({
   remainingTokens = null, governorHeadroom = null,
   ramFreeMb = null, ramTotalMb = null,
   perUserCap = POOL_CAPS.maxWorkers, inFlight = 0, userInFlight = null,
+  // Cycle 12: the user's per-hunt worker cap. It can only narrow the
+  // hard pool cap, never widen it (clamped to 1..maxWorkers).
+  userWorkerCap = null,
 } = {}) {
   const assignableCount = assignable != null
     ? Math.max(0, Math.round(num(assignable)))
@@ -173,6 +176,9 @@ export function desiredWorkers({
     ram: ramCap({ ramFreeMb, ramTotalMb }),
     hard: POOL_CAPS.maxWorkers,
     perUser: clampInt(perUserCap ?? POOL_CAPS.maxWorkers, 0, POOL_CAPS.maxWorkers),
+    user: userWorkerCap == null
+      ? POOL_CAPS.maxWorkers
+      : clampInt(userWorkerCap, 1, POOL_CAPS.maxWorkers),
   };
   const desired = Math.min(...Object.values(caps));
   const reasons = Object.entries(caps)
@@ -522,6 +528,7 @@ export function planPoolAssignments(plan, {
   inFlight = 0, userInFlight = null, heavyRunning = null, browserRunning = null,
   gateIntentIds = [], pausedIntentId = null, familyForIntent = null,
   cacheHosts = [], excludeIntentId = null, excludeHost = null, excludeFamily = null,
+  userWorkerCap = null,
 } = {}) {
   const p = ensurePlan(plan);
   ensureWorkers(p);
@@ -575,7 +582,7 @@ export function planPoolAssignments(plan, {
   const headroom = governorHeadroomFor(governor, assignableHosts, { now });
   const desired = desiredWorkers({
     assignable: assignable.length, reservations, governorHeadroom: headroom,
-    ramFreeMb, ramTotalMb, perUserCap, inFlight, userInFlight,
+    ramFreeMb, ramTotalMb, perUserCap, inFlight, userInFlight, userWorkerCap,
   });
   const familyOf = (intent) => clean(
     (typeof familyForIntent === 'function' ? familyForIntent(intent) : null)

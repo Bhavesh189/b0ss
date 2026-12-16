@@ -18,6 +18,8 @@ import { lastSeq } from '../storage/eventLog.js';
 import { huntSteps } from '../services/huntSteps.js';
 import { chatSpend } from '../services/metering.js';
 import { resolveScope } from '../services/scope.js';
+import { getSupervisorStatus, pauseHunt, resumeHunt, stopHunt, updateHuntOptions } from '../services/huntControl.js';
+import { huntLogForViewer, readHuntLog } from '../services/huntLog.js';
 
 const idParam = z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
 const pageQuery = z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() });
@@ -85,7 +87,13 @@ export function chatRoutes() {
       replyToId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
       // Non-stop hunt: keep hunting in phases until Stop, the balance runs
       // out, or the scope is exhausted (never for the one free message).
+      // Tri-state: omitted = untouched toggle (server may default ON for
+      // a hunt command); explicit false = user off, always wins.
       nonStop: z.boolean().optional(),
+      huntOptions: z.object({
+        budgetCapTokens: z.number().int().min(1500).max(10_000_000).nullable().optional(),
+        workerCap: z.number().int().min(1).max(3).nullable().optional(),
+      }).strict().optional(),
     }).strict(),
   }), asyncHandler(async (req, res) => {
     // Stream only this turn's events (replay from just before the new user message).
@@ -102,6 +110,11 @@ export function chatRoutes() {
       content: z.string().trim().min(1).max(LIMITS.messageChars),
       attachmentIds: z.array(z.string().regex(/^file_[A-Za-z0-9_-]+$/)).max(LIMITS.attachmentsPerMessage).optional(),
       replyToId: z.string().regex(/^msg_[A-Za-z0-9_-]+$/).optional(),
+      nonStop: z.boolean().optional(),
+      huntOptions: z.object({
+        budgetCapTokens: z.number().int().min(1500).max(10_000_000).nullable().optional(),
+        workerCap: z.number().int().min(1).max(3).nullable().optional(),
+      }).strict().optional(),
     }).strict(),
   }), asyncHandler(async (req, res) => {
     const { userMessage, folded } = await startTurn(req.userId, req.params.chatId, req.body, { deviceHash: deviceHashFromReq(req) });
@@ -153,6 +166,40 @@ export function chatRoutes() {
   r.post('/chats/:chatId/cancel', validate({ params: idParam, body: z.object({}).strict() }), asyncHandler(async (req, res) => {
     await cancelHunt(req.userId, req.params.chatId);
     res.status(204).end();
+  }));
+
+  // Cycle 12 supervisor/plan status + hunt controls (owner only; another
+  // user's hunt is a 404 from getChatRecord inside the service).
+  r.get('/chats/:chatId/supervisor', validate({ params: idParam }), asyncHandler(async (req, res) => {
+    res.json(await getSupervisorStatus(req.userId, req.params.chatId));
+  }));
+  // Owner view of the hunt log: kinds/ids/codes/counts only, no free text.
+  r.get('/chats/:chatId/hunt-log', validate({
+    params: idParam,
+    query: z.object({ limit: z.string().max(4).optional() }),
+  }), asyncHandler(async (req, res) => {
+    await chats.getChatRecord(req.userId, req.params.chatId);
+    const limit = Math.min(9999, Math.max(1, Number(req.query.limit) || 1000));
+    const entries = await readHuntLog(req.userId, req.params.chatId, { limit });
+    res.json({ entries: huntLogForViewer(entries, 'user') });
+  }));
+  r.post('/chats/:chatId/pause', validate({ params: idParam, body: z.object({}).strict() }), asyncHandler(async (req, res) => {
+    res.json(await pauseHunt(req.userId, req.params.chatId));
+  }));
+  r.post('/chats/:chatId/resume', validate({ params: idParam, body: z.object({}).strict() }), asyncHandler(async (req, res) => {
+    res.json(await resumeHunt(req.userId, req.params.chatId));
+  }));
+  r.post('/chats/:chatId/stop', validate({ params: idParam, body: z.object({}).strict() }), asyncHandler(async (req, res) => {
+    res.json(await stopHunt(req.userId, req.params.chatId));
+  }));
+  r.patch('/chats/:chatId/hunt-options', validate({
+    params: idParam,
+    body: z.object({
+      budgetCapTokens: z.number().int().min(1500).max(10_000_000).nullable().optional(),
+      workerCap: z.number().int().min(1).max(3).nullable().optional(),
+    }).strict(),
+  }), asyncHandler(async (req, res) => {
+    res.json(await updateHuntOptions(req.userId, req.params.chatId, req.body));
   }));
 
   // The avatar panel's step cards, rebuilt from the hunt's own event log (oldest first).

@@ -14,6 +14,7 @@ import { validate } from '../middleware/validate.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import * as showcase from '../services/showcase.js';
 import * as warroom from '../services/warroom.js';
+import { getSupervisorStatus } from '../services/huntControl.js';
 
 const oid = z.string().regex(/^[a-f0-9]{24}$/i);
 const feedQuery = z.object({ limit: z.string().regex(/^\d{1,3}$/).optional(), before: z.string().datetime({ offset: true }).optional() });
@@ -50,6 +51,11 @@ export function showcaseRoutes() {
     const { getChatRecord } = await import('../services/chats.js');
     await getChatRecord(req.userId, req.params.chatId); // 404 for someone else's hunt
     res.json({ items: await warroom.huntTimeline(req.userId, req.params.chatId) });
+  }));
+  // War Room plan panel: supervisor/queue/workers/verdicts/stall ladder/
+  // budget pacing/completion checklist/spend-by-role for one hunt.
+  r.get('/warroom/plan/:chatId', validate({ params: z.object({ chatId: segment }) }), asyncHandler(async (req, res) => {
+    res.json(await getSupervisorStatus(req.userId, req.params.chatId));
   }));
   r.patch('/warroom/chains/:id', validate({ params: z.object({ id: segment }), body: z.object({ status: z.enum(['proposed', 'confirmed', 'rejected']) }).strict() }), asyncHandler(async (req, res) => {
     res.json(await warroom.setChainStatus(req.userId, req.params.id, req.body.status));

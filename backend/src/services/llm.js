@@ -303,6 +303,7 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     chatId: meterCtx?.chatId ?? null,
     jobId: meterCtx?.jobId ?? null,
     kind: meterCtx?.kind ?? 'other',
+    role: meterCtx?.role ?? null,
     model: result.model,
     route,
     usageReported: Boolean(reported),

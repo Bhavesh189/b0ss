@@ -42,7 +42,7 @@ import { User } from '../db/models/account.js';
 import { queueHealth } from '../services/jobs.js';
 import { serverHealth } from '../services/serverHealth.js';
 import { adminListPayments, reviewPayment, grantTokens, MAX_TOKEN_GRANT } from '../services/payments.js';
-import { readHuntLog } from '../services/huntLog.js';
+import { readHuntLog, huntLogForViewer } from '../services/huntLog.js';
 import { chatSpend } from '../services/metering.js';
 
 export function adminRoutes() {
@@ -91,12 +91,12 @@ export function adminRoutes() {
     }),
     query: z.object({ limit: z.string().max(4).optional() }),
   }), asyncHandler(async (req, res) => {
-    const limit = Math.min(9999, Math.max(1, Number(req.query.limit) || 200));
+    const limit = Math.min(9999, Math.max(1, Number(req.query.limit) || 1000));
     const [entries, spend] = await Promise.all([
       readHuntLog(req.params.userId, req.params.chatId, { limit }),
       chatSpend(req.params.userId, req.params.chatId),
     ]);
-    res.json({ entries, spend });
+    res.json({ entries: huntLogForViewer(entries, 'admin'), spend });
   }));
 
   r.get('/admin/platform', adminOnly, asyncHandler(async (_req, res) => {

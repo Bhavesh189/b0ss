@@ -133,8 +133,11 @@ async function bump(userId, period, inc) {
  * Records one AI call and takes the tokens from the free allowance first, then
  * from the purchased balance. Never throws: a metering hiccup must not lose a reply.
  */
+export const SPEND_ROLES = ['planner', 'manager', 'workers', 'verify', 'other'];
+export const normalizeSpendRole = (role) => (SPEND_ROLES.includes(role) ? role : null);
+
 export async function recordUsage({
-  userId = null, chatId = null, jobId = null, kind = 'other', model = '', route = 'direct',
+  userId = null, chatId = null, jobId = null, kind = 'other', role = null, model = '', route = 'direct',
   promptTokens = 0, completionTokens = 0, cachedTokens = 0, reasoningTokens = 0,
   usageReported = true, estimatedTokens = 0, free = false,
 }) {
@@ -165,7 +168,7 @@ export async function recordUsage({
     const platformInc = { tokens, costUsd: usd, calls: 1 };
     await Promise.all([bump(null, monthKey(), platformInc), bump(null, dayKey(), platformInc), bump(null, 'all', platformInc)]);
     await UsageEvent.create({
-      userId: oid(userId), chatId, jobId: jobId ? String(jobId) : null, kind, model, route,
+      userId: oid(userId), chatId, jobId: jobId ? String(jobId) : null, kind, role: normalizeSpendRole(role), model, route,
       promptTokens: p, completionTokens: c, cachedTokens: cached, reasoningTokens: reasoning, tokens,
       costUsd: usd, freeTokens, paidTokens, usageReported: Boolean(usageReported), estimatedTokens: usageReported ? 0 : billable,
       price: { input: price.input, cachedInput: price.cachedInput, output: price.output, known: price.known },
@@ -288,6 +291,42 @@ export async function chatSpend(userId, chatId) {
     current: latest ? { ...(await huntSpendForJob(latest)), jobId: String(latest._id), status: latest.status } : null,
     total: { tokens: t.tokens, costUsd: round(t.costUsd), calls: t.calls },
   };
+}
+
+/**
+ * Spend by role for one hunt (Cycle 12): planner / manager / workers /
+ * verify / other. Every usage event is counted exactly once — tagged
+ * rows use their role; legacy rows derive it from the job that made the
+ * call (verify-lane worker -> verify, other sub-agent -> workers,
+ * parent turn -> manager, anything else -> other). Worker spend that
+ * rolled up to the parent payload is NOT counted again here.
+ */
+export async function spendByRoleForChat(userId, chatId) {
+  const { spendByRoleSummary } = await import('./huntObservability.js');
+  if (!dbReady()) return spendByRoleSummary([]);
+  const rows = await UsageEvent.aggregate([
+    { $match: { userId: oid(userId), chatId: String(chatId) } },
+    { $group: { _id: { role: '$role', kind: '$kind', jobId: '$jobId' }, tokens: { $sum: '$tokens' }, costUsd: { $sum: '$costUsd' }, calls: { $sum: 1 } } },
+  ]).catch(() => []);
+  const untaggedJobIds = [...new Set(rows
+    .filter((r) => !normalizeSpendRole(r._id?.role) && r._id?.jobId)
+    .map((r) => String(r._id.jobId)))];
+  const jobs = untaggedJobIds.length
+    ? await Job.find({ _id: { $in: untaggedJobIds } }, { kind: 1, 'payload.worker': 1, 'payload.intentId': 1 }).lean().catch(() => [])
+    : [];
+  const jobById = new Map(jobs.map((j) => [String(j._id), j]));
+  const mapped = rows.map((r) => {
+    let role = normalizeSpendRole(r._id?.role);
+    if (!role) {
+      const job = r._id?.jobId ? jobById.get(String(r._id.jobId)) : null;
+      const lane = job?.payload?.worker?.lane;
+      if (job?.kind === 'subagent' || r._id?.kind === 'subagent') role = lane === 'verify' ? 'verify' : 'workers';
+      else if (job?.kind === 'turn' || r._id?.kind === 'turn') role = 'manager';
+      else role = 'other';
+    }
+    return { role, tokens: r.tokens, costUsd: r.costUsd, calls: r.calls };
+  });
+  return spendByRoleSummary(mapped);
 }
 
 /** Admin "Usage" tab: spend, revenue and top spenders. */

@@ -18,6 +18,9 @@ const usageEventSchema = new Schema(
     jobId: { type: String, default: null },
     route: { type: String, default: 'direct' }, // relay (laptop key) | direct (this server's key)
     kind: { type: String, default: 'chat' }, // turn | subagent | voice | memory | title | summary | other
+    // Cycle 12 spend-by-role: planner | manager | workers | verify | other.
+    // Null on legacy rows (derived from kind/job at read time, counted once).
+    role: { type: String, default: null },
     model: { type: String, default: '' },
     promptTokens: { type: Number, default: 0 },
     completionTokens: { type: Number, default: 0 }, // includes reasoning tokens

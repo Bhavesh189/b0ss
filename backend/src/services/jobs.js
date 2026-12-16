@@ -307,7 +307,10 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       const fresh = await Job.findById(job._id);
       if (!fresh || fresh.cancelRequested) return;
       // Every AI call this job makes is metered to its user (see services/metering.js).
-      const result = await runMetered({ userId: String(fresh.userId), chatId: fresh.chatId ?? null, jobId: String(fresh._id), kind: fresh.kind, free: Boolean(fresh.payload?.freeTurn) }, () => handler(fresh));
+      const role = fresh.kind === 'subagent'
+        ? (fresh.payload?.worker?.lane === 'verify' ? 'verify' : 'workers')
+        : fresh.kind === 'turn' ? 'manager' : 'other';
+      const result = await runMetered({ userId: String(fresh.userId), chatId: fresh.chatId ?? null, jobId: String(fresh._id), kind: fresh.kind, role, free: Boolean(fresh.payload?.freeTurn) }, () => handler(fresh));
       await Job.updateOne(
         { _id: job._id },
         { $set: { status: 'done', result: result ?? null, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } },
@@ -343,7 +346,7 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       if (fresh?.status === 'waiting') return; // handler paused for a user decision; leave it
       // Hunter-depth round: a hunt that paused for balance is left `paused`
       // (resumable from its checkpoint), never retried and never failed.
-      if (err?.code === 'hunt_paused_balance' || err?.code === 'hunt_paused_gate' || fresh?.status === 'paused') {
+      if (err?.code === 'hunt_paused_balance' || err?.code === 'hunt_paused_gate' || err?.code === 'hunt_paused_user' || fresh?.status === 'paused') {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'paused', leaseOwner: null, leaseUntil: null } });
         logger.info({ jobId: String(job._id) }, err?.code === 'hunt_paused_gate' ? 'hunt paused on gate' : 'hunt paused for balance');
         return;

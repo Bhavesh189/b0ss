@@ -55,9 +55,10 @@ const messages = async (token, chatId) => (await request.get(`/v1/chats/${chatId
 const lastAssistant = async (token, chatId) =>
   [...(await messages(token, chatId))].reverse().find((m) => m.role === 'assistant');
 const huntLog = async (adminToken, userId, chatId) =>
-  // A 42-playbook hunt writes ~260 log lines; the endpoint defaults to the
-  // last 200, which would drop the earliest nudges / coverage-skips.
-  (await request.get(`/v1/admin/hunt-logs/${userId}/${chatId}?limit=500`).set(auth(adminToken))).body.entries;
+  // A 42-playbook hunt writes hundreds of log lines (more since the
+  // Cycle 12 lifecycle kinds); a small limit would drop the earliest
+  // nudges / coverage-skips, so read the whole log.
+  (await request.get(`/v1/admin/hunt-logs/${userId}/${chatId}?limit=9999`).set(auth(adminToken))).body.entries;
 
 let admin;
 let hunter;

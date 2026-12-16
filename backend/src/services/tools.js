@@ -1497,11 +1497,25 @@ export function buildTools(ctx) {
       'Write a vulnerability report as Markdown into workspace/reports/ and share it to the Library. Reports are drafts until the user approves submitting them.',
       obj({ title: str('Report title'), markdown: str('Full report in Markdown') }, ['title', 'markdown']),
       async ({ title, markdown }) => {
+        // Cycle 12: the supervisor appendix is code-written from recorded
+        // state. A model-supplied appendix section is stripped first so
+        // it can never spoof intent/verdict/spend/predicate numbers.
+        let body = String(markdown ?? '').replace(/\n## Supervisor appendix[\s\S]*$/, '');
+        try {
+          const { loadGraph } = await import('./huntGraph.js');
+          const { reportAppendix } = await import('./huntObservability.js');
+          const { spendByRoleForChat } = await import('./metering.js');
+          const graph = chatId ? await loadGraph(userId, chatId).catch(() => null) : null;
+          if (graph?.plan) {
+            const spendByRole = await spendByRoleForChat(userId, chatId).catch(() => null);
+            body = `${body.trim()}\n\n${reportAppendix({ plan: graph.plan, spendByRole, outcome: graph.plan.supervisor?.outcome ?? null })}\n`;
+          }
+        } catch { /* appendix is additive; the report still writes */ }
         const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'report';
         const rel = `reports/${slug}.md`;
-        await writeFile(userId, rel, markdown);
+        await writeFile(userId, rel, body);
         const pdfRel = `reports/${slug}.pdf`;
-        await writeFile(userId, pdfRel, markdownToPdf(markdown, title));
+        await writeFile(userId, pdfRel, markdownToPdf(body, title));
         const file = await shareWorkspaceFile(userId, pdfRel, { name: `${title}.pdf`, mimeType: 'application/pdf', chatId });
         const md = await shareWorkspaceFile(userId, rel, { name: `${title}.md`, mimeType: 'text/markdown', chatId }).catch(() => null);
         return { ok: true, markdownPath: rel, pdfPath: pdfRel, file, ...(md && { markdownFile: md }) };

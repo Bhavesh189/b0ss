@@ -285,7 +285,7 @@ export function findingReportSection(r) {
  * (never under plain Confirmed), suspected as unverified observations,
  * then what was tested and what it cost.
  */
-export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0, authzGraph = null } = {}) {
+export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0, authzGraph = null, planAppendix = null } = {}) {
   // Canonical unique records: findings deduped by fingerprint (strongest
   // class wins) + observations, so section counts match countFindings'
   // verificationClasses and a re-recorded bug never inflates the report.
@@ -335,6 +335,7 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     `Hunt phases: ${phase + 1}.`,
     '',
     ...(authzGraph ? ['', authzReportAppendix(authzGraph)] : []),
+    ...(planAppendix ? ['', String(planAppendix)] : []),
     '',
     '_Report written by B0SS. Findings are drafts until the user approves submitting them._',
   ];
@@ -350,7 +351,20 @@ export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
   const records = await listFindings(userId, chatId);
   const { loadGraph } = await import('./huntGraph.js');
   const authzGraph = rest.authzGraph ?? await loadGraph(userId, chatId).catch(() => null);
-  const markdown = buildHuntReport({ title, findings: records, ...rest, authzGraph });
+  // Cycle 12 supervisor appendix from recorded plan state + role spend.
+  let planAppendix = rest.planAppendix ?? null;
+  if (!planAppendix && authzGraph?.plan) {
+    const [{ reportAppendix }, { spendByRoleForChat }] = await Promise.all([
+      import('./huntObservability.js'),
+      import('./metering.js'),
+    ]);
+    const spendByRole = await spendByRoleForChat(userId, chatId).catch(() => null);
+    planAppendix = reportAppendix({
+      plan: authzGraph.plan, spendByRole,
+      outcome: rest.outcome ?? authzGraph.plan.supervisor?.outcome ?? null,
+    });
+  }
+  const markdown = buildHuntReport({ title, findings: records, ...rest, authzGraph, planAppendix });
   // The slug must be unique per hunt: two hunts with the same title (hunt 1
   // and hunt 2 in the infinity round were both "Hunt report —
   // api.hackwithai.xyz") otherwise share one workspace path, so the second

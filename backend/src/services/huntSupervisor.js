@@ -107,6 +107,14 @@ export function emptySupervisor() {
     budget: { pausedIntentId: null, envelope: null },
     awaitingAbsorb: false,
     lastTick: null,
+    // Cycle 12 observability/control (additive): per-hunt options the
+    // user set (budget/worker caps), pause/resume/stop control state,
+    // and the last tick's predicate/envelope/action for the status API.
+    options: { budgetCapTokens: null, workerCap: null },
+    control: { state: null, at: null, by: null },
+    lastPredicate: null,
+    lastEnvelope: null,
+    lastAction: null,
   };
 }
 
@@ -118,21 +126,26 @@ export function ensureSupervisor(plan) {
     p.stall.splice(0, p.stall.length - SUPERVISOR_CAPS.stallEvents);
   }
   const base = emptySupervisor();
+  // Normalise IN PLACE (Cycle 12): callers hold this reference across a
+  // tick (outcome / pausedIntent / lastPredicate are set after summary
+  // reads), and replacing the object would silently drop those writes.
   const s = p.supervisor && typeof p.supervisor === 'object' ? p.supervisor : {};
-  p.supervisor = {
-    ...base,
-    ...s,
-    version: SUPERVISOR_VERSION,
-    ladder: { ...base.ladder, ...(s.ladder ?? {}) },
-    progress: { ...base.progress, ...(s.progress ?? {}) },
-    assignments: s.assignments && typeof s.assignments === 'object' ? s.assignments : {},
-    attemptsByKey: s.attemptsByKey && typeof s.attemptsByKey === 'object' ? s.attemptsByKey : {},
-    carriedCandidates: s.carriedCandidates && typeof s.carriedCandidates === 'object' ? s.carriedCandidates : {},
-    gateIntentIds: asArray(s.gateIntentIds).map(String),
-    widen: { ...base.widen, ...(s.widen ?? {}) },
-    provider: { ...base.provider, ...(s.provider ?? {}) },
-    budget: { ...base.budget, ...(s.budget ?? {}) },
-  };
+  for (const [key, value] of Object.entries(base)) {
+    if (s[key] === undefined) s[key] = value;
+  }
+  s.version = SUPERVISOR_VERSION;
+  for (const key of ['ladder', 'progress', 'widen', 'provider', 'budget', 'options', 'control']) {
+    if (!s[key] || typeof s[key] !== 'object') s[key] = { ...base[key] };
+    else for (const [k, v] of Object.entries(base[key])) if (s[key][k] === undefined) s[key][k] = v;
+  }
+  for (const key of ['assignments', 'attemptsByKey', 'carriedCandidates']) {
+    if (!s[key] || typeof s[key] !== 'object') s[key] = {};
+  }
+  if (!Array.isArray(s.gateIntentIds)) s.gateIntentIds = asArray(s.gateIntentIds).map(String);
+  if (!s.lastPredicate || typeof s.lastPredicate !== 'object') s.lastPredicate = null;
+  if (!s.lastEnvelope || typeof s.lastEnvelope !== 'object') s.lastEnvelope = null;
+  if (typeof s.lastAction !== 'string') s.lastAction = null;
+  p.supervisor = s;
   const assignmentIds = Object.keys(p.supervisor.assignments);
   if (assignmentIds.length > SUPERVISOR_CAPS.assignments) {
     for (const id of assignmentIds.slice(0, assignmentIds.length - SUPERVISOR_CAPS.assignments)) {
@@ -158,6 +171,9 @@ export function supervisorSummary(plan) {
     pausedIntentId: s.budget.pausedIntentId,
     awaitingAbsorb: s.awaitingAbsorb,
     lastTick: s.lastTick,
+    options: { ...s.options },
+    control: { ...s.control },
+    lastAction: s.lastAction,
     // Cycle 10: worker pool status rides in supervisor state/report data.
     pool: poolSummary(p),
   };
