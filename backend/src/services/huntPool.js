@@ -67,7 +67,7 @@ export function toolBudgetForLane(lane) {
 }
 
 const KIND_WEIGHT = {
-  'browse-first': 110, flow: 74,
+  'browse-first': 110, flow: 74, logic: 84,
   blind: 100, chain: 92, verify: 86, 'authz-cell': 80, lead: 74,
   hypothesis: 68, 'frontier-cell': 60, coverage: 52, 'recon-widen': 40, report: 30,
 };

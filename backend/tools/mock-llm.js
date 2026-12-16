@@ -337,6 +337,34 @@ function decide(messages) {
         }
         return { content: `Supervisor worker closed the ${family}/${actor} frontier cells with a recorded reason for intent ${intentId}. Outcome: blocked, no testing claimed.`, toolCalls: [] };
       }
+      if (kind === 'logic') {
+        // Business-logic worker: list cases, then close every
+        // unaccounted high-risk case with a recorded no-test-creds
+        // basis (demo target has no test account/sandbox), then report
+        // honestly without claiming a violation.
+        if (!done('business_logic')) {
+          return { content: '', toolCalls: [{
+            id: `call_sup_${intentId.slice(-6)}_bl`, name: 'business_logic',
+            arguments: JSON.stringify({ action: 'list' }),
+          }] };
+        }
+        const caseIds = [...toolResultsText(messages).matchAll(/"id":"(lc_[a-f0-9]+)"/g)]
+          .map((m) => m[1]);
+        const closedAlready = messages.some((m) => m.role === 'assistant'
+          && (m.tool_calls ?? []).some((tc) => tc.function?.name === 'business_logic'
+            && /"action":"close"/.test(tc.function?.arguments ?? '')));
+        if (caseIds.length && !closedAlready) {
+          return { content: '', toolCalls: [{
+            id: `call_sup_${intentId.slice(-6)}_bc`, name: 'business_logic',
+            arguments: JSON.stringify({
+              action: 'close', caseIds: [...new Set(caseIds)],
+              basis: 'no-test-creds',
+              reason: 'No test account credentials or sandbox checkout were provided for this demo target, so these abuse cases cannot be executed safely.',
+            }),
+          }] };
+        }
+        return { content: `Supervisor worker accounted the business-logic abuse cases for intent ${intentId} via business_logic (closed with a recorded no-test-creds basis; no sandbox or test account was provided). Outcome: blocked, no finding claimed.`, toolCalls: [] };
+      }
       const playbookId = playbook !== '-' ? playbook : familyPlaybook;
       if (playbookId && !done('get_playbook')) {
         kgCalls += 1;

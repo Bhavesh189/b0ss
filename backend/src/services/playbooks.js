@@ -123,10 +123,10 @@ export const PLAYBOOKS = [
     name: 'Business logic',
     when: 'Any target with money, quantities, states, or workflows (checkout, coupons, votes, invites).',
     checks: [
-      { id: 'price-quantity', title: 'Price & quantity manipulation', method: 'With your own test account and a test purchase (never a real payment): change price, quantity (0, negative, huge), currency and discount parameters. A checkout that accepts a changed price is a finding — stop before paying.', tools: ['http_fetch'] },
-      { id: 'race-condition', title: 'Race conditions', method: 'Send the same state-changing request twice at once (coupon use, voucher claim, balance spend) as your test account. Both succeeding where only one should is a finding — use the smallest repeat count that shows it.', tools: ['http_fetch'] },
-      { id: 'workflow-skip', title: 'Workflow / state skipping', method: 'Skip steps: go straight to step 3 of a multi-step flow, replay an old step, or reuse a one-time token twice. A flow that accepts an out-of-order step is a finding.', tools: ['http_fetch', 'browser_open'] },
-      { id: 'rate-abuse', title: 'Rate limits on business actions', method: 'Repeat a business action (invite send, vote, referral, coupon generation) many times as your test account. No limit where one clearly belongs is an observation; a limit you can bypass (new session, header change) is a finding.', tools: ['http_fetch'] },
+      { id: 'price-quantity', title: 'Price & quantity manipulation', method: 'With your own test account and a test purchase (never a real payment): change price, quantity (0, negative, huge), currency and discount parameters. A checkout that accepts a changed price is a candidate — stop before paying, never complete a real-money checkout; declare the workflow in business_logic and let the executor judge invariants in code.', tools: ['business_logic', 'http_fetch'] },
+      { id: 'race-condition', title: 'Race conditions', method: 'Send the same state-changing request twice at once (coupon use, voucher claim, balance spend) as your test account. Both succeeding where only one should is a finding — use the smallest repeat count that shows it.', tools: ['business_logic', 'http_fetch'] },
+      { id: 'workflow-skip', title: 'Workflow / state skipping', method: 'Skip steps: go straight to step 3 of a multi-step flow, replay an old step, or reuse a one-time token twice. A flow that accepts an out-of-order step is a finding.', tools: ['business_logic', 'http_fetch', 'browser_open'] },
+      { id: 'rate-abuse', title: 'Rate limits on business actions', method: 'Repeat a business action (invite send, vote, referral, coupon generation) many times as your test account. No limit where one clearly belongs is an observation; a limit you can bypass (new session, header change) is a finding.', tools: ['business_logic', 'http_fetch'] },
     ],
   },
   {

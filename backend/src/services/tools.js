@@ -45,6 +45,11 @@ import {
   recordBrowseObservationIn, waiveBrowseHostIn, FLOW_KINDS, WAIVER_BASES,
   BLOCKED_REASONS,
 } from './huntBrowse.js';
+import {
+  applyLogicBlindOutcomeIn, closeLogicCasesIn, declareWorkflowIn,
+  deriveLogicFromBrowseIn, publicLogicView, recordLogicRunIn, runLogicCase,
+  WORKFLOW_KINDS, CLOSE_BASES,
+} from './huntLogic.js';
 
 // ---------------------------------------------------------------------------
 // Activity + audit log (per-user JSONL, one file per month)
@@ -249,10 +254,10 @@ export const TARGET_FACING_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
   'discover_params', 'run_command', 'run_script', 'differential_test',
-  'record_reproduction',
+  'record_reproduction', 'business_logic',
 ]);
 /** Self-governed: they pass the governor into scopeCheckedFetch per hop. */
-const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test']);
+const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test', 'business_logic']);
 /** Scope-checked tools whose cached result must re-verify scope before reuse. */
 const SCOPE_CHECKED_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
@@ -288,7 +293,7 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'http_fetch', 'browser_open', 'discover_params', 'analyze_js',
     'differential_test', 'run_command', 'run_script', 'write_script'],
   logic: [...WORKER_BASE_TOOLS,
-    'http_fetch', 'differential_test', 'browser_open', 'discover_params', 'analyze_js'],
+    'http_fetch', 'differential_test', 'browser_open', 'discover_params', 'analyze_js', 'business_logic'],
   headers: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'tls_check', 'dns_lookup', 'browser_open'],
   cloud: [...WORKER_BASE_TOOLS,
@@ -313,6 +318,7 @@ export function workerToolAllowlist({ family = 'general', kind = null } = {}) {
   // worker token-slice prompt estimate, so it never rides along on
   // whole families or report workers.
   if (kind === 'verify') tools.add('record_reproduction');
+  if (kind === 'logic') tools.add('business_logic');
   if (kind === 'coverage') {
     // Coverage playbooks span families (e.g. subdomain-takeover needs
     // specialized recon tools whatever lane the intent landed in).
@@ -1033,6 +1039,11 @@ export function buildTools(ctx) {
         // leak cell + fingerprint; a blind fail downgrades leak->suspected.
         // No blind judgement/attempt/evidence-class semantics change here.
         if (blindCheck && chatId) {
+          await withHuntGraph(userId, chatId, (graph) => applyLogicBlindOutcomeIn(graph, {
+            outcome: blindCheck.outcome,
+            fingerprint: record.fingerprint ?? null,
+            evidenceIds: validRefs.map((r) => r.id),
+          })).catch(() => null);
           await withHuntGraph(userId, chatId, (graph) => applyBlindOutcomeIn(graph, {
             target: request.url ?? args.target,
             actor: blindCheck.claimActor ?? args.blind?.actor,
@@ -1320,6 +1331,192 @@ export function buildTools(ctx) {
           return { ok: false, code: 'validation', error: `Unknown authz_matrix action: ${args.action}` };
         } catch (err) {
           return { ok: false, code: err.code ?? 'validation', error: err.message ?? 'authz_matrix failed' };
+        }
+      },
+      { action: true },
+    ),
+
+    tool(
+      'business_logic',
+      'Stateful business-logic tracker + executor (money/state workflows). action=list: workflows + abuse cases + verdicts (violated = CANDIDATE until verify_finding blind passes). action=declare: declare/extend a workflow from browsed reality — transitions [{id,name,method,url ({{var}} placeholders),actor,body,extract:{var:json.path},role:setup|step|final|coupon|refund|limit|cleanup,payment}], invariants [{kind,field,...}], observation {url,fields:{name:json.path}}, ownerActor, testMode/sandbox/testAmounts. Declared transitions are labelled claimed unless evidenceRefs hash-verify for the host. action=run: execute ONE abuse case (caseId) as actors unauth/A/B — bounded sequence, scope-exact every hop, governor, redacted evidence per step, invariants judged in code from before/after observations. State-changing steps need confirmOwnObject + declared own-test owner. PAYMENT GATES ARE HARD: never real instruments, never complete a real-money checkout, payment/refund steps only in declared sandbox/test mode under amount caps, stop on real-charge signal. action=close: close cases with basis (no-test-creds|payment-gate|no-sandbox|blocked|not-applicable|destructive-gate|scope) + concrete 40+ char reason; violated cases never close.',
+      obj(
+        {
+          action: { type: 'string', enum: ['list', 'declare', 'run', 'close'], description: 'list | declare | run | close' },
+          workflowId: str('Workflow id from list (declare-extend/run/close)'),
+          caseId: str('Abuse case id from list (run)'),
+          caseIds: { type: 'array', items: { type: 'string' }, description: 'Case ids to close (close)' },
+          kind: str('Workflow kind checkout|cart|payment|coupon|transfer|limit|order|wallet|refund|generic (declare); for close, abuse-case kind selector e.g. skip-step'),
+          host: str('Workflow host (declare)'),
+          pattern: str('Workflow pattern host/path (declare, optional)'),
+          name: str('Workflow name (declare, optional)'),
+          transitions: { type: 'array', description: 'Declared transitions [{id,name,method,url,actor,body,extract,role,payment,destructive}] — urls may carry {{var}} placeholders filled from extract/variables; never credentials or real payment instruments', items: { type: 'object' } },
+          invariants: { type: 'array', description: 'Declared invariants [{id,kind,field,fields,itemsField,max,expected,order}] — kinds: non-negative, balance-never-negative, max-value, coupon-once, quantity-limit, sum-items, sum-fields, discount-cap, state-machine, ownership, currency-fixed, unchanged-from-baseline, expiry-enforced', items: { type: 'object' } },
+          observation: { type: 'object', description: 'Observation endpoint {url,method,actor,fields:{name:json.path}} read before/after each case to judge invariants in code' },
+          ownerActor: { type: 'string', enum: ['A', 'B'], description: 'Own-test object owner (declare)' },
+          testMode: { type: 'boolean', description: 'Declared sandbox/test mode for payment steps (declare)' },
+          sandbox: { type: 'boolean', description: 'Declared sandbox environment (declare; implies testMode)' },
+          testAmounts: { type: 'array', items: { type: 'number' }, description: 'Declared test amount allowlist for payment steps (declare)' },
+          maxTestAmount: { type: 'number', description: 'Declared test amount cap, bounded by code caps (declare)' },
+          evidenceRefs: { type: 'array', description: 'Captured evidenceRefs proving declared transitions (declare; hash-verified same-host = tool-proven, else claimed)', items: { type: ['object', 'string'] } },
+          actors: {
+            type: 'array',
+            description: 'Actor contexts for run: [{label:unauth|A|B,headers,vaultRef}]',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string', enum: ['unauth', 'A', 'B'] },
+                headers: { type: 'object' },
+                vaultRef: str('vault:<id> secret sent as Authorization for this actor'),
+              },
+              required: ['label'],
+              additionalProperties: false,
+            },
+          },
+          variables: { type: 'object', description: 'Run variables for {{var}} placeholders (own test object ids/codes only, never credentials or real instruments)' },
+          confirmOwnObject: { type: 'boolean', description: 'run: confirm every state-changing step touches only your own test account/objects (required)' },
+          destructiveDeclared: { type: 'boolean', description: 'run: explicit declaration for a destructive/irreversible transition on your own test object' },
+          basis: { type: 'string', enum: [...CLOSE_BASES], description: 'Close basis (close)' },
+          reason: str('Concrete 40+ char reason (close)'),
+          limit: { type: 'integer', description: 'Max workflows for list (default 40)' },
+        },
+        ['action'],
+      ),
+      async (args) => {
+        if (!chatId) return { ok: false, code: 'validation', error: 'business_logic needs a hunt chat.' };
+        try {
+          if (args.action === 'list') {
+            const view = await withHuntGraph(userId, chatId, (graph) => {
+              deriveLogicFromBrowseIn(graph);
+              return publicLogicView(graph, { limit: Math.min(40, Math.max(1, Number(args.limit) || 40)) });
+            });
+            return {
+              ok: true, ...view,
+              note: 'Violated cases are candidates, not findings, until verify_finding blind passes. Declare transitions from browsed reality, run high-risk cases, or close with basis+reason. Payment gates are hard: sandbox/test mode + amount caps only, never real money.',
+            };
+          }
+          if (args.action === 'declare') {
+            // Scope-exact: every declared transition/observation URL must
+            // be in this hunt's bound scope for its method.
+            for (const t of args.transitions ?? []) {
+              const probe = String(t.url ?? t.urlTemplate ?? '').replace(/\{\{\w+\}\}/g, '1');
+              if (probe) await assertInScope(userId, probe, { chatId, method: String(t.method ?? 'GET').toUpperCase() });
+            }
+            if (args.observation?.url) {
+              await assertInScope(userId, String(args.observation.url).replace(/\{\{\w+\}\}/g, '1'),
+                { chatId, method: String(args.observation.method ?? 'GET').toUpperCase() });
+            }
+            if (args.host) await assertInScope(userId, `https://${args.host}/`, { chatId, method: 'GET' }).catch((err) => {
+              // A path-scoped asset may refuse the bare host; transitions
+              // above already scope-checked individually.
+              if (!(args.transitions?.length)) throw err;
+            });
+            const refIds = [...new Set((Array.isArray(args.evidenceRefs) ? args.evidenceRefs : [])
+              .map((r) => (typeof r === 'string' ? r : r?.id)).filter(Boolean))];
+            const verifiedRefs = [];
+            for (const id of refIds.slice(0, 8)) {
+              const read = await readEvidence(userId, chatId, id).catch(() => null);
+              if (!read?.ok || !read.hashOk) continue;
+              const artHost = hostOf(read.evidence?.request?.url ?? '');
+              const wantHost = args.host ?? hostOf(String(args.transitions?.[0]?.url ?? '').replace(/\{\{\w+\}\}/g, '1'));
+              if (wantHost && artHost !== wantHost) continue;
+              verifiedRefs.push(id);
+            }
+            const provenance = verifiedRefs.length ? 'tool' : 'claimed';
+            const out = await withHuntGraph(userId, chatId, (graph) => {
+              deriveLogicFromBrowseIn(graph);
+              const declared = declareWorkflowIn(graph, args, { provenance, evidenceRefs: verifiedRefs });
+              const view = publicLogicView(graph, { limit: 40 });
+              return {
+                workflow: view.workflows.find((w) => w.id === declared.workflow.id) ?? null,
+                created: declared.created,
+                addedCases: declared.addedCases,
+                summary: view.summary,
+              };
+            });
+            return {
+              ok: true, ...out, provenance, requestsMade: 0,
+              note: provenance === 'tool'
+                ? 'Declared with tool-proven transitions (hash-verified evidence). Run the high-risk abuse cases next.'
+                : 'Declared as CLAIMED transitions (no hash-verified evidenceRef for this host) — labelled claimed everywhere; run cases to judge invariants in code.',
+            };
+          }
+          if (args.action === 'run') {
+            if (!args.caseId) return { ok: false, code: 'validation', error: 'run needs caseId from business_logic list.' };
+            const snapshot = await withHuntGraph(userId, chatId, (graph) => {
+              deriveLogicFromBrowseIn(graph);
+              const caseObj = graph.logic?.cases?.[args.caseId] ?? null;
+              const workflow = caseObj ? graph.logic.workflows[caseObj.workflowId] : null;
+              return workflow && caseObj
+                ? { workflow: structuredClone(workflow), case: structuredClone(caseObj) }
+                : null;
+            });
+            if (!snapshot) return { ok: false, code: 'validation', error: `Unknown business-logic case: ${args.caseId}` };
+            const actors = {};
+            for (const actor of args.actors ?? []) {
+              const headers = { ...(actor.headers ?? {}) };
+              if (actor.vaultRef) {
+                const secret = await resolveVaultRef(userId, actor.vaultRef, snapshot.workflow.host);
+                headers.Authorization = secret.startsWith('Basic ') || secret.startsWith('Bearer ') || secret.startsWith('Token ') ? secret : `Bearer ${secret}`;
+              }
+              actors[actor.label] = { headers };
+            }
+            const runtime = huntRuntimeFor(userId, chatId, ctx);
+            const run = await runLogicCase(userId, chatId, {
+              workflow: snapshot.workflow,
+              case: snapshot.case,
+              actors,
+              variables: args.variables ?? {},
+              confirmOwnObject: args.confirmOwnObject === true,
+              destructiveDeclared: args.destructiveDeclared === true,
+              assertScope: (target, method) => assertInScope(userId, target, { chatId, method }),
+              transport: singleHopTransport,
+              governor: runtime.governor,
+            });
+            const recorded = await withHuntGraph(userId, chatId, (graph) => {
+              const c = recordLogicRunIn(graph, snapshot.workflow.id, snapshot.case.id, run);
+              if (snapshot.workflow.paymentGateTripped && graph.logic?.workflows?.[snapshot.workflow.id]) {
+                graph.logic.workflows[snapshot.workflow.id].paymentGateTripped = true;
+              }
+              const view = publicLogicView(graph, { limit: 40 });
+              return {
+                case: view.workflows.find((w) => w.id === snapshot.workflow.id)
+                  ?.cases.find((x) => x.id === snapshot.case.id) ?? null,
+                status: c?.status ?? null,
+                summary: view.summary,
+              };
+            });
+            return {
+              ok: true,
+              run: {
+                verdict: run.verdict, kind: run.kind, requestsMade: run.requestsMade,
+                reasons: run.reasons, invariantResults: run.invariantResults,
+                demonstrations: run.demonstrations, blockedReason: run.blockedReason ?? null,
+                steps: run.steps, evidenceRefs: run.evidenceRefs,
+              },
+              candidate: run.candidate,
+              ...recorded,
+              note: run.verdict === 'violated'
+                ? 'Invariant violated in code — CANDIDATE only. Confirm via verify_finding with the candidate evidenceRefs + bound retest + blind pair; never call it a confirmed finding before blind passes.'
+                : run.verdict === 'held'
+                  ? 'Invariants held in code for this abuse case.'
+                  : run.verdict === 'blocked'
+                    ? `Blocked (${run.blockedReason ?? 'gate'}): ${run.reasons.join(' ')}`
+                    : 'Inconclusive — not held. Fix observation/credentials and rerun, or close with a recorded basis after bounded attempts.',
+            };
+          }
+          if (args.action === 'close') {
+            const out = await withHuntGraph(userId, chatId, (graph) => closeLogicCasesIn(graph, {
+              caseIds: args.caseIds ?? null,
+              workflowId: args.workflowId ?? null,
+              kind: args.kind && WORKFLOW_KINDS.includes(args.kind) ? null : (args.kind ?? null),
+              basis: args.basis,
+              reason: args.reason,
+            }));
+            return { ok: true, ...out, note: `Closed/blocked ${out.closed} business-logic case(s) with the recorded basis+reason${out.refusedViolated ? `; ${out.refusedViolated} violated case(s) refused close (blind gate owns them)` : ''}.` };
+          }
+          return { ok: false, code: 'validation', error: `Unknown business_logic action: ${args.action}` };
+        } catch (err) {
+          return { ok: false, code: err.code ?? 'validation', error: err.message ?? 'business_logic failed' };
         }
       },
       { action: true },

@@ -16,6 +16,7 @@ import { toNode, SEVERITIES } from '../services/warroom.js';
 import { listFindings, countFindings, findingsStorageStatus } from '../services/verification.js';
 import { loadGraph, graphStorageStatus } from '../services/huntGraph.js';
 import { authzSummary, publicAuthzView } from '../services/authzMatrix.js';
+import { logicSummary, publicLogicView } from '../services/huntLogic.js';
 import { mediaStorageStatus } from '../services/huntMedia.js';
 
 const segment = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
@@ -77,6 +78,10 @@ export function findingsRoutes() {
         const { next, actors, ...counts } = authzSummary(g);
         return { ...counts, next };
       }).catch(() => null) } : {}),
+      // Cycle 23: business-logic counts for this hunt (violated cases
+      // are candidates, never finding counts, until blind passes).
+      ...(chatId ? { businessLogic: await loadGraph(req.userId, chatId)
+        .then((g) => logicSummary(g)).catch(() => null) } : {}),
     };
     res.json({ items: page.items.map(toNode), nextCursor: page.nextCursor, summary });
   }));
@@ -93,6 +98,21 @@ export function findingsRoutes() {
     const graph = await loadGraph(req.userId, req.query.chatId);
     const limit = Math.min(250, Math.max(1, Number(req.query.limit) || 100));
     res.json({ chatId: req.query.chatId, ...publicAuthzView(graph, { limit }) });
+  }));
+
+  // GET /business-logic?chatId=… — capped redacted workflow/case rows.
+  // Per-user: reads only the caller's own hunt graph. No body templates,
+  // credentials or raw object ids ever leave through here; violated
+  // cases are labelled unverified candidates.
+  r.get('/business-logic', validate({
+    query: z.object({
+      chatId: segment,
+      limit: z.string().max(4).optional(),
+    }),
+  }), asyncHandler(async (req, res) => {
+    const graph = await loadGraph(req.userId, req.query.chatId);
+    const limit = Math.min(40, Math.max(1, Number(req.query.limit) || 40));
+    res.json({ chatId: req.query.chatId, ...publicLogicView(graph, { limit }) });
   }));
 
   r.get('/findings/cvss', validate({

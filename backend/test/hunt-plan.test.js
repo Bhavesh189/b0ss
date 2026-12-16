@@ -101,6 +101,25 @@ function allSources() {
       { id: 'f_sus', title: 'Suspected SSRF', target: 'https://api.example.com/fetch', bugClass: 'ssrf', verificationClass: 'suspected', severity: 'high' },
       { id: 'f_conf', title: 'Confirmed IDOR', target: 'https://api.example.com/users/2', bugClass: 'idor-access-control', status: 'verified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_2', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', blind: true }, blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_2', checks: { scopeChecked: true } } },
     ],
+    // Cycle 23: one checkout workflow with an unaccounted high-risk
+    // abuse case -> a logic intent.
+    logic: {
+      version: 1,
+      workflows: {
+        wf_checkout: {
+          id: 'wf_checkout', kind: 'checkout', host: 'api.example.com',
+          pattern: 'api.example.com/checkout', states: ['cart', 'paid'],
+          transitions: [], invariants: [], provenance: 'browse',
+        },
+      },
+      cases: {
+        case_skip: {
+          id: 'case_skip', workflowId: 'wf_checkout', kind: 'skip-step',
+          risk: 'high', status: 'open', plan: [], invariantIds: [],
+          attempts: 0, evidenceRefs: [], history: [],
+        },
+      },
+    },
     reconWiden: { anchors: ['api.example.com'], reason: 'known surface exhausted' },
     reportNeeded: true,
   };

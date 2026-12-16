@@ -80,11 +80,12 @@ export const TESTING_TOOLS = new Set([
   'http_fetch', 'http_probe', 'browser_open', 'analyze_js', 'discover_params',
   'differential_test', 'run_command', 'run_script', 'port_scan', 'tls_check',
   'dns_lookup', 'subdomain_enum', 'verify_finding', 'record_reproduction',
+  'business_logic',
 ]);
 const CONSULT_TOOLS = new Set(['get_playbook']);
 /** Intent kinds whose success requires a testing tool to have run. */
 const TESTING_KINDS = new Set([
-  'flow',
+  'flow', 'logic',
   'frontier-cell', 'authz-cell', 'lead', 'hypothesis', 'coverage',
   'recon-widen', 'verify', 'blind', 'chain',
 ]);
@@ -165,6 +166,10 @@ export function activityRelevantForIntent(intent, act) {
     return ['record_reproduction', 'browser_open', 'http_fetch'].includes(act.tool);
   }
   if (kind === 'authz-cell') return !RECON_ONLY_TOOLS.has(act.tool);
+  if (kind === 'logic') {
+    return act.tool === 'business_logic'
+      || ['http_fetch', 'differential_test', 'browser_open'].includes(act.tool);
+  }
   const family = FAMILY_ALIASES[String(intent.family ?? '').toLowerCase()]
     ?? String(intent.family ?? '').toLowerCase();
   if (intent.playbookId && activityRelevantToPlaybook(intent.playbookId, act)) return true;
@@ -300,6 +305,8 @@ function normalizeActivity(entry) {
     ...(entry.status != null ? { status: num(entry.status, null) } : {}),
     ...(entry.interactive ? { interactive: true } : {}),
     ...(entry.verificationClass ? { verificationClass: clean(entry.verificationClass, 40) } : {}),
+    ...(entry.action ? { action: clean(entry.action, 40) } : {}),
+    ...(entry.logicVerdict ? { logicVerdict: clean(entry.logicVerdict, 40) } : {}),
     ...(entry.evidenceRef ? { evidenceRef: normalizeEvidenceRef(entry.evidenceRef) } : {}),
   };
 }
@@ -617,11 +624,11 @@ export function reviewResult(intent, evidence = {}) {
   const mediaAttempted = intent?.source === 'finding-media'
     && earlyToolLog.some((t) => t.tool === 'record_reproduction');
   const waiverToolEvidence = outcome === 'blocked'
-    ? okTool(['mark_asset_blocked', 'close_frontier_cells', 'authz_matrix', 'record_browse_observation']) || mediaAttempted
+    ? okTool(['mark_asset_blocked', 'close_frontier_cells', 'authz_matrix', 'record_browse_observation', 'business_logic']) || mediaAttempted
     : outcome === 'scope-refused'
       ? earlyDecisions.some((d) => d.decision === 'refused')
       : outcome === 'dropped'
-        ? okTool(['drop_lead', 'close_frontier_cells', 'authz_matrix', 'record_hypothesis', 'mark_asset_blocked', 'record_browse_observation']) || mediaAttempted
+        ? okTool(['drop_lead', 'close_frontier_cells', 'authz_matrix', 'record_hypothesis', 'mark_asset_blocked', 'record_browse_observation', 'business_logic']) || mediaAttempted
         : false;
   const honestBlock = ['blocked', 'scope-refused', 'dropped'].includes(outcome)
     && concreteReason(result.closeReason ?? result.summary, 40)
@@ -794,6 +801,46 @@ export function reviewResult(intent, evidence = {}) {
         'browse-first claimed done but the tool log shows no read-only navigation or record_browse_observation by this worker');
     } else {
       pass('shallow', `browse-first host code-accounted with ${toolPages} tool-derived page(s)`);
+    }
+  }
+
+  // --- business-logic delta (Cycle 23) -------------------------------------
+  // A logic intent closes only when the workflow's high-risk abuse
+  // cases are code-accounted in graph.logic (held / violated-candidate
+  // / closed-blocked with basis) AND this worker's tool log shows the
+  // business_logic tool. A claimed invariant violation with no
+  // code-recorded violated case is an overclaim, whatever the intent.
+  {
+    const logicState = ev.logic ?? null;
+    const logicCases = logicState?.cases ? Object.values(logicState.cases) : [];
+    const summaryText = String(result.summary ?? '').toLowerCase()
+      .replace(/\b(not|no|never|without)\b[^.]{0,50}?\b(violation|violated|bypass|tamper)\b/g, ' ');
+    const claimsViolation = /(invariant (was )?violated|logic (bug|violation)|price tamper(ing)? (worked|succeeded)|coupon (reuse|stacking) (worked|succeeded)|double[- ]spend|workflow (skip|bypass) (worked|succeeded))/.test(summaryText);
+    const violatedCases = logicCases.filter((c) => c.status === 'violated');
+    const logicToolRan = earlyToolLog.some((t) => t.ok && t.tool === 'business_logic');
+    if (claimsViolation && !violatedCases.length) {
+      fail('class-overclaim', 'summary claims a business-logic invariant violation but graph.logic records no code-judged violated case — violations are judged by the executor from before/after observations, never by prose');
+    } else if (claimsViolation && violatedCases.length) {
+      pass('class-overclaim', `violation claim backed by ${violatedCases.length} code-judged violated case(s) (candidate until blind passes)`);
+    }
+    if (intent?.kind === 'logic' && claimsDone && !honestBlock) {
+      const workflowId = intent.sourceRef?.store === 'logic' ? intent.sourceRef.id : null;
+      const mine = logicCases.filter((c) => !workflowId || c.workflowId === workflowId);
+      const accounted = (c) => c.status === 'held'
+        || (c.status === 'violated' && ((c.blindOutcome === 'passed' && c.findingFingerprint)
+          || String(c.candidateCarriedReason ?? '').length >= 40))
+        || (['closed', 'blocked'].includes(c.status) && c.closeBasis
+          && String(c.closeReason ?? '').length >= 40);
+      const unaccounted = mine.filter((c) => c.risk === 'high' && !accounted(c));
+      if (!logicState || !mine.length) {
+        fail('shallow', 'logic intent claimed done but graph.logic has no cases for its workflow — declare/run/close via business_logic first');
+      } else if (unaccounted.length) {
+        fail('shallow', `logic workflow still has ${unaccounted.length} unaccounted high-risk abuse case(s) (${unaccounted.slice(0, 4).map((c) => c.kind).join(', ')}) — run them via business_logic or close with basis+reason`);
+      } else if (!logicToolRan) {
+        fail('untested', 'logic intent claimed done but the tool log shows no business_logic call by this worker');
+      } else {
+        pass('shallow', `all high-risk abuse cases on the workflow are code-accounted (${mine.length} case(s))`);
+      }
     }
   }
 

@@ -451,7 +451,7 @@ export function hostOfIntent(intent) {
 }
 
 const KIND_WEIGHT = {
-  'browse-first': 110, flow: 74,
+  'browse-first': 110, flow: 74, logic: 84,
   blind: 100, chain: 92, verify: 86, 'authz-cell': 80, lead: 74,
   hypothesis: 68, 'frontier-cell': 60, coverage: 52, 'recon-widen': 40, report: 30,
 };
@@ -880,6 +880,9 @@ export function workerBriefForIntent(intent, {
       : '',
     intent.kind === 'browse-first'
       ? `Browse-first work: browse the target like a real user BEFORE attacking. Read-only navigation only (browser_open goto / http_fetch GET): follow in-scope links, inventory features/flows (auth, search, cart/checkout, profile, upload, admin-ish, forms, APIs seen), and record every page/flow with record_browse_observation backed by the evidenceRef each fetch/browser call returns — claimed browsing without evidence does not satisfy the gate. Never submit a form that mutates/pays/deletes, never log out, never follow an out-of-scope link. Login/captcha/bot walls: record them blocked with the reason and continue unauthenticated; credentials come via the Secure Vault gate, never typed from chat. Finish only when the host shows tool-derived pages + flow inventory, or a recorded blocked/waiver accounting.`
+      : '',
+    intent.kind === 'logic'
+      ? `Business-logic work: use the business_logic tool on the assigned workflow — list its abuse cases, declare transitions/invariants/observation endpoint from what browsing actually found (own test objects only, claimed transitions are labelled), run the high-risk cases (the executor judges invariants in code; a violation is a candidate until verify_finding blind passes), or close cases with a recorded basis+reason (no-test-creds / payment-gate / no-sandbox / blocked / not-applicable). PAYMENT GATES ARE HARD: never a real payment instrument, never complete a real-money checkout, payment steps only in declared sandbox/test mode under the amount cap, stop on a real-charge signal.`
       : '',
     intent.kind === 'flow'
       ? `Flow work: this intent is anchored to a flow real browsing discovered. Test that flow (not a generic surface) as actor ${intent.actor ?? 'unauth'}; state-changing steps only on your own test object with existing confirm guards.`

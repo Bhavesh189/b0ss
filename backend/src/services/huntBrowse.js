@@ -847,7 +847,7 @@ export function browseGateBlocksTool(name, args = {}) {
     return asArray(args.steps).some((s) => !['goto', 'wait', 'waitForSelector'].includes(s?.action));
   }
   return [
-    'differential_test', 'run_command', 'run_script', 'verify_finding',
+    'differential_test', 'run_command', 'run_script', 'verify_finding', 'business_logic',
     // Recording a reproduction is an attack/replay action, not browsing.
     'record_reproduction',
   ].includes(tool);

@@ -452,6 +452,21 @@ export function toolActivityFromCall(name, args, result = null) {
         hintCount: Array.isArray(result?.hints) ? Math.min(10, result.hints.length) : 0,
         ...activitySignals(name, args, result),
       };
+    case 'business_logic': {
+      // Executor/declare/close activity on the workflow host; a list
+      // call is recorded but manager logic-delta decides credit.
+      const host = result?.workflow?.host ?? result?.summary?.next?.[0]?.host
+        ?? args?.host ?? targetHost(name, args);
+      return {
+        tool: name, action: String(args?.action ?? ''), host,
+        target: result?.workflow?.pattern ?? host,
+        riskFamily: 'business-logic',
+        logicVerdict: result?.run?.verdict ?? null,
+        bodyPresent: args?.action === 'run', authPresent: true,
+        method: args?.action === 'run' ? 'POST' : 'GET',
+        path: `/${String(result?.workflow?.pattern ?? '').split('/').slice(1).join('/')}`,
+      };
+    }
     case 'github_recon':
     case 'wayback_urls':
       return { tool: name, host: targetHost(name, args), target: targetOfSafe(name, args), reconOnly: true };
@@ -496,6 +511,7 @@ export function signalCategories(act) {
   if (['http_fetch', 'http_probe', 'browser_open', 'analyze_js', 'discover_params'].includes(tool)) cats.add('baseline');
   if (SPECIALIZED_TOOLS.has(tool)) cats.add('specialized');
   if (tool === 'differential_test') { cats.add('differential'); cats.add('auth'); }
+  if (tool === 'business_logic') { cats.add('state'); cats.add('input'); cats.add('auth'); cats.add('auth-surface'); }
   if (params.length || bodyKeys.length || act?.bodyPresent) cats.add('input');
   if (headers.some((h) => !/^(user-agent|accept|accept-language|accept-encoding|content-type|content-length|host|connection)$/.test(h))) cats.add('header-mutation');
   if (act?.method && !['GET', 'HEAD', 'OPTIONS'].includes(String(act.method).toUpperCase())) cats.add('state');

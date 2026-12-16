@@ -23,6 +23,7 @@ import { replanSummary } from './huntReplan.js';
 import { sanitizeLogValue } from './huntLog.js';
 import { redactSecrets } from '../lib/redact.js';
 import { browseSummary } from './huntBrowse.js';
+import { logicReportAppendix, logicSummary } from './huntLogic.js';
 
 export const SPEND_ROLES = Object.freeze(['planner', 'manager', 'workers', 'verify', 'other']);
 
@@ -162,6 +163,7 @@ const CHECKLIST = [
   ['coverage', 'Coverage checklist complete', ['vacuous-scope', 'coverage-incomplete']],
   ['frontier', 'Frozen frontier epochs accounted', ['frozen-epochs-missing', 'frozen-epochs-unaccounted']],
   ['authz', 'Authorization matrix resolved', ['authz-open']],
+  ['business-logic', 'Business-logic abuse cases accounted', ['business-logic-unaccounted']],
   ['leads', 'Extracted + board leads closed', ['extracted-leads-open', 'board-leads-open']],
   ['hypotheses', 'Hypotheses closed', ['hypotheses-open']],
   ['intents', 'No active planner intents', ['active-intents']],
@@ -262,7 +264,7 @@ export function budgetPacingStatus({ envelope = null, options = {}, spendByRole 
  * spend/jobs from the stores. No model text is consulted.
  */
 export function supervisorStatus({
-  plan, predicate = null, envelope = null, options = {}, browseFirst = null,
+  plan, predicate = null, envelope = null, options = {}, browseFirst = null, logic = null,
   spendByRole = null, jobs = [], running = false, outcome = null,
   control = null, now = Date.now(),
 } = {}) {
@@ -310,6 +312,7 @@ export function supervisorStatus({
     budget: budgetPacingStatus({ envelope: envelope ?? sup.lastEnvelope ?? null, options: { ...sup.options, ...options }, spendByRole: spend }),
     spendByRole: spend,
     browseFirst: browseSummary(browseFirst),
+    businessLogic: logicSummary(logic ? { logic } : null),
     completion: completionChecklist(predicate ?? sup.lastPredicate ?? null),
     replan: replanSummary(p),
     progress: sup.progress ?? null,
@@ -464,7 +467,7 @@ export function tickLogEvents({
  * values come from recorded state; prose is sanitised + capped and
  * markdown-escaped so target/model text cannot break out of the table.
  */
-export function reportAppendix({ plan, predicate = null, spendByRole = null, outcome = null, browseFirst = null } = {}) {
+export function reportAppendix({ plan, predicate = null, spendByRole = null, outcome = null, browseFirst = null, logic = null } = {}) {
   const p = ensurePlan(plan ?? {});
   const stats = intentStats(p);
   const spend = spendByRole?.roles ? spendByRole : spendByRoleSummary(spendByRole ?? []);
@@ -505,6 +508,8 @@ export function reportAppendix({ plan, predicate = null, spendByRole = null, out
       }
     }
   }
+  const logicAppendix = logicReportAppendix(logic ? { logic } : null);
+  if (logicAppendix) lines.push('', logicAppendix);
   if (stats.droppedIntents.length) {
     lines.push('', '### Dropped intents (with reasons)', '');
     for (const intent of stats.droppedIntents) {

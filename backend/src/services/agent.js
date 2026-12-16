@@ -94,6 +94,9 @@ import {
   browseGate, browseHostAccounted, browseSummary, closeStalledBrowseHostsIn,
   detectBrowseSkip, ensureBrowseFirstIn, recordBrowseAttemptIn,
 } from './huntBrowse.js';
+import {
+  deriveLogicFromBrowseIn, logicCompletionBlockers, logicNudgeText, logicSummary,
+} from './huntLogic.js';
 
 /** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
 export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
@@ -792,6 +795,7 @@ export async function reviewAndApplySubagentResult(userId, chatId, rawResult) {
       })));
     const reviewOf = (graph, intent) => reviewResult(intent, {
       result, chatId, findings, browseFirst: graph.browseFirst ?? null,
+      logic: graph.logic ?? null,
       evidenceArtefacts: artefacts,
       cells: graph.cells ?? {},
       cellBaseline: result.cellBaseline ?? null,
@@ -1856,7 +1860,7 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
       loadGraph(userId, chatId).catch(() => null),
       spendByRoleForChat(userId, chatId).catch(() => null),
     ]).then(([graph, spendByRole]) => (graph?.plan
-      ? reportAppendix({ plan: graph.plan, browseFirst: graph.browseFirst ?? null, spendByRole, outcome })
+      ? reportAppendix({ plan: graph.plan, browseFirst: graph.browseFirst ?? null, logic: graph.logic ?? null, spendByRole, outcome })
       : '')).catch(() => '')
     : '';
   const parts = [
@@ -2133,11 +2137,13 @@ export async function runTurn(job) {
     const nonWebCount = accounting.nonWebAssets?.length ?? 0;
     const unadmittedCount = (graph?.truncation?.unadmitted?.length ?? 0)
       + (graph?.plan?.truncation?.unadmitted?.length ?? 0);
+    const logicBlockers = graph ? logicCompletionBlockers(graph) : null;
     const nearComplete = Boolean(coverage?.complete)
       && overCapCount === 0 && nonWebCount === 0 && unadmittedCount === 0
       && !(coverage?.invalidSkips > 0)
       && open.leads.length === 0 && hypotheses.length === 0 && boardLeads.length === 0
-      && !frontierBlocksCompletion(frontier) && !authzBlockers?.blocks;
+      && !frontierBlocksCompletion(frontier) && !authzBlockers?.blocks
+      && !logicBlockers?.blocks;
     // Cycle 11: unresolved epoch-widen cells are frontier work too —
     // their denominator blocks completion, so the planner must see them.
     const widenCells = graph ? widenNextCells(graph, { limit: 64 }) : [];
@@ -2151,6 +2157,7 @@ export async function runTurn(job) {
     const planSources = {
       phase, frontier,
       browseFirst: graph?.browseFirst ?? null,
+      logic: graph?.logic ?? null,
       browseTargets: (coverage?.assetMeta ?? []).map((a) => ({
         identifier: a.identifier, assetType: a.assetType,
       })),
@@ -2216,9 +2223,20 @@ export async function runTurn(job) {
       resolvedHypotheses: graphHypothesisNodes
         .filter((n) => n.status && n.status !== 'open')
         .map((n) => n.text),
-      resolvedSourceRefs: Object.values(graph?.browseFirst?.hosts ?? {})
-        .filter((h) => browseHostAccounted(h, graph.browseFirst?.budget))
-        .map((h) => `browse:${h.key}`),
+      resolvedSourceRefs: [
+        ...Object.values(graph?.browseFirst?.hosts ?? {})
+          .filter((h) => browseHostAccounted(h, graph.browseFirst?.budget))
+          .map((h) => `browse:${h.key}`),
+        ...Object.values(graph?.logic?.workflows ?? {})
+          .filter((wf) => !Object.values(graph.logic.cases ?? {})
+            .some((c) => c.workflowId === wf.id && c.risk === 'high'
+              && !(c.status === 'held'
+                || (c.status === 'violated' && ((c.blindOutcome === 'passed' && c.findingFingerprint)
+                  || String(c.candidateCarriedReason ?? '').length >= 40))
+                || (['closed', 'blocked'].includes(c.status) && c.closeBasis
+                  && String(c.closeReason ?? '').length >= 40))))
+          .map((wf) => `logic:${wf.id}`),
+      ],
       authzBlockingKeys,
       unresolvedCandidateKeys: findings
         .filter((f) => !candidateResolved(f))
@@ -2252,6 +2270,8 @@ export async function runTurn(job) {
       frontierOpen: frontierBlocksCompletion(frontier) ? frontier.unresolved : 0,
       authz: authzBlockers,
       authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
+      logic: logicBlockers,
+      logicOpen: logicBlockers?.blocks ? logicBlockers.count : 0,
       // Board leads block completion and are supervisor-assigned (Cycle 9).
       boardLeads, boardOpenCount: boardLeads.length,
       shadowBoardLeadCount: boardLeads.length,
@@ -2315,7 +2335,8 @@ export async function runTurn(job) {
           ? `\n${frameUntrusted(`Next cells: ${open.frontier.next.slice(0, 3).map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}${Number.isFinite(open.frontier.next[0].priorityScore) ? ` (priority score ${open.frontier.next[0].priorityScore.toFixed(1)}; reasons: ${(open.frontier.next[0].priorityReasons ?? []).slice(0, 3).join(', ')})` : ''}`, { source: 'frontier-cells', maxChars: 1000 })}`
           : '')
       : '';
-    const authzLine = open.authz?.blocks ? `\n${authzNudgeText(open.authz)}` : '';
+    const authzLine = (open.authz?.blocks ? `\n${authzNudgeText(open.authz)}` : '')
+      + (open.logic?.blocks ? `\n${logicNudgeText(open.logic)}` : '');
     const priorityOf = (x) => (x && Number.isFinite(x.priorityScore)
       ? { priorityScore: x.priorityScore, priorityReasons: (x.priorityReasons ?? []).slice(0, 3) }
       : {});
@@ -2688,12 +2709,16 @@ export async function runTurn(job) {
       // host blocked with a recorded reason — rotate host, defer braked
       // hosts via governor, never identical-retry forever, never trap.
       closeStalledBrowseHostsIn(graph);
+      // Cycle 23: money/state flows browse discovered become logic
+      // workflow skeletons before planning, so logic intents (not
+      // generic flow intents) own that work.
+      deriveLogicFromBrowseIn(graph);
       const reconcileState = { ...open.resolvedState, widenExhausted, jobsByIntent };
       const firstPass = reconcilePlan(plan, reconcileState);
       // Replan: generate from current sources (dedup makes this the
       // no-new-work stamp when everything is resolved), then reconcile
       // regenerated intents (attempted non-blocking drops, source closes).
-      const sources = { ...open.planSources };
+      const sources = { ...open.planSources, logic: graph.logic ?? null };
       // Widen cells frozen this tick (after the guard snapshot) join the
       // planner sources now, deduped by cell key.
       const widenCellsNow = widenNextCells(graph, { limit: 64 });
@@ -2780,9 +2805,10 @@ export async function runTurn(job) {
         low: envelope.low,
       };
       base.browseFirst = browseSummary(graph.browseFirst ?? null);
+      base.businessLogic = logicSummary(graph);
       base.statusSnapshot = supervisorStatus({
         plan, predicate, envelope, options: huntOptions, running: true,
-        browseFirst: graph.browseFirst ?? null,
+        browseFirst: graph.browseFirst ?? null, logic: graph.logic ?? null,
         outcome: sup.outcome, control: sup.control,
       });
       if (stoppedByUser) {
@@ -4707,7 +4733,8 @@ export async function runSubagent(job) {
       const decision = scopeDecisionFor(tc.name, args, result);
       toolLog.push({
         tool: tc.name,
-        target: String(args.url ?? args.target ?? args.host ?? '').slice(0, 300) || undefined,
+        target: String(args.url ?? args.target ?? args.host
+          ?? result?.workflow?.host ?? result?.summary?.next?.[0]?.host ?? '').slice(0, 300) || undefined,
         ok: result?.ok !== false,
         ...(result?.cached ? { cached: true } : {}),
         ...(args.actor || args.authAs ? { actor: String(args.actor ?? args.authAs) } : {}),

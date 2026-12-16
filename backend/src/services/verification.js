@@ -35,6 +35,7 @@ import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, fin
 import { redactSecrets } from '../lib/redact.js';
 import { blindAttemptSummary, BLIND_ATTEMPT_SUMMARIES_CAP } from './blindCheck.js';
 import { authzReportAppendix } from './authzMatrix.js';
+import { logicReportAppendix } from './huntLogic.js';
 import { eliteMediaForFinding, listHuntMedia, markMediaBound, mediaPresentation } from './huntMedia.js';
 
 // Canonical counting lives in evidence.js; re-exported so report/summary code
@@ -759,6 +760,8 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     `Hunt phases: ${phase + 1}.`,
     '',
     ...(authzGraph ? ['', authzReportAppendix(authzGraph)] : []),
+    ...(authzGraph && !String(planAppendix ?? '').includes('Business-logic appendix')
+      ? ['', logicReportAppendix(authzGraph)] : []),
     ...(mediaManifests != null ? ['', mediaAppendixMarkdown(uniqueRecords, mediaManifests)] : []),
     ...(planAppendix ? ['', String(planAppendix)] : []),
     '',
@@ -785,7 +788,8 @@ export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
     ]);
     const spendByRole = await spendByRoleForChat(userId, chatId).catch(() => null);
     planAppendix = reportAppendix({
-      plan: authzGraph.plan, browseFirst: authzGraph.browseFirst ?? null, spendByRole,
+      plan: authzGraph.plan, browseFirst: authzGraph.browseFirst ?? null,
+      logic: authzGraph.logic ?? null, spendByRole,
       outcome: rest.outcome ?? authzGraph.plan.supervisor?.outcome ?? null,
     });
   }

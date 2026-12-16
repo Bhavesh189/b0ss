@@ -48,11 +48,12 @@
 import crypto from 'node:crypto';
 import { errors } from '../lib/errors.js';
 import { browseGate, browseSummary } from './huntBrowse.js';
+import { logicCompletionBlockers, logicNext } from './huntLogic.js';
 
 export const PLAN_VERSION = 1;
 
 export const INTENT_KINDS = [
-  'browse-first', 'flow',
+  'browse-first', 'flow', 'logic',
   'frontier-cell', 'authz-cell', 'lead', 'hypothesis', 'coverage',
   'recon-widen', 'verify', 'blind', 'chain', 'report',
 ];
@@ -101,6 +102,7 @@ export const DEFAULT_MAX_ATTEMPTS = 3;
 const ESTIMATES = {
   'browse-first': { estTokens: 6000, estRequests: 12 },
   flow: { estTokens: 5000, estRequests: 6 },
+  logic: { estTokens: 7000, estRequests: 10 },
   'frontier-cell': { estTokens: 4000, estRequests: 6 },
   'authz-cell': { estTokens: 4000, estRequests: 4 },
   lead: { estTokens: 5000, estRequests: 6 },
@@ -114,7 +116,7 @@ const ESTIMATES = {
 };
 
 const KIND_BASE_PRIORITY = {
-  'browse-first': 99, flow: 72,
+  'browse-first': 99, flow: 72, logic: 84,
   blind: 95, chain: 88, verify: 82, 'authz-cell': 75, lead: 68,
   hypothesis: 62, 'frontier-cell': 55, coverage: 48, 'recon-widen': 35, report: 25,
 };
@@ -843,6 +845,46 @@ function candidatePartials(sources) {
     return out;
   }
 
+  // Business-logic intents (Cycle 23): one intent per workflow with
+  // unaccounted high-risk abuse cases (money/state flows first). This
+  // is the stateful mechanism — declare transitions/invariants, run
+  // cases through the code-judged executor, or close with a recorded
+  // basis — and it supersedes the generic flow intent for the same
+  // money flow (dedup below), while frontier business-logic cells and
+  // authz cells stay their own denominators.
+  const logicState = sources.logic ?? sources.graph?.logic ?? null;
+  const logicWorkflows = new Map();
+  if (logicState) {
+    for (const next of logicNext({ logic: logicState }, { limit: 64 })) {
+      if (!logicWorkflows.has(next.workflowId)) logicWorkflows.set(next.workflowId, []);
+      logicWorkflows.get(next.workflowId).push(next);
+    }
+    for (const [workflowId, cases] of [...logicWorkflows.entries()].slice(0, 8)) {
+      const head = cases[0];
+      push({
+        kind: 'logic', source: 'business-logic',
+        title: `Work business-logic abuse cases on ${head.workflowKind} flow ${clean(head.pattern ?? head.host, 160)}`,
+        hypothesis: `The ${head.workflowKind} workflow on ${clean(head.pattern ?? head.host, 160)} violates a money/state invariant under abuse (skip-step, tamper, replay, race, coupon, cross-account)`,
+        anchors: anchorOf(head.pattern ? `endpoint:${head.pattern}` : `host:${head.host}`),
+        sourceRef: { store: 'logic', id: workflowId },
+        playbookId: 'business-logic', family: 'business-logic',
+        actor: 'A',
+        mutation: `business_logic list workflow ${workflowId}, declare its transitions invariants and observation endpoint from browsed reality (own test objects only), then run the unaccounted high-risk abuse cases (${cases.map((c) => c.kind).slice(0, 6).join(', ')}) changing one variable at a time, or close each with a recorded basis and reason; never complete a real-money checkout, payment steps only in declared sandbox test mode under the amount cap`,
+        expectedSignal: 'code-judged invariant verdict per case (held / violated-candidate / inconclusive / blocked with reason)',
+        successCriteria: [
+          'every high-risk abuse case on this workflow is accounted (held, violated candidate handed to verify_finding blind, or closed/blocked with basis+reason)',
+          'claimed transitions labelled; a violation is never called a finding before the blind pair passes',
+          'payment gates respected: no real instrument, no real-money checkout, sandbox/test amounts only',
+        ],
+        evidenceRequired: ['business_logic executor evidenceRefs per run case', 'invariant verdicts from the executor, not summary prose'],
+        priorityScore: 88,
+        priorityReasons: [`logic-${head.workflowKind}`, 'unaccounted-high-risk-cases'],
+      });
+    }
+  }
+  const logicMoneyHosts = new Set([...logicWorkflows.values()].flat()
+    .map((c) => `${c.host}|${c.workflowKind}`));
+
   // Flow-derived intents (Cycle 19): testing work anchored to flows a
   // real browse discovered (tool-backed only), deduped against frontier/
   // authz candidates for the same host+family below and against the
@@ -867,6 +909,8 @@ function candidatePartials(sources) {
         const flowHost = String(flow.pattern ?? '').split('/')[0].replace(/:\d+$/, '');
         if (frontierFamilies.has(`${flowHost}|${map.family}`)
           || authzHosts.has(`${flowHost}|${map.family}`)) continue;
+        // Cycle 23 dedup: a logic workflow already owns this money flow.
+        if (logicMoneyHosts.has(`${flowHost}|${flow.kind}`)) continue;
         flowCandidates.push({
           kind: 'flow', source: 'browse-flow',
           title: `Test discovered ${flow.kind} flow on ${clean(flow.pattern, 160)}`,
@@ -1798,6 +1842,21 @@ export function completionPredicate(state = {}) {
       'browse-first phase is unaccounted for in-scope host(s) — browse like a real user and record tool-backed pages/flows, or waive/block with a recorded reason');
   }
 
+  // Business logic (Cycle 23): unaccounted high-risk abuse cases on
+  // discovered money/state flows block completion. Legacy graphs (no
+  // graph.logic) and hunts with no money flows keep old semantics.
+  const logicBlockers = (() => {
+    try {
+      if (s.logicOpen != null) return { count: countOf(s.logicOpen) };
+      const graphLike = s.graph ?? (s.logic ? { logic: s.logic } : null);
+      return graphLike ? logicCompletionBlockers(graphLike) : { count: 0 };
+    } catch { return { count: 0 }; }
+  })();
+  if (logicBlockers.count > 0) {
+    block('business-logic-unaccounted', logicBlockers.count,
+      'high-risk business-logic abuse cases on discovered money/state flows are unaccounted — run them via business_logic (code-judged invariants), hand violated candidates to the blind gate, or close with a recorded basis+reason (no-test-creds/payment-gate/no-sandbox/blocked/not-applicable)');
+  }
+
   const reportWritten = s.reportWritten === true || s.report?.written === true;
   if (!reportWritten) block('report-not-written', 0, 'hunt report not written');
 
@@ -1817,6 +1876,7 @@ export function completionPredicate(state = {}) {
       browseFirstRequired: browse?.required === true,
       browseFirstAccounted: browse ? browse.accounted : true,
       browseFirstUnaccounted: browseUnaccounted,
+      businessLogicUnaccounted: logicBlockers.count,
       reportWritten,
     },
   };

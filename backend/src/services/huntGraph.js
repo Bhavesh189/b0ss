@@ -62,6 +62,9 @@ import {
 import {
   browseBriefLine, browseGate, ensureBrowseFirst, recordBrowseObservationIn,
 } from './huntBrowse.js';
+import {
+  deriveLogicFromBrowseIn, ensureLogicState, logicBriefLine, logicCompletionBlockers,
+} from './huntLogic.js';
 
 export const GRAPH_VERSION = 1;
 
@@ -341,6 +344,9 @@ export function emptyGraph(chatId) {
     // Cycle 19 browse-first: null until a non-stop hunt initialises it
     // (null = legacy/pre-Cycle-19 graph, grandfathered semantics).
     browseFirst: null,
+    // Cycle 23 business-logic tracker: null until a money/state flow is
+    // discovered or a workflow declared (null = legacy, old semantics).
+    logic: null,
   };
 }
 
@@ -363,11 +369,13 @@ function ensureShape(doc, chatId) {
     // Legacy graphs have no plan: backfill an empty intent ledger in place.
     plan: doc.plan && typeof doc.plan === 'object' ? doc.plan : emptyPlan(),
     browseFirst: doc.browseFirst && typeof doc.browseFirst === 'object' ? doc.browseFirst : null,
+    logic: doc.logic && typeof doc.logic === 'object' ? doc.logic : null,
   };
   ensureTruncation(shaped);
   ensureAuthz(shaped); // normalise actors/resources/cells sub-shape
   ensurePlanIn(shaped); // normalise intents/reviews/ledger sub-shape
   if (shaped.browseFirst) shaped.browseFirst = ensureBrowseFirst(shaped.browseFirst);
+  if (shaped.logic) shaped.logic = ensureLogicState(shaped.logic);
   // Cycle 17: legacy documents may carry unbounded provenance/anchors/
   // sources (the old spread). Bound + redact them on load so the next
   // write persists the capped form and briefs never echo secrets.
@@ -991,6 +999,7 @@ export function riskFamilyForCall(name, args = {}) {
   const explicit = normalizeRiskFamily(args.riskFamily ?? args.family ?? null);
   if (explicit) return explicit;
   if (name === 'get_playbook' || name === 'verify_finding') return normalizeRiskFamily(args.bugClass) ?? 'general';
+  if (name === 'business_logic' && args.action === 'run') return 'business-logic';
   return null; // unknown: asset is recorded, no frontier cell is claimed
 }
 
@@ -1118,6 +1127,9 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
   // admin-ish segments become authz matrix candidates (known hosts, capped,
   // deduped; sensitivity stays unknown until declared — never a finding).
   try { summary.authzCandidates = discoverFromAssetsIn(graph, { at: ts }).added; } catch { summary.authzCandidates = 0; }
+  // Cycle 23: tool-backed money flows become business-logic workflow
+  // skeletons with high-risk abuse cases (claimed flows derive nothing).
+  try { summary.logicWorkflows = deriveLogicFromBrowseIn(graph, { at: ts }).created; } catch { summary.logicWorkflows = 0; }
   if (roundId) {
     boundedPushAccounted(graph, graph.ingestedRounds, String(roundId), GRAPH_CAPS.ingestedRounds,
       'ingested-rounds', 'ingested round id ring cap; oldest round ids dropped');
@@ -1161,6 +1173,10 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
     lines.push(`Frontier next${priorityNote}: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`);
   }
   try {
+    const logicLine = logicBriefLine(graph);
+    if (logicLine) lines.splice(1, 0, logicLine);
+  } catch { /* logic state is advisory in the brief */ }
+  try {
     const browseLine = browseBriefLine(graph.browseFirst);
     if (browseLine) lines.splice(1, 0, browseLine);
   } catch { /* browse state is advisory in the brief */ }
@@ -1184,14 +1200,17 @@ export function guardState(graph, { phase = null, priorityContext = null } = {})
   let authz = null;
   try { authz = authzCompletionBlockers(graph); } catch { authz = null; }
   const browse = browseGate(graph.browseFirst);
+  let logic = null;
+  try { logic = logicCompletionBlockers(graph); } catch { logic = null; }
   return {
     frontier,
     authz,
     browseFirst: browse,
+    logic,
     openHypotheses: open.map((n) => ({ id: n.id, text: n.text, anchors: n.anchors, createdAt: n.createdAt })),
     openHypothesisCount: open.length,
-    complete: frontier.complete && open.length === 0 && !authz?.blocks && browse.accounted,
-    hasWork: frontier.unresolved > 0 || open.length > 0 || Boolean(authz?.blocks) || !browse.accounted,
+    complete: frontier.complete && open.length === 0 && !authz?.blocks && browse.accounted && !logic?.blocks,
+    hasWork: frontier.unresolved > 0 || open.length > 0 || Boolean(authz?.blocks) || !browse.accounted || Boolean(logic?.blocks),
   };
 }
 
