@@ -521,7 +521,7 @@ export function planPoolAssignments(plan, {
   ramFreeMb = null, ramTotalMb = null, perUserCap = POOL_CAPS.maxWorkers,
   inFlight = 0, userInFlight = null, heavyRunning = null, browserRunning = null,
   gateIntentIds = [], pausedIntentId = null, familyForIntent = null,
-  cacheHosts = [],
+  cacheHosts = [], excludeIntentId = null, excludeHost = null, excludeFamily = null,
 } = {}) {
   const p = ensurePlan(plan);
   ensureWorkers(p);
@@ -545,6 +545,30 @@ export function planPoolAssignments(plan, {
       });
     } else {
       assignable.push(intent);
+    }
+  }
+  // Cycle 11 anti-stall rotation: a recovery rung (rotate-intent /
+  // rotate-asset-host / switch-family-playbook) excludes the stalled
+  // intent/host/family from THIS tick's assignment — but only when an
+  // alternative exists. Rotation must never starve the queue into a
+  // stall of its own; with no alternative the exclusion is ignored.
+  const familyOfEarly = (intent) => clean(
+    (typeof familyForIntent === 'function' ? familyForIntent(intent) : null)
+      ?? intent.family ?? 'general', 80,
+  ).toLowerCase() || 'general';
+  const rotationExcluded = (intent) => Boolean(
+    (excludeIntentId && intent.id === excludeIntentId)
+    || (excludeHost && hostOfPoolIntent(intent) === String(excludeHost).toLowerCase())
+    || (excludeFamily && familyOfEarly(intent) === String(excludeFamily).toLowerCase()),
+  );
+  let rotationSkipped = [];
+  if ((excludeIntentId || excludeHost || excludeFamily) && assignable.length > 1) {
+    const kept = assignable.filter((i) => !rotationExcluded(i));
+    if (kept.length) {
+      rotationSkipped = assignable.filter((i) => rotationExcluded(i))
+        .map((i) => ({ intentId: i.id, reason: 'recovery-rotate', stall: false }));
+      assignable.length = 0;
+      assignable.push(...kept);
     }
   }
   const assignableHosts = assignable.map((i) => hostOfPoolIntent(i)).filter(Boolean);
@@ -650,7 +674,7 @@ export function planPoolAssignments(plan, {
     });
   }
   return {
-    assign, deferred, skipped,
+    assign, deferred, skipped: [...rotationSkipped, ...skipped],
     queued: queued.length, assignable: assignable.length,
     desired, governorHeadroom: headroom,
     pool: poolSummary(p, { now, desired }),

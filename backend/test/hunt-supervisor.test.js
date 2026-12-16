@@ -236,6 +236,11 @@ test('board lead blocks completion and supervisor assigns it; refusal parent rec
   const graph = await loadGraph(hunter.user.id, chatId);
   assert.ok(graph.plan.stall.length >= 1, 'stall events recorded on plan.stall');
   assert.ok(graph.plan.supervisor.tick >= 2, 'supervisor state persisted');
+  // Cycle 11: planner replan fired on a code trigger (mock LLM only)
+  // and its outcome is recorded on the plan + hunt log.
+  assert.ok(entries.some((e) => e.kind === 'planner-replan'),
+    'planner replan logged from a supervisor tick trigger');
+  assert.ok((graph.plan.replan?.log ?? []).length >= 1, 'replan state persisted on graph.plan');
 });
 
 test('budget pause: low envelope paused-budget, resume assigns the same intent', async () => {

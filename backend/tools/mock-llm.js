@@ -67,6 +67,30 @@ function decide(messages) {
   // not on the last user message alone.
   const transcriptText = messages.map((m) => String(m.content ?? '')).join('\n');
 
+  if (system.includes('You are the B0SS planner')) {
+    // Cycle 11 planner replan (mock only): propose one deterministic
+    // hypothesis on the first allowed anchor. Same proposal every call,
+    // so code dedup (active/dropped/refuted) is what stops the loop.
+    const anchors = [...user.matchAll(/^- ((?:endpoint|host):\S+)$/gm)].map((m) => m[1]);
+    const anchor = anchors.find((a) => a.startsWith('endpoint:')) ?? anchors[0] ?? null;
+    if (!anchor) return { content: JSON.stringify({ proposals: [] }), toolCalls: [] };
+    return {
+      content: JSON.stringify({
+        proposals: [{
+          hypothesis: 'Planner mock: changing the object id in the path returns another actor\'s data without authorization',
+          anchor,
+          mutation: 'change only the object id segment to a neighbouring id and compare against the baseline response',
+          expectedSignal: 'another object\'s data returned, or a clean denied/not-found negative',
+          family: 'access-control',
+          playbookId: 'idor-access-control',
+          actor: 'unauth',
+          estTokens: 4000,
+          estRequests: 4,
+        }],
+      }),
+      toolCalls: [],
+    };
+  }
   if (system.includes('Extract durable facts')) {
     return { content: JSON.stringify(['Prefers reports in English with CVSS 3.1 scores', 'Uses HackerOne for bug bounty programs']), toolCalls: [] };
   }

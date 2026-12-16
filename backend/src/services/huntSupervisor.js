@@ -741,6 +741,9 @@ export function workerBriefForIntent(intent, {
     `Evidence required: ${asArray(intent.evidenceRequired).join('; ')}`,
     intent.briefDelta ? `Sharper brief from the manager (fix exactly this):\n${intent.briefDelta}` : '',
     recovery ? `Recovery mode: ${recovery}. Do NOT repeat the previous attempt identically — change the intent, asset/host, family/playbook or mutation as the recovery names.` : '',
+    intent.safety?.confirmRequired
+      ? `Manager safety gate (${intent.safety.managerGate ?? 'confirm-own-object'}): this mutation is state-changing. Run it ONLY on your own test object with confirmOwnObject + declared private owner; never on another user's object, never destructive. If you cannot confirm ownership, stop and hand back blocked with that reason.`
+      : '',
     scopeText ? `Scope: ${clean(scopeText, 1200)}` : '',
     programRules ? `Program rules: ${clean(programRules, 800)}` : '',
     `Rules that never move: test ONLY in-scope targets; respect the per-host noise governor (when braked, say so and stop on that host — the supervisor defers it and works other hosts); capture evidenceRefs for interesting responses; never claim a verification class the proof legs have not earned (evidence-verified needs bound captured proof + reproduced retest + passed blind pair); never submit anything outside — submission needs the user's approval flow.`,
@@ -767,6 +770,7 @@ export function workerBriefForIntent(intent, {
 /** Supervisor brief pushed to the parent LLM after a tick. */
 export function supervisorBriefText({
   recovery = null, assigned = [], blockers = [], nextIntent = null, outcome = null, pool = null,
+  replan = null,
 } = {}) {
   const lines = [
     `[system] Supervisor tick: the deterministic supervisor replanned this hunt. hunt_complete is advisory only — the hunt completes when the strict completion predicate passes (coverage, frozen frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan with no new work, report written), never on a model's say-so and never on a nudge/phase/empty counter.`,
@@ -785,5 +789,8 @@ export function supervisorBriefText({
     lines.push(`Your next work (parent): ${nextIntent.kind} "${nextIntent.title}" — mutation: ${nextIntent.mutation}. Your next message MUST contain at least one tool call testing in-scope surface, closing cells/leads/hypotheses with a recorded reason, or writing the report. A text-only reflection does not count as hunting.`);
   }
   if (recovery) lines.push(`Recovery ladder step: ${recovery} — never retry identically; rotate intent/asset/host, switch family/playbook, or escalate to verify/blind/chain as named.`);
+  if (replan) {
+    lines.push(`Planner replan (${replan.trigger ?? 'trigger'}): ${replan.action ?? 'ran'} — ${replan.accepted ?? 0} proposal(s) accepted as hypothesis intents, ${(replan.discarded ?? []).length} discarded by code validation${replan.widen?.denominator ? `, epoch widen froze a new denominator of ${replan.widen.denominator} cells from discovered endpoints` : ''}. The planner only proposes; code validates scope/family/actor/dedup/cost, the manager assigns, workers execute.`);
+  }
   return lines.join('\n');
 }

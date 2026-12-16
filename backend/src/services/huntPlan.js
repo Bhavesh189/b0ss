@@ -170,6 +170,7 @@ export function emptyPlan() {
     stall: [], // Cycle 9 supervisor stall events (ring-capped, huntSupervisor.js)
     supervisor: null, // Cycle 9 supervisor state (huntSupervisor.ensureSupervisor)
     workers: {}, // Cycle 10 dynamic pool registry (huntPool.ensureWorkers)
+    replan: null, // Cycle 11 LLM planner replan + epoch widen (huntReplan.ensureReplan)
   };
 }
 
@@ -191,6 +192,7 @@ export function ensurePlan(plan) {
   if (!Array.isArray(p.stall)) p.stall = [];
   if (p.supervisor != null && typeof p.supervisor !== 'object') p.supervisor = null;
   if (!p.workers || typeof p.workers !== 'object' || Array.isArray(p.workers)) p.workers = {};
+  if (p.replan != null && typeof p.replan !== 'object') p.replan = null;
   if (p.reviews.length > PLAN_CAPS.reviews) p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
   if (p.ledger.length > PLAN_CAPS.ledger) p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
   return p;
@@ -224,6 +226,15 @@ export function planSummary(plan) {
     byStatus, byKind,
     reviews: p.reviews.length, ledger: p.ledger.length,
     workers: Object.keys(p.workers).length,
+    replan: p.replan && typeof p.replan === 'object'
+      ? {
+        totalAccepted: p.replan.totalAccepted ?? 0,
+        totalDiscarded: p.replan.totalDiscarded ?? 0,
+        lastTrigger: p.replan.lastTrigger ?? null,
+        noProgressEpochs: p.replan.noProgressEpochs ?? 0,
+        widenEpochs: Array.isArray(p.replan.widenEpochs) ? p.replan.widenEpochs.length : 0,
+      }
+      : null,
     activeWorkers: Object.values(p.workers).filter((w) => w?.status !== 'retired').length,
     lastReplan: p.lastReplan, lastWiden: p.lastWiden,
   };
@@ -331,6 +342,17 @@ export function createIntent(partial = {}, { plan = null, at = null, epoch = nul
       : Number.isInteger(partial.epoch) ? partial.epoch
         : plan ? ensurePlan(plan).epoch : 0,
     parentIntentId: partial.parentIntentId ? clean(partial.parentIntentId, 120) : null,
+    // Cycle 11 manager safety gate (additive): state-changing planner
+    // proposals carry confirm/own-object constraints the worker brief
+    // and tool-level confirmOwnObject gate enforce. Null = no gate.
+    safety: partial.safety && typeof partial.safety === 'object'
+      ? {
+        stateChanging: partial.safety.stateChanging === true,
+        confirmRequired: partial.safety.confirmRequired === true,
+        ownObjectOnly: partial.safety.ownObjectOnly === true,
+        managerGate: clean(partial.safety.managerGate, 60) || null,
+      }
+      : null,
     source: clean(partial.source, 60) || kind,
     history: Array.isArray(partial.history) && partial.history.length
       ? partial.history.slice(-PLAN_CAPS.historyPerIntent)
@@ -779,6 +801,10 @@ function candidatePartials(sources) {
     const title = clean(f.title, 160) || 'finding';
     if (cls === 'evidence-verified') { confirmed.push(f); continue; }
     if (cls === 'evidence-candidate') {
+      // A candidate carried with a recorded reason (blind attempted and
+      // unresolved) is predicate-resolved; regenerating blind work for
+      // it would loop the hunt on a known dead end (Cycle 11).
+      if (clean(f.carriedReason ?? f.blindCarriedReason ?? f.carriedWithReason, 500).length >= 3) continue;
       push({
         kind: 'blind', source: 'finding-candidate',
         title: `Blind-check candidate: ${title}`,
@@ -861,6 +887,89 @@ function candidatePartials(sources) {
         evidenceRequired: ['evidenceRef per chain step'],
         priorityScore: 88,
         priorityReasons: ['confirmed-plus-open-lead'],
+      });
+    }
+  }
+
+  // Chain, completed (Cycle 11): confirmed x confirmed, confirmed x
+  // authz leak/suspected, confirmed x open hypothesis. The deterministic
+  // planner owns these — the LLM planner never has to invent chain work
+  // the graph already implies. Capped pairs; dedup by mutation+anchors.
+  const chainPairs = [];
+  for (let i = 0; i < confirmed.length && chainPairs.length < 6; i += 1) {
+    for (let j = i + 1; j < confirmed.length && chainPairs.length < 6; j += 1) {
+      chainPairs.push({ a: confirmed[i], b: confirmed[j], via: 'confirmed-finding' });
+    }
+  }
+  for (const f of confirmed.slice(0, 4)) {
+    for (const cell of authzNext.filter((c) => c.state === 'leak' || c.state === 'suspected').slice(0, 2)) {
+      chainPairs.push({ a: f, authzCell: cell, via: `authz-${cell.state}` });
+    }
+    for (const { h } of hypotheses.slice(0, 2)) {
+      chainPairs.push({ a: f, hypothesisNode: h, via: 'open-hypothesis' });
+    }
+  }
+  for (const pair of chainPairs.slice(0, 12)) {
+    const f = pair.a;
+    if (pair.b) {
+      push({
+        kind: 'chain', source: 'finding-chain-pair',
+        title: `Chain confirmed "${clean(f.title, 80)}" with confirmed "${clean(pair.b.title, 80)}"`,
+        hypothesis: 'Combining two confirmed findings produces impact beyond either alone',
+        anchors: [...anchorOf(f.target), ...anchorOf(pair.b.target)],
+        sourceRef: findingRefOf(f),
+        playbookId: f.bugClass || pair.b.bugClass || null,
+        mutation: `use "${clean(f.title, 100)}" as the first step then apply "${clean(pair.b.title, 100)}" on ${clean(pair.b.target, 160)}`,
+        expectedSignal: 'the chained sequence reaches data or action neither finding reaches alone',
+        successCriteria: [
+          'chain demonstrated with evidence per step, or refuted with a recorded reason',
+          'chain recorded in the War Room when it holds',
+        ],
+        evidenceRequired: ['evidenceRef per chain step'],
+        priorityScore: 90,
+        priorityReasons: ['confirmed-plus-confirmed'],
+      });
+    } else if (pair.authzCell) {
+      const cell = pair.authzCell;
+      const target = `${clean(cell.host, 160)}${clean(cell.pathTemplate, 200)}`;
+      push({
+        kind: 'chain', source: 'finding-chain-authz',
+        title: `Chain confirmed "${clean(f.title, 80)}" with authz ${cell.state} on ${target}`,
+        hypothesis: `The confirmed finding plus the ${cell.state} authorization cell reaches another actor's data`,
+        anchors: [...anchorOf(f.target), ...anchorOf(`endpoint:${target}`)],
+        sourceRef: findingRefOf(f),
+        family: 'access-control', actor: clean(cell.actor, 40) || 'unauth',
+        playbookId: 'idor-access-control',
+        mutation: `use the confirmed finding as the first step then replay ${target} as ${clean(cell.actor, 40) || 'unauth'} changing only the actor`,
+        expectedSignal: 'owner data reached through the chain, or the chain refutes cleanly',
+        successCriteria: [
+          'chain demonstrated with evidence per step, or refuted with a recorded reason',
+          'authz leak never called a finding before its blind pair passes',
+        ],
+        evidenceRequired: ['evidenceRef per chain step', 'differential_test observation for the named actor'],
+        priorityScore: 89,
+        priorityReasons: [`confirmed-plus-authz-${cell.state}`],
+      });
+    } else if (pair.hypothesisNode) {
+      const h = pair.hypothesisNode;
+      const text = clean(h.text ?? h.hypothesis, 300);
+      if (!text) continue;
+      push({
+        kind: 'chain', source: 'finding-chain-hypothesis',
+        title: `Chain confirmed "${clean(f.title, 80)}" with hypothesis "${text.slice(0, 70)}"`,
+        hypothesis: `The confirmed finding makes this hypothesis reachable: ${text}`,
+        anchors: [...anchorOf(f.target), ...cleanList(h.anchors ?? anchorOf(h.target), 4, 300)],
+        sourceRef: findingRefOf(f),
+        playbookId: f.bugClass || null,
+        mutation: `use the confirmed finding as the first step then test hypothesis "${text.slice(0, 160)}" changing one variable at a time`,
+        expectedSignal: 'the chained sequence confirms the hypothesis with evidence, or refutes it cleanly',
+        successCriteria: [
+          'chain demonstrated with evidence per step, or refuted with a recorded reason',
+          'hypothesis closed confirmed/refuted with a concrete reason',
+        ],
+        evidenceRequired: ['evidenceRef per chain step'],
+        priorityScore: 87,
+        priorityReasons: ['confirmed-plus-open-hypothesis'],
       });
     }
   }

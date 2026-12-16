@@ -111,8 +111,10 @@ test('generation: every deterministic source produces its intent kind', () => {
   const { intents, candidates, byKind, skipped } = generateIntents(allSources(), { plan });
   const kinds = new Set(intents.map((i) => i.kind));
   for (const kind of INTENT_KINDS) assert.ok(kinds.has(kind), `kind ${kind} generated`);
-  assert.equal(candidates, intents.length + 1, 'only the graph/log hypothesis twin dedups');
-  assert.equal(skipped.length, 1);
+  // Cycle 11: the graph/log hypothesis twin dedups twice — once as a
+  // hypothesis intent, once as a confirmed+hypothesis chain intent.
+  assert.equal(candidates, intents.length + 2, 'only the graph/log hypothesis twin dedups (hypothesis + chain)');
+  assert.equal(skipped.length, 2);
   assert.ok(byKind.blind >= 2, 'authz leak + evidence-candidate both blind');
   assert.ok(byKind.chain >= 1, 'confirmed finding + open lead chains');
   assert.equal(plan.epoch, 2, 'epoch follows the hunt phase');

@@ -69,6 +69,12 @@ import {
   POOL_CAPS, planPoolAssignments, registerWorker, heartbeatWorker,
   reconcilePool, applyWorkerResultToPool, poolSummary,
 } from './huntPool.js';
+import {
+  decideReplan, replanGate, recordReplanOutcome, buildReplanInput,
+  parsePlannerOutput, applyReplanProposals, widenEpochIn, widenNextCells,
+  refreshWidenAccounting, ensureReplan, replanSummary, availableActors,
+  REPLAN_CAPS,
+} from './huntReplan.js';
 
 /** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
 export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
@@ -117,7 +123,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `REQUEST / RESPONSE REASONING: for every request you make, read the FULL request you sent and the FULL response (status, every header, cookies, body). Before you mutate anything, say what you expect: "if I change this header to X, the server should …; if I change this parameter to Y, …". Then change ONE thing at a time — a header, the method, a parameter, the auth, the content-type, the encoding — and read the new response against your expectation. Record each hypothesis → test → outcome with record_hypothesis (confirmed / refuted) or drop_lead with a reason. Never guess from one probe: compare the baseline response with the mutated one.`,
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
-    nonStop ? `SUPERVISOR: a deterministic supervisor plans intents, assigns queued work to workers/specialists, manager-reviews their results and replans. hunt_complete is advisory only — the hunt completes when the strict completion predicate passes (coverage, frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan, report), never on a nudge/phase/empty counter. Stall recoveries rotate intent/asset/host, use fresh workers with sharper briefs, switch family/playbook, replan epochs, widen frontier, defer governor-braked hosts and work other hosts, and escalate to verify/blind/chain. Never retry identically.` : '',
+    nonStop ? `SUPERVISOR: a deterministic supervisor plans intents, assigns queued work to workers/specialists, manager-reviews their results and replans. hunt_complete is advisory only — the hunt completes when the strict completion predicate passes (coverage, frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan, report), never on a nudge/phase/empty counter. Stall recoveries rotate intent/asset/host, use fresh workers with sharper briefs, switch family/playbook, replan epochs, widen frontier, defer governor-braked hosts and work other hosts, and escalate to verify/blind/chain. Never retry identically. PLANNER REPLAN: only on code triggers (queue empty with predicate blocking, stall ladder rung 4+, epoch widen) an LLM planner proposes new hypotheses; code validates anchor scope, family/playbook, actor credentials, dedup against dropped/refuted work, per-epoch cap and cost envelope, and discards/logs anything invalid — proposals are never executed directly, never submit anything, never expand scope. Epoch widen freezes a new frontier denominator from discovered in-scope endpoints only.` : '',
     nonStop ? `WORKER POOL: the manager dynamically spawns up to ${POOL_CAPS.maxWorkers} fresh-context workers (${SPECIALISTS.map((s) => s.id).join(', ')} families plus general) from queued planner intents — desired count clamps by queued work, budget pacing, governor headroom and RAM, with at most ${POOL_CAPS.maxHeavy} heavy and ${POOL_CAPS.maxBrowser} browser worker at a time. Spawning is not model-discretionary in a non-stop hunt: you and the workers cannot spawn; the supervisor watches (no LLM while workers run), the manager assigns/reviews, the planner replans, workers execute one intent inside a step budget and reserved token slice. Worker spend counts against this hunt's budget and caps; scope and program rules bind every worker.` : '',
     ``,
     `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
@@ -1232,12 +1238,20 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
   const poolBlock = pool && (pool.active + pool.retired) > 0
     ? `Worker pool: ${pool.retired} retired · ${pool.active} active (cap ${pool.caps.maxWorkers}) · reserved ${formatTokens(pool.reservedTokens)} tokens · worker spend ${formatTokens(pool.spentTokens)} tokens${Object.keys(pool.retireReasons).length ? ` · retire reasons ${Object.entries(pool.retireReasons).map(([k, v]) => `${k} ${v}`).join(', ')}` : ''}.`
     : '';
+  const replanState = chatId
+    ? await loadGraph(userId, chatId).then((g) => replanSummary(g.plan)).catch(() => null)
+    : null;
+  const replanBlock = replanState && (replanState.totalAccepted + replanState.totalDiscarded > 0
+    || replanState.widenEpochs.length > 0)
+    ? `Planner replan: ${replanState.totalAccepted} proposal(s) accepted as hypothesis intents · ${replanState.totalDiscarded} discarded by code validation${Object.keys(replanState.discardedReasons).length ? ` (${Object.entries(replanState.discardedReasons).map(([k, v]) => `${k} ${v}`).join(', ')})` : ''} · ${replanState.widenEpochs.length} widen epoch(s)${replanState.widenEpochs.some((w) => w.denominator > 0) ? ` (denominators ${replanState.widenEpochs.filter((w) => w.denominator > 0).map((w) => w.denominator).join(', ')})` : ''}.`
+    : '';
   const parts = [
     `## ${outcomeText}`,
     reason ? String(reason).slice(0, 300) : '',
     findingsBlock,
     suspectedBlock,
     poolBlock,
+    replanBlock,
     `Spent: ${formatTokens(tokens)} tokens${usd != null ? ` · $${usd.toFixed(2)}` : ''} · ${steps} steps${callCount ? ` · ${callCount} calls` : ''} · ${phase + 1} phase${phase === 0 ? '' : 's'}.`,
   ];
   return parts.filter((p) => p !== '').join('\n\n');
@@ -1413,8 +1427,13 @@ export async function runTurn(job) {
     const nearComplete = Boolean(coverage?.complete)
       && open.leads.length === 0 && hypotheses.length === 0 && boardLeads.length === 0
       && !frontierBlocksCompletion(frontier) && !authzBlockers?.blocks;
+    // Cycle 11: unresolved epoch-widen cells are frontier work too —
+    // their denominator blocks completion, so the planner must see them.
+    const widenCells = graph ? widenNextCells(graph, { limit: 16 }) : [];
     const planSources = {
-      phase, frontier, authzNext: authzNextList,
+      phase, frontier,
+      frontierNext: [...(frontier?.next ?? []), ...widenCells],
+      authzNext: authzNextList,
       extractedLeads: sortOpenLeads(open.leads, priorityContext),
       boardLeads, hypotheses, coverage, findings,
       scopeAssets: coverage?.assets ?? [],
@@ -1611,6 +1630,170 @@ export async function runTurn(job) {
       phaseSpent: phaseTokens + Math.max(0, subagentTokens - subagentTokensAtPhaseStart),
     });
     const epochSize = Math.max(1, config.NONSTOP_MAX_PHASES || 20);
+    const supEpoch = Math.floor(phase / epochSize);
+    // Cycle 11 planner replan + epoch widen. Code decides the trigger
+    // (queue empty + predicate blocking / ladder rung >= 4 / epoch
+    // widen); widen freezes under the graph lock, the planner LLM call
+    // happens OUTSIDE the lock, proposals are validated + inserted
+    // under the lock again. The planner only proposes — code validates
+    // scope/family/playbook/actor/dedup/caps/cost and discards+logs
+    // the rest. Provider failure defers to deterministic planning.
+    let replanResult = null;
+    try {
+      const snapshotGraph = open.graph;
+      const snapshotPlan = snapshotGraph?.plan ?? null;
+      const snapshotSup = snapshotPlan ? ensureSupervisor(snapshotPlan) : null;
+      const queuedCount = snapshotPlan
+        ? Object.values(snapshotPlan.intents ?? {}).filter((i) => i.status === 'queued').length
+        : 0;
+      const replanState = snapshotPlan ? ensureReplan(snapshotPlan) : null;
+      const discoveredEndpoints = snapshotGraph
+        ? Object.values(snapshotGraph.assets ?? {}).filter((a) => a.kind === 'endpoint').length
+        : 0;
+      const decision0 = decideReplan({
+        queued: queuedCount,
+        inFlight: inFlightJobIds.length,
+        predicateComplete: open.planCompletion?.complete === true,
+        ladderStep: (snapshotSup?.ladder?.step ?? 0) + (stallKind ? 1 : 0),
+        epoch: supEpoch,
+        nearComplete: open.nearComplete === true,
+        widenedEpochs: replanState?.widenEpochs?.filter((w) => w.denominator > 0).length ?? 0,
+        lastWidenEpoch: replanState?.widenEpochs?.length
+          ? Math.max(...replanState.widenEpochs.map((w) => w.epoch ?? 0)) : null,
+        discoveredEndpoints,
+      });
+      if (decision0.trigger && cov.total > 0 && !envelope.low) {
+        const scopeNow = await resolveScope(userId, { chatId }).catch(() => ({ assets: [], excluded: [] }));
+        const actors = snapshotGraph ? availableActors(snapshotGraph) : ['unauth'];
+        let widenResult = null;
+        if (decision0.widen) {
+          widenResult = await withHuntGraph(userId, chatId, (graph) => widenEpochIn(graph, {
+            epoch: supEpoch, scopeAssets: scopeNow.assets, excluded: scopeNow.excluded,
+            actorsAvailable: actors, reason: `supervisor trigger ${decision0.trigger}`,
+          })).catch(() => null);
+          if (widenResult) {
+            widenResult = {
+              frozen: widenResult.frozen, denominator: widenResult.denominator,
+              truncatedAssets: widenResult.truncatedAssets, epoch: supEpoch,
+            };
+          }
+        }
+        const gate = snapshotPlan ? replanGate(snapshotPlan, {
+          trigger: decision0.trigger, epoch: supEpoch,
+          progressTotal: open.vector?.total ?? 0, queued: queuedCount,
+          plannerReservation: envelope.reservations.planner,
+          hasLlm: llmConfigured(),
+        }) : { allowed: false, action: 'deterministic-fallback', reason: 'no plan snapshot' };
+        if (!gate.allowed) {
+          if (gate.action === 'deterministic-fallback' && gate.key
+            && replanState?.lastKey !== gate.key) {
+            await withHuntGraph(userId, chatId, (graph) => recordReplanOutcome(graph.plan, {
+              trigger: decision0.trigger, epoch: supEpoch, key: gate.key,
+              action: gate.action, widenDenominator: widenResult?.denominator ?? 0,
+              reason: gate.reason,
+            })).catch(() => null);
+          }
+          replanResult = {
+            trigger: decision0.trigger, action: gate.action, accepted: 0,
+            discarded: [], widen: widenResult, reason: gate.reason,
+          };
+        } else {
+          const input = buildReplanInput({
+            graph: snapshotGraph, plan: snapshotPlan,
+            trigger: decision0.trigger, epoch: supEpoch,
+            scopeAssets: scopeNow.assets, excluded: scopeNow.excluded,
+            frontier: open.frontier,
+            authz: open.authz ? { count: open.authzOpen, next: open.planSources?.authzNext ?? [] } : null,
+            findings: open.findings,
+            blockers: open.planCompletion?.blockers ?? [],
+            actorsAvailable: actors,
+          });
+          const costEnvelope = (envelope.reservations.workers === Infinity
+            || envelope.reservations.verify === Infinity)
+            ? Infinity
+            : envelope.reservations.workers + envelope.reservations.verify;
+          let raw = null;
+          let providerError = null;
+          try {
+            raw = await chatCompletions({
+              messages: input.messages, model: pickModel('strong'),
+              maxTokens: gate.maxTokens, temperature: 0,
+            });
+          } catch (err) {
+            providerError = err?.message ?? String(err);
+          }
+          replanResult = await withHuntGraph(userId, chatId, (graph) => {
+            if (providerError) {
+              const outcome = recordReplanOutcome(graph.plan, {
+                trigger: decision0.trigger, epoch: supEpoch, key: gate.key,
+                action: 'provider-deferred',
+                widenDenominator: widenResult?.denominator ?? 0,
+                providerError,
+              });
+              return {
+                trigger: decision0.trigger, action: 'deferred', accepted: 0,
+                discarded: [], widen: widenResult, deferUntil: outcome.deferUntil,
+                noProgressEpochs: outcome.noProgressEpochs,
+                reason: 'planner provider failed; deferred, deterministic planner covers this tick',
+              };
+            }
+            const parsed = parsePlannerOutput(raw);
+            const applied = parsed.error
+              ? { intents: [], accepted: 0, discarded: [{ reason: parsed.error }], estTotal: 0 }
+              : applyReplanProposals(graph.plan, parsed.proposals, {
+                epoch: supEpoch, trigger: decision0.trigger,
+                scopeAssets: scopeNow.assets, excluded: scopeNow.excluded,
+                knownAssets: graph.assets ?? {}, actorsAvailable: actors,
+                costEnvelopeTokens: costEnvelope,
+              });
+            if (parsed.error) {
+              const r = ensureReplan(graph.plan);
+              r.totalDiscarded += 1;
+              r.discarded.push({
+                at: new Date().toISOString(), epoch: supEpoch,
+                trigger: decision0.trigger, reason: parsed.error, hypothesis: null, anchor: null,
+              });
+              if (r.discarded.length > REPLAN_CAPS.discardedEntries) {
+                r.discarded.splice(0, r.discarded.length - REPLAN_CAPS.discardedEntries);
+              }
+            }
+            const outcome = recordReplanOutcome(graph.plan, {
+              trigger: decision0.trigger, epoch: supEpoch, key: gate.key,
+              action: 'replan', accepted: applied.accepted,
+              discarded: applied.discarded.length, estTotal: applied.estTotal ?? 0,
+              widenDenominator: widenResult?.denominator ?? 0,
+            });
+            return {
+              trigger: decision0.trigger, action: 'replan',
+              accepted: applied.accepted, discarded: applied.discarded,
+              estTotal: applied.estTotal ?? 0, widen: widenResult,
+              noProgressEpochs: outcome.noProgressEpochs, exhausted: outcome.exhausted,
+              reason: outcome.madeWork ? 'planner produced new work' : 'planner produced no valid new work',
+            };
+          }).catch(() => null);
+        }
+        if (replanResult) {
+          await appendHuntLog(userId, chatId, {
+            kind: 'planner-replan', jobId: String(job._id), phase, epoch: supEpoch,
+            trigger: replanResult.trigger, action: replanResult.action,
+            accepted: replanResult.accepted ?? 0,
+            discarded: (replanResult.discarded ?? []).map((d) => d.reason),
+            widen: replanResult.widen ?? null,
+            noProgressEpochs: replanResult.noProgressEpochs ?? null,
+            reason: replanResult.reason ?? null,
+            ...machineSnapshot(),
+          }).catch(() => {});
+        }
+      }
+    } catch (err) {
+      // A planner failure must never break the hunt: deterministic
+      // planning below still runs.
+      logger.debug({ err: err.message }, 'planner replan failed; deterministic planner covers this tick');
+      replanResult = replanResult ?? {
+        trigger: null, action: 'deterministic-fallback', accepted: 0,
+        discarded: [], reason: 'planner replan error; deterministic fallback',
+      };
+    }
     const decision = await withHuntGraph(userId, chatId, (graph) => {
       const plan = graph.plan;
       const sup = ensureSupervisor(plan);
@@ -1632,12 +1815,25 @@ export async function runTurn(job) {
         }
       }
       const widenExhausted = sup.widen.exhaustedEpoch === phase;
+      // Cycle 11: accounted widen denominators stamp lastWiden exhausted
+      // so the predicate can pass; unaccounted ones keep blocking.
+      refreshWidenAccounting(graph);
       const reconcileState = { ...open.resolvedState, widenExhausted, jobsByIntent };
       const firstPass = reconcilePlan(plan, reconcileState);
       // Replan: generate from current sources (dedup makes this the
       // no-new-work stamp when everything is resolved), then reconcile
       // regenerated intents (attempted non-blocking drops, source closes).
       const sources = { ...open.planSources };
+      // Widen cells frozen this tick (after the guard snapshot) join the
+      // planner sources now, deduped by cell key.
+      const widenCellsNow = widenNextCells(graph, { limit: 16 });
+      if (widenCellsNow.length) {
+        const seenCells = new Set((sources.frontierNext ?? []).map((c) => c.key));
+        sources.frontierNext = [
+          ...(sources.frontierNext ?? []),
+          ...widenCellsNow.filter((c) => !seenCells.has(c.key)),
+        ];
+      }
       if (widenExhausted) sources.reconWiden = null;
       const generated = generateIntents(sources, { plan, epoch: phase });
       if (widenExhausted) {
@@ -1676,6 +1872,8 @@ export async function runTurn(job) {
         activeCount: active.length,
         gateIntentIds: [...sup.gateIntentIds],
         summary: supervisorSummary(plan),
+        replan: replanResult,
+        replanSummary: replanSummary(plan),
         pool: poolSummary(plan),
         poolActions: poolReconcile.actions,
       };
@@ -1711,6 +1909,31 @@ export async function runTurn(job) {
       // and the existing per-user cap; affinity orders assignment;
       // heavy/browser lanes cap at one each. Spawn enforces the same
       // caps again — a refusal leaves the intent queued for next tick.
+      // Cycle 11 anti-stall ladder, enforced in assignment (not just
+      // brief text): rotate rungs exclude the stalled intent/host/
+      // family this tick when an alternative exists (pool never
+      // starves the queue); fresh-worker rung sharpens the next brief.
+      const recoveryAction = stall?.recovery ?? null;
+      const lastAssignedId = Object.keys(sup.assignments ?? {}).slice(-1)[0] ?? null;
+      const stalledIntent = (stall?.event?.intentId && plan.intents[stall.event.intentId])
+        || (lastAssignedId && plan.intents[lastAssignedId]) || queued[0] || null;
+      const rotation = {};
+      if (recoveryAction === 'rotate-intent' && stalledIntent) rotation.excludeIntentId = stalledIntent.id;
+      if (recoveryAction === 'rotate-asset-host' && stalledIntent) {
+        const host = String(stalledIntent.anchors?.[0] ?? '')
+          .replace(/^(host|endpoint):/i, '').split('/')[0].toLowerCase();
+        if (host) rotation.excludeHost = host;
+      }
+      if (recoveryAction === 'switch-family-playbook' && stalledIntent) {
+        rotation.excludeFamily = specialistForIntent(stalledIntent) ?? stalledIntent.family ?? null;
+        if (!rotation.excludeFamily) delete rotation.excludeFamily;
+      }
+      if (recoveryAction === 'fresh-worker-sharper-brief' && queued[0] && !queued[0].briefDelta) {
+        queued[0].briefDelta = 'Fresh worker, sharper brief: the previous attempt stalled without progress. '
+          + `Work ONLY this intent (${queued[0].kind}: ${queued[0].title}); mutation: ${queued[0].mutation}; `
+          + `expected signal: ${queued[0].expectedSignal}. Change one variable, capture evidence, `
+          + 'close confirmed/refuted with a concrete reason or hand back blocked — do not repeat the stalled attempt identically.';
+      }
       const choice = planPoolAssignments(plan, {
         reservations: envelope.reservations,
         brakedHosts, governor: governorSnapshot,
@@ -1722,6 +1945,7 @@ export async function runTurn(job) {
         pausedIntentId: supervisorState.pausedIntentId ?? sup.budget.pausedIntentId,
         familyForIntent: (intent) => specialistForIntent(intent) ?? 'general',
         cacheHosts: coverageActivity.map((a) => a.host).filter(Boolean),
+        ...rotation,
       });
       // Defer governor-braked intents in the ledger with runAfter;
       // other hosts proceed — a deferral is not a stall.
@@ -1760,7 +1984,17 @@ export async function runTurn(job) {
           // exhausted / sources closed). One replan epoch, then an
           // honest scope-exhausted end — never completed, never a loop.
           supervisorState.plannerEmptyStalls = (supervisorState.plannerEmptyStalls ?? 0) + 1;
-          if (supervisorState.plannerEmptyStalls >= 2 || base.exhausted.length > 0) {
+          // Cycle 11 bounded loop: scope-exhausted only after the
+          // planner replan/widen path had its bounded chance (no-
+          // progress epochs recorded, widen exhausted, or no planner
+          // LLM to consult) — never a premature end while a replan
+          // trigger could still produce work, never an endless loop.
+          const replanStateNow = ensureReplan(plan);
+          const replanBounded = replanStateNow.noProgressEpochs >= REPLAN_CAPS.maxNoProgressEpochs
+            || replanStateNow.widenExhausted
+            || !llmConfigured()
+            || supervisorState.plannerEmptyStalls >= REPLAN_CAPS.maxNoProgressEpochs + 2;
+          if ((supervisorState.plannerEmptyStalls >= 2 && replanBounded) || base.exhausted.length > 0) {
             sup.outcome = 'scope-exhausted';
             return {
               ...base, action: 'scope-exhausted', assign, nextIntent,
@@ -1898,6 +2132,7 @@ export async function runTurn(job) {
         blockers: decision.predicate.blockers,
         nextIntent: decision.nextIntent ?? decision.assign?.[0] ?? null,
         pool: decision.pool ?? decision.summary?.pool ?? null,
+        replan: decision.replan ?? null,
       });
       if (decision.action === 'continue') transcript.push({ role: 'system', content: brief });
       if (decision.vacuous) {
@@ -1937,6 +2172,13 @@ export async function runTurn(job) {
       },
       reconcileActions: decision.reconcileActions,
       reviewQueue: decision.reviewQueue,
+      replan: decision.replan ? {
+        trigger: decision.replan.trigger, action: decision.replan.action,
+        accepted: decision.replan.accepted ?? 0,
+        discarded: (decision.replan.discarded ?? []).map((d) => d.reason),
+        widen: decision.replan.widen ?? null,
+      } : null,
+      replanSummary: decision.replanSummary ?? null,
       ...machineSnapshot(),
     }).catch(() => {});
     if (stallKind) {
