@@ -545,7 +545,11 @@ export function buildTools(ctx) {
         const scope = await resolveScope(userId, { chatId });
         const wildcardRoot = scope.assets.some((a) => hostOf(String(a.identifier).replace(/^https?:\/\//i, '').replace(/^\*\./, '')) === root && /^\*\.|^https?:\/\/\*\./i.test(String(a.identifier)));
         if (!wildcardRoot) await scopeTarget(domain, 'GET', { hostOnly: true });
-        const res = await recon.enumSubdomains(root, { wordlist });
+        // Heavy tool layer (Cycle 16): wordlist enumeration serialises
+        // behind the same single heavy slot as sandbox runs, whatever
+        // the worker declared at assignment.
+        const { withHeavySlot } = await import('./sandbox.js');
+        const res = await withHeavySlot(() => recon.enumSubdomains(root, { wordlist }));
         // Only report names that are themselves in scope.
         const inScope = [];
         for (const s of res.subdomains) if (await isInScope(userId, s.name, { chatId })) inScope.push(s);
@@ -567,7 +571,8 @@ export function buildTools(ctx) {
         const assetPort = parseScopeRef(asset.identifier)?.port ?? null;
         const requested = Array.isArray(ports) && ports.length ? ports.map(Number) : null;
         const allowed = assetPort === null ? requested : [assetPort];
-        const out = await recon.portScan(hostOf(host), { ports: allowed ?? undefined });
+        const { withHeavySlot } = await import('./sandbox.js');
+        const out = await withHeavySlot(() => recon.portScan(hostOf(host), { ports: allowed ?? undefined }));
         return assetPort === null ? out : { ...out, scopeNote: `Scope asset ${asset.identifier} names port ${assetPort}; only that port was scanned.` };
       },
       { action: true },

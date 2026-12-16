@@ -56,6 +56,7 @@
 import crypto from 'node:crypto';
 import {
   clearUnadmitted, ensurePlan, ensurePlanIn, generateIntents, dedupKeyFor,
+  intentSuppressesRegeneration,
   normalizeMutation, recordPlanDropped, recordUnadmitted, ACTIVE_STATUSES,
 } from './huntPlan.js';
 import {
@@ -613,12 +614,13 @@ export function validateProposals(proposals, ctx = {}) {
   // Dedup memory: active + dropped + refuted intents and ledger tombstones.
   const suppressors = [];
   if (plan) {
+    // Cycle 16: a superseded drop suppresses only while its escalation
+    // replacement is active (one unit of work, never two, never stranded).
     for (const intent of Object.values(plan.intents)) {
-      if (ACTIVE_STATUSES.includes(intent.status) || intent.status === 'dropped'
-        || intent.result?.outcome === 'refuted') suppressors.push(intent);
+      if (intentSuppressesRegeneration(intent, plan)) suppressors.push(intent);
     }
     for (const entry of asArray(plan.ledger)) {
-      if (entry.status === 'dropped' || entry.outcome === 'refuted') suppressors.push(entry);
+      if (intentSuppressesRegeneration(entry, plan)) suppressors.push(entry);
     }
   }
   const suppressorKeys = new Map(suppressors.map((s) => [s.dedupKey, s]));

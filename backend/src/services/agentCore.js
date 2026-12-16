@@ -102,14 +102,44 @@ export async function decideApproval(userId, approvalId, decision, reason = null
       ...(isConnect && decision === 'approved' && { connected: true, platform: approval.platform, platformName: approval.platformName }),
       ...(isConnect && decision !== 'approved' && { ignored: true, platform: approval.platform, platformName: approval.platformName }),
     };
-    if (job && job.status === 'waiting' && (!job.waitingFor?.approvalId || job.waitingFor.approvalId === approvalId)) {
-      job.payload = { ...job.payload, approvalDecision: answer };
-      await resumeJobDoc(job);
+    // Gate resume (Cycle 16 fix): every live state gets the decision
+    // exactly once, atomically with the transition that owns it.
+    //  - waiting on this card -> queued + decision in one update;
+    //  - paused only for the gate -> same (the decision IS the resume);
+    //  - paused by user / for balance -> decision stored, job stays
+    //    paused; resumeHunt / resumePausedHunts queue it and the
+    //    inbox consumes the decision then (never lost, never early);
+    //  - already queued/running (user kept typing, turn woke first)
+    //    -> decision stored for its next step;
+    //  - cancelled/done (stop won the race) -> nothing is written and
+    //    nothing is resurrected.
+    const heldByPause = Boolean(job?.payload?.pausedByUser || job?.payload?.pausedForBalance);
+    let woke = null;
+    if (job && ((job.status === 'waiting' && (job.waitingFor?.approvalId === approvalId
+      || (!job.waitingFor?.approvalId && !job.waitingFor?.subagents)))
+      || (job.status === 'paused' && !heldByPause))) {
+      woke = await resumeJobDoc(job, { approvalDecision: answer, approvalId });
+    }
+    if (woke) {
       const { publishUserEvent } = await import('./userEvents.js');
       await publishUserEvent(userId, 'chat_status', { chatId: approval.chatId, running: true });
-    } else if (job && ['queued', 'running'].includes(job.status)) {
-      // The turn already woke up (the user kept typing): it reads this on its next step.
-      await Job.updateOne({ _id: job._id }, { $set: { 'payload.approvalDecision': answer } });
+      await import('./agent.js').then((m) => m.kickInlineWorker()).catch(() => null);
+    } else if (job) {
+      // Lost the wake race or held by pause/balance: re-read and store
+      // the decision only if the job is still live. The conditional
+      // update keeps a stop landing in between from being overwritten.
+      const fresh = await Job.findById(approval.jobId, { status: 1 }).lean().catch(() => null);
+      if (fresh && ['queued', 'running', 'paused'].includes(fresh.status)) {
+        await Job.updateOne(
+          { _id: job._id, status: { $in: ['queued', 'running', 'paused'] }, cancelRequested: { $ne: true } },
+          {
+            $set: {
+              'payload.approvalDecision': answer,
+              ...(fresh.status === 'paused' ? { waitingFor: null } : {}),
+            },
+          },
+        ).catch(() => null);
+      }
     }
   }
   return toApproval(updated);

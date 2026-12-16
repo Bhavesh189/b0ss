@@ -297,8 +297,8 @@ export async function chatSpend(userId, chatId) {
  * Spend by role for one hunt (Cycle 12): planner / manager / workers /
  * verify / other. Every usage event is counted exactly once — tagged
  * rows use their role; legacy rows derive it from the job that made the
- * call (verify-lane worker -> verify, other sub-agent -> workers,
- * parent turn -> manager, anything else -> other). Worker spend that
+ * call (verify-lane worker -> verify, other sub-agent AND the parent
+ * turn -> workers, anything else -> other; manager is semantic review). Worker spend that
  * rolled up to the parent payload is NOT counted again here.
  */
 export async function spendByRoleForChat(userId, chatId) {
@@ -321,7 +321,10 @@ export async function spendByRoleForChat(userId, chatId) {
       const job = r._id?.jobId ? jobById.get(String(r._id.jobId)) : null;
       const lane = job?.payload?.worker?.lane;
       if (job?.kind === 'subagent' || r._id?.kind === 'subagent') role = lane === 'verify' ? 'verify' : 'workers';
-      else if (job?.kind === 'turn' || r._id?.kind === 'turn') role = 'manager';
+      // Parent turn executes hunting work — workers, not manager (the
+      // manager is deterministic code; only semantic review spends as
+      // manager, tagged explicitly). Cycle 16 attribution fix.
+      else if (job?.kind === 'turn' || r._id?.kind === 'turn') role = 'workers';
       else role = 'other';
     }
     return { role, tokens: r.tokens, costUsd: r.costUsd, calls: r.calls };

@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import { config } from '../config/env.js';
 import { runMetered } from './metering.js';
 import { errors } from '../lib/errors.js';
-import { Job } from '../db/models/ops.js';
+import { Job, SpawnSlot } from '../db/models/ops.js';
 import { logger } from '../lib/logger.js';
 
 export function toJob(job) {
@@ -32,6 +32,101 @@ export function toJob(job) {
 export async function enqueueJob(userId, { kind, chatId = null, title = '', payload = {}, depth = 0, parentJobId = null, runAfter = null }) {
   const job = await Job.create({ userId, kind, chatId, title, payload, depth, parentJobId, runAfter: runAfter ?? new Date() });
   return job;
+}
+
+// ---- atomic spawn-cap reservations (Cycle 16) -------------------------------
+//
+// Count-then-enqueue raced under parallel spawns: every caller counted
+// below the cap, then all enqueued. Acquisition is now one atomic slot
+// insert per cap key (unique {key, slot}); a full key refuses. Slots
+// release when the job reaches a terminal state and expire as a
+// backstop — the running job's heartbeat renews them, and an expired
+// slot may be stolen atomically, so a crashed holder never wedges a cap.
+
+export const SPAWN_SLOT_TTL_MS = 30 * 60_000;
+
+/**
+ * Acquire one slot under each {key, cap} or none at all (rollback on
+ * refusal). Returns { owner, keys } or null when any cap is full.
+ */
+let spawnSlotIndexReady = null;
+function ensureSpawnSlotIndex() {
+  // The unique {key, slot} index is the atomicity authority. Model
+  // registration only starts the index build (autoIndex); parallel
+  // first spawns inserting before it exists would all be admitted
+  // and the index build would then fail on the duplicates. Wait for
+  // it once, memoized, before any slot insert.
+  spawnSlotIndexReady ??= SpawnSlot.ensureIndexes().catch((err) => {
+    logger.warn({ err: err.message }, 'spawn slot index build failed');
+    spawnSlotIndexReady = null; // retry on next spawn, never wedge
+    throw err;
+  });
+  return spawnSlotIndexReady;
+}
+
+export async function acquireSpawnSlots(specs, { owner = crypto.randomUUID(), ttlMs = SPAWN_SLOT_TTL_MS } = {}) {
+  await ensureSpawnSlotIndex();
+  const acquired = [];
+  const expiresAt = new Date(Date.now() + ttlMs);
+  for (const { key, cap } of specs) {
+    let got = false;
+    for (let slot = 0; slot < Math.max(0, Math.floor(cap)); slot += 1) {
+      try {
+        await SpawnSlot.create({ key, slot, owner, expiresAt });
+        got = true;
+        break;
+      } catch (err) {
+        if (err?.code !== 11000) throw err;
+        // Occupied: steal when expired, when the bound job is gone or
+        // terminal (self-heal after deletes/crashes), or when an
+        // unbound reservation is stale (spawn died before bind). The
+        // conditional update on the observed owner keeps it atomic.
+        const existing = await SpawnSlot.findOne({ key, slot }).lean().catch(() => null);
+        let stealable = !existing || existing.expiresAt < new Date();
+        if (!stealable && existing.jobId) {
+          const bound = await Job.findById(existing.jobId, { status: 1 }).lean().catch(() => null);
+          stealable = !bound || !['queued', 'running', 'waiting', 'paused'].includes(bound.status);
+        }
+        if (!stealable && !existing.jobId && existing.createdAt
+          && Date.now() - new Date(existing.createdAt).getTime() > 60_000) stealable = true;
+        if (stealable && existing) {
+          const stolen = await SpawnSlot.findOneAndUpdate(
+            { key, slot, owner: existing.owner },
+            { $set: { owner, jobId: null, expiresAt } },
+            { returnDocument: 'after' },
+          ).lean().catch(() => null);
+          if (stolen) { got = true; break; }
+        }
+      }
+    }
+    if (!got) {
+      await releaseSpawnSlots(owner).catch(() => null);
+      return null;
+    }
+    acquired.push(key);
+  }
+  return { owner, keys: acquired };
+}
+
+/** Bind acquired slots to the enqueued job (release/renew key on it). */
+export async function bindSpawnSlots(owner, jobId) {
+  await SpawnSlot.updateMany({ owner }, { $set: { jobId: String(jobId) } }).catch(() => null);
+}
+
+export async function releaseSpawnSlots(ownerOrJobId) {
+  if (!ownerOrJobId) return 0;
+  const res = await SpawnSlot.deleteMany({
+    $or: [{ owner: String(ownerOrJobId) }, { jobId: String(ownerOrJobId) }],
+  }).catch(() => ({ deletedCount: 0 }));
+  return res.deletedCount ?? 0;
+}
+
+/** Heartbeat renewal while the job runs (expiry is only a backstop). */
+export async function renewSpawnSlots(jobId) {
+  await SpawnSlot.updateMany(
+    { jobId: String(jobId) },
+    { $set: { expiresAt: new Date(Date.now() + SPAWN_SLOT_TTL_MS) } },
+  ).catch(() => null);
 }
 
 export async function getJob(userId, jobId) {
@@ -69,10 +164,17 @@ export async function chatBusy(userId, chatId) {
 }
 
 export async function cancelJobsForChat(userId, chatId) {
+  const targets = await Job.find(
+    { userId, chatId, status: { $in: ['queued', 'running', 'waiting', 'paused'] } },
+    { _id: 1 },
+  ).lean().catch(() => []);
   const res = await Job.updateMany(
     { userId, chatId, status: { $in: ['queued', 'running', 'waiting', 'paused'] } },
     { $set: { status: 'cancelled', cancelRequested: true, finishedAt: new Date() } },
   );
+  // Stop wins (Cycle 16): cancelled jobs release their spawn slots at
+  // once; nothing about a stopped hunt keeps cap reservations alive.
+  await Promise.all(targets.map((j) => releaseSpawnSlots(String(j._id))));
   return res.modifiedCount;
 }
 
@@ -83,6 +185,7 @@ export async function cancelJob(userId, jobId) {
   job.cancelRequested = true;
   job.finishedAt = new Date();
   await job.save();
+  await releaseSpawnSlots(String(job._id));
   return job;
 }
 
@@ -96,15 +199,48 @@ export async function pauseJob(userId, jobId) {
   return job;
 }
 
-export async function resumeJobDoc(job) {
-  job.status = 'queued';
-  job.pauseRequested = false;
-  job.cancelRequested = false;
-  job.runAfter = new Date();
-  job.leaseOwner = null;
-  job.leaseUntil = null;
-  await job.save();
-  return job;
+export async function resumeJobDoc(job, { approvalDecision = undefined, approvalId = null } = {}) {
+  // Conditional (Cycle 16 stop-wins, gate-resume fix): a paused job
+  // (balance/user resume) or a job waiting on THIS gate card
+  // (connect/vault/approval decision) resumes exactly once. The gate
+  // decision is persisted in the same atomic update that re-queues,
+  // so it can never be lost between "card answered" and "turn woke"
+  // (the old unconditional save() did both; a paused-only condition
+  // silently dropped both). A cancelled/done job, a job waiting on
+  // sub-agents, or a job waiting on a DIFFERENT card is never
+  // resurrected/woken by a racing resume. payload.pausedByUser is
+  // deliberately kept: a gate answered while user-paused wakes only
+  // to consume the decision and checkpoint as paused-by-user before
+  // any LLM/tool spend (deterministic drain), then resumeHunt owns it.
+  const gateWait = approvalId
+    ? {
+      status: 'waiting',
+      $or: [
+        { 'waitingFor.approvalId': approvalId },
+        // Legacy gate waits recorded no approvalId — but a wait on
+        // sub-agents is not a gate wait and must never wake here.
+        { 'waitingFor.approvalId': null, 'waitingFor.subagents': { $exists: false } },
+        { 'waitingFor.approvalId': { $exists: false }, 'waitingFor.subagents': { $exists: false } },
+      ],
+    }
+    : null;
+  const updated = await Job.findOneAndUpdate(
+    {
+      _id: job._id,
+      cancelRequested: { $ne: true },
+      $or: [{ status: 'paused' }, ...(gateWait ? [gateWait] : [])],
+    },
+    {
+      $set: {
+        status: 'queued', pauseRequested: false, cancelRequested: false,
+        waitingFor: null,
+        runAfter: new Date(), leaseOwner: null, leaseUntil: null,
+        ...(approvalDecision !== undefined ? { 'payload.approvalDecision': approvalDecision } : {}),
+      },
+    },
+    { returnDocument: 'after' },
+  ).catch(() => null);
+  return updated;
 }
 
 /** Checkpoint so a re-claimed job resumes mid-turn instead of starting over. */
@@ -236,6 +372,7 @@ export async function refreshQueuePositions() {
 
 async function heartbeat(jobId, ownerId) {
   await Job.updateOne({ _id: jobId, leaseOwner: ownerId, status: 'running' }, { $set: { leaseUntil: new Date(Date.now() + config.JOB_LEASE_MS) } });
+  await renewSpawnSlots(jobId);
 }
 
 // ---- worker loop ------------------------------------------------------------
@@ -307,14 +444,19 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       const fresh = await Job.findById(job._id);
       if (!fresh || fresh.cancelRequested) return;
       // Every AI call this job makes is metered to its user (see services/metering.js).
+      // Parent turn = workers (it executes); manager spend is only the
+      // semantic-review call, tagged explicitly there (Cycle 16).
       const role = fresh.kind === 'subagent'
         ? (fresh.payload?.worker?.lane === 'verify' ? 'verify' : 'workers')
-        : fresh.kind === 'turn' ? 'manager' : 'other';
+        : fresh.kind === 'turn' ? 'workers' : 'other';
       const result = await runMetered({ userId: String(fresh.userId), chatId: fresh.chatId ?? null, jobId: String(fresh._id), kind: fresh.kind, role, free: Boolean(fresh.payload?.freeTurn) }, () => handler(fresh));
-      await Job.updateOne(
-        { _id: job._id },
+      // Stop wins (Cycle 16): a job cancelled while its handler ran
+      // stays cancelled — completion never overwrites the stop.
+      const done = await Job.updateOne(
+        { _id: job._id, status: { $nin: ['cancelled', 'done'] }, cancelRequested: { $ne: true } },
         { $set: { status: 'done', result: result ?? null, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } },
       );
+      if (done.modifiedCount) await releaseSpawnSlots(String(job._id));
     } catch (err) {
       const fresh = await Job.findById(job._id).lean();
       if (fresh?.status === 'done') return; // the handler finished and already released the job; a throw in its post-done bookkeeping must not resurrect it as failed or queued
@@ -347,12 +489,17 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       // Hunter-depth round: a hunt that paused for balance is left `paused`
       // (resumable from its checkpoint), never retried and never failed.
       if (err?.code === 'hunt_paused_balance' || err?.code === 'hunt_paused_gate' || err?.code === 'hunt_paused_user' || fresh?.status === 'paused') {
-        await Job.updateOne({ _id: job._id }, { $set: { status: 'paused', leaseOwner: null, leaseUntil: null } });
+        // Stop wins: a cancelled job never flips back to paused.
+        await Job.updateOne(
+          { _id: job._id, status: { $nin: ['cancelled', 'done'] }, cancelRequested: { $ne: true } },
+          { $set: { status: 'paused', leaseOwner: null, leaseUntil: null } },
+        );
         logger.info({ jobId: String(job._id) }, err?.code === 'hunt_paused_gate' ? 'hunt paused on gate' : 'hunt paused for balance');
         return;
       }
       if (fresh?.cancelRequested) {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'cancelled', finishedAt: new Date() } });
+        await releaseSpawnSlots(String(job._id));
         // Terminal child: wake the parent with a synthetic failed result
         // (Cycle 8) — waitingFor.subagents must never hang on a dead child.
         if (fresh.kind === 'subagent' && fresh.parentJobId) {
@@ -363,7 +510,11 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       const attempts = (fresh?.attempts ?? 1) + 1;
       // Out of tokens / over budget: retrying would only fail again.
       if (attempts >= 3 || err?.code === 'budget_exceeded' || err?.noRetry) {
-        await Job.updateOne({ _id: job._id }, { $set: { status: 'failed', error: { message: String(err.message ?? err).slice(0, 500) }, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } });
+        await Job.updateOne(
+          { _id: job._id, status: { $nin: ['cancelled', 'done'] } },
+          { $set: { status: 'failed', error: { message: String(err.message ?? err).slice(0, 500) }, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } },
+        );
+        await releaseSpawnSlots(String(job._id));
         if (fresh?.kind === 'subagent' && fresh.parentJobId) {
           await import('./agent.js').then((m) => m.deliverSubagentFailure(fresh, err)).catch(() => null);
         }

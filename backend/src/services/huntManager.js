@@ -13,11 +13,13 @@
  *    verdict — accept / reject-requeue / escalate / drop — plus per-check
  *    results in a fixed taxonomy: untested, wrong-target, no-evidence,
  *    shallow, scope-refused, empty, wrong-actor, class-overclaim, waste.
- *  - An optional semantic (LLM) reviewer is an interface only: injectable,
- *    default none, consulted only on escalation or a deterministic sample,
- *    and it can NEVER override a deterministic failure — scope, evidence
- *    and class checks are code, not opinion. It may only flag an accepted
- *    result for a second look (downgrade accept -> escalate).
+ *  - A semantic (LLM) reviewer is wired in agent.js (Cycle 16): sampled
+ *    deterministic accepts (high-stakes claims + a deterministic 1-in-4
+ *    sample) get one manager-role call outside the graph lock. It can
+ *    NEVER override a deterministic failure — scope, evidence and class
+ *    checks are code, not opinion. It may only flag an accepted result
+ *    for a second look (downgrade accept -> escalate, which replaces the
+ *    original intent instead of duplicating it).
  *  - No intent (ordinary chat sub-agent): review is advisory. The summary
  *    still reaches the parent framed as untrusted, and only the VERIFIED
  *    coverage delta merges — claimed coverage beyond the system-recorded
@@ -37,7 +39,10 @@ import crypto from 'node:crypto';
 import {
   concreteReason, createIntent, dedupKeyFor, ensurePlan, normalizeMutation, transitionIntent,
 } from './huntPlan.js';
-import { isItemCovered, relevantTestsForItem } from './huntCoverage.js';
+import {
+  isItemCovered, relevantTestsForItem,
+  activityRelevantToPlaybook, activityRelevantToFamily, FAMILY_SIGNAL_CATEGORIES,
+} from './huntCoverage.js';
 import { verificationClass } from './evidence.js';
 
 export const REVIEW_VERDICTS = ['accept', 'reject-requeue', 'escalate', 'drop'];
@@ -104,9 +109,129 @@ function anchorHosts(intent) {
   return [...new Set(asArray(intent?.anchors).map(hostOfTarget).filter(Boolean))];
 }
 
+/**
+ * Exact-host match (Cycle 16): testing a parent domain or a subdomain of
+ * the intent anchor is testing a DIFFERENT asset — DNS/TLS/port scans of
+ * example.com never close an intent anchored on api.example.com, and a
+ * fetch of sub.api.example.com never closes api.example.com either.
+ * Scope (wildcard assets) is the scope layer's decision; intent fidelity
+ * is exact.
+ */
 function hostMatches(host, anchors) {
   if (!host || !anchors.length) return true;
-  return anchors.some((a) => host === a || host.endsWith(`.${a}`) || a.endsWith(`.${host}`));
+  return anchors.some((a) => host === a);
+}
+
+/** Recon-only tools: mapping, not testing a hypothesis (Cycle 16). */
+export const RECON_ONLY_TOOLS = new Set([
+  'dns_lookup', 'tls_check', 'port_scan', 'subdomain_enum',
+]);
+
+const FAMILY_ALIASES = {
+  api: 'api-exposure', auth: 'access-control', logic: 'business-logic',
+  headers: 'headers-config', ssrf: 'ssrf-redirect', redirect: 'ssrf-redirect',
+  files: 'file-handling', file: 'file-handling',
+};
+
+/**
+ * Whether one delta entry is family-relevant testing for this intent
+ * (Cycle 16). Playbook/family signal categories decide; recon-only tools
+ * count only for recon/observation work, never as generic testing for an
+ * injection/authz/business-logic intent. Verify/blind/chain need proof
+ * tools; authz needs a real request/differential, not a DNS lookup.
+ */
+export function activityRelevantForIntent(intent, act) {
+  if (!act || !TESTING_TOOLS.has(act.tool) || act.reconOnly) return false;
+  if (!intent) return true;
+  const kind = intent.kind;
+  if (kind === 'recon-widen') {
+    return RECON_ONLY_TOOLS.has(act.tool)
+      || ['http_probe', 'analyze_js', 'discover_params', 'http_fetch', 'run_command', 'run_script'].includes(act.tool);
+  }
+  if (['verify', 'blind', 'chain'].includes(kind)) {
+    return ['verify_finding', 'differential_test', 'http_fetch', 'browser_open', 'http_probe'].includes(act.tool);
+  }
+  if (kind === 'authz-cell') return !RECON_ONLY_TOOLS.has(act.tool);
+  const family = FAMILY_ALIASES[String(intent.family ?? '').toLowerCase()]
+    ?? String(intent.family ?? '').toLowerCase();
+  if (intent.playbookId && activityRelevantToPlaybook(intent.playbookId, act)) return true;
+  if (family && FAMILY_SIGNAL_CATEGORIES[family]) {
+    return activityRelevantToFamily(family, act);
+  }
+  if (intent.playbookId) return false; // known playbook, irrelevant test
+  // No family/playbook signal: a hypothesis/lead still needs a real
+  // request against the target, not a DNS/TLS/port mapping pass.
+  return !RECON_ONLY_TOOLS.has(act.tool);
+}
+
+// ---------------------------------------------------------------------------
+// Graph-cell delta (Cycle 16): credit only what THIS worker changed
+// ---------------------------------------------------------------------------
+
+function cellAccounted(cell) {
+  if (!cell) return false;
+  if (cell.status === 'tested') return true;
+  if (!['blocked', 'skipped'].includes(cell.status)) return false;
+  if (!concreteReason(cell.closeReason, 40)) return false;
+  if (cell.status === 'blocked') {
+    return asArray(cell.closeEvidenceRefs).filter(Boolean).length >= 1
+      || cell.closeEvidence?.validatedBy === 'code';
+  }
+  return true;
+}
+
+/**
+ * Snapshot intent cells at assignment. The manager later credits only
+ * the DELTA against this baseline — a cell another worker (or the
+ * parent) tested before this worker spawned never closes its intent.
+ */
+export function cellBaselineFromCells(cells, cellKeys = []) {
+  const out = {};
+  for (const key of asArray(cellKeys).map((c) => clean(c, 300)).filter(Boolean).slice(0, 100)) {
+    const cell = cells?.[key] ?? null;
+    out[key] = {
+      status: cell?.status ?? null,
+      testCount: Math.max(0, Math.round(num(cell?.testCount))),
+      closedAt: cell?.closedAt ?? null,
+      accounted: cellAccounted(cell),
+    };
+  }
+  return out;
+}
+
+/** Cell keys newly accounted (or re-tested/re-closed) vs the baseline. */
+export function cellsAccountedDelta(cells, baseline, cellKeys = null) {
+  if (!cells || typeof cells !== 'object' || !baseline || typeof baseline !== 'object') return [];
+  const keys = cellKeys?.length ? asArray(cellKeys) : Object.keys(baseline);
+  const out = [];
+  for (const rawKey of keys) {
+    const key = clean(rawKey, 300);
+    const cell = cells[key];
+    if (!key || !cellAccounted(cell)) continue;
+    const before = baseline[key];
+    if (!before) { out.push(key); continue; }
+    const beforeObj = typeof before === 'object' ? before : { status: before, accounted: before === 'tested' };
+    if (!beforeObj.accounted
+      || Math.round(num(cell.testCount)) > Math.round(num(beforeObj.testCount))
+      || (cell.closedAt ?? null) !== (beforeObj.closedAt ?? null)
+      || cell.status !== beforeObj.status) out.push(key);
+  }
+  return out;
+}
+
+function normalizeCellBaseline(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [key, v] of Object.entries(raw).slice(0, 100)) {
+    if (!v || typeof v !== 'object') continue;
+    out[clean(key, 300)] = {
+      status: v.status ? clean(v.status, 30) : null,
+      testCount: Math.max(0, Math.round(num(v.testCount))),
+      closedAt: v.closedAt ? clean(v.closedAt, 40) : null,
+      accounted: v.accounted === true,
+    };
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +424,15 @@ export function normalizeWorkerResult(raw = {}, defaults = {}) {
     ...(src.stepsUsed ?? defaults.stepsUsed ? { stepsUsed: Math.max(0, Math.round(num(src.stepsUsed ?? defaults.stepsUsed))) } : {}),
     ...(src.sliceExhausted ? { sliceExhausted: true } : {}),
     ...(src.stepBudgetExhausted ? { stepBudgetExhausted: true } : {}),
+    // Cycle 16 pool/control facts: tool-call budget (steps alone never
+    // bounded a round), assignment-time cell baseline, worker start
+    // (authz delta cutoff), deterministic pause drain outcome.
+    ...(src.toolBudget ?? defaults.toolBudget ? { toolBudget: Math.max(0, Math.round(num(src.toolBudget ?? defaults.toolBudget))) } : {}),
+    ...(src.toolBudgetExhausted ? { toolBudgetExhausted: true } : {}),
+    ...(normalizeCellBaseline(src.cellBaseline ?? defaults.cellBaseline)
+      ? { cellBaseline: normalizeCellBaseline(src.cellBaseline ?? defaults.cellBaseline) } : {}),
+    ...(src.startedAt ?? defaults.startedAt ? { startedAt: clean(src.startedAt ?? defaults.startedAt, 40) } : {}),
+    ...(src.pausedByUser ? { pausedByUser: true } : {}),
     ...(src.emptyReplies ? { emptyReplies: Math.max(0, Math.round(num(src.emptyReplies))) } : {}),
     ...(src.failed ? { failed: true } : {}),
     ...(src.newLead ? { newLead: clean(src.newLead, 300) } : {}),
@@ -315,6 +449,8 @@ export function buildWorkerResult({
   workerId = null, family = null, generation = null, tokenSlice = null,
   stepBudget = null, stepsUsed = null, sliceExhausted = false,
   stepBudgetExhausted = false, emptyReplies = 0,
+  toolBudget = null, toolBudgetExhausted = false, cellBaseline = null,
+  startedAt = null, pausedByUser = false,
 } = {}) {
   return normalizeWorkerResult({
     title, jobId, intentId, summary, outcome, closeReason,
@@ -323,6 +459,7 @@ export function buildWorkerResult({
     claimedTested, claimedClass, mutation, actor, target, failed, newLead,
     workerId, family, generation, tokenSlice, stepBudget, stepsUsed,
     sliceExhausted, stepBudgetExhausted, emptyReplies,
+    toolBudget, toolBudgetExhausted, cellBaseline, startedAt, pausedByUser,
   });
 }
 
@@ -437,10 +574,20 @@ export function reviewResult(intent, evidence = {}) {
   const warn = (code, detail) => checks.push({ code, ok: false, severity: 'warn', detail });
   const pass = (code, detail) => checks.push({ code, ok: true, severity: 'pass', detail });
 
-  const mergeCoverage = verifiedCoverageDelta(result, ev);
-  const testing = mergeCoverage.filter((a) => TESTING_TOOLS.has(a.tool) && !a.reconOnly);
-  const consultOnly = mergeCoverage.length > 0 && testing.length === 0;
   const anchors = anchorHosts(intent);
+  const verifiedDelta = verifiedCoverageDelta(result, ev);
+  // Cycle 16 delta integrity: only exact-host, family-relevant testing
+  // merges for an intent (plus exact-host playbook consults, which alone
+  // cover nothing). Parent/subdomain testing and recon-only mapping for
+  // a non-recon family are recorded in checks, never merged as credit.
+  const exactHost = (a) => !anchors.length || (a.host && hostMatches(a.host, anchors));
+  const mergeCoverage = intent
+    ? verifiedDelta.filter((a) => exactHost(a)
+      && (CONSULT_TOOLS.has(a.tool) || activityRelevantForIntent(intent, a)))
+    : verifiedDelta;
+  const testing = verifiedDelta.filter((a) => TESTING_TOOLS.has(a.tool) && !a.reconOnly);
+  const relevantTesting = mergeCoverage.filter((a) => TESTING_TOOLS.has(a.tool) && !a.reconOnly);
+  const consultOnly = verifiedDelta.length > 0 && testing.length === 0;
   const outcome = result.outcome;
   const claimsDone = ['done', 'confirmed', 'refuted', 'negative', 'tested-negative', 'lead', 'new-lead']
     .includes(outcome) || result.claimedTested === true;
@@ -484,6 +631,16 @@ export function reviewResult(intent, evidence = {}) {
   if (result.failed) {
     fail('untested', `worker failed terminally${result.closeReason ? `: ${result.closeReason}` : ''} — its assigned work is still open`);
   }
+  // Partial/paused drains never accept (Cycle 16): slice/step/tool
+  // exhaustion or a user-pause drain hands back partial work for a
+  // fresh generation — closing the intent here would contradict the
+  // pool requeue and silently drop the untested remainder.
+  const closedOutcome = ['confirmed', 'refuted', 'negative', 'tested-negative', 'blocked', 'dropped', 'lead', 'new-lead'].includes(outcome);
+  if (intent && (outcome === 'partial' || outcome === 'paused' || result.pausedByUser
+    || ((result.sliceExhausted || result.stepBudgetExhausted || result.toolBudgetExhausted) && !closedOutcome))) {
+    fail('shallow',
+      `partial result (${result.pausedByUser || outcome === 'paused' ? 'user-pause drain' : 'budget exhausted'}) — recorded testing merges, but the intent stays open for a fresh generation`);
+  }
 
   // --- scope decisions: every one must be allowed for claimed work -------
   const decisions = asArray(ev.scopeDecisions ?? result.scopeDecisions)
@@ -500,16 +657,22 @@ export function reviewResult(intent, evidence = {}) {
 
   // --- tested vs claimed ---------------------------------------------------
   const needsTesting = intent ? TESTING_KINDS.has(intent.kind) : false;
-  if (needsTesting && testing.length === 0 && !honestBlock && !result.failed) {
-    if (consultOnly || mergeCoverage.some((a) => CONSULT_TOOLS.has(a.tool) || a.reconOnly)) {
+  if (needsTesting && relevantTesting.length === 0 && !honestBlock && !result.failed) {
+    if (testing.length > 0 && !testing.some((a) => exactHost(a))) {
+      fail('wrong-target',
+        `testing hit ${[...new Set(testing.map((a) => a.host ?? 'hostless'))].join(', ')} — none is the exact intent host ${anchors.join(', ')} (parent/subdomain testing does not close this intent)`);
+    } else if (testing.length > 0) {
+      fail('shallow',
+        `testing on the exact host was not family-relevant for ${intent.playbookId ?? intent.family ?? intent.kind} (${[...new Set(testing.map((a) => a.tool))].join(', ')}) — recon-only/generic activity does not close this intent`);
+    } else if (consultOnly || verifiedDelta.some((a) => CONSULT_TOOLS.has(a.tool) || a.reconOnly)) {
       fail('shallow', 'only playbook/recon-index activity recorded — consulting is not testing the target');
     } else {
       fail('untested', `intent kind ${intent.kind} requires a testing tool; verified coverage delta has none (claimed tested: ${result.claimedTested === true})`);
     }
-  } else if (result.claimedTested === true && testing.length === 0 && !honestBlock) {
-    fail('untested', 'worker claimed it tested, but the verified coverage delta has no testing tool');
-  } else if (testing.length > 0) {
-    pass('untested', `${testing.length} verified testing call(s) in the coverage delta`);
+  } else if (result.claimedTested === true && relevantTesting.length === 0 && !honestBlock) {
+    fail('untested', 'worker claimed it tested, but the verified delta has no exact-host family-relevant testing');
+  } else if (relevantTesting.length > 0) {
+    pass('untested', `${relevantTesting.length} verified exact-host family-relevant testing call(s) in the delta`);
   }
   if (result.claimedCoverage?.length) {
     const claimedKeys = new Set(result.claimedCoverage.map((a) => `${a.tool}|${a.host ?? ''}`));
@@ -522,31 +685,32 @@ export function reviewResult(intent, evidence = {}) {
 
   // --- wrong target / intent fidelity (anchors, cells, mutation) ----------
   if (anchors.length && testing.length) {
-    const onTarget = testing.filter((a) => !a.host || hostMatches(a.host, anchors));
+    const onTarget = testing.filter((a) => a.host && hostMatches(a.host, anchors));
     if (onTarget.length === 0) {
-      fail('wrong-target', `testing hit ${[...new Set(testing.map((a) => a.host))].join(', ')} — none matches intent anchors ${anchors.join(', ')}`);
+      if (!checks.some((c) => c.code === 'wrong-target' && c.severity === 'fail')) {
+        fail('wrong-target', `testing hit ${[...new Set(testing.map((a) => a.host ?? 'hostless'))].join(', ')} — none is the exact intent host ${anchors.join(', ')}`);
+      }
     } else if (onTarget.length < testing.length) {
-      warn('wrong-target', 'some testing landed outside the intent anchors; only on-target work closes this intent');
+      warn('wrong-target', 'some testing landed off the exact intent host (parent/subdomain/other); only exact-host work merges or closes this intent');
     } else {
-      pass('wrong-target', 'testing matches intent anchors');
+      pass('wrong-target', 'testing matches the exact intent host');
     }
   }
+  // Graph-cell DELTA only (Cycle 16): explicit transitions, or cells
+  // newly accounted vs the assignment-time baseline. The whole graph's
+  // tested cells are other workers'/the parent's history and credit
+  // nobody — ev.cells without a baseline proves no delta at all.
   const transitioned = new Set(asArray(ev.graphTransitions)
     .map((t) => clean(typeof t === 'string' ? t : t?.cellKey ?? t?.key ?? '', 300)).filter(Boolean));
-  if (ev.cells && typeof ev.cells === 'object') {
-    for (const [key, cell] of Object.entries(ev.cells)) {
-      if (cell?.status === 'tested' || ((cell?.status === 'blocked' || cell?.status === 'skipped')
-        && concreteReason(cell.closeReason, 40)
-        && (cell.status !== 'blocked'
-          || (asArray(cell.closeEvidenceRefs).filter(Boolean).length >= 1
-            || cell.closeEvidence?.validatedBy === 'code')))) transitioned.add(key);
-    }
+  const cellBaseline = ev.cellBaseline ?? result.cellBaseline ?? null;
+  if (ev.cells && cellBaseline) {
+    for (const key of cellsAccountedDelta(ev.cells, cellBaseline)) transitioned.add(key);
   }
   const intentCells = asArray(intent?.cellKeys).map((c) => clean(c, 300)).filter(Boolean);
   const verifiedCells = result.cellsAccounted.filter((c) => transitioned.has(c));
-  if (result.cellsAccounted.length && transitioned.size
-    && verifiedCells.length < result.cellsAccounted.length) {
-    fail('shallow', `claimed cells accounted (${result.cellsAccounted.join(', ')}) are not all in the graph transitions — untransitioned cells do not close`);
+  if (result.cellsAccounted.length
+    && verifiedCells.length < result.cellsAccounted.length && !honestBlock) {
+    fail('shallow', `claimed cells accounted (${result.cellsAccounted.join(', ')}) are not all in this worker's graph-cell delta — cells tested before assignment or by others do not close`);
   }
   if (intentCells.length && !honestBlock
     && !intentCells.some((c) => transitioned.has(c)) && claimsDone) {
@@ -565,10 +729,18 @@ export function reviewResult(intent, evidence = {}) {
       pass('shallow', `coverage item ${intent.playbookId} covered by relevant distinct tests`);
     }
   }
+  // Authz DELTA (Cycle 16): transitions scoped to this intent's cells
+  // AND at/after this worker started — earlier authz history from other
+  // workers/resources credits nobody.
+  const authzSince = ev.since ?? result.startedAt ?? null;
+  const authzDelta = asArray(ev.authzTransitions)
+    .filter((t) => t && typeof t === 'object')
+    .filter((t) => !intentCells.length || intentCells.includes(clean(t.cellKey ?? '', 300)))
+    .filter((t) => !authzSince || !t.at || String(t.at) >= String(authzSince));
   // Authz intent: its own actor cell must have transitioned.
   if (intent?.kind === 'authz-cell' && claimsDone && !honestBlock) {
     const want = clean(intent.actor ?? '', 16);
-    const mine = asArray(ev.authzTransitions).filter((t) => t && typeof t === 'object' && (!want || clean(t.actor, 16) === want) && (!intentCells.length || intentCells.includes(clean(t.cellKey ?? '', 300))));
+    const mine = authzDelta.filter((t) => !want || clean(t.actor, 16) === want);
     const cellOk = intentCells.some((c) => transitioned.has(c));
     if (!mine.length && !cellOk) {
       fail('wrong-actor', 'authz intent claimed done but no authz transition for its actor/cell was recorded');
@@ -587,9 +759,7 @@ export function reviewResult(intent, evidence = {}) {
   const wantActor = clean(intent?.actor ?? '', 16) || null;
   // Scope transitions to this intent's cells: global authz history from
   // other workers/resources must not credit or blame this worker.
-  const authzTransitions = asArray(ev.authzTransitions)
-    .filter((t) => t && typeof t === 'object')
-    .filter((t) => !intentCells.length || intentCells.includes(clean(t.cellKey ?? '', 300)));
+  const authzTransitions = authzDelta;
   if (wantActor && (intent.kind === 'authz-cell' || intent.kind === 'blind')) {
     const actorsSeen = new Set([
       ...authzTransitions.map((t) => clean(t.actor, 16)).filter(Boolean),
@@ -663,20 +833,30 @@ export function reviewResult(intent, evidence = {}) {
   if (intent && ['hypothesis', 'lead'].includes(intent.kind) && claimsDone && !honestBlock) {
     const closedWithReason = ['confirmed', 'refuted', 'negative', 'tested-negative'].includes(outcome)
       && concreteReason(result.closeReason ?? '', 40)
-      && testing.length > 0;
+      && relevantTesting.length > 0;
     const newLead = outcome === 'lead' || outcome === 'new-lead' || Boolean(result.newLead);
     if (!closedWithReason && !newLead && outcome !== 'done') {
       fail('shallow', 'hypothesis/lead work must close confirmed/refuted with a reason, or hand back a new lead');
     }
   }
 
-  // --- waste -------------------------------------------------------------------
-  const slice = num(ev.tokenSlice ?? intent?.estTokens, 0);
+  // --- waste (Cycle 16: broader than slice*2+repeat>=0.5) ---------------------
+  // Progress counts only exact-host family-relevant tests, delta cells
+  // and bound evidence — off-target/recon activity is not progress.
+  const slice = num(ev.tokenSlice ?? result.tokenSlice ?? intent?.estTokens, 0);
   const { repeatRatio, cacheRatio } = result.repeatStats;
-  const progress = testing.length + verifiedCells.length;
-  if (slice > 0 && result.tokensUsed > slice * 2 && repeatRatio >= 0.5 && progress < 2) {
+  const progress = relevantTesting.length + verifiedCells.length
+    + Math.min(2, result.evidenceRefs.length);
+  const repeatHeavy = repeatRatio >= 0.4 || cacheRatio >= 0.4;
+  if (slice > 0 && result.tokensUsed > slice * 1.25 && repeatHeavy && progress <= 2) {
     fail('waste', `${result.tokensUsed} tokens vs a ${slice}-token slice with repeat ratio ${repeatRatio} (cache ${cacheRatio}) and almost no verified progress`);
-  } else if (slice > 0 && result.tokensUsed > slice * 3) {
+  } else if ((repeatRatio >= 0.6 || cacheRatio >= 0.6) && result.toolCalls >= 4 && progress < 2) {
+    fail('waste', `repeat/cache-heavy work (repeat ${repeatRatio}, cache ${cacheRatio} across ${result.toolCalls} tool calls) with almost no verified progress`);
+  } else if (result.toolCalls >= 12 && relevantTesting.length === 0 && intent && !honestBlock) {
+    fail('waste', `${result.toolCalls} tool calls with no exact-host family-relevant testing — activity is not progress`);
+  } else if (slice > 0 && result.tokensUsed > slice * 2 && progress < 3) {
+    fail('waste', `${result.tokensUsed} tokens vs a ${slice}-token slice with little verified progress (${progress})`);
+  } else if (slice > 0 && result.tokensUsed > slice * 1.5) {
     warn('waste', `${result.tokensUsed} tokens vs a ${slice}-token slice (repeat ${repeatRatio}, cache ${cacheRatio}) — progress was real, slice was not respected`);
   } else if (repeatRatio >= 0.7 && result.toolCalls >= 4) {
     warn('waste', `repeat ratio ${repeatRatio} across ${result.toolCalls} tool calls`);
@@ -720,6 +900,7 @@ export function reviewResult(intent, evidence = {}) {
     codes,
     checks,
     mergeCoverage,
+    relevantTesting: relevantTesting.length,
     verifiedCells,
     claimedClass,
     earnedClass,
@@ -757,8 +938,24 @@ export function sharperBriefDelta(intent, review, result = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Semantic reviewer interface (optional, injectable, never overrides code)
+// Semantic reviewer (wired in agent.js, Cycle 16; never overrides code)
 // ---------------------------------------------------------------------------
+
+/**
+ * Deterministic semantic sample: high-stakes accepts (claimed class /
+ * confirmed outcome) always, plus 1-in-4 of the rest by job/intent hash.
+ * Only accepts are sampled — a semantic opinion cannot change a
+ * deterministic reject/escalate/drop, so spending manager tokens there
+ * would be pure waste.
+ */
+export function shouldSampleSemanticReview(intent, result, review) {
+  if (!intent || review?.verdict !== 'accept' || review?.advisory) return false;
+  if (review.claimedClass || result?.outcome === 'confirmed') return true;
+  const key = String(review.jobId ?? result?.jobId ?? intent.id ?? '');
+  if (!key) return false;
+  const h = crypto.createHash('sha256').update(key).digest();
+  return h[0] % 4 === 0;
+}
 
 /** Structured request for an optional semantic reviewer. No live call here. */
 export function semanticReviewRequest(intent, result, review) {
@@ -802,13 +999,14 @@ export function applySemanticReview(review, semantic) {
 }
 
 /**
- * Deterministic review + optional semantic pass. The reviewer (injectable,
- * default none — no live AI in this cycle) is consulted ONLY on escalation
- * or when the caller samples this result; its failure changes nothing.
+ * Deterministic review + semantic pass. The reviewer (injectable; agent.js
+ * wires the live manager-role call) is consulted ONLY for a sampled
+ * deterministic accept; its failure changes nothing.
  */
-export async function reviewWithOptionalReviewer(intent, evidence = {}, { reviewer = null, sample = false } = {}) {
+export async function reviewWithOptionalReviewer(intent, evidence = {}, { reviewer = null, sample = null } = {}) {
   const review = reviewResult(intent, evidence);
-  if (!reviewer || (review.verdict !== 'escalate' && !sample)) return review;
+  const sampled = sample ?? shouldSampleSemanticReview(intent, normalizeWorkerResult(evidence.result ?? evidence), review);
+  if (!reviewer || !sampled || review.verdict !== 'accept') return review;
   try {
     const semantic = await reviewer(semanticReviewRequest(intent, normalizeWorkerResult(evidence.result ?? evidence), review));
     return applySemanticReview(review, semantic);
@@ -890,6 +1088,7 @@ export function escalationIntentPartial(intent, review, { assignee = null, deadl
     assignee: assignee ?? intent?.assignee ?? null,
     deadline: deadline ?? intent?.deadline ?? null,
     parentIntentId: intent?.id ?? null,
+    briefDelta: review?.briefDelta ?? null,
     createdBy: 'manager',
     ...(at ? { createdAt: at } : {}),
   };
@@ -946,20 +1145,32 @@ export function planManagerAction(plan, intentId, review, { result = null, at = 
       dropKind: review.codes.includes('scope-refused') || /out of scope/i.test(review.reason)
         ? 'out-of-scope' : 'inapplicable',
     });
+  } else if (review.verdict === 'escalate') {
+    // Escalation REPLACES the original (Cycle 16): the bigger/verify
+    // intent is the one unit of work; the original drops as superseded
+    // pointing at it. Queueing both duplicated the same cells/lead and
+    // burned two workers on one hypothesis. No worker spawns here.
+    intent.rejectCount = (intent.rejectCount ?? 0) + 1;
+    const briefDelta = review.briefDelta ?? sharperBriefDelta(intent, review, normalized);
+    transitionIntent(p, intent.id, 'rejected', { by: 'manager', at, reason: review.reason });
+    annotateReview(p, intent, review, at);
+    const partial = escalationIntentPartial(intent, { ...review, briefDelta }, { assignee, deadline, at });
+    escalationIntent = insertIntentDeduped(p, partial, at).intent;
+    if (!escalationIntent.briefDelta) escalationIntent.briefDelta = briefDelta;
+    intent.briefDelta = null;
+    transitionIntent(p, intent.id, 'dropped', {
+      by: 'manager', at,
+      reason: `superseded by manager escalation ${escalationIntent.id} (${escalationIntent.kind}): ${review.reason}`,
+      dropKind: 'superseded', supersededBy: escalationIntent.id,
+    });
+    return { applied: true, intent, escalationIntent, briefDelta };
   } else {
-    // reject-requeue and escalate both requeue the original with the sharper
-    // brief; escalate additionally queues the bigger/verify intent for the
-    // supervisor to dispatch. No worker is spawned from here.
     intent.rejectCount = (intent.rejectCount ?? 0) + 1;
     intent.briefDelta = review.briefDelta ?? sharperBriefDelta(intent, review, normalized);
     transitionIntent(p, intent.id, 'rejected', { by: 'manager', at, reason: review.reason });
     annotateReview(p, intent, review, at);
     transitionIntent(p, intent.id, 'requeued', { by: 'manager', at, reason: review.reason });
     transitionIntent(p, intent.id, 'queued', { by: 'manager', at, reason: 'requeued with sharper brief' });
-    if (review.verdict === 'escalate') {
-      const partial = escalationIntentPartial(intent, review, { assignee, deadline, at });
-      escalationIntent = insertIntentDeduped(p, partial, at).intent;
-    }
   }
   return { applied: true, intent, escalationIntent, briefDelta: intent.briefDelta ?? review.briefDelta ?? null };
 }

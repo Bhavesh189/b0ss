@@ -71,7 +71,7 @@ export const SUPERVISOR_CAPS = Object.freeze({
   // A worker slice smaller than this cannot do useful testing; below it
   // the envelope is "low" and the hunt pauses for budget instead of
   // spawning workers that die on the metering gate.
-  minWorkerSliceTokens: 1500,
+  minWorkerSliceTokens: 12000,
   providerBaseBackoffMs: 5000,
   providerMaxBackoffMs: 300000,
   providerCeilingMs: 30 * 60_000,
@@ -354,30 +354,61 @@ export function classifyStall({ text = '', empty = false, huntComplete = false, 
 // ---------------------------------------------------------------------------
 
 /**
- * Pace the remaining envelope across planner/manager/workers/verify
- * reservations (5/5/80/10). `remainingTokens` is the balance envelope
- * (credits; Infinity for admins), `phaseBudget`/`phaseSpent` pace the
- * current phase inside it. Low envelope means: finish in-flight work,
- * checkpoint paused-budget, resume the same intent after a top-up.
+ * Cumulative budget envelope (Cycle 16). Reservations are shares of the
+ * TOTAL hunt envelope (per-hunt cap when set, else cumulative spend +
+ * remaining balance), minus what each role has ALREADY spent this hunt
+ * and minus slices already reserved by in-flight workers. The old form
+ * recomputed shares of whatever remained each tick, so workers were
+ * re-granted 80% of the remainder forever and planner/manager spend
+ * never reduced their reservations.
+ *
+ * Role attribution: planner = replan LLM, manager = semantic review
+ * LLM (deterministic manager code spends nothing), workers = pool
+ * workers AND the parent turn (the parent executes hunting work; it is
+ * not the manager), verify = verify-lane workers.
+ *
+ * Low envelope: finish in-flight work, checkpoint paused-budget,
+ * resume the same intent after a top-up / cap raise.
  */
 export function budgetEnvelope({
   remainingTokens = Infinity, phaseBudget = Infinity, phaseSpent = 0,
-  spentByRole = {}, minWorkerSliceTokens = SUPERVISOR_CAPS.minWorkerSliceTokens,
+  spentByRole = {}, budgetCapTokens = null, inFlightReserved = 0,
+  minWorkerSliceTokens = SUPERVISOR_CAPS.minWorkerSliceTokens,
 } = {}) {
   const remaining = remainingTokens === Infinity ? Infinity : Math.max(0, Math.round(num(remainingTokens)));
   const phaseRemaining = phaseBudget === Infinity
     ? Infinity
     : Math.max(0, Math.round(num(phaseBudget) - num(phaseSpent)));
-  const envelope = Math.min(remaining, phaseRemaining === Infinity ? remaining : phaseRemaining);
+  const available = Math.min(remaining, phaseRemaining === Infinity ? remaining : phaseRemaining);
+  const spent = {};
+  let spentTotal = 0;
+  for (const role of [...Object.keys(BUDGET_SHARES), 'other']) {
+    spent[role] = Math.max(0, Math.round(num(spentByRole?.[role]?.tokens ?? spentByRole?.[role])));
+    spentTotal += spent[role];
+  }
+  const cap = budgetCapTokens != null && Number.isFinite(Number(budgetCapTokens))
+    ? Math.max(0, Math.round(Number(budgetCapTokens))) : null;
+  const total = cap != null ? cap
+    : remaining === Infinity ? Infinity
+      : spentTotal + remaining;
+  const reserved = Math.max(0, Math.round(num(inFlightReserved)));
   const reservations = {};
   for (const [role, share] of Object.entries(BUDGET_SHARES)) {
-    const gross = envelope === Infinity ? Infinity : Math.floor((envelope * share) / 100);
-    const spent = Math.max(0, Math.round(num(spentByRole[role])));
-    reservations[role] = gross === Infinity ? Infinity : Math.max(0, gross - spent);
+    if (total === Infinity) { reservations[role] = Infinity; continue; }
+    const gross = Math.floor((total * share) / 100);
+    let left = Math.max(0, gross - spent[role]);
+    if (role === 'workers') left = Math.max(0, left - reserved);
+    reservations[role] = available === Infinity ? left : Math.min(left, available);
   }
-  const low = remaining !== Infinity && remaining < minWorkerSliceTokens;
+  const workerSide = reservations.workers === Infinity || reservations.verify === Infinity
+    ? Infinity : reservations.workers + reservations.verify;
+  const low = available !== Infinity
+    && (available < minWorkerSliceTokens
+      || (total !== Infinity && workerSide < minWorkerSliceTokens && reserved < minWorkerSliceTokens));
   return {
-    envelope, remainingTokens: remaining, phaseRemaining,
+    envelope: available, total, spentTotal, spentByRole: spent,
+    inFlightReserved: reserved,
+    remainingTokens: remaining, phaseRemaining,
     shares: { ...BUDGET_SHARES }, reservations, low,
     minWorkerSliceTokens,
   };
@@ -798,7 +829,7 @@ export function workerBriefForIntent(intent, {
   const lines = [
     `SUPERVISOR_INTENT intentId=${intent.id} kind=${intent.kind} playbook=${intent.playbookId ?? '-'} asset=${asset || '-'} actor=${intent.actor ?? '-'} family=${intent.family ?? '-'} cell=${asArray(intent.cellKeys)[0] ?? '-'}`,
     `You are a worker assigned by the hunt supervisor to ONE planner intent. A manager reviews your result against the system-recorded tool/coverage/evidence log before it counts — your summary alone proves nothing.`,
-    pool ? `Worker pool: family=${pool.family ?? 'general'} lane=${pool.lane ?? 'test'} generation=${pool.generation ?? 1} stepBudget=${pool.stepBudget ?? '-'} tokenSlice=${pool.tokenSlice ?? '-'} freshContext=true. You execute this intent only and cannot spawn workers — the manager spawns and reviews. Finish inside your step/token slice; if the slice runs out, hand back a partial summary with what you proved.` : '',
+    pool ? `Worker pool: family=${pool.family ?? 'general'} lane=${pool.lane ?? 'test'} generation=${pool.generation ?? 1} stepBudget=${pool.stepBudget ?? '-'} toolBudget=${pool.toolBudget ?? '-'} tokenSlice=${pool.tokenSlice ?? '-'} freshContext=true. You execute this intent only and cannot spawn workers — the manager spawns and reviews. Finish inside your step/tool/token budgets; if a budget runs out, hand back a partial summary with what you proved.` : '',
     graphBrief ? `Hunt graph brief:\n${String(graphBrief).slice(0, 2400)}` : '',
     factLines.length ? `Known facts:\n${factLines.map((f) => `- ${f}`).join('\n')}` : '',
     `Intent: ${intent.title}`,

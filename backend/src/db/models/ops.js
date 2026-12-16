@@ -166,6 +166,29 @@ jobSchema.index({ dedupeKey: 1 }, { unique: true, sparse: true });
 export const Job = mongoose.models.Job || mongoose.model('Job', jobSchema);
 
 /**
+ * Atomic spawn-cap reservations (Cycle 16). Count-then-enqueue raced:
+ * parallel spawns each counted below the cap and all enqueued. A slot
+ * row per (key, slotIndex) with a unique index makes acquisition a
+ * single atomic insert (or steal of an expired row); caps hold under
+ * any parallelism. Slots release on job terminal states and expire as
+ * a backstop (renewed by the job heartbeat while running).
+ */
+const spawnSlotSchema = new Schema(
+  {
+    key: { type: String, required: true },
+    slot: { type: Number, required: true },
+    owner: { type: String, required: true },
+    jobId: { type: String, default: null },
+    expiresAt: { type: Date, required: true },
+  },
+  { timestamps: true },
+);
+spawnSlotSchema.index({ key: 1, slot: 1 }, { unique: true });
+spawnSlotSchema.index({ owner: 1 });
+spawnSlotSchema.index({ jobId: 1 });
+export const SpawnSlot = mongoose.models.SpawnSlot || mongoose.model('SpawnSlot', spawnSlotSchema);
+
+/**
  * Schedules and one-time reminders. Kept in Mongo (not per-user files) so the
  * scheduler can find due work across all users with one indexed query, and so
  * they survive a wiped /data disk.

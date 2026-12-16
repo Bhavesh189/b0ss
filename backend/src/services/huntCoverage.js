@@ -534,6 +534,60 @@ function relevantCategories(playbookId) {
   return ['input', 'header-mutation', 'specialized', 'candidate-proof'];
 }
 
+/** Signal categories a playbook's tests must carry (Cycle 16 manager). */
+export function relevantCategoriesForPlaybook(playbookId) {
+  return relevantCategories(playbookId);
+}
+
+/**
+ * Whether one recorded activity is family-relevant testing for a playbook
+ * (Cycle 16): the tool must be one the playbook uses (or differential /
+ * specialized where the family calls for it) AND carry a wanted signal
+ * category. A bare DNS/TLS/port scan is relevant only where the family
+ * itself is observation/recon (specialized category) — never as generic
+ * "testing" for an injection/authz/business-logic intent.
+ */
+export function activityRelevantToPlaybook(playbookId, act) {
+  if (!act || act.reconOnly) return false;
+  const playbook = PLAYBOOKS.find((pb) => pb.id === playbookId);
+  if (!playbook) return false;
+  const wanted = new Set(relevantCategories(playbookId));
+  const cats = signalCategories(act);
+  const toolName = act.tool === 'run_command' ? act.command : act.tool;
+  const tools = new Set(playbookTools(playbook));
+  const toolRelevant = tools.has(toolName) || toolName === 'differential_test'
+    || (wanted.has('specialized') && cats.has('specialized'))
+    || (OBSERVATION_PLAYBOOKS.has(playbookId) && cats.has('baseline'));
+  if (!toolRelevant) return false;
+  return [...cats].some((c) => wanted.has(c));
+}
+
+/** Frontier risk family -> signal categories its tests must carry. */
+export const FAMILY_SIGNAL_CATEGORIES = Object.freeze({
+  'auth-session': ['auth', 'auth-surface', 'differential', 'state'],
+  'access-control': ['differential', 'auth', 'object', 'auth-surface'],
+  injection: ['input', 'header-mutation', 'specialized', 'candidate-proof'],
+  xss: ['input', 'interactive', 'header-mutation'],
+  'ssrf-redirect': ['url-surface', 'header-mutation', 'input'],
+  'business-logic': ['state', 'input', 'auth'],
+  'info-disclosure': ['baseline', 'specialized', 'header-mutation', 'api-surface'],
+  'headers-config': ['baseline', 'specialized', 'header-mutation'],
+  'api-exposure': ['api-surface', 'auth', 'differential', 'input', 'state', 'baseline'],
+  'file-handling': ['file-surface', 'state', 'input'],
+  recon: ['specialized', 'baseline'],
+  cloud: ['specialized', 'baseline'],
+  general: ['baseline', 'input', 'auth', 'differential', 'state', 'specialized'],
+});
+
+/** Whether one recorded activity is relevant testing for a risk family. */
+export function activityRelevantToFamily(family, act) {
+  if (!act || act.reconOnly) return false;
+  const wanted = FAMILY_SIGNAL_CATEGORIES[String(family ?? '').toLowerCase()];
+  if (!wanted) return false;
+  const cats = signalCategories(act);
+  return wanted.some((c) => cats.has(c));
+}
+
 /** Distinct signature of one test: identical repeats are one test. */
 export function activitySignature(act) {
   const tool = act?.tool === 'run_command' ? `run_command:${act.command}` : act?.tool;

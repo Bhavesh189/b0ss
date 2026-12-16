@@ -65,12 +65,13 @@ test('caps: desired clamps by queued/budget/governor/RAM, hard <=3 on 1GB', () =
   assert.equal(desiredWorkers({ assignable: 1 }).desired, 1);
   assert.equal(desiredWorkers({ assignable: 9 }).desired, 3, 'hard cap 3 even with 9 queued');
   assert.equal(desiredWorkers({ assignable: 0 }).desired, 0);
-  // Budget pacing: ~one worker per 4k reserved, 0 below a minimum slice.
+  // Budget pacing: ~one worker per minimum slice (12k, Cycle 16),
+  // 0 below a minimum slice.
   assert.equal(desiredWorkers({
-    assignable: 9, reservations: { workers: 5000, verify: 0 },
+    assignable: 9, reservations: { workers: 13000, verify: 0 },
   }).desired, 1);
   assert.equal(desiredWorkers({
-    assignable: 9, reservations: { workers: 9000, verify: 4000 },
+    assignable: 9, reservations: { workers: 36000, verify: 0 },
   }).desired, 3);
   assert.equal(desiredWorkers({
     assignable: 9, reservations: { workers: 1000, verify: 0 },
@@ -102,17 +103,19 @@ test('step budgets + lanes + slices', () => {
   assert.equal(laneForIntent({ kind: 'blind' }), 'verify');
   assert.equal(laneForIntent({ kind: 'chain' }), 'verify');
   // Slice = estimate, paced by reservation/desired, floored at minimum.
-  assert.equal(tokenSliceForIntent({ kind: 'lead', estTokens: 5000 }), 5000);
+  assert.equal(tokenSliceForIntent({ kind: 'lead', estTokens: 5000 }), 12000, 'floored at prompt-realistic minimum');
+  // Cycle 16 slice floor 12000: prompt+schemas+testing+summary.
   assert.equal(tokenSliceForIntent(
     { kind: 'lead', estTokens: 8000 },
     { reservations: { workers: 9000, verify: 0 }, desired: 3 },
-  ), 3000);
+  ), 12000);
   assert.equal(tokenSliceForIntent(
     { kind: 'verify', estTokens: 6000 },
     { reservations: { workers: 99999, verify: 2000 }, desired: 1 },
-  ), 2000, 'verify work paces against the verify reservation');
-  assert.ok(smallerSlice(5000) < 5000, 'requeue slice is smaller');
-  assert.equal(smallerSlice(5000), 3000);
+  ), 12000, 'verify work paces against the verify reservation, floored');
+  assert.ok(smallerSlice(20000) < 20000, 'requeue slice is smaller');
+  assert.equal(smallerSlice(20000), 12000);
+  assert.equal(smallerSlice(12000), 8000, 'smaller floor still covers prompt+round');
 });
 
 // ---- assignment planning ----------------------------------------------------
@@ -266,7 +269,7 @@ test('registry: heartbeat lease, retire reasons, fresh generation, summary', () 
   assert.equal(applied.applied, true);
   assert.equal(plan.workers['job-1'].status, 'retired');
   assert.equal(plan.workers['job-1'].retireReason, 'slice-exhausted');
-  assert.ok(intent.estTokens < estBefore, 'intent estimate shrunk for requeue');
+  assert.ok(intent.estTokens <= estBefore, 'intent estimate never grows on slice requeue (slice floor may exceed est)');
   assert.match(intent.briefDelta, /Pool:/);
   assert.equal(nextGeneration(plan, intent.id), 2, 'fresh generation on requeue');
   const choice2 = planPoolAssignments(plan, { familyForIntent: () => 'recon' });
@@ -398,8 +401,8 @@ test('pool spawn: payload descriptor, cap 3, slice-exhausted partial delivery', 
   );
   await Job.deleteMany({ _id: { $in: kids.map((k) => k._id) } });
 
-  // Slice exhaustion: tiny slice, one mock round spends past it, the
-  // worker hands back a partial result instead of burning on.
+  // Slice exhaustion: tiny slice, pre-call estimate refuses the call
+  // before any spend (Cycle 16), partial result handed back.
   const parent = await Job.create({
     userId: hunter.user.id, kind: 'turn', chatId, title: 'Pool parent',
     payload: { chatId, nonStop: true }, status: 'waiting',
@@ -437,7 +440,7 @@ test('pool spawn: payload descriptor, cap 3, slice-exhausted partial delivery', 
   const registered = graph.plan.workers[String(child._id)];
   assert.ok(registered, 'worker in plan.workers registry');
   assert.ok(registered.heartbeatAt, 'heartbeat recorded');
-  assert.ok(registered.tokensUsed > 0, 'spend heartbeat recorded');
+  assert.equal(registered.tokensUsed, 0, 'pre-call bound: zero spend on a 100-token slice');
   await Job.deleteMany({ _id: { $in: [parent._id, child._id] } });
 });
 

@@ -39,10 +39,12 @@ export const POOL_CAPS = Object.freeze({
   maxBrowser: 1,
   // Registry bound: retired workers prune oldest-first past this.
   registry: 200,
-  // A worker slice smaller than this cannot do useful testing (matches
-  // the supervisor envelope's minWorkerSliceTokens).
-  minSliceTokens: 1500,
-  maxSliceTokens: 16000,
+  // A worker slice smaller than this cannot cover its own prompt +
+  // tool schemas (~8-10k measured) + a testing round (Cycle 16
+  // pre-call estimate; matches envelope minWorkerSliceTokens).
+  // Smaller slices death-spiral: partial -> requeue smaller -> partial.
+  minSliceTokens: 12000,
+  maxSliceTokens: 32000,
   // Lease/heartbeat: a worker heartbeats every round and extends its
   // lease; stale + empty + not running is idle-empty retirement.
   leaseMs: 10 * 60_000,
@@ -56,7 +58,13 @@ export const WORKER_STATUSES = ['queued', 'running', 'review', 'retired'];
 export const RETIRE_REASONS = [
   'accepted', 'idle-empty', 'stall-empty-2', 'repeat', 'slice-exhausted',
   'rejected', 'escalated', 'dropped', 'worker-crash', 'orphan', 'step-budget',
+  'tool-budget', 'paused',
 ];
+
+/** Tool-call budget by lane (Cycle 16): steps alone never bounded a round. */
+export function toolBudgetForLane(lane) {
+  return (STEP_BUDGETS[lane] ?? STEP_BUDGETS.test) * 2;
+}
 
 const KIND_WEIGHT = {
   blind: 100, chain: 92, verify: 86, 'authz-cell': 80, lead: 74,
@@ -99,16 +107,21 @@ export function stepBudgetForIntent(intent, family = null) {
 }
 
 /**
- * Resource lane an intent explicitly needs. Only explicit heavy/browser
- * work counts against the one-at-a-time caps at assignment; the tool
- * layer still serialises every heavy sandbox run and every browser
- * launch, whatever the worker chose mid-flight.
+ * Resource lane an intent explicitly needs — STRUCTURED fields only
+ * (Cycle 16: no free-text inference from title/mutation, which guessed
+ * wrong both ways). This is assignment pacing only; the real cap is the
+ * tool layer, which serialises every heavy sandbox/scan run and every
+ * browser launch whatever a worker chooses mid-flight.
  */
+const HEAVY_PLAYBOOKS = new Set(['subdomain-takeover', 'info-disclosure', 'vulnerable-components']);
+const BROWSER_PLAYBOOKS = new Set(['dom-xss', 'csrf', 'auth-session', 'clickjacking']);
 export function resourceNeedForIntent(intent) {
-  const text = `${intent?.kind ?? ''} ${intent?.playbookId ?? ''} ${intent?.family ?? ''} ${intent?.title ?? ''} ${intent?.mutation ?? ''}`.toLowerCase();
+  const playbookId = String(intent?.playbookId ?? '').toLowerCase();
+  const family = String(intent?.family ?? '').toLowerCase();
   return {
-    heavy: /\b(nuclei|ffuf|nmap|port[ -]?scan|run_command|run_script|sandbox|heavy|wordlist|fuzz)/.test(text),
-    browser: /\b(browser|dom[ -]?xss|login form|headless|chromium|playwright|click|fill the form)/.test(text),
+    heavy: intent?.kind === 'recon-widen' || HEAVY_PLAYBOOKS.has(playbookId)
+      || family === 'recon',
+    browser: BROWSER_PLAYBOOKS.has(playbookId) || family === 'xss',
   };
 }
 
@@ -136,9 +149,9 @@ function budgetCap({ reservations = null, remainingTokens = null } = {}) {
   if (workerSide == null || workerSide === Infinity) return POOL_CAPS.maxWorkers;
   const tokens = Math.max(0, num(workerSide));
   if (tokens < POOL_CAPS.minSliceTokens) return 0;
-  // Pacing: roughly one worker per 4k reserved tokens, at least one
+  // Pacing: roughly one worker per minimum slice reserved, at least one
   // while a minimum slice fits (the supervisor pauses below that).
-  return clampInt(Math.floor(tokens / 4000), 1, POOL_CAPS.maxWorkers);
+  return clampInt(Math.floor(tokens / POOL_CAPS.minSliceTokens), 1, POOL_CAPS.maxWorkers);
 }
 
 function governorCap(headroom, assignable) {
@@ -232,21 +245,21 @@ export function tokenSliceForIntent(intent, {
   const est = clampInt(intent?.estTokens ?? 5000, POOL_CAPS.minSliceTokens, POOL_CAPS.maxSliceTokens);
   let slice = est;
   if (smaller && previousSlice) {
-    slice = clampInt(Math.floor(num(previousSlice) * 0.6), 1200, POOL_CAPS.maxSliceTokens);
-    if (slice >= previousSlice) slice = Math.max(1200, Math.round(num(previousSlice)) - 500);
+    slice = clampInt(Math.floor(num(previousSlice) * 0.6), 8000, POOL_CAPS.maxSliceTokens);
+    if (slice >= previousSlice) slice = Math.max(8000, Math.round(num(previousSlice)) - 500);
   }
   const side = VERIFY_KINDS.has(intent?.kind) ? reservations?.verify : reservations?.workers;
   if (side != null && side !== Infinity) {
     const paced = Math.floor(Math.max(0, num(side)) / Math.max(1, Math.round(num(desired, 1))));
     slice = Math.min(slice, Math.max(POOL_CAPS.minSliceTokens, paced));
   }
-  return clampInt(slice, 1200, POOL_CAPS.maxSliceTokens);
+  return clampInt(slice, 8000, POOL_CAPS.maxSliceTokens);
 }
 
 /** Next (smaller) slice after a slice-exhausted partial review. */
 export function smallerSlice(previousSlice) {
   const prev = Math.round(num(previousSlice, POOL_CAPS.minSliceTokens));
-  return clampInt(Math.floor(prev * 0.6), 1200, Math.max(1200, prev - 1));
+  return clampInt(Math.floor(prev * 0.6), 8000, Math.max(8000, prev - 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +279,7 @@ function normalizeWorker(raw = {}) {
     status: WORKER_STATUSES.includes(w.status) ? w.status : 'queued',
     generation: Math.max(1, Math.round(num(w.generation, 1))),
     stepBudget: clampInt(w.stepBudget ?? STEP_BUDGETS.test, 1, 64),
+    toolBudget: clampInt(w.toolBudget ?? toolBudgetForLane(w.lane), 1, 256),
     stepsUsed: Math.max(0, Math.round(num(w.stepsUsed))),
     tokenSlice: Math.max(0, Math.round(num(w.tokenSlice))),
     tokensUsed: Math.max(0, Math.round(num(w.tokensUsed))),
@@ -391,6 +405,32 @@ export function heartbeatWorker(plan, idOrJobId, {
   return worker;
 }
 
+/**
+ * Sync registry heartbeats from child-job payloads (Cycle 16): workers
+ * heartbeat onto their own Job document (one small update), never by
+ * loading+saving the whole hunt graph each round. The supervisor tick
+ * folds those payloads into the registry under its existing graph lock.
+ * jobs: [{ jobId|id, heartbeat: {at,status,tokensUsed,stepsUsed,toolCalls,cacheHosts} }]
+ */
+export function syncWorkerHeartbeats(plan, jobs = []) {
+  let synced = 0;
+  for (const job of asArray(jobs)) {
+    const hb = job?.heartbeat ?? job?.payload?.workerHeartbeat ?? null;
+    if (!hb) continue;
+    const worker = findWorker(plan, String(job.jobId ?? job.id ?? job._id ?? ''));
+    if (!worker || worker.status === 'retired') continue;
+    const before = [worker.heartbeatAt, worker.tokensUsed, worker.stepsUsed, worker.toolCalls].join('|');
+    heartbeatWorker(plan, worker.id, {
+      at: hb.at ?? null, status: hb.status ?? null,
+      tokensUsed: hb.tokensUsed ?? null, stepsUsed: hb.stepsUsed ?? null,
+      toolCalls: hb.toolCalls ?? null, cacheHosts: hb.cacheHosts ?? null,
+    });
+    const after = findWorker(plan, worker.id) ?? worker;
+    if ([after.heartbeatAt, after.tokensUsed, after.stepsUsed, after.toolCalls].join('|') !== before) synced += 1;
+  }
+  return { synced };
+}
+
 /** Retire a worker with a recorded reason (registry keeps the record). */
 export function retireWorker(plan, idOrJobId, {
   reason = 'accepted', at = null, verdict = null, outcome = null,
@@ -453,7 +493,7 @@ export function poolSummary(plan, { now = Date.now(), desired = null } = {}) {
     workers: active.map((w) => ({
       id: w.id, jobId: w.jobId, intentId: w.intentId, family: w.family,
       host: w.host, actor: w.actor, lane: w.lane, status: w.status,
-      generation: w.generation, stepBudget: w.stepBudget,
+      generation: w.generation, stepBudget: w.stepBudget, toolBudget: w.toolBudget,
       tokenSlice: w.tokenSlice, tokensUsed: w.tokensUsed,
       heartbeatAt: w.heartbeatAt, leaseUntil: w.leaseUntil,
       spawnReason: w.spawnReason,
@@ -697,6 +737,7 @@ export function planPoolAssignments(plan, {
       actor: affinity.actor,
       lane,
       stepBudget: STEP_BUDGETS[lane],
+      toolBudget: toolBudgetForLane(lane),
       tokenSlice,
       generation,
       freshContext: true,
@@ -756,6 +797,11 @@ export function decideRetire({
   const stepExhausted = result?.stepBudgetExhausted === true
     || (worker?.stepBudget && num(result?.stepsUsed ?? worker?.stepsUsed) >= worker.stepBudget
       && verdict !== 'accept');
+  const toolExhausted = result?.toolBudgetExhausted === true
+    || ((result?.toolBudget ?? worker?.toolBudget)
+      && num(result?.toolCalls ?? worker?.toolCalls) >= num(result?.toolBudget ?? worker?.toolBudget)
+      && verdict !== 'accept');
+  const pausedDrain = result?.pausedByUser === true || result?.outcome === 'paused';
   const heartbeatAge = worker?.heartbeatAt
     ? now - new Date(worker.heartbeatAt).getTime() : null;
   const idleEmpty = !result && worker
@@ -764,12 +810,14 @@ export function decideRetire({
     && jobStatus !== 'running';
 
   let reason = null;
-  if (verdict === 'accept') reason = 'accepted';
+  if (pausedDrain && verdict !== 'accept') reason = 'paused';
+  else if (verdict === 'accept') reason = 'accepted';
   else if (result?.failed || jobStatus === 'failed' || jobStatus === 'cancelled') reason = 'worker-crash';
   else if (sliceExhausted) reason = 'slice-exhausted';
   else if (emptyCount >= 2) reason = 'stall-empty-2';
   else if (idleEmpty) reason = 'idle-empty';
   else if (repeatNow && verdict !== 'accept') reason = 'repeat';
+  else if (toolExhausted) reason = 'tool-budget';
   else if (stepExhausted) reason = 'step-budget';
   else if (verdict === 'escalate') reason = 'escalated';
   else if (verdict === 'drop') reason = 'dropped';
@@ -778,7 +826,7 @@ export function decideRetire({
   if (!reason) return { retire: false, reason: null, requeue: null, emptyCount };
 
   const needsRequeue = ['slice-exhausted', 'stall-empty-2', 'idle-empty', 'repeat',
-    'step-budget', 'rejected', 'escalated', 'worker-crash'].includes(reason);
+    'step-budget', 'tool-budget', 'paused', 'rejected', 'escalated', 'worker-crash'].includes(reason);
   const requeue = needsRequeue
     ? {
       freshGeneration: true,

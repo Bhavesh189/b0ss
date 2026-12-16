@@ -281,7 +281,10 @@ test('plan action: reject requeues with sharper brief, second reject escalates, 
   assert.equal(review.verdict, 'escalate', 'second reject escalates instead of looping the same brief');
   action = planManagerAction(plan, intent.id, review, { result: bad2 });
   assert.equal(action.applied, true);
-  assert.equal(intent.status, 'queued');
+  // Cycle 16: escalation REPLACES the original — never both queued.
+  assert.equal(intent.status, 'dropped');
+  assert.equal(intent.dropKind, 'superseded');
+  assert.equal(intent.supersededBy, action.escalationIntent.id);
   assert.ok(action.escalationIntent, 'escalation intent queued for the supervisor');
   assert.equal(action.escalationIntent.status, 'queued');
   assert.equal(action.escalationIntent.parentIntentId, intent.id);
@@ -317,10 +320,11 @@ test('semantic reviewer: interface only, escalation/sample, never overrides dete
   let review = await reviewWithOptionalReviewer(intent, { result: goodResult() }, { reviewer });
   assert.equal(review.verdict, 'accept');
   assert.equal(calls, 0);
-  // Deterministic reject + semantic "fine": still rejected.
+  // Deterministic reject: reviewer never consulted (no spend, no
+  // override) even when sampled — Cycle 16 sampled-accept-only rule.
   const bad = goodResult({ summary: 'confirmed bug evidence-verified', outcome: 'confirmed', evidenceRefs: [] });
   review = await reviewWithOptionalReviewer(intent, { result: bad }, { reviewer, sample: true });
-  assert.equal(calls, 1);
+  assert.equal(calls, 0);
   assert.notEqual(review.verdict, 'accept');
   assert.ok(review.codes.includes('class-overclaim'));
   // Sampled accept + semantic flag: downgrades to escalate only.

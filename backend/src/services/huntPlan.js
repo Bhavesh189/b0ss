@@ -434,6 +434,12 @@ export function createIntent(partial = {}, { plan = null, at = null, epoch = nul
       : Number.isInteger(partial.epoch) ? partial.epoch
         : plan ? ensurePlan(plan).epoch : 0,
     parentIntentId: partial.parentIntentId ? clean(partial.parentIntentId, 120) : null,
+    // Cycle 16: an intent replaced by a manager escalation drops as
+    // 'superseded' pointing at its replacement — not a tombstone: if the
+    // escalation dies without resolving the source, the original work
+    // may be regenerated instead of being stranded forever.
+    dropKind: partial.dropKind ? clean(partial.dropKind, 40) : null,
+    supersededBy: partial.supersededBy ? clean(partial.supersededBy, 120) : null,
     // Cycle 11 manager safety gate (additive): state-changing planner
     // proposals carry confirm/own-object constraints the worker brief
     // and tool-level confirmOwnObject gate enforce. Null = no gate.
@@ -456,9 +462,21 @@ export function createIntent(partial = {}, { plan = null, at = null, epoch = nul
   return intent;
 }
 
-/** Whether an existing intent/ledger entry suppresses regeneration. */
-function suppressesRegeneration(entry) {
+/**
+ * Whether an existing intent/ledger entry suppresses regeneration.
+ * A 'superseded' drop (manager escalation replaced it, Cycle 16)
+ * suppresses only while its replacement is still active — the pair is
+ * one unit of work, never two; once the replacement is terminal the
+ * source may be replanned rather than stranded by a tombstone.
+ */
+export function intentSuppressesRegeneration(entry, plan = null) {
   if (!entry) return false;
+  if (entry.status === 'dropped' && entry.dropKind === 'superseded') {
+    if (!plan?.intents) return true;
+    const entryId = entry.id ?? entry.intentId ?? null;
+    return Object.values(plan.intents).some((i) => ACTIVE_STATUSES.includes(i.status)
+      && (i.id === entry.supersededBy || (entryId && i.parentIntentId === entryId)));
+  }
   if (entry.status === 'dropped') return true;
   if (entry.result?.outcome === 'refuted' || entry.outcome === 'refuted') return true;
   // Non-terminal work already covers this unit. Done work does not: a source
@@ -473,6 +491,8 @@ function ledgerEntryFor(intent, at, reason = null) {
     kind: intent.kind,
     status: intent.status,
     outcome: intent.result?.outcome ?? null,
+    dropKind: intent.dropKind ?? null,
+    supersededBy: intent.supersededBy ?? null,
     reason: clean(reason ?? intent.statusReason ?? intent.deferReason, 500) || null,
     at: nowIso(at),
   };
@@ -482,7 +502,8 @@ function recordLedger(plan, intent, at, reason = null) {
   const p = ensurePlan(plan);
   // Tombstone hash survives ledger ring-trimming, so dropped/refuted work
   // is never regenerated just because its ledger entry aged out.
-  if (intent.status === 'dropped' || intent.result?.outcome === 'refuted') {
+  if ((intent.status === 'dropped' && intent.dropKind !== 'superseded')
+    || intent.result?.outcome === 'refuted') {
     const h = hash(intent.dedupKey).slice(0, 24);
     if (!p.tombstoneHashes.includes(h)) {
       if (p.tombstoneHashes.length >= TRUNCATION_CAPS.tombstoneHashes) {
@@ -632,7 +653,7 @@ export function transitionIntent(planOrIntent, intentIdOrTo, toOrOpts = {}, mayb
     reason = requireReason(reason, 'drop');
     const basis = (intent.attempts ?? 0) >= (intent.maxAttempts ?? DEFAULT_MAX_ATTEMPTS)
       || opts.inapplicable === true || opts.refuted === true
-      || ['attempts-exhausted', 'inapplicable', 'refuted', 'out-of-scope', 'duplicate'].includes(opts.dropKind);
+      || ['attempts-exhausted', 'inapplicable', 'refuted', 'out-of-scope', 'duplicate', 'superseded'].includes(opts.dropKind);
     if (!basis) {
       throw errors.validation(
         'Dropping an intent requires attempts exhausted or an inapplicable/refuted basis — work is not dropped for being hard',
@@ -666,6 +687,10 @@ export function transitionIntent(planOrIntent, intentIdOrTo, toOrOpts = {}, mayb
     if (to === 'deferred') intent.deferUntil = nowIso(opts.deferUntil);
   }
   if (reason) intent.statusReason = reason;
+  if (to === 'dropped') {
+    intent.dropKind = clean(opts.dropKind, 40) || intent.dropKind || null;
+    if (opts.supersededBy) intent.supersededBy = clean(opts.supersededBy, 120);
+  }
   intent.status = to;
   intent.updatedAt = ts;
   if (!Array.isArray(intent.history)) intent.history = [];
@@ -1326,7 +1351,7 @@ export function generateIntents(sources = {}, { plan = null, epoch = null, at = 
     seenBatch.add(dedupKey);
     const existing = existingByKey.get(dedupKey) ?? [];
     const tombstoned = p && p.tombstoneHashes.includes(hash(dedupKey).slice(0, 24));
-    const suppressor = existing.find(suppressesRegeneration)
+    const suppressor = existing.find((e) => intentSuppressesRegeneration(e, p))
       ?? (tombstoned ? { status: 'dropped' } : null);
     if (suppressor) {
       skipped.push({
