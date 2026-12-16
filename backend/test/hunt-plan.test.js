@@ -96,10 +96,10 @@ function allSources() {
       }],
     },
     findings: [
-      { id: 'f_cand', title: 'Candidate IDOR', target: 'https://api.example.com/users/2', bugClass: 'idor-access-control', verificationClass: 'evidence-candidate' },
-      { id: 'f_leg', title: 'Legacy XSS', target: 'https://api.example.com/search', bugClass: 'xss', verificationClass: 'legacy-verified' },
+      { id: 'f_cand', title: 'Candidate IDOR', target: 'https://api.example.com/users/2', bugClass: 'idor-access-control', ...{ status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } } },
+      { id: 'f_leg', title: 'Legacy XSS', target: 'https://api.example.com/search', bugClass: 'xss', status: 'verified', reproduction: 'steps', reproduced: true },
       { id: 'f_sus', title: 'Suspected SSRF', target: 'https://api.example.com/fetch', bugClass: 'ssrf', verificationClass: 'suspected', severity: 'high' },
-      { id: 'f_conf', title: 'Confirmed IDOR', target: 'https://api.example.com/users/2', bugClass: 'idor-access-control', verificationClass: 'evidence-verified' },
+      { id: 'f_conf', title: 'Confirmed IDOR', target: 'https://api.example.com/users/2', bugClass: 'idor-access-control', status: 'verified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_2', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', blind: true }, blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_2', checks: { scopeChecked: true } } },
     ],
     reconWiden: { anchors: ['api.example.com'], reason: 'known surface exhausted' },
     reportNeeded: true,
@@ -351,7 +351,7 @@ test('completionPredicate: truth table incl. vacuous empty scope', () => {
     [{ boardOpen: 1 }, 'board-leads-open'],
     [{ hypothesesOpen: 1 }, 'hypotheses-open'],
     [{ activeIntents: 1 }, 'active-intents'],
-    [{ findings: [{ verificationClass: 'evidence-candidate', title: 'c' }] }, 'candidates-unresolved'],
+    [{ findings: [{ title: 'c', ...{ status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } } }] }, 'candidates-unresolved'],
     [{ lastWiden: { newIntents: 2 } }, 'widen-replan-new-work'],
     [{ lastReplan: { newIntents: 1 } }, 'widen-replan-new-work'],
     [{ lastWiden: null, lastReplan: null }, 'widen-replan-not-run'],
@@ -366,9 +366,9 @@ test('completionPredicate: truth table incl. vacuous empty scope', () => {
 
   // Candidate carried with a reason, or blind-failed, resolves the blocker.
   for (const finding of [
-    { verificationClass: 'evidence-candidate', carriedReason: 'blind needs account B, requested from user' },
-    { verificationClass: 'evidence-candidate', blindCheck: { outcome: 'failed' } },
-    { verificationClass: 'legacy-verified' },
+    { ...{ status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } }, carriedReason: 'blind needs account B, requested from user' },
+    { ...{ status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } }, blindCheck: { outcome: 'failed' } },
+    { status: 'verified', reproduction: 'steps', reproduced: true },
   ]) {
     assert.equal(completionPredicate({ ...completeState(), findings: [finding] }).complete, true,
       JSON.stringify(finding));

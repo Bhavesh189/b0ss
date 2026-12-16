@@ -570,11 +570,21 @@ const TESTING_TOOLS = ['http_fetch', 'http_probe', 'differential_test', 'browser
 const SEVERITY_PRIORITY = { critical: 92, high: 82, medium: 70, low: 58, info: 45 };
 
 function findingClass(f) {
-  if (f?.verificationClass) return clean(f.verificationClass, 60);
-  if (f?.blindCheck?.outcome === 'passed') return 'evidence-verified';
-  const hasEvidence = asArray(f?.evidenceRefs).length > 0;
-  if (hasEvidence && f?.retest?.outcome === 'reproduced') return 'evidence-candidate';
-  if (f?.status === 'verified') return 'legacy-verified';
+  // Derived from proof legs, never from a claimed verificationClass:
+  // blind-passed alone, evidence+tautological retest, or a bare verified
+  // status without steps must not read as a stronger class here either.
+  const steps = String(f?.reproduction ?? '').trim().length > 0;
+  const refs = asArray(f?.evidenceRefs).filter((r) => r?.id && r?.hash
+    && !['retest', 'blind-treatment', 'blind-control'].includes(r.tool));
+  const retestOk = f?.retest?.scopeChecked === true && f?.retest?.outcome === 'reproduced';
+  const blindOk = f?.blindCheck?.outcome === 'passed'
+    && f?.blindCheck?.checks?.scopeChecked === true
+    && refs.some((r) => r.id === f.blindCheck.boundEvidenceId);
+  if (f?.status === 'verified' && steps && refs.length && retestOk && blindOk) return 'evidence-verified';
+  const tautological = f?.retest?.blind !== true
+    && f?.retest?.expect?.status == null && !f?.retest?.expect?.bodyContainsHash;
+  if (steps && refs.length && retestOk && !tautological) return 'evidence-candidate';
+  if (f?.status === 'verified' && steps && f?.reproduced !== false) return 'legacy-verified';
   return 'suspected';
 }
 function findingRefOf(f) {

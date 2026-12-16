@@ -375,7 +375,7 @@ export async function runDifferential(userId, chatId, {
             ? false : Boolean(cmpByActor[result.label]?.dataSame);
           const analysis = analyzeBody({
             body: result.body, status: result.status, finalUrl: result.finalUrl,
-            dataSameAsOwner: dataSame, sensitivity: resource.sensitivity,
+            dataSameAsOwner: dataSame, sensitivity: resource.effectiveSensitivity ?? resource.sensitivity,
           });
           const cell = recordObservationIn(graph, resource.key, result.label, {
             status: result.status, finalPathTemplate: analysis.finalPathTemplate,

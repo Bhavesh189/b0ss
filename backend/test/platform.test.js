@@ -137,7 +137,7 @@ test('approval card shows blind verification class; candidate warns but does not
     target: 'https://api.example.com/users/2', reproduction: 'GET /users/2 as B',
     reproduced: true,
     evidenceRefs: [{ id: 'ev_candidate', hash: 'h', tool: 'differential' }],
-    retest: { scopeChecked: true, outcome: 'reproduced' },
+    retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } },
   });
   assert.equal(candidate.verificationClass, 'evidence-candidate');
   const draft = await platform.draftReport(alice.user.id, chatId, {
@@ -162,7 +162,7 @@ test('approval card shows blind verification class; candidate warns but does not
     target: 'https://api.example.com/orders/2', reproduction: 'GET /orders/2 as B',
     reproduced: true,
     evidenceRefs: [{ id: 'ev_proven', hash: 'h', tool: 'differential' }],
-    retest: { scopeChecked: true, outcome: 'reproduced' },
+    retest: { scopeChecked: true, outcome: 'reproduced', blind: true },
     blindCheck: {
       version: 1, mode: 'live-pair', outcome: 'passed', claimActor: 'B',
       controlKind: 'mutate-id', boundEvidenceId: 'ev_proven',

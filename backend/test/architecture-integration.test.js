@@ -209,7 +209,7 @@ test('verify_finding blind gate: fake refs fail, evidence + retest is candidate,
     title: 'IDOR on /echo', bugClass: 'idor-access-control', severity: 'high',
     target: `${base}/echo`, evidence: 'B received alice-data', reproduction: 'GET /echo as B returns alice-data',
     evidenceRefs: [fetched.evidenceRef],
-    retest: { url: `${base}/echo`, expectStatus: 200, expectBodyContains: 'alice-data', actor: 'B' },
+    retest: { url: `${base}/echo?probe=gate`, expectStatus: 200, expectBodyContains: 'alice-data', actor: 'B' },
   });
   assert.equal(candidate.ok, true, JSON.stringify(candidate));
   assert.equal(candidate.record.status, 'unverified', 'candidate is not verified');
@@ -393,15 +393,15 @@ test('graph freeze + ingest + brief: frozen denominator, idempotent rounds', asy
 test('canonical count: write_report and suspected nodes are not findings', async () => {
   assert.equal(findingFromToolCall('write_report', { title: 'No confirmed bugs', markdown: 'low' }, { ok: true, markdownPath: 'reports/x.md' }), null);
   assert.equal(findingFromToolCall('add_graph_node', { type: 'finding', label: 'maybe', status: 'suspected' }, { ok: true }), null);
-  const graphFinding = findingFromToolCall('add_graph_node', { type: 'finding', label: 'real', status: 'confirmed', severity: 'high' }, { ok: true });
+  const graphFinding = findingFromToolCall('add_graph_node', { type: 'finding', label: 'real', status: 'confirmed', severity: 'high', evidence: 'GET /x as B reproduced' }, { ok: true });
   assert.equal(graphFinding.verificationClass, 'legacy-verified', 'self-attested confirmed node is legacy-verified');
   assert.equal(graphFinding.evidenceBound, false);
-  const legacyFinding = findingFromToolCall('verify_finding', { title: 'real' }, { ok: true, record: { status: 'verified', title: 'real', severity: 'high' } });
+  const legacyFinding = findingFromToolCall('verify_finding', { title: 'real' }, { ok: true, record: { status: 'verified', title: 'real', severity: 'high', reproduction: 'steps', reproduced: true } });
   assert.equal(legacyFinding.verificationClass, 'legacy-verified');
   assert.equal(legacyFinding.evidenceBound, false);
   const candidateFinding = findingFromToolCall('verify_finding', { title: 'candidate' }, {
     ok: true,
-    record: { kind: 'finding', status: 'unverified', title: 'candidate', severity: 'high', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
+    record: { kind: 'finding', status: 'unverified', title: 'candidate', severity: 'high', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } },
   });
   assert.equal(candidateFinding.verificationClass, 'evidence-candidate');
   assert.equal(candidateFinding.evidenceBound, false, 'candidate is not evidence-bound');
@@ -409,7 +409,7 @@ test('canonical count: write_report and suspected nodes are not findings', async
     ok: true,
     record: {
       kind: 'finding', status: 'verified', title: 'proven', severity: 'high', reproduction: 'steps',
-      evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' },
+      evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced', blind: true },
       blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_1', checks: { scopeChecked: true } },
     },
   });
@@ -462,8 +462,8 @@ test('canonical count: write_report and suspected nodes are not findings', async
   const fallbackSummary = await buildHuntSummary(alice.user.id, emptyChat.body.id, { _id: '000000000000000000000000' }, {
     outcome: 'completed', reason: 'done',
     findings: [
-      { label: 'Checkpoint legacy one', severity: 'low', verificationClass: 'legacy-verified', evidenceBound: false },
-      { label: 'Checkpoint legacy two', severity: 'low' },
+      { label: 'Checkpoint legacy one', severity: 'low', verificationClass: 'legacy-verified', evidenceBound: false, reproduction: 'steps' },
+      { label: 'Checkpoint legacy two', severity: 'low', reproduction: 'steps' },
     ],
     tokensUsed: 100, promptTokens: 80, completionTokens: 20, steps: 3, calls: 3, phase: 0,
   });

@@ -188,7 +188,7 @@ test('class overclaim: claimed class may never exceed earned proof legs', () => 
   const candidate = {
     kind: 'finding', status: 'verified', title: 'IDOR', reproduction: 'change id',
     evidenceRefs: [{ id: 'ev_1', hash: 'hash1', tool: 'http_fetch' }],
-    retest: { scopeChecked: true, outcome: 'reproduced' },
+    retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } },
   };
   review = reviewResult(intent, {
     result: goodResult({ summary: 'Evidence-candidate IDOR recorded; blind check still needed.', outcome: 'confirmed', closeReason: 'candidate recorded' }),

@@ -74,13 +74,13 @@ test('gate: steps + evidence + retest + blind check, all required', () => {
   assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: false, outcome: 'reproduced' }, blindCheck }).ok, false);
   assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'not-reproduced' }, blindCheck }).ok, false);
   // No blind pair: candidate at best, never gate-ok.
-  const noBlind = assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'reproduced' } });
+  const noBlind = assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } });
   assert.equal(noBlind.ok, false);
   assert.deepEqual(noBlind.missing, ['blind-check']);
   // A retest artefact cannot be the evidence leg, even with a blind pass.
   const retestRef = { id: 'ev_1', hash: 'abc', tool: 'retest' };
-  assert.ok(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [retestRef], retest: { scopeChecked: true, outcome: 'reproduced' }, blindCheck }).missing.includes('evidence'));
-  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'reproduced' }, blindCheck }).ok, true);
+  assert.ok(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [retestRef], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } }, blindCheck }).missing.includes('evidence'));
+  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } }, blindCheck }).ok, true);
 });
 
 test('retest: scope checked before replay, outcome + evidence recorded', async () => {
@@ -108,19 +108,26 @@ test('retest: scope checked before replay, outcome + evidence recorded', async (
   );
 });
 
-test('fingerprint: templated target dedupes, different bug class does not', () => {
+test('fingerprint: same object dedupes; distinct object/method/param/class do not', () => {
   const a = findingFingerprint({ bugClass: 'idor-access-control', target: 'https://api.example.com/users/2' });
-  const b = findingFingerprint({ bugClass: 'IDOR Access Control', target: 'https://api.example.com/users/99' });
+  const b = findingFingerprint({ bugClass: 'IDOR Access Control', target: 'https://api.example.com/users/2' });
+  const otherObject = findingFingerprint({ bugClass: 'idor-access-control', target: 'https://api.example.com/users/99' });
   const c = findingFingerprint({ bugClass: 'xss', target: 'https://api.example.com/users/2' });
-  assert.equal(a, b);
+  const del = findingFingerprint({ bugClass: 'idor-access-control', target: 'https://api.example.com/users/2', method: 'DELETE' });
+  const paramQ = findingFingerprint({ bugClass: 'xss', target: 'https://api.example.com/search?q=1', param: 'q' });
+  const paramName = findingFingerprint({ bugClass: 'xss', target: 'https://api.example.com/search?name=1', param: 'name' });
+  assert.equal(a, b, 'relabelled same bug dedupes');
+  assert.notEqual(a, otherObject, 'distinct object is a distinct finding');
   assert.notEqual(a, c);
+  assert.notEqual(a, del, 'distinct method is a distinct finding');
+  assert.notEqual(paramQ, paramName, 'distinct parameter is a distinct finding');
 });
 
 test('counting: candidate vs legacy, deduped uniques (pre-blind record is candidate)', () => {
   const records = [
-    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
-    { id: '2', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/3' },
-    { id: '3', kind: 'finding', status: 'verified', bugClass: 'xss', target: 'https://api.example.com/search' },
+    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } },
+    { id: '2', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/3', reproduction: 'steps', reproduced: true },
+    { id: '3', kind: 'finding', status: 'verified', bugClass: 'xss', target: 'https://api.example.com/search', reproduction: 'steps', reproduced: true },
     { id: '4', kind: 'observation', status: 'unverified' },
   ];
   const counts = countFindings(records);
@@ -128,8 +135,8 @@ test('counting: candidate vs legacy, deduped uniques (pre-blind record is candid
   assert.equal(counts.evidenceBoundVerified, 0, 'no blind pass, no evidence-verified');
   assert.equal(counts.evidenceCandidate, 1);
   assert.equal(counts.legacyVerified, 2);
-  assert.equal(counts.uniqueFindings, 2, 'the two IDOR records are one bug');
-  assert.equal(counts.uniqueVerified, 1, 'only the legacy XSS is a verified tier; candidate is not verified');
+  assert.equal(counts.uniqueFindings, 3, 'distinct objects are distinct findings');
+  assert.equal(counts.uniqueVerified, 2, 'legacy tiers only; candidate is not verified');
   assert.equal(counts.uniqueEvidenceCandidate, 1);
   assert.equal(isEvidenceBoundVerified(records[0]), false);
   assert.equal(verificationClass(records[0]), 'evidence-candidate');
@@ -168,7 +175,7 @@ test('verification integration: legacy path unchanged, evidence path gated + ded
     transport: async () => ({ status: 200, headers: {}, body: '{"id":2}' }),
   });
   const upgraded = await recordFinding(USER, chatId, {
-    title: 'IDOR on user object (reworded)', bugClass: 'idor-access-control', target: 'https://api.example.com/users/7',
+    title: 'IDOR on user object (reworded)', bugClass: 'idor-access-control', target: 'https://api.example.com/users/2',
     reproduction: 'GET /users/2 as B returns A data', reproduced: true,
     evidenceRefs: [ref, retest.evidenceRef], retest,
   });
@@ -193,9 +200,9 @@ test('verification integration: legacy path unchanged, evidence path gated + ded
 });
 
 test('verificationClass: four classes, derived not trusted, annotate copies', () => {
-  const candidate = { kind: 'finding', status: 'verified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } };
+  const candidate = { kind: 'finding', status: 'verified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } };
   const evidence = { ...candidate, blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_1', checks: { scopeChecked: true } } };
-  const legacy = { kind: 'finding', status: 'verified', reproduction: 'steps' };
+  const legacy = { kind: 'finding', status: 'verified', reproduction: 'steps', reproduced: true };
   assert.equal(verificationClass(candidate), 'evidence-candidate', 'pre-blind evidence record: candidate, no grandfathering');
   assert.equal(verificationClass(evidence), 'evidence-verified');
   assert.equal(verificationClass(legacy), 'legacy-verified');
@@ -211,16 +218,16 @@ test('verificationClass: four classes, derived not trusted, annotate copies', ()
 
 test('counting: verificationClasses unique split, suspected defined', () => {
   const records = [
-    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
-    { id: '2', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/3' },
-    { id: '3', kind: 'finding', status: 'verified', bugClass: 'xss', target: 'https://api.example.com/search' },
+    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } },
+    { id: '2', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/3', reproduction: 'steps', reproduced: true },
+    { id: '3', kind: 'finding', status: 'verified', bugClass: 'xss', target: 'https://api.example.com/search', reproduction: 'steps', reproduced: true },
     { id: '4', kind: 'finding', status: 'unverified', bugClass: 'ssrf', target: 'https://api.example.com/fetch' },
     { id: '5', kind: 'observation', status: 'unverified' },
   ];
   const counts = countFindings(records);
-  assert.equal(counts.uniqueLegacyVerified, 1, 'deduped IDOR counts once, as candidate');
+  assert.equal(counts.uniqueLegacyVerified, 2, 'distinct-object legacy IDOR + legacy XSS');
   assert.equal(counts.uniqueEvidenceCandidate, 1);
-  assert.deepEqual(counts.verificationClasses, { evidenceVerified: 0, evidenceCandidate: 1, legacyVerified: 1, suspected: 2 },
+  assert.deepEqual(counts.verificationClasses, { evidenceVerified: 0, evidenceCandidate: 1, legacyVerified: 2, suspected: 2 },
     'suspected = unique unverified findings + observations');
   assert.equal(counts.uniqueSuspected, 2);
 });
@@ -266,7 +273,7 @@ test('lessons: legacy and candidate teach nothing, blind pass teaches once', asy
     transport: async () => ({ status: 200, headers: {}, body: '{"id":2}' }),
   });
   const candidate = await recordFinding(USER, chatId, {
-    title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/9',
+    title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/2',
     reproduction: 'GET /items/2 as B', reproduced: true, evidenceRefs: [ref], retest,
   });
   assert.equal(candidate.deduped, true, 'evidence re-record merges into the legacy record');
@@ -280,21 +287,21 @@ test('lessons: legacy and candidate teach nothing, blind pass teaches once', asy
     checks: { scopeChecked: true }, reasons: [],
   };
   const upgraded = await recordFinding(USER, chatId, {
-    title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/9',
+    title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/2',
     reproduction: 'GET /items/2 as B', reproduced: true, evidenceRefs: [ref], retest, blindCheck,
   });
   assert.equal(upgraded.verificationClass, 'evidence-verified');
   assert.equal((await lessonsNamed()).length, 1, 'transition into blind-passed teaches the lesson');
 
   await recordFinding(USER, chatId, {
-    title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/9',
+    title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/2',
     reproduction: 'GET /items/2 as B', reproduced: true, evidenceRefs: [ref], retest, blindCheck,
   });
   assert.equal((await lessonsNamed()).length, 1, 'already blind-passed: no duplicate lesson');
 });
 
 test('report: legacy separated from confirmed, honest no-evidence wording', () => {
-  const legacy = { kind: 'finding', status: 'verified', title: 'Legacy only bug', severity: 'high', target: 'https://api.example.com/x', reproduction: 'steps' };
+  const legacy = { kind: 'finding', status: 'verified', title: 'Legacy only bug', severity: 'high', target: 'https://api.example.com/x', reproduction: 'steps', reproduced: true };
   const section = findingReportSection(legacy);
   assert.match(section, /LEGACY-VERIFIED — self-attested reproduction, no captured proof/);
   assert.doesNotMatch(section, /EVIDENCE-VERIFIED — captured proof/);
@@ -307,7 +314,7 @@ test('report: legacy separated from confirmed, honest no-evidence wording', () =
   assert.doesNotMatch(confirmedPart, /Legacy only bug/, 'legacy never appears under Confirmed findings');
   const dup = buildHuntReport({ title: 'Hunt report — dup', findings: [legacy, { ...legacy, id: 'dup' }] });
   assert.match(dup, /legacy-verified \(self-attested, no captured proof\) 1/, 're-recorded bug counts once in the report');
-  const candidate = { kind: 'finding', status: 'unverified', title: 'Candidate bug', severity: 'high', target: 'https://api.example.com/y', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'http_fetch' }], retest: { scopeChecked: true, outcome: 'reproduced', at: 'now' } };
+  const candidate = { kind: 'finding', status: 'unverified', title: 'Candidate bug', severity: 'high', target: 'https://api.example.com/y', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'http_fetch' }], retest: { scopeChecked: true, outcome: 'reproduced', at: 'now', expect: { status: 200 } } };
   const cmd = buildHuntReport({ title: 'Hunt report — candidate', findings: [candidate] });
   assert.match(cmd, /## Evidence-candidate findings/);
   const confirmedCandidatePart = cmd.slice(cmd.indexOf('## Confirmed findings'), cmd.indexOf('## Evidence-candidate'));

@@ -183,23 +183,68 @@ export async function readEvidence(userId, chatId, refOrId) {
 // Fingerprint + dedup (pure)
 // ---------------------------------------------------------------------------
 
+const FAMILY_ALIASES = [
+  [/(idor|access-control|broken-access|authorization|privilege)/, 'access-control'],
+  [/(auth|session|jwt|oauth|login)/, 'auth-session'],
+  [/(xss|cross-site-scripting)/, 'xss'],
+  [/(sqli|sql-injection|injection)/, 'injection'],
+  [/(ssrf|redirect)/, 'ssrf-redirect'],
+  [/(info|disclosure|exposure|leak)/, 'info-disclosure'],
+  [/(header|cors|config)/, 'headers-config'],
+  [/(file|upload|traversal)/, 'file-handling'],
+  [/(business|logic|race)/, 'business-logic'],
+];
+
+/** Canonical bug family: relabelling IDOR as access-control is the same
+ * bug; distinct families stay distinct. */
+export function canonicalFamily(bugClass) {
+  const slug = normalizeRiskFamily(bugClass) ?? 'general';
+  for (const [re, family] of FAMILY_ALIASES) if (re.test(slug)) return family;
+  return slug;
+}
+
+const OBJECT_SEGMENT_RE = /^(\d{1,18}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,})$/i;
+const OBJECT_PARAM_RE = /(^id$|_id$|Id$|uuid|guid)/i;
+
+/** Concrete object identity in a target URL, hashed — never stored raw. */
+function objectIdentity(target) {
+  try {
+    const url = new URL(String(target).includes('://') ? String(target) : `https://${target}`);
+    const parts = [];
+    for (const seg of url.pathname.split('/').filter(Boolean)) {
+      if (OBJECT_SEGMENT_RE.test(decodeURIComponent(seg))) parts.push(`seg:${hashValue(seg).slice(0, 16)}`);
+    }
+    for (const [k, v] of [...url.searchParams.entries()].sort()) {
+      if (OBJECT_PARAM_RE.test(k)) parts.push(`${k}:${hashValue(v).slice(0, 16)}`);
+    }
+    return parts.join(',');
+  } catch { return ''; }
+}
+
 /**
- * Stable identity of a finding: bug class + canonical asset (path templated,
- * so /users/2 and /users/3 are the same IDOR) + parameter names. Title is
- * only a fallback when there is no target, so rewording a title does not
- * create a duplicate finding.
+ * Stable identity of a finding: canonical family + method + canonical
+ * asset + concrete object identity + parameter names (+ the vulnerable
+ * parameter when known). Family+target alone merged distinct bugs —
+ * GET vs DELETE on one object, IDOR on /users/2 vs /users/3, XSS in ?q
+ * vs ?name are different findings. Title is only a fallback when there
+ * is no target, so rewording a title does not create a duplicate.
  */
-export function findingFingerprint({ bugClass = null, target = null, title = null, method = null } = {}) {
+export function findingFingerprint({ bugClass = null, target = null, title = null, method = null, param = null } = {}) {
   const canon = target ? canonicalizeTarget(target, { method }) : null;
-  const family = normalizeRiskFamily(bugClass) ?? 'general';
+  const family = canonicalFamily(bugClass);
+  const verb = String(method ?? 'GET').toUpperCase().slice(0, 10);
   const basis = canon
-    ? `${family}|${canon.key}`
-    : `${family}|title:${String(title ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120)}`;
+    ? `${family}|${verb}|${canon.key}|obj:${objectIdentity(target)}|param:${param ? String(param).slice(0, 64) : ''}`
+    : `${family}|${verb}|title:${String(title ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120)}`;
   return `fp_${hashValue(basis).slice(0, 24)}`;
 }
 
 function recordFingerprint(record) {
-  return record?.fingerprint ?? findingFingerprint(record ?? {});
+  return record?.fingerprint ?? findingFingerprint({
+    ...(record ?? {}),
+    method: record?.method ?? record?.retest?.method ?? null,
+    param: record?.param ?? record?.blindCheck?.param ?? null,
+  });
 }
 
 const CLASS_STRENGTH = Object.freeze({
@@ -243,6 +288,36 @@ function hasReproducedRetest(record) {
   return record?.retest?.scopeChecked === true && record?.retest?.outcome === 'reproduced';
 }
 
+/** A retest that would "reproduce" against any page (no expected status,
+ * no expected body, no blind marker judgement) is tautological and
+ * earns nothing — not even candidate. */
+function retestIsTautological(record) {
+  const retest = record?.retest;
+  if (!retest || retest.blind === true) return false;
+  return retest.expect?.status == null && !retest.expect?.bodyContainsHash;
+}
+
+/** Evidence/retest/target binding: when URLs are present they must agree
+ * on host + path template (+ method for retest vs evidence). A homepage
+ * artefact + a retest of some other URL is not a candidate for this
+ * finding. Missing URL fields (legacy constructed records) do not fail. */
+function refsBindToRecord(record, refs) {
+  const targetCanon = record?.target ? canonicalizeTarget(record.target) : null;
+  const retestCanon = record?.retest?.url ? canonicalizeTarget(record.retest.url) : null;
+  const retestMethod = record?.retest?.method ? String(record.retest.method).toUpperCase() : null;
+  return refs.some((ref) => {
+    const refCanon = ref?.url ? canonicalizeTarget(ref.url) : null;
+    if (refCanon && targetCanon
+      && (refCanon.host !== targetCanon.host
+        || (targetCanon.pathTemplate !== '/' && refCanon.pathTemplate !== targetCanon.pathTemplate))) return false;
+    if (refCanon && retestCanon
+      && (refCanon.host !== retestCanon.host || refCanon.pathTemplate !== retestCanon.pathTemplate
+        || refCanon.params.join('&') !== retestCanon.params.join('&'))) return false;
+    if (ref?.method && retestMethod && String(ref.method).toUpperCase() !== retestMethod) return false;
+    return true;
+  });
+}
+
 /** Blind pair passed and bound to an evidence ref on this record. */
 export function isBlindPassed(record) {
   const blind = record?.blindCheck;
@@ -256,14 +331,19 @@ export function isBlindPassed(record) {
  * scope-checked retest + a passed blind treatment/control pair.
  */
 export function isEvidenceBoundVerified(record) {
-  return Boolean(
+  if (!Boolean(
     record?.kind === 'finding' &&
     record?.status === 'verified' &&
     hasSteps(record) &&
     evidenceLegRefs(record.evidenceRefs).length > 0 &&
     hasReproducedRetest(record) &&
     isBlindPassed(record),
-  );
+  )) return false;
+  const boundRef = evidenceLegRefs(record.evidenceRefs)
+    .find((r) => r.id === record.blindCheck.boundEvidenceId);
+  if (boundRef?.actor && record.blindCheck.claimActor
+    && String(boundRef.actor).toLowerCase() !== String(record.blindCheck.claimActor).toLowerCase()) return false;
+  return refsBindToRecord(record, boundRef ? [boundRef] : []);
 }
 
 /**
@@ -277,7 +357,9 @@ export function isEvidenceCandidate(record) {
     !isEvidenceBoundVerified(record) &&
     hasSteps(record) &&
     evidenceLegRefs(record.evidenceRefs).length > 0 &&
-    hasReproducedRetest(record),
+    hasReproducedRetest(record) &&
+    !retestIsTautological(record) &&
+    refsBindToRecord(record, evidenceLegRefs(record.evidenceRefs)),
   );
 }
 
@@ -298,7 +380,8 @@ export function isEvidenceCandidate(record) {
 export function verificationClass(record) {
   if (isEvidenceBoundVerified(record)) return 'evidence-verified';
   if (isEvidenceCandidate(record)) return 'evidence-candidate';
-  if (record?.kind === 'finding' && record?.status === 'verified') return 'legacy-verified';
+  if (record?.kind === 'finding' && record?.status === 'verified'
+    && hasSteps(record) && record?.reproduced !== false) return 'legacy-verified';
   return 'suspected';
 }
 
@@ -326,6 +409,9 @@ export function assessVerifiedGate({ reproduction = '', steps = null, evidenceRe
   else {
     if (retest.scopeChecked !== true) missing.push('retest-scope-check');
     if (retest.outcome !== 'reproduced') missing.push('retest-reproduced');
+    if (retest.blind !== true && retest.expect?.status == null && !retest.expect?.bodyContainsHash) {
+      missing.push('retest-expectation');
+    }
   }
   const blindOk = Boolean(
     blindCheck?.outcome === 'passed' &&

@@ -59,14 +59,22 @@ test('expectations: private/public/shared/unknown/admin-function + overrides', (
     { unauth: 'unknown', A: 'unknown', B: 'unknown', admin: 'unknown' });
   assert.deepEqual(deriveExpected({ ownerActor: 'unknown', sensitivity: 'unknown', functionKind: 'admin-function' }),
     { unauth: 'deny', A: 'deny', B: 'deny', admin: 'allow' });
+  // Overrides tighten only: a model can never override deny -> allow.
   assert.equal(deriveExpected({
     ownerActor: 'A', sensitivity: 'private', functionKind: 'object-read',
     expectedOverrides: { B: 'allow' },
-  }).B, 'allow');
+  }).B, 'deny');
+  assert.equal(deriveExpected({
+    ownerActor: 'public', sensitivity: 'public', functionKind: 'collection',
+    expectedOverrides: { unauth: 'deny' },
+  }).unauth, 'deny');
 });
 
 test('classification table: denied/allowed/leak/suspected/unknown/errors', () => {
   const { resource } = declaredGraph();
+  // Classification table assumes code-verified private sensitivity.
+  resource.effectiveSensitivity = 'private';
+  resource.expected = deriveExpected(resource);
   const ownerObs = obs({ dataClass: 'owner', sensitiveFieldNames: ['email', 'phone'] });
   const cases = [
     ['B', obs({ status: 403, dataClass: 'error' }), 'denied'],
@@ -93,7 +101,7 @@ test('classification table: denied/allowed/leak/suspected/unknown/errors', () =>
   assert.equal(classifyObservation(resource, 'B', obs({ status: 403, dataClass: 'error' }), ownerDenied), 'unknown');
   assert.equal(classifyObservation(resource, 'A', ownerDenied, ownerDenied), 'unknown');
   // Unknown expectation + same data = suspected, own data = allowed.
-  const unknownRes = { ...resource, ownerActor: 'unknown', sensitivity: 'unknown', expected: deriveExpected({ ownerActor: 'unknown', sensitivity: 'unknown', functionKind: 'object-read' }) };
+  const unknownRes = { ...resource, ownerActor: 'unknown', sensitivity: 'unknown', effectiveSensitivity: 'unknown', expected: deriveExpected({ ownerActor: 'unknown', sensitivity: 'unknown', functionKind: 'object-read' }) };
   assert.equal(classifyObservation(unknownRes, 'B', obs({ dataSameAsOwner: true }), ownerObs), 'suspected');
   assert.equal(classifyObservation(unknownRes, 'B', obs({}), ownerObs), 'allowed');
 });
@@ -104,8 +112,9 @@ test('collection B own-data reclassifies to shared with provenance', () => {
     url: 'https://api.example.com/orders', method: 'GET',
     ownerActor: 'A', sensitivity: 'private', functionKind: 'collection', source: 'test',
   });
-  recordObservationIn(graph, resource.key, 'A', obs({ dataClass: 'owner' }));
-  recordObservationIn(graph, resource.key, 'B', obs({ dataClass: 'own' }));
+  recordObservationIn(graph, resource.key, 'A', obs({ dataClass: 'owner', bodyHash: 'a-hash' }));
+  recordObservationIn(graph, resource.key, 'unauth', obs({ status: 401, dataClass: 'error' }));
+  recordObservationIn(graph, resource.key, 'B', obs({ dataClass: 'own', bodyHash: 'b-hash' }));
   assert.equal(resource.sensitivity, 'shared');
   assert.equal(resource.ownerActor, 'shared');
   assert.equal(resource.expected.B, 'allow');
@@ -148,7 +157,7 @@ test('discovery: dedup, caps, known-host guard, leads sync', () => {
   upsertAssetIn(graph, 'https://api.example.com/admin/users', { source: 'test' });
   upsertAssetIn(graph, 'https://api.example.com/about', { source: 'test' });
   const first = discoverFromAssetsIn(graph);
-  assert.equal(first.added, 2, 'object + admin candidates, deduped by template');
+  assert.equal(first.added, 3, 'every non-static endpoint is a candidate, deduped by template');
   assert.equal(discoverFromAssetsIn(graph).added, 0, 'idempotent');
   const resources = Object.values(ensureAuthz(graph).resources);
   assert.ok(resources.some((r) => r.functionKind === 'admin-function'));
@@ -202,13 +211,13 @@ test('credential epoch: vaultRef change stales cells; 72h staleness', () => {
   assert.equal(authzSummary(graph, { now: Date.now() + 73 * 3600 * 1000 }).stale, 1);
 });
 
-test('close accounting + completion guard blocks only leak/suspected/declared-private-unknown', () => {
+test('close accounting + completion guard: leak/stale/unknown/sensitivity block, close only accounts unknown', () => {
   const { graph, resource } = declaredGraph();
   registerActorIn(graph, { label: 'B', vaultRef: 'vault:b' });
   // Declared-private unknown B + unauth block.
   let blockers = authzCompletionBlockers(graph);
   assert.equal(blockers.blocks, true);
-  assert.equal(blockers.unknownPrivate.length, 2);
+  assert.equal(blockers.unknownPrivate.length, 3, 'A (owner) unknown blocks too');
   assert.equal(guardState(graph).complete, false);
   // Close requires a reason.
   assert.throws(() => closeAuthzCellsIn(graph, { resourceKey: resource.key, actor: 'B', reason: '' }), /reason/i);
@@ -223,11 +232,13 @@ test('close accounting + completion guard blocks only leak/suspected/declared-pr
   applyBlindOutcomeIn(graph, { target: URL1, actor: 'B', outcome: 'passed', fingerprint: 'fp1' });
   assert.equal(authzCompletionBlockers(graph).blocks, false, 'linked finding accounts for leak');
   assert.equal(ensureAuthz(graph).cells[`${resource.key}|B`].state, 'leak', 'blind pass keeps leak');
-  // Undeclared unknowns never block.
+  // Undeclared/discovered unknowns block until tested or closed with reason.
   const g2 = emptyGraph('c6');
-  upsertResourceIn(g2, { url: URL1, method: 'GET', source: 'discovery' });
-  assert.equal(authzCompletionBlockers(g2).blocks, false);
-  assert.ok(authzNext(g2).length > 0, 'but they are next-work nudges');
+  const discovered = upsertResourceIn(g2, { url: URL1, method: 'GET', source: 'discovery' });
+  assert.equal(authzCompletionBlockers(g2).blocks, true);
+  assert.ok(authzNext(g2).length > 0, 'and they are next-work nudges');
+  closeAuthzCellsIn(g2, { resourceKey: discovered.key, reason: 'no test accounts provided for this hunt' });
+  assert.equal(authzCompletionBlockers(g2).blocks, false, 'closed unknowns are accounted for');
 });
 
 test('blind fail downgrades leak to suspected; feeder carries evidence pair', async () => {
@@ -236,6 +247,7 @@ test('blind fail downgrades leak to suspected; feeder carries evidence pair', as
     dataClass: 'owner', sensitiveFieldNames: ['email'],
     evidenceRef: { id: 'ev-a', path: 'evidence/x/http/ev-a.json' },
   }));
+  recordObservationIn(graph, resource.key, 'unauth', obs({ status: 401, dataClass: 'error' }));
   recordObservationIn(graph, resource.key, 'B', obs({
     dataSameAsOwner: true, dataClass: 'owner', sensitiveFieldNames: ['email'],
     evidenceRef: { id: 'ev-b', path: 'evidence/x/http/ev-b.json' },
@@ -250,7 +262,8 @@ test('blind fail downgrades leak to suspected; feeder carries evidence pair', as
   const cell = ensureAuthz(graph).cells[`${resource.key}|B`];
   assert.equal(cell.state, 'suspected');
   assert.equal(cell.blindOutcome, 'failed');
-  assert.equal(cell.findingFingerprint, 'fp2');
+  assert.equal(cell.findingFingerprint, null, 'failed blind never links/waives');
+  assert.equal(authzCompletionBlockers(graph).blocks, true, 'failed leak still blocks completion');
 });
 
 test('unauth strip + shared-auth warning + duplicate actor + admin rejected', async () => {
@@ -425,6 +438,7 @@ test('next ordering: leak > suspected > unknown-private > unknown, host interlea
   });
   const leakRes = mk('b.example.com', '/users/1', true);
   recordObservationIn(graph, leakRes.key, 'A', obs({ dataClass: 'owner' }));
+  recordObservationIn(graph, leakRes.key, 'unauth', obs({ status: 401, dataClass: 'error' }));
   recordObservationIn(graph, leakRes.key, 'B', obs({ dataSameAsOwner: true }));
   mk('a.example.com', '/users/2', true); // unknown-private
   mk('a.example.com', '/orders/3', false); // unknown
@@ -440,6 +454,7 @@ test('next ordering: leak > suspected > unknown-private > unknown, host interlea
 test('report appendix + graph brief label leak unverified', async () => {
   const { graph, resource } = declaredGraph();
   recordObservationIn(graph, resource.key, 'A', obs({ dataClass: 'owner' }));
+  recordObservationIn(graph, resource.key, 'unauth', obs({ status: 401, dataClass: 'error' }));
   recordObservationIn(graph, resource.key, 'B', obs({ dataSameAsOwner: true }));
   const { buildHuntReport } = await import('../src/services/verification.js');
   const report = buildHuntReport({ title: 'Hunt', findings: [], authzGraph: graph });
@@ -457,6 +472,8 @@ test('authz_matrix tool: register/list/close, mandatory reason, no secrets rende
     const resource = upsertResourceIn(graph, {
       url: URL1, method: 'GET', ownerActor: 'A', sensitivity: 'private', source: 'test',
     });
+    recordObservationIn(graph, resource.key, 'A', obs({ dataClass: 'owner' }));
+    recordObservationIn(graph, resource.key, 'unauth', obs({ status: 401, dataClass: 'error' }));
     recordObservationIn(graph, resource.key, 'B', obs({ dataSameAsOwner: true }));
   });
   const tools = buildTools({ userId: USER, chatId, job: null });
@@ -474,6 +491,5 @@ test('authz_matrix tool: register/list/close, mandatory reason, no secrets rende
   const noReason = await tool.handler({ action: 'close', url: URL1, actor: 'B' });
   assert.equal(noReason.ok, false);
   const closed = await tool.handler({ action: 'close', url: URL1, actor: 'B', reason: 'public by design, confirmed with owner' });
-  assert.equal(closed.ok, true, JSON.stringify(closed));
-  assert.equal(closed.closed, 1);
+  assert.equal(closed.ok, false, 'a leak cell cannot be closed away with a reason');
 });

@@ -29,7 +29,8 @@
 import { id } from '../lib/crypto.js';
 import { readFile, writeFile } from '../storage/workspace.js';
 import { userData } from '../storage/userData.js';
-import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isBlindPassed, isEvidenceBoundVerified, isEvidenceCandidate, verificationClass } from './evidence.js';
+import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isBlindPassed, isEvidenceBoundVerified, isEvidenceCandidate, redactUrl, verificationClass } from './evidence.js';
+import { redactSecrets } from '../lib/redact.js';
 import { blindAttemptSummary, BLIND_ATTEMPT_SUMMARIES_CAP } from './blindCheck.js';
 import { authzReportAppendix } from './authzMatrix.js';
 
@@ -61,6 +62,22 @@ async function writeRecords(userId, chatId, records) {
 
 function cleanStr(v, max = 2000) {
   return String(v ?? '').slice(0, max);
+}
+
+/** Cap evidence refs at 50 WITHOUT ever dropping the blind-bound ref or
+ * the blind treatment/control refs — slicing those away would silently
+ * downgrade a blind-passed finding. */
+export function retainEvidenceRefs(refs, blindCheck, cap = 50) {
+  const unique = (refs ?? []).filter((ref, i, all) => ref?.id && all.findIndex((r) => r.id === ref.id) === i);
+  if (unique.length <= cap) return unique;
+  const keepIds = new Set([
+    blindCheck?.boundEvidenceId,
+    blindCheck?.treatment?.evidenceRef?.id,
+    blindCheck?.control?.evidenceRef?.id,
+  ].filter(Boolean));
+  const kept = unique.filter((r) => keepIds.has(r.id));
+  const rest = unique.filter((r) => !keepIds.has(r.id));
+  return [...kept, ...rest.slice(-Math.max(0, cap - kept.length))];
 }
 
 /**
@@ -109,6 +126,7 @@ async function recordEvidenceLesson(userId, chatId, record) {
 export async function recordFinding(userId, chatId, {
   title, bugClass = null, severity = 'low', target = null, evidence = '', reproduction = '', reproduced = false,
   evidenceRefs = null, retest = null, blindCheck = null, fingerprint = null, requireEvidenceGate = false,
+  method = null, param = null,
 } = {}) {
   const records = await readRecords(userId, chatId);
   const evidenceBound = requireEvidenceGate || (Array.isArray(evidenceRefs) && evidenceRefs.length > 0) || Boolean(retest) || Boolean(blindCheck);
@@ -118,10 +136,13 @@ export async function recordFinding(userId, chatId, {
   const verified = evidenceBound
     ? gate.ok
     : Boolean(reproduced) && cleanStr(reproduction, 500).trim().length > 0;
-  const fp = fingerprint ?? (evidenceBound ? findingFingerprint({ bugClass, target, title }) : null);
+  const fpMethod = method ?? retest?.method ?? null;
+  const fp = fingerprint ?? (evidenceBound ? findingFingerprint({ bugClass, target, title, method: fpMethod, param }) : null);
 
   if (fp) {
-    const existing = records.find((r) => r.kind === 'finding' && (r.fingerprint ?? findingFingerprint(r)) === fp);
+    const existing = records.find((r) => r.kind === 'finding' && (r.fingerprint ?? findingFingerprint({
+      ...r, method: r.method ?? r.retest?.method ?? null, param: r.param ?? null,
+    })) === fp);
     if (existing) {
       const wasBlindPassed = isEvidenceBoundVerified(existing);
       const mergedRefs = [...(existing.evidenceRefs ?? [])];
@@ -131,9 +152,20 @@ export async function recordFinding(userId, chatId, {
       for (const ref of evidenceRefs ?? []) addRef(ref);
       if (blindCheck?.treatment?.evidenceRef) addRef(blindCheck.treatment.evidenceRef);
       if (blindCheck?.control?.evidenceRef) addRef(blindCheck.control.evidenceRef);
-      existing.evidenceRefs = mergedRefs.slice(-50);
+      existing.evidenceRefs = retainEvidenceRefs(mergedRefs, blindCheck ?? existing.blindCheck);
       if (retest) existing.retest = retest;
       existing.fingerprint = fp;
+      // Merge refreshes descriptive fields: a re-recorded finding must
+      // not keep the first record's stale title/severity/steps forever.
+      if (title) existing.title = cleanStr(title, 200);
+      if (bugClass) existing.bugClass = String(bugClass).slice(0, 80);
+      if (severity) existing.severity = String(severity).toLowerCase();
+      if (target) existing.target = cleanStr(target, 200);
+      if (evidence) existing.evidence = cleanStr(evidence, 4000);
+      if (reproduction) existing.reproduction = cleanStr(reproduction, 4000);
+      existing.reproduced = Boolean(reproduced) || existing.reproduced === true;
+      if (fpMethod) existing.method = String(fpMethod).toUpperCase();
+      if (param) existing.param = String(param).slice(0, 64);
       // Latest blind attempt wins. attempts-exhausted ran no attempt, so
       // it must not downgrade (or replace) the standing result.
       const attemptRan = Boolean(blindCheck) && !(blindCheck.reasons ?? []).includes('attempts-exhausted');
@@ -183,14 +215,17 @@ export async function recordFinding(userId, chatId, {
     evidence: cleanStr(evidence, 4000),
     reproduction: cleanStr(reproduction, 4000),
     status: verified ? 'verified' : 'unverified',
+    reproduced: Boolean(reproduced),
+    ...(fpMethod ? { method: String(fpMethod).toUpperCase() } : {}),
+    ...(param ? { param: String(param).slice(0, 64) } : {}),
     createdAt: new Date().toISOString(),
     ...(fp ? { fingerprint: fp } : {}),
     ...(evidenceBound ? {
-      evidenceRefs: [
+      evidenceRefs: retainEvidenceRefs([
         ...(evidenceRefs ?? []),
         ...(blindCheck?.treatment?.evidenceRef ? [blindCheck.treatment.evidenceRef] : []),
         ...(blindCheck?.control?.evidenceRef ? [blindCheck.control.evidenceRef] : []),
-      ].filter((ref, i, all) => ref?.id && all.findIndex((r) => r.id === ref.id) === i).slice(-50),
+      ], blindCheck),
       retest: retest ?? null,
       ...(blindCheck ? {
         blindCheck,
@@ -245,6 +280,68 @@ export function unverifiedRecords(records) {
   return (records ?? []).filter((r) => !['evidence-verified', 'legacy-verified'].includes(verificationClass(r)));
 }
 
+
+/**
+ * Report text safety: model-supplied title/evidence/steps/target can
+ * never spoof report structure (fake "## Confirmed findings" headings,
+ * banners, links/images, HTML) and never carry secrets or PII into the
+ * report. Code-generated headings/banners are the only structure.
+ */
+export function redactReportText(value) {
+  let out = redactSecrets(String(value ?? ''));
+  out = out
+    // key=value / key: value credential shapes the generic redactor misses
+    .replace(/((?:password|passwd|secret|token|api[_-]?key|authorization|cookie|session|otp|private[_-]?key)["']?\s*[:=]\s*["']?)[^\s"',;&]+/gi, '$1[redacted]')
+    // PII: emails (keep domain for triage), cards, SSN/Aadhaar/PAN, phones
+    .replace(/\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g, '$1***@$2')
+    .replace(/\b(?:\d[ -]?){13,19}\b/g, '[redacted-number]')
+    .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[redacted-id]')
+    .replace(/\b[A-Z]{5}\d{4}[A-Z]\b/g, '[redacted-id]')
+    .replace(/(?<!\d)(?:\+?\d{1,3}[- ]?)?(?:\(\d{3}\)[- ]?|\d{3}[- ])\d{3}[- ]\d{4}(?!\d)/g, '[redacted-phone]');
+  return out;
+}
+
+/**
+ * Escape markdown structure without mangling code identifiers.
+ * An underscore flanked by alphanumerics on both sides (http_probe,
+ * ev_1, api_key_name) cannot open or close emphasis in CommonMark/GFM,
+ * so it is left alone; every other underscore (_emphasis_, __bold__,
+ * a trailing _) is escaped, as are headings/links/images/HTML and the
+ * other inline structure characters.
+ */
+function escapeMdUnderscores(text) {
+  return text.replace(/(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, '\\_');
+}
+
+export function escapeMdInline(value) {
+  return escapeMdUnderscores(redactReportText(value)
+    .replace(/\s+/g, ' ')
+    .replace(/([\\`*{}\[\]()#+!|>~<])/g, '\\$1'))
+    .trim();
+}
+
+function escapeMdBlock(value) {
+  return redactReportText(value)
+    .split('\n')
+    .map((line) => escapeMdUnderscores(line
+      .replace(/([\\`*{}\[\]()!|>~<])/g, '\\$1'))
+      .replace(/^(\s*)([#+\-])/, '$1\\$2')
+      .replace(/^(\s*)(\d+)\./, '$1$2\\.'))
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Tool names are code identifiers: render a validated identifier in a
+ * code span (`http_probe`) so it reads verbatim in any renderer.
+ * Anything that is not a plain identifier falls back to full inline
+ * escaping/redaction, so a spoofed "tool name" cannot inject markdown.
+ */
+function formatToolName(value) {
+  const name = String(value ?? '');
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name) ? `\`${name}\`` : escapeMdInline(name);
+}
+
 /** One record as a report section, with its verification status up front. */
 export function findingReportSection(r) {
   const cls = verificationClass(r);
@@ -255,24 +352,26 @@ export function findingReportSection(r) {
       : cls === 'legacy-verified'
         ? '🟡 LEGACY-VERIFIED — self-attested reproduction, no captured proof (not evidence-verified, not a confirmed bug)'
         : '⚠️ UNVERIFIED — observation only, NOT a confirmed bug';
+  const severity = ['critical', 'high', 'medium', 'low', 'info'].includes(String(r.severity ?? '').toLowerCase())
+    ? String(r.severity).toLowerCase() : 'low';
   const lines = [
-    `### ${r.title} (${r.severity})`,
-    `> ${banner}${r.target ? ` · target: ${r.target}` : ''}${r.bugClass ? ` · ${r.bugClass}` : ''}`,
-    r.evidence ? `\n**Evidence:**\n\n${r.evidence}` : '',
-    r.reproduction ? `\n**Reproduction:**\n\n${r.reproduction}` : '',
+    `### ${escapeMdInline(r.title ?? 'Untitled finding')} (${severity})`,
+    `> ${banner}${r.target ? ` · target: ${escapeMdInline(redactUrl(r.target))}` : ''}${r.bugClass ? ` · ${escapeMdInline(r.bugClass)}` : ''}`,
+    r.evidence ? `\n**Evidence:**\n\n${escapeMdBlock(r.evidence)}` : '',
+    r.reproduction ? `\n**Reproduction:**\n\n${escapeMdBlock(r.reproduction)}` : '',
     Array.isArray(r.evidenceRefs) && r.evidenceRefs.length
-      ? `\n**Captured evidence:** ${r.evidenceRefs.map((ref) => `${ref.method ?? 'HTTP'} ${ref.url ?? ref.path ?? ref.id} -> ${ref.status ?? '?'} (${ref.path ?? ref.id}, sha256 ${String(ref.hash ?? '').slice(0, 12)}…)`).join('; ')}`
+      ? `\n**Captured evidence:** ${r.evidenceRefs.map((ref) => `${escapeMdInline(ref.method ?? 'HTTP')} ${escapeMdInline(redactUrl(ref.url ?? ref.path ?? ref.id ?? ''))} -> ${escapeMdInline(ref.status ?? '?')} (${escapeMdInline(ref.path ?? ref.id ?? '')}, sha256 ${escapeMdInline(String(ref.hash ?? '').slice(0, 12))}…)`).join('; ')}`
       : '',
     r.retest
-      ? `\n**Retest:** ${r.retest.outcome} at ${r.retest.at} (scope-checked: ${r.retest.scopeChecked === true ? 'yes' : 'no'}, status ${r.retest.status ?? '?'})`
+      ? `\n**Retest:** ${escapeMdInline(r.retest.outcome)} at ${escapeMdInline(r.retest.at)} (scope-checked: ${r.retest.scopeChecked === true ? 'yes' : 'no'}, status ${escapeMdInline(r.retest.status ?? '?')})`
       : '',
     r.blindCheck
-      ? `\n**Blind check:** ${r.blindCheck.outcome} (${r.blindCheck.mode}, control ${r.blindCheck.controlKind ?? '?'}, actor ${r.blindCheck.claimActor ?? '?'}${r.blindCheck.reasons?.length ? `, reasons: ${r.blindCheck.reasons.join(', ')}` : ''})`
+      ? `\n**Blind check:** ${escapeMdInline(r.blindCheck.outcome)} (${escapeMdInline(r.blindCheck.mode)}, control ${escapeMdInline(r.blindCheck.controlKind ?? '?')}, actor ${escapeMdInline(r.blindCheck.claimActor ?? '?')}${r.blindCheck.reasons?.length ? `, reasons: ${r.blindCheck.reasons.map(escapeMdInline).join(', ')}` : ''})`
       : cls === 'evidence-candidate'
         ? '\n**Blind check:** not run — supply blind {actor, control, marker} to verify_finding to confirm this candidate.'
         : '',
     Array.isArray(r.gateMissing) && r.gateMissing.length
-      ? `\n**Missing for evidence-verified:** ${r.gateMissing.join(', ')}`
+      ? `\n**Missing for evidence-verified:** ${r.gateMissing.map(escapeMdInline).join(', ')}`
       : '',
   ];
   return lines.filter((l) => l !== '').join('\n');
@@ -295,12 +394,12 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
   const legacyVerified = uniqueRecords.filter((r) => verificationClass(r) === 'legacy-verified');
   const suspected = uniqueRecords.filter((r) => verificationClass(r) === 'suspected');
   const lines = [
-    `# ${title}`,
+    `# ${escapeMdInline(title)}`,
     '',
-    target ? `**Target:** ${target}` : '',
-    scope.length ? `**Scope tested:** ${scope.map((s) => String(s)).join(', ')}` : '',
-    toolsUsed.length ? `**Tools used:** ${[...new Set(toolsUsed)].join(', ')}` : '',
-    spend ? `**Spend:** ${spend}` : '',
+    target ? `**Target:** ${escapeMdInline(redactUrl(target))}` : '',
+    scope.length ? `**Scope tested:** ${scope.map((x) => escapeMdInline(redactUrl(x))).join(', ')}` : '',
+    toolsUsed.length ? `**Tools used:** ${[...new Set(toolsUsed)].map(formatToolName).join(', ')}` : '',
+    spend ? `**Spend:** ${escapeMdInline(spend)}` : '',
     `**Verification classes:** evidence-verified ${evidenceVerified.length} · evidence-candidate (blind check not passed) ${evidenceCandidate.length} · legacy-verified (self-attested, no captured proof) ${legacyVerified.length} · suspected/unverified ${suspected.length}.`,
     '',
     '## Confirmed findings (evidence-verified)',
@@ -331,7 +430,7 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     '',
     '## What was tested',
     '',
-    toolsUsed.length ? `Tools run this hunt: ${[...new Set(toolsUsed)].join(', ')}.` : 'No tools ran this hunt.',
+    toolsUsed.length ? `Tools run this hunt: ${[...new Set(toolsUsed)].map(formatToolName).join(', ')}.` : 'No tools ran this hunt.',
     `Hunt phases: ${phase + 1}.`,
     '',
     ...(authzGraph ? ['', authzReportAppendix(authzGraph)] : []),

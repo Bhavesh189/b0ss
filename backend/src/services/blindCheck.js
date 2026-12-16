@@ -27,10 +27,24 @@
  * also appear in a reference actor-A differential artefact while the
  * treatment actor is unauth or B — A's own data seen by A proves nothing.
  *
- * Modes: live-pair for safe methods (GET/HEAD/OPTIONS/TRACE; POST only
- * with drop-param / benign-value / strip-auth). State-changing methods
- * are never replayed fresh: artefact-pair judges existing differential
- * artefacts only, and fails closed (candidate) when no pair exists.
+ * Modes: live-pair for safe methods only (GET/HEAD/OPTIONS — never POST,
+ * which a treatment+control pair would duplicate, and never TRACE).
+ * State-changing methods are never replayed fresh: artefact-pair judges
+ * existing differential artefacts only, and fails closed (candidate)
+ * when no pair exists.
+ *
+ * Control semantics are code-derived, not model-chosen: strip-auth and
+ * mutate-id only prove a bug when the treatment actor is B/unauth and a
+ * fresh actor-A reference artefact for the exact same object contains
+ * the marker (A seeing A's own private data, or B seeing B's own object
+ * while a random id 404s, proves access control works — not a bug —
+ * whatever family label the model picks). drop-param / benign-value
+ * only prove input-driven families, bound to the parameter carrying the
+ * payload; a plain reflected token is not proof (XSS needs an unescaped
+ * active payload, other input families need a marker that is NOT in the
+ * request). Artefacts must be fresh (72h), exactly bound to the request
+ * URL/body, and the latest matching artefact decides — an older
+ * positive can never be cherry-picked past a newer negative.
  *
  * Safety: every hop goes through scopeCheckedFetch (assertInScope per
  * hop, shared noise governor, 429/503 backoff, no retry through a 429),
@@ -47,7 +61,7 @@ import crypto from 'node:crypto';
 import { scopeCheckedFetch } from './brakes.js';
 import { captureHttpEvidence, evidenceRef, redactUrl } from './evidence.js';
 import { compareResponses } from './differential.js';
-import { canonicalizeTarget, normalizeActor, normalizeRiskFamily } from './huntGraph.js';
+import { canonicalizeTarget, normalizeActor, normalizeRiskFamily, stableStringify } from './huntGraph.js';
 import { stripAuthHeaders } from './authzMatrix.js';
 
 export { stripAuthHeaders };
@@ -57,9 +71,16 @@ export const BLIND_CONTROLS = Object.freeze(['strip-auth', 'mutate-id', 'drop-pa
 export const BLIND_MAX_ATTEMPTS = 3;
 export const BLIND_ATTEMPT_SUMMARIES_CAP = 5;
 
-const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE']);
-const POST_CONTROLS = new Set(['drop-param', 'benign-value', 'strip-auth']);
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const EXCLUDED_EVIDENCE_TOOLS = new Set(['retest', 'blind-treatment', 'blind-control']);
+export const BLIND_ARTEFACT_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+
+// Input-driven families: the only ones a drop-param / benign-value
+// control can prove (the parameter causes the marker). Every other
+// family must use a cross-account control (strip-auth / mutate-id with
+// an actor-A reference) or stay candidate.
+const INPUT_FAMILY_RE = /(xss|cross-site-scripting|injection|sqli|sql|ssrf|redirect|file|upload|traversal|template|ssti|command|xxe|deserialization|prototype-pollution)/;
+const XSS_FAMILY_RE = /(xss|cross-site-scripting)/;
 
 // Generic markers prove nothing: they appear on public pages, error pages
 // and login walls alike. A marker made only of such words is rejected.
@@ -78,8 +99,6 @@ const GENERIC_MARKER_WORDS = new Set([
   'list', 'item', 'items', 'object', 'response', 'request', 'server',
   'application', 'app', 'site', 'website', 'web', 'api', 'json', 'text',
 ]);
-
-const ACCESS_FAMILY_RE = /(access-control|idor|auth-session|authentication|session|broken-access|authorization)/;
 
 /** Marker stored form: hash + length only, never the raw marker. */
 export function markerHashOf(marker) {
@@ -128,6 +147,102 @@ function artefactBody(artefact) {
 
 function isDifferentialArtefact(artefact) {
   return artefact?.tool === 'differential';
+}
+
+function parseUrl(raw) {
+  try { return new URL(String(raw ?? '')); } catch { return null; }
+}
+
+function queryEntries(url) {
+  return [...url.searchParams.entries()].sort(([a, av], [b, bv]) => a.localeCompare(b) || av.localeCompare(bv));
+}
+
+/** Exact request binding: same origin + pathname + query values.
+ * A redacted query value in a captured artefact cannot be compared, so
+ * that one value is skipped — names and every other value must match.
+ * Template equality alone (/users/2 bound to /users/999) is not binding. */
+function exactUrlMatch(aRaw, bRaw) {
+  const a = parseUrl(aRaw);
+  const b = parseUrl(bRaw);
+  if (!a || !b) return false;
+  if (a.origin !== b.origin || a.pathname !== b.pathname) return false;
+  const aq = queryEntries(a);
+  const bq = queryEntries(b);
+  if (aq.length !== bq.length) return false;
+  return aq.every(([k, v], i) => k === bq[i][0]
+    && (v === bq[i][1] || v === '[redacted]' || bq[i][1] === '[redacted]'));
+}
+
+function bodyObject(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch { /* form body below */ }
+  if (/^[^=&\s]+=[^&]*(&[^=&\s]+=[^&]*)*$/.test(text.trim())) {
+    return Object.fromEntries(new URLSearchParams(text).entries());
+  }
+  return null;
+}
+
+function bodiesEqual(aText, bText) {
+  const a = String(aText ?? '');
+  const b = String(bText ?? '');
+  if (!a.trim() && !b.trim()) return true;
+  if (!a.trim() || !b.trim()) return false;
+  if (a.includes('[redacted]') || b.includes('[redacted]')) return true; // cannot compare masked fields
+  const ao = bodyObject(a);
+  const bo = bodyObject(b);
+  if (ao && bo) return stableStringify(ao) === stableStringify(bo);
+  return a.trim() === b.trim();
+}
+
+/** Artefact request body binds to the replay request body. */
+function artefactBodyMatches(artefact, request) {
+  return bodiesEqual(artefact?.request?.body?.text ?? '', typeof request?.body === 'string' ? request.body : '');
+}
+
+function artefactFresh(artefact, attemptStart) {
+  const at = Date.parse(artefact?.capturedAt ?? '');
+  return Number.isFinite(at) && at <= attemptStart + 60_000 && attemptStart - at <= BLIND_ARTEFACT_MAX_AGE_MS;
+}
+
+function latestArtefact(list) {
+  return [...list].sort((a, b) => Date.parse(a.capturedAt ?? 0) - Date.parse(b.capturedAt ?? 0)).at(-1) ?? null;
+}
+
+/** Marker carried by the request itself (reflected input, not proof). */
+function markerInRequest(request, marker) {
+  if (!marker) return false;
+  const url = String(request?.url ?? '');
+  let decoded = url;
+  try { decoded = decodeURIComponent(url); } catch { /* keep raw */ }
+  if (url.includes(marker) || decoded.includes(marker) || url.includes(encodeURIComponent(marker))) return true;
+  if (typeof request?.body === 'string' && request.body.includes(marker)) return true;
+  return Object.values(request?.headers ?? {}).some((v) => String(v).includes(marker));
+}
+
+function markerInArtefactRequest(artefact, marker) {
+  return markerInRequest(
+    { url: artefact?.request?.url ?? '', body: artefact?.request?.body?.text ?? '', headers: artefact?.request?.headers ?? {} },
+    marker,
+  );
+}
+
+/** Value of a named parameter in query or body, or undefined. */
+function paramValue(request, name) {
+  if (!name) return undefined;
+  const url = parseUrl(request?.url);
+  if (url?.searchParams.has(name)) return url.searchParams.get(name);
+  const obj = bodyObject(typeof request?.body === 'string' ? request.body : '');
+  if (obj && name in obj) return String(obj[name]);
+  return undefined;
+}
+
+/** An XSS marker proves only as an unescaped active payload, never as a
+ * plain reflected token. */
+function isActivePayload(marker) {
+  return /<[^>\s][^>]*>/.test(marker) || /["'`]\s*(?:>|on\w+\s*=|javascript:)/i.test(marker);
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +329,11 @@ export function buildControlRequest(control, request, { marker = null, param = n
     const segments = url.pathname.split('/');
     // Named param first, then an id-like query value, then an id-like segment.
     if (param && url.searchParams.has(param)) {
+      // mutate-id semantics: only an id slot may be mutated. Mutating an
+      // arbitrary parameter (q, sort, tab) proves nothing about access.
+      if (!ID_PARAM_RE.test(param) && !ID_SEGMENT_RE.test(url.searchParams.get(param) ?? '')) {
+        return { error: 'mutate-id-param-not-id' };
+      }
       url.searchParams.set(param, randomReplacement(url.searchParams.get(param)));
     } else {
       const queryKey = [...url.searchParams.entries()]
@@ -349,7 +469,7 @@ async function runBlindAttempt(userId, chatId, {
   const marker = blind.marker != null ? String(blind.marker) : '';
   const rawActor = blind.actor != null ? String(blind.actor).trim() : '';
   const claimActor = rawActor ? normalizeActor(rawActor) : null;
-  const liveAllowed = SAFE_METHODS.has(method) || (method === 'POST' && POST_CONTROLS.has(controlKind));
+  const liveAllowed = SAFE_METHODS.has(method);
   const check = baseCheck({
     mode: liveAllowed ? 'live-pair' : 'artefact-pair',
     controlKind, claimActor, marker,
@@ -369,19 +489,24 @@ async function runBlindAttempt(userId, chatId, {
   if (!markerCheck.ok) return { blindCheck: finish(check, 'failed', markerCheck.reasons), retest: null };
 
   const requestCanon = canonOf(request.url);
-  const targetHost = target ? canonOf(target)?.host : null;
+  const targetCanon = target ? canonOf(target) : null;
   if (!requestCanon) return { blindCheck: finish(check, 'blocked', ['retest-url-invalid']), retest: null };
-  if (targetHost && requestCanon.host !== targetHost) {
+  // Target binding is host + path template, not host alone: evidence for
+  // /orders/{id} can never confirm a finding recorded against /users/{id}.
+  if (targetCanon && (requestCanon.host !== targetCanon.host
+    || (targetCanon.pathTemplate !== '/' && requestCanon.pathTemplate !== targetCanon.pathTemplate))) {
     return { blindCheck: finish(check, 'failed', ['unbound-evidence']), retest: null };
   }
 
   // --- Select the bound artefact in code ---------------------------------
+  // Exact URL + body binding, fresh (72h), latest matching artefact
+  // decides: an older positive is never cherry-picked past a newer
+  // negative for the same actor + exact request.
   const eligible = (artefacts ?? []).filter((a) => a?.id
     && !EXCLUDED_EVIDENCE_TOOLS.has(a.tool)
-    && Date.parse(a.capturedAt ?? '') <= attemptStart
     && String(a.request?.method ?? 'GET').toUpperCase() === method
-    && sameCanonical(canonOf(a.request?.url), requestCanon)
-    && (!targetHost || canonOf(a.request?.url)?.host === targetHost));
+    && exactUrlMatch(a.request?.url, request.url)
+    && artefactBodyMatches(a, request));
   if (!eligible.length) {
     return { blindCheck: finish(check, 'failed', ['unbound-evidence']), retest: null };
   }
@@ -392,61 +517,94 @@ async function runBlindAttempt(userId, chatId, {
     return r.blindCheck?.boundEvidenceId === artefact.id
       || (Array.isArray(r.evidenceRefs) && r.evidenceRefs.some((ref) => ref?.id === artefact.id));
   });
-  const actorMatches = eligible.filter((a) => normalizeActor(a.actor) === claimActor && a.actor != null);
+  const actorMatches = eligible.filter((a) => a.actor != null && normalizeActor(a.actor) === claimActor
+    && (liveAllowed || isDifferentialArtefact(a)));
   if (!actorMatches.length) {
-    return { blindCheck: finish(check, 'failed', ['actor-mismatch']), retest: null };
+    return { blindCheck: finish(check, liveAllowed ? 'failed' : 'blocked', [liveAllowed ? 'actor-mismatch' : 'artefact-pair-required']), retest: null };
   }
   check.checks.actorMatch = true;
-  const markerMatches = actorMatches.filter((a) => artefactBody(a).includes(marker));
-  if (!markerMatches.length) {
+  const freshMatches = actorMatches.filter((a) => artefactFresh(a, attemptStart));
+  if (!freshMatches.length) {
+    return { blindCheck: finish(check, 'failed', ['artefact-stale']), retest: null };
+  }
+  const bound = latestArtefact(freshMatches);
+  if (!artefactBody(bound).includes(marker)) {
     return { blindCheck: finish(check, 'failed', ['marker-not-in-bound-evidence']), retest: null };
   }
-  // Artefact-pair mode can only judge differential artefacts: prefer one
-  // as the bound treatment when several artefacts match.
-  const orderedMatches = liveAllowed
-    ? markerMatches
-    : [...markerMatches.filter(isDifferentialArtefact), ...markerMatches.filter((a) => !isDifferentialArtefact(a))];
-  const bound = orderedMatches.find((a) => !reusedByOther(a)) ?? null;
-  if (!bound) {
+  if (reusedByOther(bound)) {
     return { blindCheck: finish(check, 'failed', ['evidence-reuse']), retest: null };
   }
   check.boundEvidenceId = bound.id;
   check.checks.boundEvidence = true;
   check.checks.markerInBound = true;
 
-  if (!liveAllowed && !isDifferentialArtefact(bound)) {
-    // State-changing method with no differential pair to judge: blocked,
-    // zero fresh requests, candidate at best.
-    return { blindCheck: finish(check, 'blocked', ['artefact-pair-required']), retest: null };
-  }
-
-  // --- Access-control / auth-session: reference actor A must hold it too --
+  // --- Code-derived control semantics (family label cannot weaken) -------
   const family = normalizeRiskFamily(bugClass) ?? '';
-  if (ACCESS_FAMILY_RE.test(family)) {
-    if (claimActor === 'A') {
-      return { blindCheck: finish(check, 'failed', ['treatment-actor-not-attacker']), retest: null };
+  const isXss = XSS_FAMILY_RE.test(family);
+  const isInput = INPUT_FAMILY_RE.test(family);
+  const param = blind.param ?? null;
+  const resolvedParam = param || inferParam(request, marker);
+  const semanticFail = (reason) => ({ blindCheck: finish(check, 'failed', [reason]), retest: null });
+
+  // A seeing A's own data proves nothing under any control or label.
+  if (claimActor === 'A') return semanticFail('treatment-actor-not-attacker');
+
+  if (controlKind === 'strip-auth' || controlKind === 'mutate-id') {
+    // Cross-account controls: treatment must be B (strip-auth) or
+    // B/unauth (mutate-id), the marker must not be reflected input, and
+    // a fresh actor-A reference for the exact same object must hold the
+    // marker — otherwise this is own-object access, not a bug.
+    if (controlKind === 'strip-auth' && claimActor !== 'B') return semanticFail('control-actor-invalid');
+    if (markerInRequest(request, marker) || markerInArtefactRequest(bound, marker)) {
+      return semanticFail('marker-reflected-input');
     }
-    const reference = (artefacts ?? []).find((a) => a?.id && a.id !== bound.id
+    const references = (artefacts ?? []).filter((a) => a?.id && a.id !== bound.id
       && isDifferentialArtefact(a)
       && normalizeActor(a.actor) === 'A'
-      && sameCanonical(canonOf(a.request?.url), requestCanon)
-      && artefactBody(a).includes(marker));
-    check.checks.referenceMarker = Boolean(reference);
-    if (!reference) {
+      && String(a.request?.method ?? 'GET').toUpperCase() === method
+      && exactUrlMatch(a.request?.url, request.url)
+      && artefactBodyMatches(a, request)
+      && artefactFresh(a, attemptStart));
+    const reference = latestArtefact(references);
+    check.checks.referenceMarker = Boolean(reference && artefactBody(reference).includes(marker)
+      && !markerInArtefactRequest(reference, marker));
+    if (!check.checks.referenceMarker) {
       return {
         blindCheck: finish(check, liveAllowed ? 'failed' : 'blocked',
           liveAllowed ? ['missing-reference-artefact'] : ['artefact-pair-required', 'missing-reference-artefact']),
         retest: null,
       };
     }
+  } else {
+    // drop-param / benign-value: input-driven families only, bound to
+    // the parameter carrying the payload.
+    if (!isInput) return semanticFail('control-family-mismatch');
+    const name = resolvedParam;
+    if (!name) return { blindCheck: finish(check, 'blocked', ['param-required']), retest: null };
+    const value = paramValue(request, name);
+    if (value === undefined) return { blindCheck: finish(check, 'blocked', ['param-not-found']), retest: null };
+    if (isXss) {
+      // Plain reflection is not XSS: the marker must be an active
+      // payload carried by the bound parameter and reflected unescaped
+      // (exact marker in the bound response, checked above).
+      if (!value.includes(marker)) return semanticFail('param-not-bound');
+      if (!isActivePayload(marker)) return semanticFail('reflection-not-proof');
+    } else {
+      // Other input families: the marker is result data the parameter
+      // causes; a marker already in the request is mere reflection.
+      if (markerInRequest(request, marker) || markerInArtefactRequest(bound, marker)) {
+        return semanticFail('marker-reflected-input');
+      }
+      if (!String(value).trim()) return semanticFail('param-not-bound');
+    }
   }
 
   if (!liveAllowed) {
-    return artefactPair(userId, chatId, { check, bound, artefacts, request, requestCanon, marker, controlKind, claimActor, param: blind.param ?? null });
+    return artefactPair(userId, chatId, { check, bound, artefacts, request, requestCanon, marker, controlKind, claimActor, param: resolvedParam });
   }
   return livePair(userId, chatId, {
     check, bound, request, method, marker, controlKind, claimActor,
-    param: blind.param ?? null, blind, assertScope, transport, governor, resolveSecret,
+    param: resolvedParam, blind, assertScope, transport, governor, resolveSecret,
   });
 }
 
@@ -608,29 +766,108 @@ async function artefactPair(userId, chatId, {
   if (!isDifferentialArtefact(bound)) {
     return { blindCheck: finish(check, 'blocked', ['artefact-pair-required']), retest: null };
   }
-  const controlMatchesKind = (a) => {
-    const reqUrl = String(a.request?.url ?? '');
-    const boundUrl = String(bound.request?.url ?? '');
-    if (controlKind === 'strip-auth') return normalizeActor(a.actor) === 'unauth';
-    if (controlKind === 'mutate-id') return reqUrl !== boundUrl;
-    if (controlKind === 'drop-param') {
-      if (!param) return true;
-      try { return !new URL(reqUrl).searchParams.has(param); } catch { return false; }
+  const attemptStart = Date.parse(check.at) || Date.now();
+  const boundUrl = parseUrl(bound.request?.url);
+  const boundBody = bound.request?.body?.text ?? '';
+
+  // Exact control relation to the bound treatment: same actor (except
+  // strip-auth = unauth), same method, and exactly the one mutation the
+  // control kind names — never "any different URL / any actor / no param".
+  const queryMap = (url) => new Map(queryEntries(url));
+  const sameQueryExcept = (a, b, exceptKey) => {
+    const am = queryMap(a);
+    const bm = queryMap(b);
+    for (const [k, v] of am) {
+      if (k === exceptKey) continue;
+      if (bm.get(k) !== v) return false;
     }
-    if (controlKind === 'benign-value') {
-      return !reqUrl.includes(marker) && !String(a.request?.body?.text ?? '').includes(marker);
-    }
-    return false;
+    for (const k of bm.keys()) if (k !== exceptKey && !am.has(k)) return false;
+    return true;
   };
-  const controls = (artefacts ?? []).filter((a) => a?.id && a.id !== bound.id
-    && isDifferentialArtefact(a)
-    && a.actor != null && normalizeActor(a.actor) !== claimActor
-    && sameCanonical(canonOf(a.request?.url), requestCanon)
-    && controlMatchesKind(a));
+  const bodyRelation = (controlBody) => {
+    if (controlKind === 'strip-auth' || controlKind === 'mutate-id') {
+      return bodiesEqual(boundBody, controlBody);
+    }
+    if (!param) return false;
+    const bo = bodyObject(boundBody);
+    const co = bodyObject(controlBody);
+    if (!bo && !co) return bodiesEqual(boundBody, controlBody);
+    if (!bo || !co) return false;
+    const keys = new Set([...Object.keys(bo), ...Object.keys(co)]);
+    for (const k of keys) {
+      if (k === param) continue;
+      if (stableStringify(bo[k] ?? null) !== stableStringify(co[k] ?? null)) return false;
+    }
+    if (controlKind === 'drop-param') return param in bo ? !(param in co) : true;
+    // benign-value: param present in both, changed, marker-free.
+    return param in bo && param in co
+      && String(bo[param]) !== String(co[param])
+      && !String(co[param]).includes(marker);
+  };
+  const controlMatchesKind = (a) => {
+    const actor = normalizeActor(a.actor);
+    if (controlKind === 'strip-auth' ? actor !== 'unauth' : actor !== claimActor) return false;
+    if (String(a.request?.method ?? 'GET').toUpperCase()
+      !== String(bound.request?.method ?? 'GET').toUpperCase()) return false;
+    const url = parseUrl(a.request?.url);
+    if (!url || !boundUrl || url.origin !== boundUrl.origin) return false;
+    if (!bodyRelation(a.request?.body?.text ?? '')) return false;
+    if (controlKind === 'strip-auth') return exactUrlMatch(a.request?.url, bound.request?.url);
+    if (controlKind === 'mutate-id') {
+      const canon = canonOf(a.request?.url);
+      if (!canon || canon.pathTemplate !== requestCanon.pathTemplate
+        || canon.params.join('&') !== requestCanon.params.join('&')) return false;
+      // Exactly one id slot differs; every other component is identical.
+      const aSeg = url.pathname.split('/');
+      const bSeg = boundUrl.pathname.split('/');
+      if (aSeg.length !== bSeg.length) return false;
+      const segDiffs = aSeg.filter((seg, i) => seg !== bSeg[i]);
+      const am = queryMap(url);
+      const bm = queryMap(boundUrl);
+      const queryDiffs = [...bm.keys()].filter((k) => am.get(k) !== bm.get(k));
+      if (segDiffs.length + queryDiffs.length !== 1) return false;
+      if (segDiffs.length === 1) {
+        const idx = aSeg.findIndex((seg, i) => seg !== bSeg[i]);
+        return ID_SEGMENT_RE.test(decodeURIComponent(bSeg[idx] || ''))
+          && sameQueryExcept(url, boundUrl, null);
+      }
+      const key = queryDiffs[0];
+      return (ID_PARAM_RE.test(key) || ID_SEGMENT_RE.test(bm.get(key) ?? ''))
+        && url.pathname === boundUrl.pathname;
+    }
+    if (!param) return false;
+    if (url.pathname !== boundUrl.pathname) return false;
+    if (controlKind === 'drop-param') {
+      const inQuery = boundUrl.searchParams.has(param);
+      const inBody = Boolean(bodyObject(boundBody) && param in bodyObject(boundBody));
+      if (!inQuery && !inBody) return false;
+      if (url.searchParams.has(param)) return false;
+      return sameQueryExcept(url, boundUrl, param);
+    }
+    // benign-value
+    const boundVal = boundUrl.searchParams.get(param);
+    const controlVal = url.searchParams.get(param);
+    if (boundVal != null || controlVal != null) {
+      if (boundVal == null || controlVal == null || boundVal === controlVal) return false;
+      if (controlVal.includes(marker)) return false;
+    }
+    return sameQueryExcept(url, boundUrl, param);
+  };
+
+  const matching = (artefacts ?? []).filter((a) => a?.id && a.id !== bound.id
+    && isDifferentialArtefact(a) && controlMatchesKind(a));
+  const controls = matching.filter((a) => artefactFresh(a, attemptStart));
   if (!controls.length) {
-    return { blindCheck: finish(check, 'blocked', ['artefact-pair-required']), retest: null };
+    return {
+      blindCheck: finish(check, 'blocked',
+        matching.length ? ['artefact-pair-required', 'artefact-stale'] : ['artefact-pair-required']),
+      retest: null,
+    };
   }
-  const control = controls.find((a) => !artefactBody(a).includes(marker)) ?? controls[0];
+  // No cherry-picking: if any semantically matching fresh control still
+  // contains the marker, the pair fails — the latest control is judged.
+  const control = latestArtefact(controls);
+  const anyMarkerControl = controls.some((a) => artefactBody(a).includes(marker));
   check.checks.scopeChecked = true; // artefacts were scope-checked at capture
   check.treatment = {
     evidenceRef: evidenceRef(bound),
@@ -644,18 +881,24 @@ async function artefactPair(userId, chatId, {
     actor: normalizeActor(control.actor),
     source: 'artefact',
   };
-  check.checks.treatmentStatus = true;
+  // Not tautological: the bound treatment must itself be a success
+  // response carrying the marker, and the retest leg only counts as
+  // reproduced when the whole pair passes.
+  check.checks.treatmentStatus = bound.response?.status >= 200 && bound.response?.status < 300;
   check.checks.treatmentMarker = artefactBody(bound).includes(marker);
-  check.checks.controlMarkerAbsent = !artefactBody(control).includes(marker);
+  check.checks.controlMarkerAbsent = !anyMarkerControl && !artefactBody(control).includes(marker);
   const cmp = compareResponses(
     { status: bound.response?.status, body: artefactBody(bound) },
     { status: control.response?.status, body: artefactBody(control) },
   );
   check.checks.controlDiffers = cmp.statusSame === false || cmp.dataSame === false;
-  const retest = retestFromTreatment(check, bound, request, bound.response?.status, claimActor, evidenceRef(bound), marker);
   const reasons = [];
+  if (!check.checks.treatmentStatus) reasons.push('treatment-status-mismatch');
+  if (!check.checks.treatmentMarker) reasons.push('marker-absent-in-treatment');
   if (!check.checks.controlMarkerAbsent) reasons.push('marker-in-control');
   if (!check.checks.controlDiffers) reasons.push('control-did-not-differ');
+  const retest = retestFromTreatment(check, bound, request, bound.response?.status, claimActor, evidenceRef(bound), marker);
+  if (reasons.length) retest.outcome = 'not-reproduced';
   return {
     blindCheck: finish(check, reasons.length ? 'failed' : 'passed', reasons),
     retest,
@@ -690,9 +933,16 @@ export const BLIND_REASON_GUIDANCE = Object.freeze({
   'actor-mismatch': 'The bound evidence artefact was captured as a different actor than blind.actor. Capture it as the claimed actor (http_fetch actor, or differential_test) and retry.',
   'marker-not-in-bound-evidence': 'blind.marker does not appear in the bound evidence response. Pick a marker from that response.',
   'evidence-reuse': 'That evidence artefact already backs a different finding in this hunt; capture fresh evidence for this bug.',
-  'treatment-actor-not-attacker': 'For access-control/auth-session, the treatment actor must be unauth or B (A seeing A\u2019s own data proves nothing).',
+  'treatment-actor-not-attacker': 'The treatment actor must be unauth or B (A seeing A\u2019s own data proves nothing, under any family label).',
+  'control-actor-invalid': 'strip-auth only proves a bug as actor B against an actor-A reference marker; unauth stripped of auth is the same request.',
+  'control-family-mismatch': 'drop-param/benign-value only prove input-driven families (xss/injection/ssrf/redirect/file); use strip-auth/mutate-id with an actor-A reference, or stay candidate.',
+  'marker-reflected-input': 'blind.marker appears in the request itself, so its presence in the response is reflection, not proof. Pick result data only the vulnerable response contains.',
+  'reflection-not-proof': 'A plain reflected token is not XSS. Use an active payload marker reflected unescaped, or stay candidate.',
+  'param-not-bound': 'blind.param does not carry the payload/marker, so dropping or replacing it proves nothing about this bug.',
+  'artefact-stale': 'The bound/reference/control evidence is older than 72h (or from the future). Capture fresh differential evidence and retry.',
+  'mutate-id-param-not-id': 'mutate-id can only mutate an id-like parameter or path segment.',
   'missing-reference-artefact': 'Run differential_test including actor A so a reference artefact shows the marker belongs to A, then pass all its evidenceRefs.',
-  'artefact-pair-required': 'State-changing methods are never replayed fresh. Supply differential_test evidenceRefs (treatment + control actors) for an artefact-pair judgement.',
+  'artefact-pair-required': 'POST and state-changing methods are never replayed fresh (a pair would duplicate the mutation), and TRACE is never replayed. Supply differential_test evidenceRefs (treatment + control actors) for an artefact-pair judgement.',
   'mutate-id-no-id-found': 'mutate-id needs an id-like path segment or query value in the bound URL.',
   'param-required': 'Supply blind.param naming the parameter to drop/replace.',
   'param-not-found': 'blind.param was not found in the bound URL query or body.',

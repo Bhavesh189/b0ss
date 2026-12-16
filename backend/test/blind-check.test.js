@@ -29,9 +29,9 @@ let chatSeq = 0;
 const chat = () => `blind-chat-${++chatSeq}`;
 const MARKER = 'alice-private-invoice-4471';
 
-async function artefact(chatId, { method = 'GET', url, actor = 'unauth', tool = 'http_fetch', status = 200, body = '', headers = {} }) {
+async function artefact(chatId, { method = 'GET', url, actor = 'unauth', tool = 'http_fetch', status = 200, body = '', headers = {}, requestBody = '' }) {
   const ref = await captureHttpEvidence(USER, chatId, {
-    request: { method, url, headers },
+    request: { method, url, headers, body: requestBody },
     response: { status, headers: {}, body },
     tool, actor,
   });
@@ -76,7 +76,7 @@ test('marker validation: generic/short rejected, specific/canary/email accepted'
   assert.equal(validateMarker('canary-9f3ka').ok, true);
 });
 
-test('tautology: homepage evidence + bare retest true is only evidence-candidate', async () => {
+test('tautology: homepage evidence + bare retest true is only suspected (no expectation)', async () => {
   const chatId = chat();
   const home = await artefact(chatId, {
     url: 'https://api.example.com/', actor: 'unauth',
@@ -94,13 +94,13 @@ test('tautology: homepage evidence + bare retest true is only evidence-candidate
     reproduction: 'GET / returns the homepage', reproduced: true,
     evidenceRefs: [home.ref], retest,
   });
-  assert.equal(record.verificationClass, 'evidence-candidate');
+  assert.equal(record.verificationClass, 'suspected', 'tautological retest earns not even candidate');
   assert.equal(record.status, 'unverified');
-  assert.deepEqual(record.gateMissing, ['blind-check']);
+  assert.deepEqual(record.gateMissing, ['retest-expectation', 'blind-check']);
   const counts = countFindings(await listFindings(USER, chatId));
   assert.equal(counts.verificationClasses.evidenceVerified, 0);
-  assert.equal(counts.verificationClasses.evidenceCandidate, 1);
-  assert.equal(counts.uniqueEvidenceCandidate, 1);
+  assert.equal(counts.verificationClasses.evidenceCandidate, 0);
+  assert.equal(counts.uniqueEvidenceCandidate, 0);
 });
 
 test('IDOR differential pass with mutate-id; marker/credentials never persisted', async () => {
@@ -194,7 +194,7 @@ test('generic marker, unbound evidence, retest-artefact leg, reuse, actor mismat
   assert.equal(calls, 0, 'pre-flight failures make no requests');
 });
 
-test('public page strip-auth fails: marker in control', async () => {
+test('public page strip-auth as unauth fails: control actor invalid', async () => {
   const chatId = chat();
   const pub = await artefact(chatId, {
     url: 'https://api.example.com/announcements', actor: 'unauth',
@@ -209,7 +209,7 @@ test('public page strip-auth fails: marker in control', async () => {
     transport: async () => ({ status: 200, headers: {}, body: '{"note":"public-announcement-2026"}' }),
   });
   assert.equal(out.blindCheck.outcome, 'failed');
-  assert.ok(out.blindCheck.reasons.includes('marker-in-control'));
+  assert.ok(out.blindCheck.reasons.includes('control-actor-invalid'));
 });
 
 test('strip-auth pass: B sees A marker, unauth control does not', async () => {
@@ -226,16 +226,17 @@ test('strip-auth pass: B sees A marker, unauth control does not', async () => {
   assert.equal(out.blindCheck.control.actor, 'unauth');
 });
 
-test('reflected benign-value passes; stored marker fails', async () => {
+test('reflected active payload benign-value passes; plain token and stored marker fail', async () => {
   const chatId = chat();
+  const payload = '<svg data-canary=4471x>';
   const reflected = await artefact(chatId, {
-    url: `https://api.example.com/search?q=${MARKER}`, actor: 'unauth',
-    body: `<div>Results for ${MARKER}</div>`,
+    url: `https://api.example.com/search?q=${encodeURIComponent(payload)}`, actor: 'unauth',
+    body: `<div>Results for ${payload}</div>`,
   });
   const pass = await runBlindCheck(USER, chatId, {
     bugClass: 'xss', target: 'https://api.example.com/search',
-    request: { method: 'GET', url: `https://api.example.com/search?q=${MARKER}`, headers: {} },
-    blind: { actor: 'unauth', control: 'benign-value', marker: MARKER, param: 'q' },
+    request: { method: 'GET', url: `https://api.example.com/search?q=${encodeURIComponent(payload)}`, headers: {} },
+    blind: { actor: 'unauth', control: 'benign-value', marker: payload, param: 'q' },
     artefacts: [reflected.artefact],
     assertScope: async () => {},
     transport: async (url) => {
@@ -244,7 +245,22 @@ test('reflected benign-value passes; stored marker fails', async () => {
     },
   });
   assert.equal(pass.blindCheck.outcome, 'passed', JSON.stringify(pass.blindCheck.reasons));
-  assert.ok(!JSON.stringify(pass).includes(MARKER));
+
+  // Plain reflected token is not XSS proof.
+  const plain = await artefact(chatId, {
+    url: `https://api.example.com/search?q=${MARKER}`, actor: 'unauth',
+    body: `<div>Results for ${MARKER}</div>`,
+  });
+  const plainFail = await runBlindCheck(USER, chatId, {
+    bugClass: 'xss', target: 'https://api.example.com/search',
+    request: { method: 'GET', url: `https://api.example.com/search?q=${MARKER}`, headers: {} },
+    blind: { actor: 'unauth', control: 'benign-value', marker: MARKER, param: 'q' },
+    artefacts: [plain.artefact],
+    assertScope: async () => {},
+    transport: async () => ({ status: 200, headers: {}, body: MARKER }),
+  });
+  assert.equal(plainFail.blindCheck.outcome, 'failed');
+  assert.ok(plainFail.blindCheck.reasons.includes('reflection-not-proof'));
 
   const stored = await artefact(chatId, {
     url: 'https://api.example.com/comments?sort=new', actor: 'unauth',
@@ -259,29 +275,35 @@ test('reflected benign-value passes; stored marker fails', async () => {
     transport: async () => ({ status: 200, headers: {}, body: `<div>${MARKER}</div>` }),
   });
   assert.equal(fail.blindCheck.outcome, 'failed');
-  assert.ok(fail.blindCheck.reasons.includes('marker-in-control'));
+  assert.ok(fail.blindCheck.reasons.includes('param-not-bound'));
 });
 
-test('drop-param and POST controls; POST mutate-id never replays live', async () => {
+test('drop-param POST is artefact-pair only (never live-duplicated); POST mutate-id never replays live', async () => {
   const chatId = chat();
-  const art = await artefact(chatId, {
-    method: 'POST', url: 'https://api.example.com/preview', actor: 'unauth',
-    body: `{"html":"${MARKER}"}`,
+  const payload = '<svg data-canary=9917z>';
+  const treatment = await artefact(chatId, {
+    method: 'POST', url: 'https://api.example.com/preview', actor: 'unauth', tool: 'differential',
+    requestBody: JSON.stringify({ q: payload }),
+    body: JSON.stringify({ html: payload }),
   });
+  const control = await artefact(chatId, {
+    method: 'POST', url: 'https://api.example.com/preview', actor: 'unauth', tool: 'differential',
+    requestBody: JSON.stringify({}),
+    body: JSON.stringify({ html: 'empty' }),
+  });
+  let calls = 0;
   const out = await runBlindCheck(USER, chatId, {
     bugClass: 'xss', target: 'https://api.example.com/preview',
-    request: { method: 'POST', url: 'https://api.example.com/preview', headers: {}, body: JSON.stringify({ q: MARKER }) },
-    blind: { actor: 'unauth', control: 'drop-param', marker: MARKER, param: 'q' },
-    artefacts: [art.artefact],
+    request: { method: 'POST', url: 'https://api.example.com/preview', headers: {}, body: JSON.stringify({ q: payload }) },
+    blind: { actor: 'unauth', control: 'drop-param', marker: payload, param: 'q' },
+    artefacts: [treatment.artefact, control.artefact],
     assertScope: async () => {},
-    transport: async (url, opts) => {
-      const parsed = JSON.parse(opts.body ?? '{}');
-      return { status: 200, headers: {}, body: JSON.stringify({ html: parsed.q ?? 'empty' }) };
-    },
+    transport: async () => { calls += 1; return { status: 200, headers: {}, body: payload }; },
   });
   assert.equal(out.blindCheck.outcome, 'passed', JSON.stringify(out.blindCheck.reasons));
+  assert.equal(out.blindCheck.mode, 'artefact-pair');
+  assert.equal(calls, 0, 'POST pair is never replayed live (no duplication)');
 
-  let calls = 0;
   const blocked = await runBlindCheck(USER, chatId, {
     bugClass: 'idor-access-control', target: 'https://api.example.com/users/2',
     request: { method: 'POST', url: 'https://api.example.com/users/2', headers: {} },
@@ -420,7 +442,7 @@ test('compat: pre-blind evidence record reads candidate; dedup strength blind > 
     id: 'c1', kind: 'finding', status: 'verified', bugClass: 'idor',
     target: 'https://api.example.com/users/2', reproduction: 'steps',
     evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'http_fetch' }],
-    retest: { scopeChecked: true, outcome: 'reproduced' },
+    retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } },
   };
   assert.equal(verificationClass(candidate), 'evidence-candidate', 'no grandfathering');
   const legacy = { ...candidate, id: 'l1', evidenceRefs: undefined, retest: undefined };

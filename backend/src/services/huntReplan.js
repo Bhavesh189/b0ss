@@ -433,7 +433,7 @@ export function buildReplanInput({
     .filter((n) => n.kind === 'hypothesis' && n.status === 'open').slice(0, 8)
     .map((n) => `- ${redactLine(n.text, 200)}${n.anchors?.[0] ? ` @ ${redactLine(n.anchors[0], 120)}` : ''}`);
   const findingLines = asArray(findings).slice(0, 12).map((f) => {
-    const cls = f.verificationClass ?? f.blindCheck?.outcome ?? 'suspected';
+    const cls = f.verificationClass ?? 'suspected';
     return `- [${redactLine(cls, 40)}] ${redactLine(f.title ?? 'finding', 160)}`
       + `${f.target ? ` @ ${redactLine(f.target, 140)}` : ''}`;
   });

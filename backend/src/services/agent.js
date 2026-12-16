@@ -56,7 +56,7 @@ import { authzNudgeText, authzNext, blindFeederFor, discoverFromAssetsIn, syncLe
 import { generateIntents, completionPredicate, planSummary, transitionIntent } from './huntPlan.js';
 import { buildPriorityContext } from './huntPriority.js';
 import { listLeads as listBoardLeads, updateLead as updateBoardLead } from './huntBoard.js';
-import { listFindings } from './verification.js';
+import { listFindings, escapeMdInline } from './verification.js';
 import { recentSubmissionSignals } from './platform.js';
 import { costUsd } from '../config/pricing.js';
 import { verificationClass, readEvidence } from './evidence.js';
@@ -1186,16 +1186,22 @@ export function findingFromToolCall(name, args, result) {
     return {
       label: String(result.record.title ?? args?.title ?? 'Finding').slice(0, 200),
       severity: String(result.record.severity ?? args?.severity ?? 'info'),
-      evidence: String(args?.evidence ?? '').slice(0, 300),
+      evidence: String(args?.evidence ?? result.record.evidence ?? '').slice(0, 300),
+      reproduction: String(result.record.reproduction ?? args?.reproduction ?? '').slice(0, 500),
       verificationClass: cls,
       evidenceBound: cls === 'evidence-verified',
     };
   }
   if (name === 'add_graph_node' && args?.type === 'finding' && args?.status === 'confirmed') {
+    // Legacy-verified requires reproduction steps: a confirmed label
+    // alone (no evidence/steps text) is suspected, never a finding line.
+    const steps = String(args.evidence ?? args.reproduction ?? '').trim();
+    if (!steps) return null;
     return {
       label: String(args.label ?? '').slice(0, 200),
       severity: String(args.severity ?? 'info'),
-      evidence: String(args.evidence ?? '').slice(0, 300),
+      evidence: steps.slice(0, 300),
+      reproduction: steps.slice(0, 500),
       verificationClass: 'legacy-verified',
       evidenceBound: false,
     };
@@ -1244,32 +1250,36 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
       if (seen.has(key)) return;
       seen.add(key);
     }
-    bucket.push(`- **${severity ?? 'info'}** — ${label}${suffix}`);
+    const sev = ['critical', 'high', 'medium', 'low', 'info'].includes(String(severity ?? '').toLowerCase()) ? String(severity).toLowerCase() : 'info';
+    bucket.push(`- **${sev}** — ${escapeMdInline(label)}${suffix}`);
   };
   // Canonical records are already fingerprint-deduped: no title dedupe, so
   // line counts match the canonical class counts in the header.
   for (const r of verifiedRecords) {
     if (verificationClass(r) === 'evidence-verified') {
-      pushLine(evidenceLines, r.severity, r.title, `${r.target ? ` (${r.target})` : ''} [evidence-bound: blind treatment/control pair passed]`, false);
+      pushLine(evidenceLines, r.severity, r.title, `${r.target ? ` (${escapeMdInline(r.target)})` : ''} [evidence-bound: blind treatment/control pair passed]`, false);
     } else if (verificationClass(r) === 'evidence-candidate') {
-      pushLine(candidateLines, r.severity, r.title, `${r.target ? ` (${r.target})` : ''} [evidence-candidate: captured proof + reproduced retest, blind check not passed — not confirmed]`, false);
+      pushLine(candidateLines, r.severity, r.title, `${r.target ? ` (${escapeMdInline(r.target)})` : ''} [evidence-candidate: captured proof + reproduced retest, blind check not passed — not confirmed]`, false);
     } else {
-      pushLine(legacyLines, r.severity, r.title, `${r.target ? ` (${r.target})` : ''} [legacy-verified: self-attested reproduction, no captured proof]`, false);
+      pushLine(legacyLines, r.severity, r.title, `${r.target ? ` (${escapeMdInline(r.target)})` : ''} [legacy-verified: self-attested reproduction, no captured proof]`, false);
     }
   }
   if (!evidenceLines.length && !candidateLines.length && !legacyLines.length) {
-    for (const n of nodes.filter((x) => x.status === 'confirmed')) {
-      pushLine(legacyLines, n.severity, n.label, `${n.evidence ? ` (${String(n.evidence).slice(0, 200)})` : ''} [legacy-verified: self-attested War Room node, no captured proof]`);
+    for (const n of nodes.filter((x) => x.status === 'confirmed' && String(x.evidence ?? '').trim())) {
+      pushLine(legacyLines, n.severity, n.label, `${n.evidence ? ` (${escapeMdInline(String(n.evidence).slice(0, 200))})` : ''} [legacy-verified: self-attested War Room node, no captured proof]`);
     }
   }
   if (!evidenceLines.length && !candidateLines.length && !legacyLines.length) {
     for (const f of findings ?? []) {
       if (f.reportPath) continue; // a report is not a finding (hunt-4 fix)
-      if (f.verificationClass === 'evidence-verified' || f.evidenceBound === true) {
-        pushLine(evidenceLines, f.severity, f.label, ' [evidence-bound: blind treatment/control pair passed]');
-      } else if (f.verificationClass === 'evidence-candidate') {
+      const hasSteps = Boolean(String(f.reproduction ?? f.evidence ?? '').trim());
+      if (!hasSteps) continue; // a claimed class without steps proves nothing
+      if (f.verificationClass === 'evidence-candidate') {
         pushLine(candidateLines, f.severity, f.label, ' [evidence-candidate: blind check not passed — not confirmed]');
       } else {
+        // Checkpoint claims of evidence-verified carry no bound proof in
+        // the checkpoint itself: downgrade to legacy display, never count
+        // as evidence-bound without the canonical record.
         pushLine(legacyLines, f.severity, f.label, ' [legacy-verified: self-attested reproduction, no captured proof]');
       }
     }

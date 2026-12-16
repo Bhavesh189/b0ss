@@ -29,6 +29,15 @@
 import crypto from 'node:crypto';
 import { canonicalizeTarget, hashValue, templatePath } from './huntGraph.js';
 import { errors } from '../lib/errors.js';
+import { redactSecrets } from '../lib/redact.js';
+
+/** Model text in a report: markdown-escaped + secret-redacted, one line. */
+export function escapeReportText(value) {
+  return redactSecrets(String(value ?? ''))
+    .replace(/\s+/g, ' ')
+    .replace(/([\\`*_{}\[\]()#+!|>~<])/g, '\\$1')
+    .trim();
+}
 
 export const AUTHZ_ACTORS = ['unauth', 'A', 'B', 'admin'];
 export const AUTHZ_FRONTIER_ACTORS = ['unauth', 'A', 'B'];
@@ -218,7 +227,10 @@ export function resourceKeyFor({ host, pathTemplate, params = [], method = 'GET'
 
 /** Code-derived expectations; explicit overrides win per actor. */
 export function deriveExpected(resource) {
-  const { ownerActor = 'unknown', sensitivity = 'unknown', functionKind = 'unknown' } = resource ?? {};
+  const { ownerActor = 'unknown', functionKind = 'unknown' } = resource ?? {};
+  // Code-verified sensitivity wins over the model-declared label once a
+  // resource carries one; a bare declaration is an assertion, not proof.
+  const sensitivity = resource?.effectiveSensitivity ?? resource?.sensitivity ?? 'unknown';
   let expected;
   if (functionKind === 'admin-function') {
     expected = { unauth: 'deny', A: 'deny', B: 'deny', admin: 'allow' };
@@ -235,7 +247,9 @@ export function deriveExpected(resource) {
     expected = { unauth: 'unknown', A: 'unknown', B: 'unknown', admin: 'unknown' };
   }
   for (const [actor, value] of Object.entries(resource?.expectedOverrides ?? {})) {
-    if (AUTHZ_ACTORS.includes(actor) && ['allow', 'deny', 'unknown'].includes(value)) expected[actor] = value;
+    // Overrides may only tighten (allow/unknown -> deny). A model can
+    // never override a deny into an allow and waive its own leak.
+    if (AUTHZ_ACTORS.includes(actor) && value === 'deny') expected[actor] = 'deny';
   }
   return expected;
 }
@@ -293,6 +307,7 @@ export function upsertResourceIn(graph, {
       objectRef: url ? objectRefFor(url, finalPath, slot, objectParam) : (slot ? { kind: slot.kind, name: slot.name, valueHash: null } : null),
       ownerActor: OWNER_ACTORS.includes(ownerActor) ? ownerActor : 'unknown',
       sensitivity: SENSITIVITIES.includes(sensitivity) ? sensitivity : 'unknown',
+      effectiveSensitivity: 'unknown', sensitivityVerified: false, sensitivityBasis: 'declared-unverified',
       expectedOverrides: {},
       basis: basis ?? (declared ? 'declared' : 'discovered'),
       declared,
@@ -460,30 +475,89 @@ function transition(cell, to, at, why) {
   cell.state = to;
 }
 
+
+function obsDenied(obs) {
+  return Boolean(obs) && (obs.status === 401 || obs.status === 403
+    || obs.dataClass === 'login'
+    || (obs.status >= 200 && obs.status < 300 && (obs.dataClass === 'empty' || obs.dataClass === 'error')));
+}
+function obsData(obs) {
+  return Boolean(obs) && obs.status >= 200 && obs.status < 300
+    && ['owner', 'own', 'public'].includes(obs.dataClass);
+}
+
+/**
+ * Sensitivity verified in code from observations, never from the model's
+ * declaration alone:
+ *  private — owner gets data, unauth is denied;
+ *  public  — unauth gets the same non-sensitive data as the owner/A;
+ *  shared  — A and B each get their own different data, unauth denied.
+ * Anything else is 'unknown' and blocks completion accounting.
+ */
+export function verifiedSensitivityFor(graph, resource) {
+  const authz = ensureAuthz(graph);
+  const obsOf = (actor) => {
+    const cell = authz.cells[`${resource.key}|${actor}`];
+    return cell ? latestGoodObs(cell) : null;
+  };
+  const unauth = obsOf('unauth');
+  const a = obsOf('A');
+  const b = obsOf('B');
+  const owner = (resource.ownerActor === 'A' || resource.ownerActor === 'B')
+    ? obsOf(resource.ownerActor) : a;
+  if (obsData(unauth) && owner && obsData(owner)
+    && (unauth.dataSameAsOwner || (unauth.bodyHash && unauth.bodyHash === owner.bodyHash))
+    && !(unauth.sensitiveFieldNames?.length)) {
+    return 'public';
+  }
+  if (obsData(a) && obsData(b) && !b.dataSameAsOwner
+    && a.bodyHash && b.bodyHash && a.bodyHash !== b.bodyHash && obsDenied(unauth)) {
+    return 'shared';
+  }
+  if (obsData(owner) && obsDenied(unauth)) return 'private';
+  return 'unknown';
+}
+
 /** Reclassify every cell of a resource from stored observations (no requests). */
 export function reclassifyResourceIn(graph, resourceKey, { at = null } = {}) {
   const authz = ensureAuthz(graph);
   const resource = authz.resources[resourceKey];
   if (!resource) return null;
-  resource.expected = deriveExpected(resource);
   const ownerCell = (resource.ownerActor === 'A' || resource.ownerActor === 'B')
     ? authz.cells[`${resourceKey}|${resource.ownerActor}`] : null;
   // Reference for sensitive-field overlap: declared owner, else actor A.
   const ownerObs = (ownerCell ? latestGoodObs(ownerCell) : null)
     ?? (authz.cells[`${resourceKey}|A`] ? latestGoodObs(authz.cells[`${resourceKey}|A`]) : null);
   // Collection own-data reclassification: B allowed with B's OWN data on a
-  // collection means shared surface, not a leak — record provenance.
+  // collection means shared surface, not a leak — but only once unauth
+  // denied verifies it is not simply public. Record provenance.
   const bCell = authz.cells[`${resourceKey}|B`];
   const bObs = bCell ? latestGoodObs(bCell) : null;
+  const unauthCell = authz.cells[`${resourceKey}|unauth`];
+  const unauthObs = unauthCell ? latestGoodObs(unauthCell) : null;
   if (resource.functionKind === 'collection' && bObs && bObs.status >= 200 && bObs.status < 300
-    && bObs.dataClass === 'own' && !bObs.dataSameAsOwner
+    && bObs.dataClass === 'own' && !bObs.dataSameAsOwner && obsDenied(unauthObs)
     && (resource.sensitivity === 'private' || resource.sensitivity === 'unknown')) {
     resource.sensitivity = 'shared';
     if (resource.ownerActor === 'A' || resource.ownerActor === 'B') resource.ownerActor = 'shared';
     resource.basis = 'collection-own-data';
     boundedPush(resource.provenance, { at: nowIso(at), source: 'authz-matrix', basis: 'collection-own-data' }, AUTHZ_CAPS.provenancePerResource);
-    resource.expected = deriveExpected(resource);
   }
+  // Code-verified sensitivity drives expectations; the declared label
+  // alone never does. A verified label that contradicts the declaration
+  // wins (declared public + sensitive owner data is not public).
+  const verified = verifiedSensitivityFor(graph, resource);
+  resource.effectiveSensitivity = verified;
+  resource.sensitivityVerified = verified !== 'unknown' && verified === resource.sensitivity;
+  resource.sensitivityBasis = verified === 'unknown'
+    ? 'declared-unverified'
+    : verified === resource.sensitivity ? 'code-observed' : 'code-observed-overrides-declared';
+  if (verified !== 'unknown' && resource.sensitivity === 'unknown') {
+    resource.sensitivity = verified;
+    resource.sensitivityVerified = true;
+    resource.sensitivityBasis = 'code-observed';
+  }
+  resource.expected = deriveExpected(resource);
   for (const actor of AUTHZ_FRONTIER_ACTORS) {
     const cell = authz.cells[`${resourceKey}|${actor}`];
     if (!cell) continue;
@@ -538,7 +612,7 @@ export function recordObservationIn(graph, resourceKey, actorLabel, obs = {}, { 
 export function closeAuthzCellsIn(graph, { resourceKey = null, url = null, method = 'GET', actor = null, reason = null, at = null } = {}) {
   const authz = ensureAuthz(graph);
   const cleanReason = clean(reason, 500);
-  if (cleanReason.length < 3) throw errors.validation('A reason is required to close authz matrix cells (why does this not apply, or what blocks it?)');
+  if (cleanReason.length < 12) throw errors.validation('A concrete reason (12+ chars) is required to close authz matrix cells (why does this not apply, or what blocks it?)');
   let key = resourceKey;
   if (!key && url) {
     const canon = canonicalizeTarget(url, { method });
@@ -552,6 +626,23 @@ export function closeAuthzCellsIn(graph, { resourceKey = null, url = null, metho
   if (!resource) throw errors.notFound('Authz resource');
   const actors = actor ? [normalizeAuthzActor(actor)] : AUTHZ_FRONTIER_ACTORS;
   if (actors.some((a) => !a || a === 'admin')) throw errors.validation(`Unknown authz actor: ${actor}`);
+  // Leak/suspected and stale cells can never be closed away: a leak is
+  // resolved by a passed blind check (or a fresh denied observation), a
+  // stale cell by retesting. Closing only accounts for unknown cells
+  // that genuinely cannot be tested (e.g. no account B).
+  for (const a of actors) {
+    const cell = authz.cells[`${key}|${a}`];
+    if (!cell) continue;
+    if (cell.state === 'leak' || cell.state === 'suspected') {
+      throw errors.validation(`Authz cell ${a} is ${cell.state} (unverified) and cannot be closed with a reason — run verify_finding with a blind treatment/control pair or retest until it is denied/allowed`);
+    }
+    if (cellIsStale(graph, cell)) {
+      throw errors.validation(`Authz cell ${a} is stale and cannot be closed with a reason — retest it fresh`);
+    }
+    if (cell.state !== 'unknown') {
+      throw errors.validation(`Authz cell ${a} is ${cell.state} and cannot be closed — closing only accounts for unknown cells that cannot be tested`);
+    }
+  }
   let closed = 0;
   for (const a of actors) {
     const cell = authz.cells[`${key}|${a}`];
@@ -586,10 +677,11 @@ export function cellIsFresh(graph, cell, now = Date.now()) {
   return !cellIsStale(graph, cell, now);
 }
 
-function nextTier(graph, resource, cell) {
-  if (cell.closeReason) return null;
+function nextTier(graph, resource, cell, now = Date.now()) {
   if (cell.state === 'leak') return 0;
   if (cell.state === 'suspected') return 1;
+  if (cellIsStale(graph, cell, now) && latestGoodObs(cell)) return 2;
+  if (cell.closeReason) return null;
   if (cell.state === 'unknown') {
     return resource.sensitivity === 'private' && resource.declared ? 2 : 3;
   }
@@ -606,7 +698,7 @@ export function authzNext(graph, { limit = 3, now = Date.now() } = {}) {
   for (const cell of Object.values(authz.cells)) {
     const resource = authz.resources[cell.resourceKey];
     if (!resource) continue;
-    const tier = nextTier(graph, resource, cell);
+    const tier = nextTier(graph, resource, cell, now);
     if (tier == null) continue;
     candidates.push({ cell, resource, tier });
   }
@@ -671,47 +763,97 @@ export function authzBrief(graph, { now = Date.now() } = {}) {
 }
 
 /**
- * Completion guard: blocks ONLY on (a) leak/suspected cells neither linked
- * to a finding nor closed with a reason, or (b) declared-private unknown
- * B/unauth cells where that actor is registered. Undeclared unknowns are
- * a brief nudge, never a block.
+ * Completion guard. Blocks on:
+ *  (a) leak/suspected cells not linked by a PASSED blind check — a
+ *      failed/blocked blind attempt never links or waives, and closing
+ *      never waives a leak/suspected cell;
+ *  (b) stale cells (credential epoch changed or observation >72h) in
+ *      any state — stale allowed/denied proves nothing today;
+ *  (c) unknown cells, including actor A / the declared owner (the
+ *      reference actor is not optional) and discovered candidates;
+ *  (d) resources whose sensitivity is unknown or only model-asserted
+ *      (declared but not code-verified from observations).
+ * Unknown cells may be accounted for by closing with a concrete reason
+ * (e.g. no account B); leak/suspected/stale may not.
  */
 export function authzCompletionBlockers(graph, { now = Date.now() } = {}) {
   const authz = ensureAuthz(graph);
   const leakSuspected = [];
   const unknownPrivate = [];
+  const stale = [];
+  const unknown = [];
+  const sensitivity = [];
+  const resourceHasCellBlocker = new Set();
+  const entry = (resource, cell, state = cell.state) => ({
+    resourceKey: resource.key, host: resource.host, pathTemplate: resource.pathTemplate,
+    method: resource.method, actor: cell.actor, state,
+  });
   for (const cell of Object.values(authz.cells)) {
-    if (cell.closeReason) continue;
     const resource = authz.resources[cell.resourceKey];
     if (!resource) continue;
-    const linked = Boolean(cell.findingFingerprint || resource.findingFingerprint);
-    if ((cell.state === 'leak' || cell.state === 'suspected') && !linked) {
-      leakSuspected.push({ resourceKey: resource.key, host: resource.host, pathTemplate: resource.pathTemplate, method: resource.method, actor: cell.actor, state: cell.state });
-    } else if (cell.state === 'unknown' && resource.declared && resource.sensitivity === 'private'
-      && (cell.actor === 'B' || cell.actor === 'unauth') && actorRegistered(graph, cell.actor)) {
-      unknownPrivate.push({ resourceKey: resource.key, host: resource.host, pathTemplate: resource.pathTemplate, method: resource.method, actor: cell.actor, state: cell.state });
+    const linkedPassed = cell.blindOutcome === 'passed'
+      && Boolean(cell.findingFingerprint || resource.findingFingerprint);
+    if ((cell.state === 'leak' || cell.state === 'suspected') && !linkedPassed) {
+      leakSuspected.push(entry(resource, cell));
+      resourceHasCellBlocker.add(resource.key);
+    } else if (cellIsStale(graph, cell, now) && latestGoodObs(cell) && !linkedPassed) {
+      stale.push(entry(resource, cell, 'stale'));
+      resourceHasCellBlocker.add(resource.key);
+    } else if (cell.state === 'unknown' && !cell.closeReason) {
+      const declaredPrivate = resource.declared && resource.sensitivity === 'private';
+      const isOwner = cell.actor === resource.ownerActor
+        || (resource.ownerActor === 'unknown' && cell.actor === 'A');
+      if (declaredPrivate && (isOwner || actorRegistered(graph, cell.actor))) {
+        unknownPrivate.push(entry(resource, cell));
+      } else {
+        unknown.push(entry(resource, cell));
+      }
+      resourceHasCellBlocker.add(resource.key);
     }
   }
-  const count = leakSuspected.length + unknownPrivate.length;
-  return { blocks: count > 0, count, leakSuspected, unknownPrivate, now };
+  for (const resource of Object.values(authz.resources)) {
+    if (resourceHasCellBlocker.has(resource.key)) continue;
+    const effective = resource.effectiveSensitivity ?? 'unknown';
+    const hasObs = AUTHZ_FRONTIER_ACTORS.some((actor) => {
+      const cell = authz.cells[`${resource.key}|${actor}`];
+      return cell && latestGoodObs(cell);
+    });
+    const allClosed = AUTHZ_FRONTIER_ACTORS.every((actor) => authz.cells[`${resource.key}|${actor}`]?.closeReason);
+    if (allClosed) continue;
+    if (effective === 'unknown' && resource.functionKind !== 'admin-function' && (resource.declared || hasObs)) {
+      sensitivity.push({
+        resourceKey: resource.key, host: resource.host, pathTemplate: resource.pathTemplate,
+        method: resource.method, actor: null, state: 'sensitivity-unverified',
+      });
+    }
+  }
+  const count = leakSuspected.length + unknownPrivate.length + stale.length
+    + unknown.length + sensitivity.length;
+  return { blocks: count > 0, count, leakSuspected, unknownPrivate, stale, unknown, sensitivity, now };
 }
 
 export function authzNudgeText(blockers) {
   if (!blockers?.blocks) return '';
-  const items = [...blockers.leakSuspected, ...blockers.unknownPrivate].slice(0, 5)
-    .map((b) => `${b.method} ${b.host}${b.pathTemplate} [${b.actor}:${b.state}]`).join(' · ');
-  return `[system] The authorization matrix is not accounted for: ${blockers.count} cell(s) block completion (${items}). Leak/suspected cells are unverified matrix signals, not findings — run verify_finding with a blind treatment/control pair, or close the cell with authz_matrix close and a concrete reason. Declared-private unknown cells must be tested with differential_test (declare owner/sensitivity) or closed with a reason. Do not call hunt_complete until these are resolved.`;
+  const items = [...blockers.leakSuspected, ...blockers.unknownPrivate,
+    ...(blockers.stale ?? []), ...(blockers.sensitivity ?? []), ...(blockers.unknown ?? [])]
+    .slice(0, 5)
+    .map((b) => `${b.method} ${b.host}${b.pathTemplate} [${b.actor ?? '-'}:${b.state}]`).join(' · ');
+  return `[system] The authorization matrix is not accounted for: ${blockers.count} cell(s) block completion (${items}). Leak/suspected cells are unverified matrix signals, not findings — run verify_finding with a blind treatment/control pair (a failed/blocked blind attempt does not waive them), or retest until denied. Stale cells must be retested fresh. Unknown cells (including actor A) must be tested with differential_test (declare owner/sensitivity; sensitivity is verified in code from observations) or closed with authz_matrix close and a concrete reason. Do not call hunt_complete until these are resolved.`;
 }
 
 // ---------------------------------------------------------------------------
 // Discovery (candidates only — sensitivity stays unknown until declared)
 // ---------------------------------------------------------------------------
 
+const STATIC_ASSET_RE = /\.(css|js|mjs|map|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|mp4|webp|avif)$/i;
+const NON_AUTHZ_PATH_RE = /^\/(health|healthz|ready|live|ping|favicon\.ico|robots\.txt|sitemap\.xml)(\/|$)/i;
+
 function isCandidateAsset(asset) {
   if (!asset || asset.kind !== 'endpoint') return false;
-  if (/\{(id|uuid|hex|token)\}/.test(asset.pathTemplate ?? '')) return true;
-  if ((asset.params ?? []).some((p) => ID_PARAM_RE.test(p))) return true;
-  return String(asset.pathTemplate ?? '').split('/').some((s) => ADMIN_SEGMENT_RE.test(s));
+  const path = String(asset.pathTemplate ?? '/');
+  if (path === '/' && !(asset.params ?? []).length) return false;
+  if (STATIC_ASSET_RE.test(path) || NON_AUTHZ_PATH_RE.test(path)) return false;
+  return true;
 }
 
 /** Ingest endpoint assets as matrix candidates. Known-host guard + caps + dedup. */
@@ -783,11 +925,14 @@ export function blindFeederFor(graph, resourceKey, actor) {
 
 /**
  * Record a blind outcome against matching leak/suspected cells. Match by
- * evidence id, else canonical target + treatment actor. Pass keeps leak +
- * blindOutcome + fingerprint; fail downgrades leak -> suspected. Blocked /
- * error outcomes are recorded without downgrading. No judgement changes.
+ * evidence id, else canonical target (host + path template + params +
+ * method) + treatment actor. ONLY a passed blind check links a finding
+ * fingerprint and accounts for the cell. A failed attempt clears any
+ * prior link and downgrades leak -> suspected (still blocking). Blocked
+ * / error attempts record the outcome only — they never set a
+ * fingerprint and never waive the cell.
  */
-export function applyBlindOutcomeIn(graph, { target = null, actor = null, outcome = null, fingerprint = null, evidenceIds = [], at = null } = {}) {
+export function applyBlindOutcomeIn(graph, { target = null, actor = null, outcome = null, fingerprint = null, evidenceIds = [], method = null, at = null } = {}) {
   const authz = ensureAuthz(graph);
   if (!outcome) return { updated: 0 };
   const canon = target ? canonicalizeTarget(target) : null;
@@ -797,17 +942,30 @@ export function applyBlindOutcomeIn(graph, { target = null, actor = null, outcom
     if (cell.state !== 'leak' && cell.state !== 'suspected') continue;
     const resource = authz.resources[cell.resourceKey];
     if (!resource) continue;
+    if (treatmentActor && cell.actor !== treatmentActor) continue;
     const obs = latestGoodObs(cell);
     const byEvidence = evidenceIds.length && obs?.evidenceRef?.id && evidenceIds.includes(obs.evidenceRef.id);
     const byTarget = canon && treatmentActor && cell.actor === treatmentActor
-      && resource.host === canon.host && resource.pathTemplate === canon.pathTemplate;
+      && resource.host === canon.host && resource.pathTemplate === canon.pathTemplate
+      && [...(resource.params ?? [])].sort().join('&') === [...canon.params].sort().join('&')
+      && (!method || resource.method === String(method).toUpperCase());
     if (!byEvidence && !byTarget) continue;
-    cell.blindOutcome = outcome;
-    if (fingerprint) {
-      cell.findingFingerprint = fingerprint;
-      resource.findingFingerprint = fingerprint;
+    if (outcome === 'passed') {
+      cell.blindOutcome = 'passed';
+      if (fingerprint) {
+        cell.findingFingerprint = fingerprint;
+        resource.findingFingerprint = fingerprint;
+      }
+    } else if (outcome === 'failed') {
+      cell.blindOutcome = 'failed';
+      cell.findingFingerprint = null;
+      if (resource.findingFingerprint === fingerprint || !fingerprint) resource.findingFingerprint = null;
+      if (cell.state === 'leak') transition(cell, 'suspected', at, 'blind-failed');
+    } else {
+      // blocked / error: no link, no waiver, no downgrade. A prior
+      // passed link stands (that attempt did pass).
+      if (cell.blindOutcome !== 'passed') cell.blindOutcome = outcome;
     }
-    if (outcome === 'failed' && cell.state === 'leak') transition(cell, 'suspected', at, 'blind-failed');
     cell.updatedAt = nowIso(at);
     updated += 1;
   }
@@ -826,6 +984,8 @@ export function publicAuthzView(graph, { limit = 100, now = Date.now() } = {}) {
       method: resource.method, functionKind: resource.functionKind,
       objectSlot: resource.objectSlot ? { kind: resource.objectSlot.kind, name: resource.objectSlot.name } : null,
       ownerActor: resource.ownerActor, sensitivity: resource.sensitivity,
+      effectiveSensitivity: resource.effectiveSensitivity ?? 'unknown',
+      sensitivityVerified: Boolean(resource.sensitivityVerified),
       expected: resource.expected ?? deriveExpected(resource),
       basis: resource.basis, declared: Boolean(resource.declared),
       findingLinked: Boolean(resource.findingFingerprint),
@@ -865,7 +1025,7 @@ export function authzReportAppendix(graph, { now = Date.now() } = {}) {
     const resource = authz.resources[cell.resourceKey];
     if (!resource) continue;
     const verified = cell.blindOutcome === 'passed' && Boolean(cell.findingFingerprint || resource.findingFingerprint);
-    lines.push(`- ${resource.method} ${resource.host}${resource.pathTemplate} as ${cell.actor}: ${cell.state} — ${verified ? 'blind-passed linked finding' : 'UNVERIFIED (blind check not passed)'}${cell.closeReason ? ` (closed: ${cell.closeReason})` : ''}`);
+    lines.push(`- ${resource.method} ${escapeReportText(resource.host)}${escapeReportText(resource.pathTemplate)} as ${cell.actor}: ${cell.state} — ${verified ? 'blind-passed linked finding' : 'UNVERIFIED (blind check not passed)'}${cell.closeReason ? ` (closed: ${escapeReportText(cell.closeReason)})` : ''}`);
   }
   return lines.join('\n');
 }

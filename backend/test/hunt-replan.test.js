@@ -476,11 +476,11 @@ test('auto verify/blind/chain: findings, authz leaks, hypotheses all generate wo
   const plan = emptyPlan();
   const generated = generateIntents({
     findings: [
-      { fingerprint: 'f-confirmed', title: 'IDOR profile', target: 'https://api.example.com/users/42', bugClass: 'idor-access-control', verificationClass: 'evidence-verified' },
-      { fingerprint: 'f-confirmed-2', title: 'Open redirect', target: 'https://api.example.com/go', bugClass: 'ssrf', verificationClass: 'evidence-verified' },
-      { fingerprint: 'f-candidate', title: 'Candidate XSS', target: 'https://api.example.com/search', bugClass: 'xss', verificationClass: 'evidence-candidate', evidenceRefs: [{ id: 'ev1' }], retest: { outcome: 'reproduced' } },
-      { fingerprint: 'f-carried', title: 'Carried candidate', target: 'https://api.example.com/x', verificationClass: 'evidence-candidate', carriedReason: 'blind attempted twice, marker unstable; carried not confirmed' },
-      { fingerprint: 'f-legacy', title: 'Legacy claim', target: 'https://api.example.com/y', status: 'verified' },
+      { fingerprint: 'f-confirmed', title: 'IDOR profile', target: 'https://api.example.com/users/42', bugClass: 'idor-access-control', status: 'verified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_c1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', blind: true }, blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_c1', checks: { scopeChecked: true } } },
+      { fingerprint: 'f-confirmed-2', title: 'Open redirect', target: 'https://api.example.com/go', bugClass: 'ssrf', status: 'verified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_c2', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', blind: true }, blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_c2', checks: { scopeChecked: true } } },
+      { fingerprint: 'f-candidate', title: 'Candidate XSS', target: 'https://api.example.com/search', bugClass: 'xss', status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev1', hash: 'h', tool: 'http_fetch' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } },
+      { fingerprint: 'f-carried', title: 'Carried candidate', target: 'https://api.example.com/x', status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev1', hash: 'h', tool: 'http_fetch' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } }, carriedReason: 'blind attempted twice, marker unstable; carried not confirmed' },
+      { fingerprint: 'f-legacy', title: 'Legacy claim', target: 'https://api.example.com/y', status: 'verified', reproduction: 'steps', reproduced: true },
       { fingerprint: 'f-suspected', title: 'Suspected SSRF', target: 'https://api.example.com/fetch', severity: 'high' },
     ],
     authzNext: [{

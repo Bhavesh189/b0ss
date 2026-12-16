@@ -684,7 +684,7 @@ export function buildTools(ctx) {
 
     tool(
       'verify_finding',
-      'Record a candidate finding and say whether you reproduced it. Verification classes: (1) evidence-verified (the only confirmed class): pass evidenceRefs captured as the claimed actor, retest {url, method, headers/body or vaultRef} for the bound request, AND blind {actor, control, marker, param?} — B0SS runs a code-judged treatment/control pair (treatment replay must return the bound status with your specific marker present; the code-built control — strip-auth, mutate-id, drop-param or benign-value — must NOT contain the marker). For access-control/auth-session, include differential_test refs for actor A (reference) and unauth/B (treatment). State-changing methods are judged from differential artefacts only, never replayed. Max 3 blind attempts per finding per hunt; the latest attempt wins. (2) evidence-candidate: captured evidence + reproduced retest but no passed blind check — NOT confirmed. (3) legacy-verified: reproduced=true AND steps with no captured proof — self-attested only. Anything else is UNVERIFIED/suspected. Only blind-passed evidence-verified findings teach the learning memory.',
+      'Record a candidate finding and say whether you reproduced it. Verification classes: (1) evidence-verified (the only confirmed class): pass evidenceRefs captured as the claimed actor, retest {url, method, headers/body or vaultRef} for the bound request, AND blind {actor, control, marker, param?} — B0SS runs a code-judged treatment/control pair (treatment replay must return the bound status with your specific marker present; the code-built control — strip-auth, mutate-id, drop-param or benign-value — must NOT contain the marker). strip-auth/mutate-id require differential_test refs for actor A (reference, exact same object, marker present) and B/unauth (treatment) under ANY family label — own-object access never confirms. drop-param/benign-value only prove input-driven families bound to the payload parameter; plain reflection is not XSS. POST/state-changing methods and TRACE are judged from differential artefacts only, never replayed live. Max 3 blind attempts per finding per hunt; the latest attempt wins. (2) evidence-candidate: captured evidence + reproduced retest but no passed blind check — NOT confirmed. (3) legacy-verified: reproduced=true AND steps with no captured proof — self-attested only. Anything else is UNVERIFIED/suspected. Only blind-passed evidence-verified findings teach the learning memory.',
       obj(
         {
           title: str('Finding title, e.g. "Reflected XSS on search"'),
@@ -776,10 +776,10 @@ export function buildTools(ctx) {
         };
         if (args.blind) {
           if (!request.url) return { ok: false, code: 'validation', error: 'A blind check needs the bound request URL (retest.url or target).' };
-          const fingerprint = findingFingerprint({ bugClass: args.bugClass ?? null, target: args.target ?? request.url, title: args.title });
+          const fingerprint = findingFingerprint({ bugClass: args.bugClass ?? null, target: args.target ?? request.url, title: args.title, method: request.method, param: args.blind?.param ?? null });
           const existingRecords = chatId ? await listFindings(userId, chatId).catch(() => []) : [];
           const existing = existingRecords.find((r) => r.kind === 'finding'
-            && (r.fingerprint ?? findingFingerprint(r)) === fingerprint);
+            && (r.fingerprint ?? findingFingerprint({ ...r, method: r.method ?? r.retest?.method ?? null, param: r.param ?? null })) === fingerprint);
           const priorAttempts = existing?.blindAttempts?.length ?? (existing?.blindCheck ? 1 : 0);
           // Code-run treatment/control pair. A forbidden hop throws and is
           // surfaced, never recorded; every other outcome is recorded with
@@ -806,7 +806,7 @@ export function buildTools(ctx) {
           // methods are never replayed as a fallback.
           if (!retestRecord && args.retest
             && !(blindCheck.reasons ?? []).some((r) => r.startsWith('vault-'))
-            && ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'POST'].includes(request.method)) {
+            && ['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
             retestRecord = await plainRetest();
           }
         } else if (args.retest) {
@@ -826,6 +826,8 @@ export function buildTools(ctx) {
           retest: retestRecord,
           blindCheck,
           requireEvidenceGate: evidenceBound,
+          method: request.method,
+          param: args.blind?.param ?? null,
         });
         // A non-suspected finding becomes a graph finding node (anchored,
         // deduped), provenance carrying its honest verification class.
@@ -847,7 +849,8 @@ export function buildTools(ctx) {
             target: request.url ?? args.target,
             actor: blindCheck.claimActor ?? args.blind?.actor,
             outcome: blindCheck.outcome,
-            fingerprint: record.fingerprint ?? findingFingerprint({ bugClass: args.bugClass ?? null, target: args.target ?? request.url, title: args.title }),
+            method: request.method,
+            fingerprint: record.fingerprint ?? findingFingerprint({ bugClass: args.bugClass ?? null, target: args.target ?? request.url, title: args.title, method: request.method, param: args.blind?.param ?? null }),
             evidenceIds: validRefs.map((r) => r.id),
           })).catch(() => null);
         }
@@ -1533,6 +1536,16 @@ export function buildTools(ctx) {
         // state. A model-supplied appendix section is stripped first so
         // it can never spoof intent/verdict/spend/predicate numbers.
         let body = String(markdown ?? '').replace(/\n## Supervisor appendix[\s\S]*$/, '');
+        // Code-written verification banner + secret/PII redaction: model
+        // markdown can never spoof the verification classes or carry
+        // credentials/PII into the shared report.
+        try {
+          const { listFindings, countFindings, redactReportText } = await import('./verification.js');
+          const records = chatId ? await listFindings(userId, chatId).catch(() => []) : [];
+          const counts = countFindings(records).verificationClasses;
+          const banner = `> B0SS verification (code-derived): evidence-verified ${counts.evidenceVerified} · evidence-candidate ${counts.evidenceCandidate} · legacy-verified ${counts.legacyVerified} · suspected/unverified ${counts.suspected}. Only evidence-verified (blind treatment/control pair passed) is a confirmed bug; the draft below is model-written and is not proof.`;
+          body = `${banner}\n\n${redactReportText(body.trim())}\n`;
+        } catch { /* banner is additive; the report still writes */ }
         try {
           const { loadGraph } = await import('./huntGraph.js');
           const { reportAppendix } = await import('./huntObservability.js');
