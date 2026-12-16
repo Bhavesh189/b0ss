@@ -79,7 +79,7 @@ export const CLASS_RANK = Object.freeze({
 export const TESTING_TOOLS = new Set([
   'http_fetch', 'http_probe', 'browser_open', 'analyze_js', 'discover_params',
   'differential_test', 'run_command', 'run_script', 'port_scan', 'tls_check',
-  'dns_lookup', 'subdomain_enum', 'verify_finding',
+  'dns_lookup', 'subdomain_enum', 'verify_finding', 'record_reproduction',
 ]);
 const CONSULT_TOOLS = new Set(['get_playbook']);
 /** Intent kinds whose success requires a testing tool to have run. */
@@ -159,7 +159,10 @@ export function activityRelevantForIntent(intent, act) {
       || ['http_probe', 'analyze_js', 'discover_params', 'http_fetch', 'run_command', 'run_script'].includes(act.tool);
   }
   if (['verify', 'blind', 'chain'].includes(kind)) {
-    return ['verify_finding', 'differential_test', 'http_fetch', 'browser_open', 'http_probe'].includes(act.tool);
+    return ['verify_finding', 'differential_test', 'http_fetch', 'browser_open', 'http_probe', 'record_reproduction'].includes(act.tool);
+  }
+  if (kind === 'report') {
+    return ['record_reproduction', 'browser_open', 'http_fetch'].includes(act.tool);
   }
   if (kind === 'authz-cell') return !RECON_ONLY_TOOLS.has(act.tool);
   const family = FAMILY_ALIASES[String(intent.family ?? '').toLowerCase()]
@@ -611,12 +614,14 @@ export function reviewResult(intent, evidence = {}) {
   const earlyToolLog = asArray(ev.toolLog ?? result.toolLog)
     .map(normalizeToolLogEntry).filter(Boolean);
   const okTool = (names) => earlyToolLog.some((t) => t.ok && names.includes(t.tool));
+  const mediaAttempted = intent?.source === 'finding-media'
+    && earlyToolLog.some((t) => t.tool === 'record_reproduction');
   const waiverToolEvidence = outcome === 'blocked'
-    ? okTool(['mark_asset_blocked', 'close_frontier_cells', 'authz_matrix', 'record_browse_observation'])
+    ? okTool(['mark_asset_blocked', 'close_frontier_cells', 'authz_matrix', 'record_browse_observation']) || mediaAttempted
     : outcome === 'scope-refused'
       ? earlyDecisions.some((d) => d.decision === 'refused')
       : outcome === 'dropped'
-        ? okTool(['drop_lead', 'close_frontier_cells', 'authz_matrix', 'record_hypothesis', 'mark_asset_blocked', 'record_browse_observation'])
+        ? okTool(['drop_lead', 'close_frontier_cells', 'authz_matrix', 'record_hypothesis', 'mark_asset_blocked', 'record_browse_observation']) || mediaAttempted
         : false;
   const honestBlock = ['blocked', 'scope-refused', 'dropped'].includes(outcome)
     && concreteReason(result.closeReason ?? result.summary, 40)
@@ -851,6 +856,7 @@ export function reviewResult(intent, evidence = {}) {
   } else if (claimsFinding && result.evidenceRefs.length === 0) {
     fail('no-evidence', 'result claims a finding/class but carries no bound evidenceRef');
   } else if (intent && ['verify', 'blind', 'chain'].includes(intent.kind)
+    && intent.source !== 'finding-media'
     && claimsDone && result.evidenceRefs.length === 0 && !honestBlock) {
     fail('no-evidence', `${intent.kind} intent closed without any bound evidenceRef`);
   } else if (result.evidenceRefs.length) {
@@ -874,6 +880,23 @@ export function reviewResult(intent, evidence = {}) {
     const newLead = outcome === 'lead' || outcome === 'new-lead' || Boolean(result.newLead);
     if (!closedWithReason && !newLead && outcome !== 'done') {
       fail('shallow', 'hypothesis/lead work must close confirmed/refuted with a reason, or hand back a new lead');
+    }
+  }
+
+  // --- elite media claim (Cycle 20) --------------------------------------
+  // Claiming a recording/screenshots as captured proof requires the
+  // record_reproduction tool in this worker's own log; prose about a
+  // recording that no tool captured is an overclaim. Honest negatives
+  // ("media not captured", "recording unavailable") are stripped first.
+  {
+    const summaryText = String(result.summary ?? '').toLowerCase()
+      .replace(/\b(not|no|never|without|unavailable|missing|failed)\b[^.]{0,50}?\b(recording|screen recording|screenshots?|media)\b/g, ' ');
+    const claimsMedia = /(screen recording|reproduction recording|recorded the reproduction|elite (report )?media|screenshots? (captured|attached|in the library))/.test(summaryText);
+    const mediaToolRan = earlyToolLog.some((t) => t.ok && t.tool === 'record_reproduction');
+    if (claimsMedia && !mediaToolRan && !honestBlock) {
+      fail('class-overclaim', 'summary claims captured reproduction media (recording/screenshots) but no successful record_reproduction call is in this worker tool log — media is captured by tool and bound by manifest, never by prose');
+    } else if (claimsMedia && mediaToolRan) {
+      pass('class-overclaim', 'media claim backed by a record_reproduction call in the tool log');
     }
   }
 

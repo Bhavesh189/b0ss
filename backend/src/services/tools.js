@@ -249,6 +249,7 @@ export const TARGET_FACING_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
   'discover_params', 'run_command', 'run_script', 'differential_test',
+  'record_reproduction',
 ]);
 /** Self-governed: they pass the governor into scopeCheckedFetch per hop. */
 const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test']);
@@ -256,7 +257,7 @@ const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test']);
 const SCOPE_CHECKED_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
-  'discover_params', 'differential_test',
+  'discover_params', 'differential_test', 'record_reproduction',
 ]);
 
 /**
@@ -307,6 +308,11 @@ export function workerToolAllowlist({ family = 'general', kind = null } = {}) {
     ?? WORKER_TOOL_ALLOWLISTS.general;
   const tools = new Set(base);
   if (kind === 'report') tools.add('write_report');
+  // Elite media recording rides only on verify intents (the planner's
+  // finding-media intent): every extra tool schema counts against the
+  // worker token-slice prompt estimate, so it never rides along on
+  // whole families or report workers.
+  if (kind === 'verify') tools.add('record_reproduction');
   if (kind === 'coverage') {
     // Coverage playbooks span families (e.g. subdomain-takeover needs
     // specialized recon tools whatever lane the intent landed in).
@@ -865,6 +871,8 @@ export function buildTools(ctx) {
           severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'], description: 'Default low' },
           target: str('Target URL or host'),
           evidence: str('What you saw: requests, responses, headers (no secrets)'),
+          impact: str('Impact of the bug for the elite report (optional; reviewer placeholder otherwise)'),
+          remediation: str('Remediation guidance for the elite report (optional; reviewer placeholder otherwise)'),
           reproduction: str('Exact steps to reproduce it, so anyone can re-run them'),
           reproduced: { type: 'boolean', description: 'true only if you actually reproduced it with those steps' },
           evidenceRefs: { type: 'array', description: 'Evidence references captured by http_fetch / browser_open / differential_test (the evidenceRef objects, or their ids)', items: { type: ['object', 'string'] } },
@@ -994,6 +1002,8 @@ export function buildTools(ctx) {
           target: args.target ?? null,
           evidence: args.evidence ?? '',
           reproduction: args.reproduction ?? '',
+          impact: args.impact ?? null,
+          remediation: args.remediation ?? null,
           reproduced: args.reproduced === true,
           evidenceRefs: evidenceBound ? validRefs : null,
           retest: retestRecord,
@@ -1047,12 +1057,89 @@ export function buildTools(ctx) {
           ...(blind ? { blindCheck: blind } : {}),
           ...(invalidRefs.length ? { invalidEvidenceRefs: invalidRefs } : {}),
           note: cls === 'evidence-verified'
-            ? `Evidence-verified and recorded — blind treatment/control pair passed on bound captured proof.${blindNote}`
+            ? `Evidence-verified and recorded — blind treatment/control pair passed on bound captured proof.${blindNote} Now capture elite report media with record_reproduction (findingId=${record.id}, reproduction steps + expect proof state) so the report carries the screen recording and key-step screenshots.`
             : cls === 'evidence-candidate'
               ? `Recorded as EVIDENCE-CANDIDATE — captured proof + reproduced retest, but the blind check has not passed, so this is NOT a confirmed bug. Supply blind {actor, control, marker} with the bound evidenceRefs to confirm it.${blindNote}${gateNote}`
               : cls === 'legacy-verified'
                 ? `Recorded as LEGACY-VERIFIED — self-attested reproduction with no captured proof. Not evidence-verified and not a confirmed bug; capture proof with http_fetch / browser_open / differential_test (pass its evidenceRef) and pass a blind check to upgrade it.${blindNote}`
                 : `Recorded as UNVERIFIED (suspected) — reproduce it before calling it a bug.${blindNote}${gateNote}`,
+        };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'record_reproduction',
+      'Capture elite report media for a finding: bounded browser session (<=120s, 1280x720) screen-recording the reproduction + key-step screenshots, hash-bound to the finding, in the Library. Call after verify_finding earns evidence-verified. expect names the proof state code must see; media is elite proof only when it matched AND the finding is evidence-verified — failed/partial attempts are labelled, never proof. In-scope only. Click/press steps need confirmOwnObject=true (own test account/objects, non-destructive). Filled values never stored; password/OTP/card fields blurred.',
+      obj({
+        findingId: str('Finding id from verify_finding (record.id)'),
+        url: str('Reproduction start URL (in scope, same host as the finding target)'),
+        steps: { type: 'array', description: 'Reproduction steps in order (max 30). Each: { action, selector?, value?, key?, url?, ms?, timeoutMs?, label? }. Actions: click, fill, type, press, goto, wait, waitForSelector.' },
+        actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Actor reproducing (match the blind claim actor for elite media)' },
+        expect: {
+          type: 'object',
+          description: 'Proof state code must see at the end: { textContains?, selector?, urlContains?, status? }. At least one is required for the media to count as reproduced.',
+          properties: {
+            textContains: str('Specific text visible only in the bug state'),
+            selector: str('CSS selector present only in the bug state'),
+            urlContains: str('Substring of the final URL in the bug state'),
+            status: { type: 'integer', description: 'Final navigation HTTP status' },
+          },
+          additionalProperties: false,
+        },
+        vaultRef: str('Optional "vault:<id>" secret sent as Authorization for the actor session'),
+        confirmOwnObject: { type: 'boolean', description: 'Required true when steps click/press (form-submit capable): confirms own test account/objects only, non-destructive' },
+        force: { type: 'boolean', description: 'Re-record even if an identical reproduction already exists' },
+      }, ['findingId', 'url']),
+      async (args) => {
+        if (!chatId) return { ok: false, code: 'no_hunt', error: 'record_reproduction needs a hunt chat so media binds to the finding.' };
+        const steps = Array.isArray(args.steps) ? args.steps : [];
+        const stateChanging = steps.some((st) => ['click', 'press'].includes(st?.action));
+        if (stateChanging && args.confirmOwnObject !== true) {
+          return {
+            ok: false, code: 'confirm_own_object_required',
+            error: 'These steps click/press and can submit forms. Pass confirmOwnObject=true only if this reproduction uses your own test account/objects and is non-destructive; otherwise use read-only steps (goto/wait/waitForSelector).',
+          };
+        }
+        await scopeTarget(args.url, 'GET');
+        const { listFindings, attachFindingMedia } = await import('./verification.js');
+        const records = await listFindings(userId, chatId).catch(() => []);
+        const finding = records.find((r) => r.kind === 'finding' && r.id === args.findingId);
+        if (!finding) {
+          return { ok: false, code: 'finding_not_found', error: `No finding ${args.findingId} in this hunt; verify_finding first, then record its reproduction.` };
+        }
+        let headers = null;
+        if (args.vaultRef) {
+          const secret = await resolveVaultRef(userId, args.vaultRef, hostOf(args.url));
+          headers = { Authorization: /^(Basic|Bearer|Token) /.test(secret) ? secret : `Bearer ${secret}` };
+        }
+        const { recordReproductionMedia } = await import('./huntMedia.js');
+        const out = await recordReproductionMedia(userId, chatId, {
+          finding,
+          url: args.url,
+          steps,
+          actor: args.actor ?? finding.blindCheck?.claimActor ?? null,
+          expect: args.expect ?? null,
+          headers,
+          force: args.force === true,
+          checkScope: async (u, method) => { await scopeTarget(u, method ?? 'GET'); await assertPublicHost(hostOf(u), { allowPrivate: false }); },
+        });
+        if (!out.ok) return out;
+        const updated = await attachFindingMedia(userId, chatId, finding.id, out.ref).catch(() => null);
+        // Captured proof page also lands as a redacted evidence artefact
+        // reference in the manifest network log; the media manifest is
+        // the binding record, so no extra artefact is minted here.
+        return {
+          ok: true,
+          deduped: out.deduped === true,
+          media: out.ref,
+          presentation: out.presentation,
+          outcome: out.manifest.outcome,
+          captureMethod: out.manifest.recording?.captureMethod ?? 'frame-sequence',
+          screenshots: (out.manifest.screenshots ?? []).length,
+          library: out.library ?? [],
+          finding: updated ? { id: updated.id, verificationClass: updated.verificationClass, mediaRefs: updated.mediaRefs } : null,
+          note: out.note,
         };
       },
       { action: true },
@@ -1861,7 +1948,9 @@ export function buildTools(ctx) {
         // Cycle 12: the supervisor appendix is code-written from recorded
         // state. A model-supplied appendix section is stripped first so
         // it can never spoof intent/verdict/spend/predicate numbers.
-        let body = String(markdown ?? '').replace(/\n## Supervisor appendix[\s\S]*$/, '');
+        let body = String(markdown ?? '')
+          .replace(/\n## Supervisor appendix[\s\S]*$/, '')
+          .replace(/\n## Report media appendix \(code-generated\)[\s\S]*$/, '');
         // Code-written verification banner + secret/PII redaction: model
         // markdown can never spoof the verification classes or carry
         // credentials/PII into the shared report.
@@ -1881,6 +1970,16 @@ export function buildTools(ctx) {
             const spendByRole = await spendByRoleForChat(userId, chatId).catch(() => null);
             body = `${body.trim()}\n\n${reportAppendix({ plan: graph.plan, browseFirst: graph.browseFirst ?? null, spendByRole, outcome: graph.plan.supervisor?.outcome ?? null })}\n`;
           }
+        } catch { /* appendix is additive; the report still writes */ }
+        try {
+          // Cycle 20 elite media appendix: code-generated from manifests
+          // (hash-verified), never model prose.
+          const { listFindings, mediaAppendixMarkdown } = await import('./verification.js');
+          const { listHuntMedia } = await import('./huntMedia.js');
+          const records = chatId ? await listFindings(userId, chatId).catch(() => []) : [];
+          const manifests = chatId
+            ? await listHuntMedia(userId, chatId, { verifyHashes: true }).catch(() => []) : [];
+          body = `${body.trim()}\n\n${mediaAppendixMarkdown(records, manifests)}\n`;
         } catch { /* appendix is additive; the report still writes */ }
         const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'report';
         const rel = `reports/${slug}.md`;

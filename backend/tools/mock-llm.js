@@ -242,6 +242,27 @@ function decide(messages) {
         }
         return { content: `Supervisor worker browsed ${target} like a real user (read-only GET navigation, inventory recorded with evidence) for intent ${intentId}. Outcome: negative, no attack claimed.`, toolCalls: [] };
       }
+      if (/Record elite report media|record_reproduction findingId=/.test(system)) {
+        const findingId = (system.match(/findingId=([A-Za-z0-9_-]+)/) ?? [])[1] ?? 'fnd_unknown';
+        if (!done('record_reproduction')) {
+          return { content: '', toolCalls: [{
+            id: `call_sup_${intentId.slice(-6)}_med`, name: 'record_reproduction',
+            arguments: JSON.stringify({
+              findingId, url: target,
+              steps: [{ action: 'goto', url: target, label: 'Open the finding target' }],
+              actor: actor === '-' ? 'unauth' : actor,
+              expect: { status: 200 },
+            }),
+          }] };
+        }
+        const captured = /"presentation":"elite"|"outcome":"reproduced"/.test(toolResultsText(messages));
+        return {
+          content: captured
+            ? `Supervisor worker captured elite report media for intent ${intentId} via record_reproduction. Outcome: done.`
+            : `Supervisor worker attempted record_reproduction for intent ${intentId}; media not captured (browser unavailable or proof state not reached), labelled honestly and never presented as proof. Outcome: blocked, recording unavailable on this server.`,
+          toolCalls: [],
+        };
+      }
       if (kind === 'report') {
         if (!done('write_report')) {
           return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_r`, name: 'write_report', arguments: JSON.stringify({ title: 'Supervisor hunt report', markdown: '# Supervisor hunt report\n\nEvidence-verified / evidence-candidate / legacy-verified / suspected separated honestly. No submission made.' }) }] };

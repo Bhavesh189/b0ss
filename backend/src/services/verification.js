@@ -35,6 +35,7 @@ import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, fin
 import { redactSecrets } from '../lib/redact.js';
 import { blindAttemptSummary, BLIND_ATTEMPT_SUMMARIES_CAP } from './blindCheck.js';
 import { authzReportAppendix } from './authzMatrix.js';
+import { eliteMediaForFinding, listHuntMedia, markMediaBound, mediaPresentation } from './huntMedia.js';
 
 // Canonical counting lives in evidence.js; re-exported so report/summary code
 // has one import site for "how many findings, of what strength".
@@ -154,6 +155,40 @@ function sanitizeEvidenceRef(ref) {
 
 const sanitizeRefs = (refs) => (refs ?? []).map(sanitizeEvidenceRef).filter(Boolean);
 
+/** Media refs stored on a finding: allowlisted small fields only (the
+ * manifest on disk is the truth; a ref alone never proves media). */
+function sanitizeMediaRef(ref) {
+  if (!ref?.id || !/^med_[A-Za-z0-9_-]+$/.test(String(ref.id))) return null;
+  return {
+    id: String(ref.id).slice(0, 80),
+    kind: 'reproduction-media',
+    findingId: ref.findingId ? String(ref.findingId).slice(0, 80) : null,
+    fingerprint: ref.fingerprint ? String(ref.fingerprint).slice(0, 80) : null,
+    boundEvidenceId: ref.boundEvidenceId ? String(ref.boundEvidenceId).slice(0, 80) : null,
+    outcome: ['reproduced', 'failed-attempt', 'partial', 'completed-no-expectation'].includes(ref.outcome)
+      ? ref.outcome : 'failed-attempt',
+    captureMethod: ['playwright-recordVideo', 'frame-sequence-ffmpeg', 'frame-sequence'].includes(ref.captureMethod)
+      ? ref.captureMethod : 'frame-sequence',
+    manifestPath: ref.manifestPath ? String(ref.manifestPath).slice(0, 240) : null,
+    manifestHash: ref.manifestHash ? String(ref.manifestHash).slice(0, 128) : null,
+    recordingPath: ref.recordingPath ? String(ref.recordingPath).slice(0, 240) : null,
+    screenshots: Number.isFinite(ref.screenshots) ? Math.max(0, Math.min(ref.screenshots, 64)) : 0,
+    bytes: Number.isFinite(ref.bytes) ? Math.max(0, ref.bytes) : 0,
+    actor: ref.actor ? String(ref.actor).slice(0, 16) : null,
+    capturedAt: ref.capturedAt ? String(ref.capturedAt).slice(0, 40) : null,
+  };
+}
+const sanitizeMediaRefs = (refs) => (refs ?? []).map(sanitizeMediaRef).filter(Boolean);
+
+/** Cap media refs at 5, reproduced recordings kept over failed attempts. */
+function retainMediaRefs(refs, cap = 5) {
+  const unique = (refs ?? []).filter((ref, i, all) => ref?.id && all.findIndex((r) => r.id === ref.id) === i);
+  if (unique.length <= cap) return unique;
+  const reproduced = unique.filter((r) => r.outcome === 'reproduced');
+  const rest = unique.filter((r) => r.outcome !== 'reproduced');
+  return [...reproduced, ...rest].slice(0, cap);
+}
+
 /** Enforce the records bound before a push: oldest observations ring
  * out; a file full of findings refuses visibly instead of dropping one. */
 function admitRecord(records, kind) {
@@ -234,6 +269,7 @@ export async function recordFinding(userId, chatId, input = {}) {
   const clean = {
     ...input,
     evidenceRefs: input.evidenceRefs ? sanitizeRefs(input.evidenceRefs) : null,
+    mediaRefs: input.mediaRefs ? sanitizeMediaRefs(input.mediaRefs) : null,
     retest: input.retest ? capDeep(input.retest) : null,
     blindCheck: input.blindCheck ? capDeep(input.blindCheck) : null,
   };
@@ -244,13 +280,20 @@ export async function recordFinding(userId, chatId, input = {}) {
   // retention protection (bound artefacts are never evicted).
   if (lesson) await recordEvidenceLesson(userId, chatId, lesson);
   if (boundIds?.length) await markEvidenceBound(userId, chatId, boundIds);
+  // A finding that just became evidence-verified protects its reproduced
+  // recordings from retention eviction, like bound evidence.
+  if (result && verificationClass(result) === 'evidence-verified') {
+    for (const ref of result.mediaRefs ?? []) {
+      if (ref.outcome === 'reproduced') await markMediaBound(userId, chatId, ref.id).catch(() => {});
+    }
+  }
   return result;
 }
 
 async function recordFindingLocked(userId, chatId, {
   title, bugClass = null, severity = 'low', target = null, evidence = '', reproduction = '', reproduced = false,
   evidenceRefs = null, retest = null, blindCheck = null, fingerprint = null, requireEvidenceGate = false,
-  method = null, param = null,
+  method = null, param = null, impact = null, remediation = null, mediaRefs = null,
 } = {}) {
   const records = await readRecords(userId, chatId);
   const evidenceBound = requireEvidenceGate || (Array.isArray(evidenceRefs) && evidenceRefs.length > 0) || Boolean(retest) || Boolean(blindCheck);
@@ -287,6 +330,11 @@ async function recordFindingLocked(userId, chatId, {
       if (target) existing.target = cleanTarget(target);
       if (evidence) existing.evidence = cleanStr(evidence, 4000);
       if (reproduction) existing.reproduction = cleanStr(reproduction, 4000);
+      if (impact) existing.impact = cleanStr(impact, 2000);
+      if (remediation) existing.remediation = cleanStr(remediation, 2000);
+      if (mediaRefs?.length) {
+        existing.mediaRefs = retainMediaRefs([...(existing.mediaRefs ?? []), ...mediaRefs]);
+      }
       existing.reproduced = Boolean(reproduced) || existing.reproduced === true;
       if (fpMethod) existing.method = String(fpMethod).toUpperCase();
       if (param) existing.param = String(param).slice(0, 64);
@@ -341,6 +389,9 @@ async function recordFindingLocked(userId, chatId, {
     target: cleanTarget(target),
     evidence: cleanStr(evidence, 4000),
     reproduction: cleanStr(reproduction, 4000),
+    ...(impact ? { impact: cleanStr(impact, 2000) } : {}),
+    ...(remediation ? { remediation: cleanStr(remediation, 2000) } : {}),
+    ...(mediaRefs?.length ? { mediaRefs: retainMediaRefs(mediaRefs) } : {}),
     status: verified ? 'verified' : 'unverified',
     reproduced: Boolean(reproduced),
     ...(fpMethod ? { method: String(fpMethod).toUpperCase() } : {}),
@@ -401,6 +452,28 @@ export async function recordObservation(userId, chatId, { text, target = null, b
  * never mutated and never carry the class as authoritative data). */
 export async function listFindings(userId, chatId) {
   return (await readRecords(userId, chatId)).map(annotateFinding);
+}
+
+/** Attach a captured media ref to its finding (record_reproduction).
+ * The manifest is verified by the caller; here the ref is allowlisted,
+ * deduped and capped under the findings lock. */
+export async function attachFindingMedia(userId, chatId, findingId, mediaRefInput) {
+  const ref = sanitizeMediaRef(mediaRefInput);
+  if (!ref) throw errors.validation('A valid media reference is required');
+  const updated = await withFindingsLock(userId, chatId, async () => {
+    const records = await readRecords(userId, chatId);
+    const record = records.find((r) => r.kind === 'finding' && r.id === findingId);
+    if (!record) throw errors.notFound('Finding');
+    record.mediaRefs = retainMediaRefs([...(record.mediaRefs ?? []), ref]);
+    record.updatedAt = new Date().toISOString();
+    delete record.verificationClass;
+    await writeRecords(userId, chatId, records);
+    return annotateFinding(record);
+  });
+  if (verificationClass(updated) === 'evidence-verified' && ref.outcome === 'reproduced') {
+    await markMediaBound(userId, chatId, ref.id).catch(() => {});
+  }
+  return updated;
 }
 
 export function verifiedFindings(records) {
@@ -476,8 +549,122 @@ function formatToolName(value) {
   return /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name) ? `\`${name}\`` : escapeMdInline(name);
 }
 
+/**
+ * Pick the media info a report may show for one finding from the hunt's
+ * manifests: the elite-eligible recording when one exists, else the
+ * latest attempt (labelled), else null. Hash verification results ride
+ * on the manifest (_verified/_files from listHuntMedia).
+ */
+export function mediaInfoForFinding(finding, manifests = []) {
+  const mine = (manifests ?? []).filter((m) => m
+    && (m.findingId === finding?.id
+      || (m.fingerprint && finding?.fingerprint && m.fingerprint === finding.fingerprint)));
+  if (!mine.length) return null;
+  const elite = eliteMediaForFinding(finding, mine);
+  const chosen = elite ?? [...mine].sort(
+    (a, b) => String(b.startedAt).localeCompare(String(a.startedAt)),
+  )[0];
+  return {
+    manifest: chosen,
+    presentation: mediaPresentation(chosen, finding),
+    attempts: mine.length,
+    failedAttempts: mine.filter((m) => m.outcome !== 'reproduced').length,
+  };
+}
+
+function mediaRelPath(manifest, file) {
+  // Reports live in reports/; media in evidence/<chatId>/media/<id>/.
+  // Only our own artefact names are ever linked (anti-spoof).
+  if (!/^[A-Za-z0-9._-]+$/.test(file ?? '')) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(manifest?.chatId ?? '') || !/^med_[A-Za-z0-9_-]+$/.test(manifest?.id ?? '')) return null;
+  return `../evidence/${manifest.chatId}/media/${manifest.id}/${file}`;
+}
+
+const CAPTURE_METHOD_LABEL = {
+  'playwright-recordVideo': 'continuous screen recording (webm)',
+  'frame-sequence-ffmpeg': 'frame-sequence recording encoded from key-step frames (webm, not continuous video)',
+  'frame-sequence': 'key-step frame sequence (no video file)',
+};
+
+/** Elite media block for one finding section (code-generated only). */
+function findingMediaBlock(r, cls, mediaInfo) {
+  if (!mediaInfo?.manifest) {
+    return cls === 'evidence-verified'
+      ? '\n**Elite report media:** not captured yet — run record_reproduction for this finding to attach the screen recording and key-step screenshots. The finding is evidence-verified; the media is missing, not fabricated.'
+      : '\n**Report media:** not captured / not verified — media only counts as proof for an evidence-verified finding with a successful recorded reproduction.';
+  }
+  const { manifest, presentation } = mediaInfo;
+  if (presentation !== 'elite') {
+    const why = presentation === 'failed-attempt'
+      ? 'the recorded reproduction did not reach the proof state (failed attempt, not proof)'
+      : presentation === 'partial'
+        ? 'the recording session ended early (partial media, not proof)'
+        : presentation === 'not-verified'
+          ? 'the reproduction was recorded but this finding is not evidence-verified, so the media is not proof'
+          : 'the media does not bind to this finding\'s current proof (not proof)';
+    return `\n**Report media:** captured but labelled ${escapeMdInline(presentation)} — ${why}. Manifest: ${escapeMdInline(manifest.id)} (${escapeMdInline(manifest.outcome)}, ${escapeMdInline(CAPTURE_METHOD_LABEL[manifest.recording?.captureMethod] ?? 'frame sequence')}).`;
+  }
+  const fileState = new Map((manifest._files ?? []).map((f) => [f.file, f]));
+  const degraded = manifest._verified === false;
+  const lines = [
+    '',
+    '**Elite report media (bound to this finding):**',
+    '',
+    `Recording: ${escapeMdInline(CAPTURE_METHOD_LABEL[manifest.recording?.captureMethod] ?? 'frame sequence')}`
+      + (manifest.recording?.file && mediaRelPath(manifest, manifest.recording.file)
+        && fileState.get(manifest.recording.file)?.ok !== false
+        ? ` — [watch/download the reproduction recording](${mediaRelPath(manifest, manifest.recording.file)}) (${Math.round((manifest.recording.bytes ?? 0) / 1024)} KB, sha256 ${escapeMdInline(String(manifest.recording.sha256 ?? '').slice(0, 12))}…)`
+        : manifest.recording?.file
+          ? ' — recording file is missing or corrupt on disk (hash check failed); screenshots below are what remains'
+          : ' — no video file; key-step screenshots below are the visual proof'),
+    `Manifest: ${escapeMdInline(manifest.id)} · bound evidence ${escapeMdInline(manifest.boundEvidenceId ?? '?')} · actor ${escapeMdInline(manifest.actor ?? '?')} · captured ${escapeMdInline(manifest.startedAt ?? '?')} · manifest sha256 ${escapeMdInline(String(manifest.manifestHash ?? '').slice(0, 12))}…${degraded ? ' · ⚠️ media hash verification FAILED for some artefacts (see appendix); treat degraded files as missing' : ''}`,
+    '',
+    '**Recorded reproduction steps:**',
+    '',
+  ];
+  const steps = Array.isArray(manifest.steps) ? manifest.steps : [];
+  steps.forEach((step, i) => {
+    const shot = step.screenshot && mediaRelPath(manifest, step.screenshot)
+      && fileState.get(step.screenshot)?.ok !== false
+      ? `\n\n![${escapeMdInline(step.label ?? `step ${i + 1}`)}](${mediaRelPath(manifest, step.screenshot)})`
+      : step.screenshot
+        ? ' (screenshot missing/corrupt on disk)'
+        : '';
+    lines.push(`${i + 1}. ${escapeMdInline(step.label ?? step.action ?? 'step')}${step.urlPattern ? ` — ${escapeMdInline(step.urlPattern)}` : ''}${shot}`);
+  });
+  if (manifest.recording?.note) lines.push('', `Recording note: ${escapeMdInline(manifest.recording.note)}`);
+  return lines.join('\n');
+}
+
+/**
+ * Code-generated media appendix: every recording in the hunt with its
+ * outcome/presentation/hashes. Model prose can never spoof this (the
+ * write_report tool strips a model-supplied copy before appending).
+ */
+export function mediaAppendixMarkdown(findings = [], manifests = []) {
+  const lines = ['## Report media appendix (code-generated)', ''];
+  if (!manifests?.length) {
+    const verified = (findings ?? []).filter((r) => verificationClass(r) === 'evidence-verified').length;
+    lines.push(verified
+      ? `No reproduction media captured for this hunt (${verified} evidence-verified finding(s) without elite report media — run record_reproduction). Nothing was fabricated.`
+      : 'No reproduction media captured for this hunt. Media only counts as proof for evidence-verified findings.');
+    return lines.join('\n');
+  }
+  lines.push('| Media | Finding | Outcome | Presentation | Capture | Screenshots | Size | Manifest sha256 | Hashes |');
+  lines.push('| --- | --- | --- | --- | --- | ---: | ---: | --- | --- |');
+  for (const m of manifests) {
+    const finding = (findings ?? []).find((r) => r.id === m.findingId
+      || (m.fingerprint && r.fingerprint === m.fingerprint));
+    const presentation = finding ? mediaPresentation(m, finding) : 'unbound';
+    const hashes = m._verified == null ? 'not checked' : m._verified ? 'ok' : 'FAILED (missing/corrupt)';
+    lines.push(`| ${escapeMdInline(m.id)} | ${escapeMdInline(finding?.title ?? m.findingId ?? '?')} | ${escapeMdInline(m.outcome)} | ${escapeMdInline(presentation)} | ${escapeMdInline(m.recording?.captureMethod ?? 'frame-sequence')} | ${(m.screenshots ?? []).length} | ${Math.round((m.totalBytes ?? 0) / 1024)} KB | ${escapeMdInline(String(m.manifestHash ?? '').slice(0, 12))}… | ${hashes} |`);
+  }
+  lines.push('', 'Elite presentation requires: reproduction expectation matched in code + finding evidence-verified (blind pair passed) + manifest bound to the finding fingerprint and bound evidence artefact. Failed/partial/not-verified media is never proof.');
+  return lines.join('\n');
+}
+
 /** One record as a report section, with its verification status up front. */
-export function findingReportSection(r) {
+export function findingReportSection(r, mediaInfo = null) {
   const cls = verificationClass(r);
   const banner = cls === 'evidence-verified'
     ? '✅ EVIDENCE-VERIFIED — captured proof + reproduced retest + blind treatment/control pair passed'
@@ -493,6 +680,9 @@ export function findingReportSection(r) {
     `> ${banner}${r.target ? ` · target: ${escapeMdInline(redactUrl(r.target))}` : ''}${r.bugClass ? ` · ${escapeMdInline(r.bugClass)}` : ''}`,
     r.evidence ? `\n**Evidence:**\n\n${escapeMdBlock(r.evidence)}` : '',
     r.reproduction ? `\n**Reproduction:**\n\n${escapeMdBlock(r.reproduction)}` : '',
+    cls === 'evidence-verified'
+      ? `\n**Impact:**\n\n${r.impact ? escapeMdBlock(r.impact) : '_To be completed by the reviewer before submission._'}\n\n**Remediation:**\n\n${r.remediation ? escapeMdBlock(r.remediation) : '_To be completed by the reviewer before submission._'}`
+      : '',
     Array.isArray(r.evidenceRefs) && r.evidenceRefs.length
       ? `\n**Captured evidence:** ${r.evidenceRefs.map((ref) => `${escapeMdInline(ref.method ?? 'HTTP')} ${escapeMdInline(redactUrl(ref.url ?? ref.path ?? ref.id ?? ''))} -> ${escapeMdInline(ref.status ?? '?')} (${escapeMdInline(ref.path ?? ref.id ?? '')}, sha256 ${escapeMdInline(String(ref.hash ?? '').slice(0, 12))}…)`).join('; ')}`
       : '',
@@ -507,6 +697,7 @@ export function findingReportSection(r) {
     Array.isArray(r.gateMissing) && r.gateMissing.length
       ? `\n**Missing for evidence-verified:** ${r.gateMissing.map(escapeMdInline).join(', ')}`
       : '',
+    findingMediaBlock(r, cls, mediaInfo),
   ];
   return lines.filter((l) => l !== '').join('\n');
 }
@@ -518,7 +709,7 @@ export function findingReportSection(r) {
  * (never under plain Confirmed), suspected as unverified observations,
  * then what was tested and what it cost.
  */
-export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0, authzGraph = null, planAppendix = null } = {}) {
+export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0, authzGraph = null, planAppendix = null, mediaManifests = null } = {}) {
   // Canonical unique records: findings deduped by fingerprint (strongest
   // class wins) + observations, so section counts match countFindings'
   // verificationClasses and a re-recorded bug never inflates the report.
@@ -539,7 +730,7 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     '## Confirmed findings (evidence-verified)',
     '',
     evidenceVerified.length
-      ? evidenceVerified.map(findingReportSection).join('\n\n')
+      ? evidenceVerified.map((r) => findingReportSection(r, mediaInfoForFinding(r, mediaManifests ?? []))).join('\n\n')
       : (evidenceCandidate.length || legacyVerified.length)
         ? 'No evidence-verified bugs found. The findings below have not passed a blind treatment/control check, so none of them is a confirmed bug yet.'
         : 'No confirmed bugs found. No evidence-verified bugs found.',
@@ -547,19 +738,19 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
       '',
       '## Evidence-candidate findings (captured proof + reproduced retest, blind check not passed)',
       '',
-      'These reproduced with captured evidence, but no blind treatment/control pair has passed for them, so they are NOT confirmed bugs. Run verify_finding with blind {actor, control, marker} to confirm or refute each one.\n\n' + evidenceCandidate.map(findingReportSection).join('\n\n'),
+      'These reproduced with captured evidence, but no blind treatment/control pair has passed for them, so they are NOT confirmed bugs. Run verify_finding with blind {actor, control, marker} to confirm or refute each one.\n\n' + evidenceCandidate.map((r) => findingReportSection(r, mediaInfoForFinding(r, mediaManifests ?? []))).join('\n\n'),
     ] : []),
     ...(legacyVerified.length ? [
       '',
       '## Legacy-verified findings (self-attested reproduction, no captured proof)',
       '',
-      'These were recorded as reproduced with steps, but no captured evidence artefact and blind check backs them, so they are NOT evidence-verified and must not be presented as confirmed bugs. Capture proof (http_fetch / browser_open / differential_test evidenceRefs) and pass a blind treatment/control check to upgrade each one.\n\n' + legacyVerified.map(findingReportSection).join('\n\n'),
+      'These were recorded as reproduced with steps, but no captured evidence artefact and blind check backs them, so they are NOT evidence-verified and must not be presented as confirmed bugs. Capture proof (http_fetch / browser_open / differential_test evidenceRefs) and pass a blind treatment/control check to upgrade each one.\n\n' + legacyVerified.map((r) => findingReportSection(r, mediaInfoForFinding(r, mediaManifests ?? []))).join('\n\n'),
     ] : []),
     '',
     '## Unverified observations (NOT bugs)',
     '',
     suspected.length
-      ? 'These were seen but could NOT be reproduced, so they are recorded here as observations only — do not report them as vulnerabilities without reproducing them first.\n\n' + suspected.map(findingReportSection).join('\n\n')
+      ? 'These were seen but could NOT be reproduced, so they are recorded here as observations only — do not report them as vulnerabilities without reproducing them first.\n\n' + suspected.map((r) => findingReportSection(r, mediaInfoForFinding(r, mediaManifests ?? []))).join('\n\n')
       : 'None.',
     '',
     '## What was tested',
@@ -568,6 +759,7 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     `Hunt phases: ${phase + 1}.`,
     '',
     ...(authzGraph ? ['', authzReportAppendix(authzGraph)] : []),
+    ...(mediaManifests != null ? ['', mediaAppendixMarkdown(uniqueRecords, mediaManifests)] : []),
     ...(planAppendix ? ['', String(planAppendix)] : []),
     '',
     '_Report written by B0SS. Findings are drafts until the user approves submitting them._',
@@ -597,7 +789,11 @@ export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
       outcome: rest.outcome ?? authzGraph.plan.supervisor?.outcome ?? null,
     });
   }
-  const markdown = buildHuntReport({ title, findings: records, ...rest, authzGraph, planAppendix });
+  // Elite report media (Cycle 20): manifests hash-verified at report
+  // time so missing/corrupt artefacts degrade honestly in the report.
+  const mediaManifests = rest.mediaManifests
+    ?? await listHuntMedia(userId, chatId, { verifyHashes: true }).catch(() => []);
+  const markdown = buildHuntReport({ title, findings: records, ...rest, authzGraph, planAppendix, mediaManifests });
   // The slug must be unique per hunt: two hunts with the same title (hunt 1
   // and hunt 2 in the infinity round were both "Hunt report —
   // api.hackwithai.xyz") otherwise share one workspace path, so the second

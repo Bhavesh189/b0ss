@@ -15,6 +15,15 @@
  *   the cookies of the page's own origin. One fresh Chromium per call,
  *   always closed, including on error/timeout paths.
  *
+ * Cycle 20 (elite report media): interactWithPage also accepts a capped
+ * viewport, extra headers (actor session, never recorded), Playwright
+ * recordVideo into a caller-owned directory, step hooks (the media
+ * service screenshots key steps through them) and a finalCheck hook.
+ * maskSensitiveFields() blurs password/OTP/card inputs in the DOM before
+ * any screenshot/recording frame is taken. Video is finalised by closing
+ * the context before the browser; a missing/failed video is reported
+ * honestly (videoPath null), never fabricated.
+ *
  * Scope is the one guardrail and it is enforced here, not just in the
  * tool layer: every navigation is checked BEFORE it runs, and every
  * request the page makes is gated by a route handler that aborts
@@ -239,6 +248,48 @@ function cookieIsForHost(cookie, host) {
   return Boolean(host) && (domain === host || host.endsWith(`.${domain}`));
 }
 
+export const BROWSER_VIEWPORT_CAPS = Object.freeze({ width: 1280, height: 720 });
+
+/** Clamp a requested viewport to the 1 GB-safe recording cap. */
+export function clampViewport(viewport) {
+  if (!viewport || typeof viewport !== 'object') return null;
+  const width = Math.max(320, Math.min(Number(viewport.width) || BROWSER_VIEWPORT_CAPS.width, BROWSER_VIEWPORT_CAPS.width));
+  const height = Math.max(240, Math.min(Number(viewport.height) || BROWSER_VIEWPORT_CAPS.height, BROWSER_VIEWPORT_CAPS.height));
+  return { width: Math.round(width), height: Math.round(height) };
+}
+
+/**
+ * Blur/mask sensitive inputs in the live DOM before a screenshot or a
+ * recording frame: password fields, OTP/one-time-code, card fields and
+ * anything the page itself marked sensitive. Visual only — values are
+ * never read back. Re-apply after every navigation (new DOM). Returns
+ * how many fields were masked; never throws into the session.
+ */
+export async function maskSensitiveFields(page) {
+  try {
+    return await page.evaluate(() => {
+      const sel = [
+        'input[type="password"]',
+        'input[autocomplete="one-time-code"]', 'input[autocomplete^="cc-"]',
+        'input[name*="otp" i]', 'input[name*="password" i]', 'input[name*="passwd" i]',
+        'input[name*="card" i]', 'input[name*="cvv" i]', 'input[name*="cvc" i]',
+        'input[name*="secret" i]', 'input[name*="token" i]',
+        '[data-sensitive]', '[data-secret]',
+      ].join(',');
+      let n = 0;
+      for (const el of document.querySelectorAll(sel)) {
+        el.style.setProperty('filter', 'blur(6px)', 'important');
+        el.style.setProperty('-webkit-text-security', 'disc', 'important');
+        el.setAttribute('data-b0ss-masked', '1');
+        n += 1;
+      }
+      return n;
+    });
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Runs a multi-step interaction in a fresh headless Chromium and returns
  * the rendered page plus what happened along the way.
@@ -281,6 +332,11 @@ export async function interactWithPage({
   includeBodies = false,
   maxBodyBytes = 4096,
   timeoutMs = 60000,
+  viewport = null,
+  extraHTTPHeaders = null,
+  recordVideoDir = null,
+  hooks = null,
+  finalCheck = null,
 } = {}) {
   const target = String(url ?? '');
   const check = typeof checkScope === 'function' ? checkScope : defaultCheckScope;
@@ -291,7 +347,20 @@ export async function interactWithPage({
   const refused = [];
   let browser = null;
   let page = null;
+  let context = null;
   let lastStatus = null;
+  let videoPath = null;
+  let videoError = null;
+  const hookErrors = [];
+  const runHook = async (name, arg) => {
+    const fn = hooks?.[name];
+    if (typeof fn !== 'function' || !page) return;
+    try { await fn(page, arg); } catch (err) {
+      // A capture hook must never break the reproduction itself; the
+      // failure is recorded so media provenance stays honest.
+      hookErrors.push({ hook: name, error: String(err?.message ?? err).slice(0, 200) });
+    }
+  };
 
   const remainingMs = () => deadline - Date.now();
   const actionTimeout = () => Math.max(1, Math.min(remainingMs(), ACTION_TIMEOUT_MS));
@@ -303,7 +372,16 @@ export async function interactWithPage({
     if (launched.notInstalled) return { ok: false, note: 'The headless browser is not installed on this server, so browser interaction is unavailable.' };
     browser = launched.browser;
 
-    const context = await browser.newContext({ userAgent: 'B0SS-Hunter/1.0 (authorised security research)' });
+    const vp = clampViewport(viewport);
+    context = await browser.newContext({
+      userAgent: 'B0SS-Hunter/1.0 (authorised security research)',
+      ...(vp ? { viewport: vp } : {}),
+      ...(extraHTTPHeaders && typeof extraHTTPHeaders === 'object' ? { extraHTTPHeaders } : {}),
+      // True screen recording (Playwright/Chromium screencast -> webm).
+      // Size is capped at the viewport cap; the file lands in the
+      // caller-owned directory and is finalised on context close.
+      ...(recordVideoDir ? { recordVideo: { dir: String(recordVideoDir), size: vp ?? { ...BROWSER_VIEWPORT_CAPS } } } : {}),
+    });
     page = await context.newPage();
 
     // Network log: URL + method + status only, no bodies by default.
@@ -358,8 +436,11 @@ export async function interactWithPage({
     const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: actionTimeout() });
     lastStatus = response?.status() ?? lastStatus;
     throwIfRefused();
+    await runHook('onStart', { url: page.url(), status: lastStatus });
 
+    let stepIndex = -1;
     for (const step of Array.isArray(steps) ? steps : []) {
+      stepIndex += 1;
       throwIfTimedOut();
       throwIfRefused();
       const action = step?.action;
@@ -416,6 +497,7 @@ export async function interactWithPage({
         stepResults.push({ action, selector, ok: true, url: page.url() });
       }
       throwIfRefused();
+      await runHook('afterStep', { step, index: stepIndex, url: page.url() });
     }
 
     // The final URL is re-checked: a same-document or scripted move must
@@ -433,15 +515,34 @@ export async function interactWithPage({
         .map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, expires: c.expires, httpOnly: c.httpOnly, secure: c.secure, sameSite: c.sameSite }));
     }
     const text = (await page.evaluate(() => document.body?.innerText ?? '')).slice(0, 20000);
+    let finalCheckResult = null;
+    if (typeof finalCheck === 'function') {
+      try { finalCheckResult = await finalCheck(page, { url: page.url(), status: lastStatus, text }); }
+      catch (err) { finalCheckResult = { ok: false, error: String(err?.message ?? err).slice(0, 200) }; }
+    }
+    await runHook('onEnd', { url: page.url(), status: lastStatus });
+    // Finalise the recording BEFORE returning: Playwright writes the
+    // webm on context close. Failure leaves videoPath null (honest).
+    if (recordVideoDir && page) {
+      const video = page.video?.();
+      await context?.close().catch(() => {});
+      context = null;
+      if (video) {
+        videoPath = await video.path().catch((err) => { videoError = String(err?.message ?? err).slice(0, 200); return null; });
+      } else videoError = 'browser produced no video handle';
+    }
     return {
       ok: true,
       url: page.url(),
       status: lastStatus,
-      title: await page.title(),
+      title: await page.title().catch(() => ''),
       text,
       network,
       cookies,
       steps: stepResults,
+      ...(recordVideoDir ? { videoPath, ...(videoError ? { videoError } : {}) } : {}),
+      ...(hookErrors.length ? { hookErrors } : {}),
+      ...(finalCheckResult != null ? { finalCheck: finalCheckResult } : {}),
     };
   } catch (err) {
     // Best-effort partial results: what the session saw before it failed.
@@ -455,6 +556,14 @@ export async function interactWithPage({
         cookies = [];
       }
     }
+    // Partial recording on crash/timeout: finalise what exists so the
+    // manifest can label it partial instead of losing it silently.
+    if (recordVideoDir && page && context) {
+      const video = page.video?.();
+      await context.close().catch(() => {});
+      context = null;
+      if (video) videoPath = await video.path().catch(() => null);
+    }
     return {
       ok: false,
       error: String(err.message ?? err).slice(0, 500),
@@ -462,6 +571,8 @@ export async function interactWithPage({
       network,
       cookies,
       steps: stepResults,
+      ...(recordVideoDir ? { videoPath, partial: Boolean(videoPath) } : {}),
+      ...(hookErrors.length ? { hookErrors } : {}),
     };
   } finally {
     await closeBrowser(browser);

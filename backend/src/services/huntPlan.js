@@ -1098,7 +1098,39 @@ function candidatePartials(sources) {
     if (!f || f.kind === 'observation') continue;
     const cls = findingClass(f);
     const title = clean(f.title, 160) || 'finding';
-    if (cls === 'evidence-verified') { confirmed.push(f); continue; }
+    if (cls === 'evidence-verified') {
+      confirmed.push(f);
+      // Elite report media (Cycle 20): a confirmed bug without a bound
+      // reproduced recording gets one media intent. Success is the
+      // record_reproduction tool result (mediaRef bound) or an honest
+      // drop when the browser/recording is unavailable — media absence
+      // never blocks completion forever, and a dropped intent's ledger
+      // tombstone stops regeneration loops.
+      const hasEliteMedia = asArray(f.mediaRefs).some((m) => m?.outcome === 'reproduced');
+      if (!hasEliteMedia) {
+        push({
+          kind: 'verify', source: 'finding-media',
+          title: `Record elite report media: ${title}`,
+          hypothesis: `${title} reproduces in a recorded browser session reaching the proof state`,
+          anchors: anchorOf(f.target),
+          sourceRef: findingRefOf(f),
+          playbookId: f.bugClass || null,
+          mutation: `record reproduction media with record_reproduction findingId=${clean(f.id, 80) || 'from verify_finding'} steps expect proof state actor matching the blind claim`,
+          expectedSignal: 'bound recording + key-step screenshots in the Library, or an honest unavailable/failed label',
+          successCriteria: [
+            'record_reproduction returned a reproduced mediaRef bound to this finding (elite report media)',
+            'or the intent is dropped with a concrete reason (browser unavailable, captcha/login wall, recording cap) — failed media is labelled, never presented as proof',
+          ],
+          evidenceRequired: ['media manifest bound to finding fingerprint + bound evidence artefact'],
+          priorityScore: 90,
+          // Extra slice headroom: the record_reproduction schema rides
+          // on this worker's prompt estimate (Cycle 16 slice bound).
+          estTokens: 16000,
+          priorityReasons: ['evidence-verified-media-missing'],
+        });
+      }
+      continue;
+    }
     if (cls === 'evidence-candidate') {
       // A candidate carried with a recorded reason (blind attempted and
       // unresolved) is predicate-resolved; regenerating blind work for

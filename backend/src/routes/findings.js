@@ -16,6 +16,7 @@ import { toNode, SEVERITIES } from '../services/warroom.js';
 import { listFindings, countFindings, findingsStorageStatus } from '../services/verification.js';
 import { loadGraph, graphStorageStatus } from '../services/huntGraph.js';
 import { authzSummary, publicAuthzView } from '../services/authzMatrix.js';
+import { mediaStorageStatus } from '../services/huntMedia.js';
 
 const segment = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 
@@ -70,6 +71,8 @@ export function findingsRoutes() {
       ...(chatId ? { canonical, storage } : {}),
       // Cycle 5: authz matrix counts for this hunt (leak/suspected are
       // unverified signals, never finding counts).
+      // Cycle 20 elite report media storage for this hunt.
+      ...(chatId ? { media: await mediaStorageStatus(req.userId, chatId).catch(() => null) } : {}),
       ...(chatId ? { authz: await loadGraph(req.userId, chatId).then((g) => {
         const { next, actors, ...counts } = authzSummary(g);
         return { ...counts, next };

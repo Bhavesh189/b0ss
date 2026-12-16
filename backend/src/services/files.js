@@ -55,7 +55,7 @@ export function toFile(userId, meta) {
 /** Library sections: what kind of thing the agent produced. */
 export function categoryOf(relPath = '', name = '', kind = '') {
   const top = String(relPath).split('/')[0];
-  const map = { reports: 'report', logs: 'log', screenshots: 'screenshot', exports: 'export', evidence: 'evidence', notes: 'note', scripts: 'script' };
+  const map = { reports: 'report', logs: 'log', screenshots: 'screenshot', exports: 'export', evidence: 'evidence', notes: 'note', scripts: 'script' }; // evidence/<chat>/media/* -> evidence category (elite report media)
   if (map[top]) return map[top];
   if (kind === 'image') return 'image';
   if (/\.log$/i.test(name)) return 'log';
@@ -65,7 +65,7 @@ export function categoryOf(relPath = '', name = '', kind = '') {
 
 const TEXT_PREVIEW = /^(text\/|application\/json)/;
 export function isPreviewable(meta) {
-  return meta.kind === 'image' || meta.kind === 'pdf' || TEXT_PREVIEW.test(meta.mimeType ?? '') || /\.(md|txt|log|json|csv)$/i.test(meta.name ?? '');
+  return meta.kind === 'image' || meta.kind === 'video' || meta.kind === 'pdf' || TEXT_PREVIEW.test(meta.mimeType ?? '') || /\.(md|txt|log|json|csv)$/i.test(meta.name ?? '');
 }
 
 export async function listFiles(userId, { q, cursor, limit, chatId, category }) {
@@ -158,6 +158,8 @@ export function guessMime(name) {
       '.log': 'text/plain',
       '.xml': 'text/plain',
       '.har': 'application/json',
+      '.webm': 'video/webm',
+      '.mp4': 'video/mp4',
     }[ext] || 'application/octet-stream'
   );
 }

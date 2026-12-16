@@ -848,5 +848,7 @@ export function browseGateBlocksTool(name, args = {}) {
   }
   return [
     'differential_test', 'run_command', 'run_script', 'verify_finding',
+    // Recording a reproduction is an attack/replay action, not browsing.
+    'record_reproduction',
   ].includes(tool);
 }

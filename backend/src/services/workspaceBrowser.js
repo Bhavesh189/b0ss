@@ -184,7 +184,7 @@ export async function previewWorkspaceText(userId, rawPath, { maxBytes = 200_000
 export const MAX_CONTENT_BYTES = 25 * 1024 * 1024;
 
 /** Types the content route may label as themselves; everything else goes out as bytes. */
-const SAFE_CONTENT_TYPE = /^(image\/(png|jpeg|gif|webp)|application\/pdf|application\/json|text\/(plain|markdown|csv))$/;
+const SAFE_CONTENT_TYPE = /^(image\/(png|jpeg|gif|webp)|video\/(webm|mp4)|application\/pdf|application\/json|text\/(plain|markdown|csv))$/; // video: elite report media recordings (Cycle 20)
 
 /**
  * The bytes of one workspace file for the in-chat file viewer (an

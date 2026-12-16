@@ -265,8 +265,14 @@ export function redactForLog(value, depth = 0) {
   if (value instanceof Date || Buffer.isBuffer(value)) return value;
   if (Array.isArray(value)) return value.map((v) => redactForLog(v, depth + 1));
   const out = {};
+  // Browser fill/type steps (browser_open / record_reproduction): the
+  // typed value may be a password/OTP/payload secret — never log it,
+  // whatever the selector says.
+  const isFillStep = ['fill', 'type'].includes(String(value.action ?? '').toLowerCase());
   for (const [k, v] of Object.entries(value)) {
-    if (/^headers$/i.test(k) && v && typeof v === 'object') {
+    if (isFillStep && k === 'value' && typeof v === 'string') {
+      out[k] = '[redacted]';
+    } else if (/^headers$/i.test(k) && v && typeof v === 'object') {
       out[k] = redactHeadersForLog(v);
     } else if (SENSITIVE_KEY_RE.test(k) || SENSITIVE_HEADER_RE.test(k)) {
       out[k] = '[redacted]';

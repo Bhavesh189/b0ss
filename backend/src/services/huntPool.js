@@ -122,8 +122,11 @@ export function resourceNeedForIntent(intent) {
   return {
     heavy: intent?.kind === 'recon-widen' || HEAVY_PLAYBOOKS.has(playbookId)
       || family === 'recon',
-    // Browse-first is browser work: one at a time (1 GB VM).
-    browser: intent?.kind === 'browse-first' || BROWSER_PLAYBOOKS.has(playbookId) || family === 'xss',
+    // Browse-first and elite-media recording are browser work: one at a
+    // time (1 GB VM). Media intents are verify/report kind + finding-media
+    // source (structured field, no free-text inference).
+    browser: intent?.kind === 'browse-first' || intent?.source === 'finding-media'
+      || BROWSER_PLAYBOOKS.has(playbookId) || family === 'xss',
   };
 }
 
