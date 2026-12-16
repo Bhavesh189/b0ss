@@ -20,7 +20,7 @@ import { getSettings, getProfile, getToggles } from './settings.js';
 import { assertWithinBudget } from './metering.js';
 import { AppError } from '../lib/errors.js';
 import { chatCompletions, pickModel, estimateTokens, llmConfigured, requireLlm, toWireToolCall } from './llm.js';
-import { buildTools, toolSchemas, runTool, logActivity, snapshotHuntRuntime, restoreHuntRuntime } from './tools.js';
+import { buildTools, toolSchemas, runTool, logActivity, snapshotHuntRuntime, restoreHuntRuntime, toolsForPoolWorker } from './tools.js';
 import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, rememberPreferredName, huntLessonsBlock } from './memory.js';
 import { agentMemoryBlock, postHuntPersist } from './agentMemory.js';
 import { hypothesisBlock, reflectPrompt, readHypotheses } from './reasoningLoop.js';
@@ -61,10 +61,14 @@ import { verificationClass, readEvidence } from './evidence.js';
 import { buildWorkerResult, normalizeWorkerResult, reviewResult, planManagerAction, verifiedCoverageDelta } from './huntManager.js';
 import {
   ensureSupervisor, supervisorSummary, recordProgress, recordStall, classifyStall,
-  budgetEnvelope, providerDefer, chooseAssignments, recordAssignment,
+  budgetEnvelope, providerDefer, recordAssignment,
   reconcilePlan, workerBriefForIntent, supervisorBriefText, specialistForIntent,
   progressVector,
 } from './huntSupervisor.js';
+import {
+  POOL_CAPS, planPoolAssignments, registerWorker, heartbeatWorker,
+  reconcilePool, applyWorkerResultToPool, poolSummary,
+} from './huntPool.js';
 
 /** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
 export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
@@ -114,7 +118,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
     nonStop ? `SUPERVISOR: a deterministic supervisor plans intents, assigns queued work to workers/specialists, manager-reviews their results and replans. hunt_complete is advisory only — the hunt completes when the strict completion predicate passes (coverage, frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan, report), never on a nudge/phase/empty counter. Stall recoveries rotate intent/asset/host, use fresh workers with sharper briefs, switch family/playbook, replan epochs, widen frontier, defer governor-braked hosts and work other hosts, and escalate to verify/blind/chain. Never retry identically.` : '',
-    nonStop ? `SPECIALIST TEAM: spawn up to ${config.HUNT_SPECIALISTS_MAX} specialists early with spawn_specialist (one per family, pick the families that fit this target: ${SPECIALISTS.map((s) => s.id).join(', ')}); each specialist posts "what if I change this?" hypotheses to the shared board with post_lead. After specialists report, call list_leads, rank the board, escalate the strongest leads with escalate_lead, and chain small leads into bigger impact with chain_leads (recorded in the War Room). Specialist spend counts against this hunt's budget and caps; scope and program rules bind every specialist.` : '',
+    nonStop ? `WORKER POOL: the manager dynamically spawns up to ${POOL_CAPS.maxWorkers} fresh-context workers (${SPECIALISTS.map((s) => s.id).join(', ')} families plus general) from queued planner intents — desired count clamps by queued work, budget pacing, governor headroom and RAM, with at most ${POOL_CAPS.maxHeavy} heavy and ${POOL_CAPS.maxBrowser} browser worker at a time. Spawning is not model-discretionary in a non-stop hunt: you and the workers cannot spawn; the supervisor watches (no LLM while workers run), the manager assigns/reviews, the planner replans, workers execute one intent inside a step budget and reserved token slice. Worker spend counts against this hunt's budget and caps; scope and program rules bind every worker.` : '',
     ``,
     `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
     `- Logins/keys for a target or any other service ("where do I put my API key?", "give me the secure vault"): call request_vault_secret. A Secure Vault card appears in the chat; you only get a vault:<id> reference.`,
@@ -403,7 +407,18 @@ export async function reviewAndApplySubagentResult(userId, chatId, rawResult) {
         authzTransitions,
       });
       const action = planManagerAction(graph.plan, intent.id, review, { result });
-      return { intent: { ...intent }, review, action: action ? { applied: action.applied, escalationIntent: action.escalationIntent ? { id: action.escalationIntent.id, kind: action.escalationIntent.kind, status: action.escalationIntent.status } : null } : null };
+      // Cycle 10: retire the pool worker on the manager verdict; a
+      // slice-exhausted/repeat requeue shrinks the next fresh generation.
+      const pool = applyWorkerResultToPool(graph.plan, result, review);
+      return {
+        intent: { ...intent }, review,
+        action: action ? { applied: action.applied, escalationIntent: action.escalationIntent ? { id: action.escalationIntent.id, kind: action.escalationIntent.kind, status: action.escalationIntent.status } : null } : null,
+        pool: pool.applied ? {
+          workerId: pool.worker.id, generation: pool.worker.generation,
+          retireReason: pool.decision.reason, requeue: pool.decision.requeue,
+          summary: poolSummary(graph.plan),
+        } : null,
+      };
     });
     const { intent, review } = applied;
     await appendHuntLog(userId, chatId, {
@@ -411,8 +426,18 @@ export async function reviewAndApplySubagentResult(userId, chatId, rawResult) {
       verdict: review.verdict, codes: review.codes, advisory: review.advisory,
       mergeCoverage: review.mergeCoverage.length, claimedClass: review.claimedClass,
       earnedClass: review.earnedClass, reason: String(review.reason ?? '').slice(0, 300),
+      ...(applied.pool ? { pool: applied.pool } : {}),
       ...machineSnapshot(),
     }).catch(() => {});
+    if (applied.pool) {
+      await appendHuntLog(userId, chatId, {
+        kind: 'worker-pool-retire', intentId: result.intentId, jobId: result.jobId,
+        workerId: applied.pool.workerId, generation: applied.pool.generation,
+        retireReason: applied.pool.retireReason, requeue: applied.pool.requeue,
+        tools: [...new Set((result.toolLog ?? []).map((entry) => entry.tool).filter(Boolean))],
+        pool: applied.pool.summary, ...machineSnapshot(),
+      }).catch(() => {});
+    }
     // Accept/drop closes the underlying lead/hypothesis with the reason.
     if (intent && (review.verdict === 'accept' || review.verdict === 'drop')) {
       const reason = String(result.closeReason || review.reason || result.summary || 'manager review').slice(0, 300);
@@ -463,7 +488,7 @@ export function managerVerdictText(review, result) {
   if (!review || review.advisory) return null;
   const parts = [`[system] Manager review of sub-agent "${result?.title ?? 'helper'}": ${review.verdict}${review.codes.length ? ` (${review.codes.join(', ')})` : ''} — ${review.reason}`];
   if (review.verdict === 'reject-requeue' || review.verdict === 'escalate') {
-    parts.push('The intent is requeued in the plan with a sharper brief (below); cover it yourself now or re-delegate with that brief. Only the verified coverage delta was merged — claimed coverage/class beyond the recorded proof does not count.');
+    parts.push('The intent is requeued in the plan with a sharper brief (below); the manager reassigns it to a fresh-generation pool worker. Only the verified coverage delta was merged — claimed coverage/class beyond the recorded proof does not count.');
     if (review.briefDelta) parts.push(review.briefDelta);
   }
   if (review.verdict === 'drop') parts.push('The intent was dropped with the recorded reason; do not re-test it.');
@@ -487,13 +512,20 @@ async function deliverToParent(job, summary, opts = {}) {
     tokensUsed = 0, coverageActivity = [], outcome = null, closeReason = null,
     evidenceRefs = [], cellsAccounted = [], scopeDecisions = [], toolLog = [],
     claimedTested = null, claimedClass = null, failed = false, newLead = null,
+    stepsUsed = null, sliceExhausted = false, stepBudgetExhausted = false,
+    emptyReplies = 0,
   } = opts;
+  const pool = job.payload?.worker ?? null;
   const result = buildWorkerResult({
     title: job.title, jobId: String(job._id),
     intentId: job.payload?.intentId ?? opts.intentId ?? null,
     summary: String(summary ?? ''), outcome, closeReason,
     coverageActivity, evidenceRefs, cellsAccounted, scopeDecisions, toolLog,
     tokensUsed, claimedTested, claimedClass, failed, newLead,
+    workerId: pool ? String(job._id) : null,
+    family: pool?.family ?? null, generation: pool?.generation ?? null,
+    tokenSlice: pool?.tokenSlice ?? null, stepBudget: pool?.stepBudget ?? null,
+    stepsUsed, sliceExhausted, stepBudgetExhausted, emptyReplies,
   });
   // Delivery claimed once (idempotent across crash/retry): check first,
   // set the claim after the parent push below, so a crash mid-delivery
@@ -1193,11 +1225,19 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
   const suspectedBlock = suspectedParts.length
     ? `Suspected (not counted as findings): ${suspectedParts.join(' · ')} awaiting verification.`
     : '';
+  // Cycle 10 report data: worker pool status from the plan registry.
+  const pool = chatId
+    ? await loadGraph(userId, chatId).then((g) => poolSummary(g.plan)).catch(() => null)
+    : null;
+  const poolBlock = pool && (pool.active + pool.retired) > 0
+    ? `Worker pool: ${pool.retired} retired · ${pool.active} active (cap ${pool.caps.maxWorkers}) · reserved ${formatTokens(pool.reservedTokens)} tokens · worker spend ${formatTokens(pool.spentTokens)} tokens${Object.keys(pool.retireReasons).length ? ` · retire reasons ${Object.entries(pool.retireReasons).map(([k, v]) => `${k} ${v}`).join(', ')}` : ''}.`
+    : '';
   const parts = [
     `## ${outcomeText}`,
     reason ? String(reason).slice(0, 300) : '',
     findingsBlock,
     suspectedBlock,
+    poolBlock,
     `Spent: ${formatTokens(tokens)} tokens${usd != null ? ` · $${usd.toFixed(2)}` : ''} · ${steps} steps${callCount ? ` · ${callCount} calls` : ''} · ${phase + 1} phase${phase === 0 ? '' : 's'}.`,
   ];
   return parts.filter((p) => p !== '').join('\n\n');
@@ -1229,8 +1269,15 @@ export async function runTurn(job) {
   const chat = await getChatRecord(userId, chatId);
   const checkpoint = (await loadCheckpoint(job)) ?? {};
   const ctx = { userId, chatId, job };
-  // The one free message gets the hunting tools but no sub-agents (cost guard).
-  const tools = job.payload?.freeTurn ? buildTools(ctx).filter((tl) => tl.name !== 'spawn_subagent' && tl.name !== 'spawn_specialist') : buildTools(ctx);
+  // The one free message gets the hunting tools but no sub-agents (cost
+  // guard). Cycle 10: a non-stop hunt also gets no spawn tools — the
+  // manager spawns pool workers from queued intents. Normal chat turns
+  // keep spawn_subagent/spawn_specialist exactly as before.
+  const noSpawnTools = Boolean(job.payload?.freeTurn)
+    || (Boolean(job.payload?.nonStop) && !job.payload?.freeTurn);
+  const tools = noSpawnTools
+    ? buildTools(ctx).filter((tl) => tl.name !== 'spawn_subagent' && tl.name !== 'spawn_specialist')
+    : buildTools(ctx);
 
   let transcript = checkpoint.messages ?? null; // LLM messages (system + history), restored on resume
   let steps = checkpoint.steps ?? 0;
@@ -1517,15 +1564,25 @@ export async function runTurn(job) {
     const open = await guardOpenItems(cov);
     const childJobs = await Job.find(
       { parentJobId: job._id, kind: 'subagent' },
-      { status: 1, title: 1, 'payload.intentId': 1, 'payload.resultDelivered': 1, leaseUntil: 1 },
+      {
+        status: 1, title: 1, 'payload.intentId': 1,
+        'payload.resultDelivered': 1, 'payload.worker': 1, leaseUntil: 1,
+      },
     ).lean().catch(() => []);
     const jobsByIntent = {};
     const inFlightJobIds = [];
+    let heavyRunning = 0;
+    let browserRunning = 0;
     for (const child of childJobs) {
       // ObjectIds, not strings: waitingFor.subagents is Mixed and the
       // delivery $pull matches by ObjectId (string ids never wake).
-      if (['queued', 'running', 'waiting'].includes(child.status)
-        && !child.payload?.resultDelivered) inFlightJobIds.push(child._id);
+      const inFlight = ['queued', 'running', 'waiting'].includes(child.status)
+        && !child.payload?.resultDelivered;
+      if (inFlight) {
+        inFlightJobIds.push(child._id);
+        if (child.payload?.worker?.resource?.heavy) heavyRunning += 1;
+        if (child.payload?.worker?.resource?.browser) browserRunning += 1;
+      }
       const intentId = child.payload?.intentId;
       if (intentId) {
         jobsByIntent[intentId] = {
@@ -1534,6 +1591,12 @@ export async function runTurn(job) {
         };
       }
     }
+    // Existing per-user cap counts every sub-agent of this user, not
+    // just this hunt's children.
+    const userInFlight = await Job.countDocuments({
+      userId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] },
+    }).catch(() => inFlightJobIds.length);
+    const machine = machineSnapshot();
     const governorSnapshot = snapshotHuntRuntime(userId, chatId)?.governor ?? null;
     const brakedHosts = {};
     for (const [host, state] of Object.entries(governorSnapshot?.hosts ?? {})) {
@@ -1581,6 +1644,9 @@ export async function runTurn(job) {
         plan.lastWiden = { at: new Date().toISOString(), epoch: phase, newIntents: 0, exhausted: true };
       }
       const secondPass = reconcilePlan(plan, reconcileState);
+      // Cycle 10: registry honesty before assignment (dead jobs retire,
+      // idle-empty stale workers retire, finished jobs await review).
+      const poolReconcile = reconcilePool(plan, { jobsByIntent });
       const findingsForPredicate = open.findings.map((f) => {
         const carried = sup.carriedCandidates[f.fingerprint ?? f.id];
         return carried ? { ...f, carriedReason: carried } : f;
@@ -1610,6 +1676,8 @@ export async function runTurn(job) {
         activeCount: active.length,
         gateIntentIds: [...sup.gateIntentIds],
         summary: supervisorSummary(plan),
+        pool: poolSummary(plan),
+        poolActions: poolReconcile.actions,
       };
       if (predicate.complete) {
         sup.outcome = 'completed';
@@ -1638,24 +1706,35 @@ export async function runTurn(job) {
         sup.outcome = 'paused-budget';
         return { ...base, action: 'paused-budget', assign: [], pausedIntentId: pausedIntent?.id ?? null };
       }
-      // Bounded by existing caps: per-user concurrent subagents (spawn
-      // enforces generic-per-parent and specialist caps; a cap refusal
-      // leaves that intent queued for the next tick).
-      const slots = Math.max(0, config.AGENT_MAX_CONCURRENT_JOBS_PER_USER - inFlightJobIds.length);
-      const choice = chooseAssignments(plan, {
-        maxWorkers: slots, brakedHosts, reservations: envelope.reservations,
+      // Cycle 10 dynamic pool: desired workers clamp by queued intents,
+      // budget pacing, governor headroom, RAM, the hard pool cap (3)
+      // and the existing per-user cap; affinity orders assignment;
+      // heavy/browser lanes cap at one each. Spawn enforces the same
+      // caps again — a refusal leaves the intent queued for next tick.
+      const choice = planPoolAssignments(plan, {
+        reservations: envelope.reservations,
+        brakedHosts, governor: governorSnapshot,
+        ramFreeMb: machine.ramFreeMb, ramTotalMb: machine.ramTotalMb,
+        perUserCap: config.AGENT_MAX_CONCURRENT_JOBS_PER_USER,
+        inFlight: inFlightJobIds.length, userInFlight,
+        heavyRunning, browserRunning,
+        gateIntentIds: sup.gateIntentIds,
         pausedIntentId: supervisorState.pausedIntentId ?? sup.budget.pausedIntentId,
+        familyForIntent: (intent) => specialistForIntent(intent) ?? 'general',
+        cacheHosts: coverageActivity.map((a) => a.host).filter(Boolean),
       });
-      // Defer governor-braked intents in the ledger; other hosts proceed.
+      // Defer governor-braked intents in the ledger with runAfter;
+      // other hosts proceed — a deferral is not a stall.
       for (const deferred of choice.deferred) {
         try {
           transitionIntent(plan, deferred.intentId, 'deferred', {
-            by: 'supervisor', reason: `noise governor braked ${deferred.host}; work other hosts meanwhile`,
+            by: 'supervisor', reason: `noise governor braked ${deferred.host}; runAfter ${deferred.runAfter}; work other hosts meanwhile`,
             deferUntil: deferred.deferUntil,
           });
         } catch { /* already moved */ }
       }
-      const assign = choice.assign.map((i) => ({ ...i }));
+      const assign = choice.assign.map((d) => ({ ...d.intent }));
+      const assignDescriptors = choice.assign.map((d) => ({ ...d, intent: { ...d.intent } }));
       const nextIntent = queued.find((i) => !assign.some((a) => a.id === i.id)
         && !choice.deferred.some((d) => d.intentId === i.id)) ?? null;
       if (!assign.length && !inFlightJobIds.length) {
@@ -1669,7 +1748,11 @@ export async function runTurn(job) {
         const deferredOnly = choice.deferred.length > 0 && queued.length === choice.deferred.length;
         if (deferredOnly) {
           const deferUntil = choice.deferred.map((d) => d.deferUntil).sort()[0];
-          return { ...base, action: 'defer', assign, nextIntent, deferUntil, deferred: choice.deferred };
+          return {
+            ...base, action: 'defer', assign, assignDescriptors, nextIntent,
+            deferUntil, runAfter: deferUntil, deferred: choice.deferred,
+            skipped: choice.skipped, desired: choice.desired, pool: choice.pool,
+          };
         }
         if (!queued.length) {
           // Nothing assignable and the predicate still blocks: planner
@@ -1689,54 +1772,101 @@ export async function runTurn(job) {
       }
       supervisorState.plannerEmptyStalls = 0;
       return {
-        ...base, action: wait && (assign.length || inFlightJobIds.length) ? 'wait' : 'continue',
-        assign, nextIntent, deferred: choice.deferred,
+        ...base,
+        // Supervisor watches, workers execute: no parent LLM while
+        // pool workers run (the wait flag only ever forced this).
+        action: (assign.length || inFlightJobIds.length) ? 'wait' : 'continue',
+        assign, assignDescriptors, nextIntent, deferred: choice.deferred,
+        skipped: choice.skipped, desired: choice.desired,
+        governorHeadroom: choice.governorHeadroom, pool: choice.pool,
       };
     });
     decision.coverage = cov;
     decision.open = open;
     decision.envelope = envelope;
     decision.inFlightJobIds = inFlightJobIds;
-    // Spawn assigned workers (existing subagent/specialist caps apply).
+    // Spawn assigned pool workers (manager spawns; pool + per-user caps
+    // enforced again in spawnSubagent). Fresh context per worker: the
+    // brief carries intent + graph brief + facts + scope/rules only.
     const assignedJobs = [];
     if (decision.assign?.length) {
       const scopeNow = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
-      const scopeText = scopeNow.assets?.length
-        ? `In-scope assets: ${scopeNow.assets.map((a) => a.identifier).join(', ')}`
-        : 'No in-scope assets yet.';
-      for (const intent of decision.assign) {
-        const brief = workerBriefForIntent(intent, { recovery: decision.recovery, scopeText });
+      const scopeText = [
+        scopeNow.huntProgram ? `Program: ${scopeNow.huntProgram.name} (${scopeNow.huntProgram.url})` : '',
+        scopeNow.assets?.length
+          ? `In-scope assets: ${scopeNow.assets.map((a) => a.identifier).join(', ')}`
+          : 'No in-scope assets yet.',
+        scopeNow.excluded?.length
+          ? `Out of scope (never touch): ${scopeNow.excluded.map((x) => x.identifier).join(', ')}` : '',
+      ].filter(Boolean).join('\n');
+      const huntScope = chatId
+        ? await userData(userId).huntScopes.get(String(chatId)).catch(() => null) : null;
+      const programRules = String(
+        huntScope?.rules
+        ?? scopeNow.assets?.map((a) => a.instruction).filter(Boolean).join(' ')
+        ?? '',
+      ).slice(0, 800);
+      const graphText = open.graph
+        ? graphBrief(open.graph, { phase, priorityContext: open.priorityContext ?? null })
+        : '';
+      const facts = open.graph
+        ? Object.values(open.graph.nodes ?? {}).filter((n) => n.kind === 'fact').slice(-6)
+        : [];
+      const descriptors = decision.assignDescriptors?.length
+        ? decision.assignDescriptors
+        : decision.assign.map((intent) => ({ intent, intentId: intent.id, family: specialistForIntent(intent) ?? 'general' }));
+      for (const descriptor of descriptors) {
+        const intent = descriptor.intent;
+        const brief = workerBriefForIntent(intent, {
+          recovery: decision.recovery, scopeText, programRules,
+          graphBrief: graphText, facts, pool: descriptor,
+        });
         try {
-          const specialist = specialistForIntent(intent);
+          const specialist = SPECIALISTS.some((sp) => sp.id === descriptor.family)
+            ? descriptor.family : specialistForIntent(intent);
           const child = specialist
             ? await spawnSpecialist(userId, {
               chatId, parentJobId: job._id, family: specialist,
-              scopeText, programRules: '', target: intent.anchors?.[0] ?? '',
-              intentId: intent.id, extraBrief: brief,
+              scopeText, programRules, target: intent.anchors?.[0] ?? '',
+              intentId: intent.id, extraBrief: brief, pool: descriptor,
             })
             : await spawnSubagent(userId, {
               chatId, parentJobId: job._id,
               title: `Supervisor: ${intent.kind}`,
               brief, depth: (job.depth ?? 0) + 1, intentId: intent.id,
-            });
-          assignedJobs.push({ intent, jobId: child._id });
+            }, { pool: descriptor });
+          assignedJobs.push({ intent, descriptor, jobId: child._id });
+          await appendHuntLog(userId, chatId, {
+            kind: 'worker-pool-spawn', jobId: String(job._id), phase,
+            intentId: intent.id, workerJobId: String(child._id),
+            family: descriptor.family, lane: descriptor.lane,
+            generation: descriptor.generation, stepBudget: descriptor.stepBudget,
+            tokenSlice: descriptor.tokenSlice, affinityScore: descriptor.affinityScore,
+            affinityReasons: descriptor.affinityReasons,
+            spawnReason: descriptor.spawnReason, leaseUntil: descriptor.leaseUntil,
+            ...machineSnapshot(),
+          }).catch(() => {});
         } catch (err) {
-          // Cap / rate limit: the intent stays queued for the next tick;
-          // the parent is briefed to work other surface meanwhile.
+          // Cap / rate limit: the intent stays queued for the next tick.
           await appendHuntLog(userId, chatId, {
             kind: 'supervisor-assign-failed', jobId: String(job._id), phase,
             intentId: intent.id, error: String(err.message ?? err).slice(0, 200),
+            pool: decision.pool ?? null,
             ...machineSnapshot(),
           }).catch(() => {});
         }
       }
       if (assignedJobs.length) {
-        await withHuntGraph(userId, chatId, (graph) => {
+        const registered = await withHuntGraph(userId, chatId, (graph) => {
           const sup = ensureSupervisor(graph.plan);
-          for (const { intent, jobId: childJobId } of assignedJobs) {
+          const workers = [];
+          for (const { intent, descriptor, jobId: childJobId } of assignedJobs) {
+            const worker = registerWorker(graph.plan, descriptor, { jobId: childJobId });
+            workers.push(worker);
             recordAssignment(graph.plan, intent, {
-              jobId: childJobId, assignee: intent.assignee ?? `Supervisor: ${intent.kind}`,
-              leaseUntil: new Date(Date.now() + 30 * 60_000).toISOString(),
+              jobId: childJobId,
+              assignee: intent.assignee ?? `Worker: ${descriptor.family} g${descriptor.generation}`,
+              leaseUntil: worker.leaseUntil, worker,
             });
             if (intent.kind === 'recon-widen') {
               sup.widen.attemptIntentId = intent.id;
@@ -1747,11 +1877,12 @@ export async function runTurn(job) {
             }
           }
           sup.awaitingAbsorb = true;
-          return null;
+          return { workers, pool: poolSummary(graph.plan, { desired: decision.desired ?? null }) };
         }).catch(() => null);
+        if (registered?.pool) decision.pool = registered.pool;
         supervisorState.awaitingAbsorb = true;
         decision.assignedJobs = assignedJobs;
-        if (wait) decision.action = 'wait';
+        decision.action = 'wait';
       } else if (decision.action === 'wait' && !inFlightJobIds.length) {
         decision.action = 'continue';
       }
@@ -1766,6 +1897,7 @@ export async function runTurn(job) {
         assigned: assignedJobs.map((a) => a.intent),
         blockers: decision.predicate.blockers,
         nextIntent: decision.nextIntent ?? decision.assign?.[0] ?? null,
+        pool: decision.pool ?? decision.summary?.pool ?? null,
       });
       if (decision.action === 'continue') transcript.push({ role: 'system', content: brief });
       if (decision.vacuous) {
@@ -1779,8 +1911,21 @@ export async function runTurn(job) {
       kind: 'supervisor-tick', jobId: String(job._id), phase,
       tick: decision.tick, epoch: decision.epoch, action: decision.action,
       stallKind, recovery: decision.recovery,
-      assigned: assignedJobs.map((a) => ({ intentId: a.intent.id, kind: a.intent.kind, asset: a.intent.asset ?? null, jobId: String(a.jobId) })),
+      assigned: assignedJobs.map((a) => ({
+        intentId: a.intent.id, kind: a.intent.kind,
+        asset: a.intent.anchors?.[0] ?? null, jobId: String(a.jobId),
+        family: a.descriptor?.family ?? null, lane: a.descriptor?.lane ?? null,
+        generation: a.descriptor?.generation ?? null,
+        stepBudget: a.descriptor?.stepBudget ?? null,
+        tokenSlice: a.descriptor?.tokenSlice ?? null,
+        spawnReason: a.descriptor?.spawnReason ?? null,
+      })),
       deferred: decision.deferred ?? [],
+      skipped: decision.skipped ?? [],
+      desired: decision.desired ?? null,
+      governorHeadroom: decision.governorHeadroom ?? null,
+      pool: decision.pool ?? decision.summary?.pool ?? null,
+      poolActions: decision.poolActions ?? [],
       blockers: decision.predicate.blockers.map((b) => ({ code: b.code, count: b.count })),
       predicateComplete: decision.predicate.complete,
       progress: open.vector, progressPerK: decision.progress?.perK ?? null,
@@ -2861,16 +3006,28 @@ export function subagentEmptyNudgeText(result, coverage) {
     next
       ? `Next uncovered check: ${next.playbookId} on ${next.asset} — ${next.playbookName} (${next.checks} checks: ${(next.checkTitles ?? []).join('; ')}).`
       : 'The coverage checklist has no uncovered check left.',
-    `Cover it yourself with your tools now, or delegate it again with a sharper brief. Do not call hunt_complete until the coverage checklist is complete.`,
+    `The supervisor assigns the remaining work to a fresh pool worker with a sharper brief. Do not call hunt_complete until the coverage checklist is complete.`,
   ].join('\n');
 }
 
 export async function spawnSubagent(userId, { chatId, parentJobId, title, brief, depth = 1, intentId = null }, options = {}) {
+  // Depth backstop (unchanged): pool workers sit one level below the
+  // parent turn and cannot spawn, so depth never grows in a hunt.
   if (depth > config.AGENT_MAX_SUBAGENT_DEPTH) throw errors.validation('Sub-agent depth limit reached', { field: 'depth' });
+  const pool = options.pool ?? null;
   const running = await Job.countDocuments({ userId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
-  if (running >= config.AGENT_MAX_CONCURRENT_JOBS_PER_USER) throw errors.rateLimited(60);
+  // Existing per-user cap, hard: pool workers count against it too.
+  if (running >= Math.min(config.AGENT_MAX_CONCURRENT_JOBS_PER_USER, pool ? POOL_CAPS.maxWorkers : Infinity)) {
+    throw errors.rateLimited(60);
+  }
   if (parentJobId) {
-    if (options.specialist) {
+    if (pool) {
+      // Cycle 10 pool cap replaces the generic-2 / specialist-3 split
+      // for manager-assigned workers: at most 3 concurrent LLM workers
+      // for this hunt, whatever their family.
+      const siblings = await Job.countDocuments({ parentJobId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
+      if (siblings >= POOL_CAPS.maxWorkers) throw errors.rateLimited(60);
+    } else if (options.specialist) {
       // Hunter-team specialists have their own cap: only running sibling
       // Specialist:* jobs count, up to HUNT_SPECIALISTS_MAX.
       const specialists = await Job.countDocuments({ parentJobId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] }, title: /^Specialist:/ });
@@ -2880,7 +3037,32 @@ export async function spawnSubagent(userId, { chatId, parentJobId, title, brief,
       if (siblings >= AGENT_MAX_SUBAGENTS_PER_PARENT) throw errors.rateLimited(60);
     }
   }
-  const job = await enqueueJob(userId, { kind: 'subagent', chatId, title, payload: { brief, chatId, ...(intentId ? { intentId } : {}) }, depth, parentJobId });
+  const workerPayload = pool ? {
+    pool: true,
+    intentId: intentId ?? pool.intentId ?? null,
+    family: pool.family ?? 'general',
+    host: pool.host ?? null,
+    actor: pool.actor ?? null,
+    lane: pool.lane ?? 'test',
+    generation: pool.generation ?? 1,
+    stepBudget: pool.stepBudget ?? 12,
+    tokenSlice: pool.tokenSlice ?? null,
+    resource: pool.resource ?? { heavy: false, browser: false },
+    affinityScore: pool.affinityScore ?? 0,
+    affinityReasons: pool.affinityReasons ?? [],
+    spawnReason: pool.spawnReason ?? null,
+    leaseUntil: pool.leaseUntil ?? null,
+    freshContext: true,
+  } : null;
+  const job = await enqueueJob(userId, {
+    kind: 'subagent', chatId, title,
+    payload: {
+      brief, chatId,
+      ...(intentId ? { intentId } : {}),
+      ...(pool ? { nonStop: true, worker: workerPayload } : {}),
+    },
+    depth, parentJobId,
+  });
   if (intentId && chatId) {
     // Carry the intent in the ledger: assigned -> running (attempts++),
     // so the manager review at absorb time has a lifecycle to close.
@@ -2891,7 +3073,10 @@ export async function spawnSubagent(userId, { chatId, parentJobId, title, brief,
       try {
         if (intent.status === 'queued' || intent.status === 'requeued') {
           if (intent.status === 'requeued') transitionIntent(graph.plan, intentId, 'queued', { by: 'manager' });
-          transitionIntent(graph.plan, intentId, 'assigned', { by: 'manager', assignee: title, leaseUntil: new Date(Date.now() + 30 * 60_000).toISOString() });
+          transitionIntent(graph.plan, intentId, 'assigned', {
+            by: 'manager', assignee: title,
+            leaseUntil: pool?.leaseUntil ?? new Date(Date.now() + 30 * 60_000).toISOString(),
+          });
         }
         if (intent.status === 'assigned') transitionIntent(graph.plan, intentId, 'running', { by: 'manager' });
       } catch { /* lifecycle already moved; review handles the rest */ }
@@ -2907,31 +3092,52 @@ export async function spawnSubagent(userId, { chatId, parentJobId, title, brief,
  * Validates the family, builds its brief from the hunt scope + program
  * rules, and spawns it one level below the parent job (same depth rule as
  * spawn_subagent). The specialist cap (HUNT_SPECIALISTS_MAX) applies
- * instead of the generic per-parent cap.
+ * instead of the generic per-parent cap. Cycle 10 pool spawns pass the
+ * full manager brief (intent + graph + facts + scope/rules) as
+ * extraBrief and use it as-is — no truncated specialist brief in front
+ * of an assigned intent.
  */
-export async function spawnSpecialist(userId, { chatId, parentJobId, family, scopeText, programRules, target, intentId = null, extraBrief = null }) {
+export async function spawnSpecialist(userId, { chatId, parentJobId, family, scopeText, programRules, target, intentId = null, extraBrief = null, pool = null }) {
   const spec = specialistById(family);
   if (!spec) throw errors.validation('Unknown specialist family', { field: 'family' });
-  const brief = [buildSpecialistBrief(spec, { scopeText, programRules, target }), extraBrief].filter(Boolean).join('\n\n');
+  const brief = pool && extraBrief
+    ? extraBrief
+    : [buildSpecialistBrief(spec, { scopeText, programRules, target }), extraBrief].filter(Boolean).join('\n\n');
   const parent = parentJobId ? await Job.findById(parentJobId, { depth: 1 }).lean() : null;
-  return spawnSubagent(userId, { chatId, parentJobId, title: `Specialist: ${spec.name}`, brief, depth: (parent?.depth ?? 0) + 1, intentId }, { specialist: true });
+  return spawnSubagent(
+    userId,
+    { chatId, parentJobId, title: `Specialist: ${spec.name}`, brief, depth: (parent?.depth ?? 0) + 1, intentId },
+    { specialist: true, pool },
+  );
 }
 
 export async function runSubagent(job) {
   const userId = String(job.userId);
   const chatId = job.chatId;
   const { brief, intentId = null } = job.payload;
+  const pool = job.payload?.worker ?? null;
   const settings = await getSettings(userId);
-  // Sub-agents cannot ask the user anything. They may delegate further while
-  // under AGENT_MAX_SUBAGENT_DEPTH (spawn_subagent checks the depth itself).
-  const canDelegate = (job.depth ?? 1) < config.AGENT_MAX_SUBAGENT_DEPTH;
-  const blocked = ['request_approval', 'request_vault_secret', 'react_to_message', ...(canDelegate ? [] : ['spawn_subagent'])];
-  const tools = buildTools({ userId, chatId, job }).filter((t) => !blocked.includes(t.name));
+  // Sub-agents cannot ask the user anything. Normal-chat sub-agents may
+  // delegate further while under AGENT_MAX_SUBAGENT_DEPTH (spawn_subagent
+  // checks the depth itself — the backstop). Cycle 10 pool workers in a
+  // non-stop hunt never spawn: the manager spawns, workers execute one
+  // intent with their family's tool allowlist.
+  const canDelegate = !pool && !job.payload?.nonStop
+    && (job.depth ?? 1) < config.AGENT_MAX_SUBAGENT_DEPTH;
+  const blocked = ['request_approval', 'request_vault_secret', 'react_to_message', ...(canDelegate ? [] : ['spawn_subagent', 'spawn_specialist'])];
+  const intentKind = pool && chatId && intentId
+    ? (await loadGraph(userId, chatId).catch(() => null))?.plan?.intents?.[intentId]?.kind ?? null
+    : null;
+  const tools = pool
+    ? toolsForPoolWorker(buildTools({ userId, chatId, job }), { family: pool.family, kind: intentKind })
+    : buildTools({ userId, chatId, job }).filter((t) => !blocked.includes(t.name));
+  const stepBudget = pool?.stepBudget ?? 12;
+  const tokenSlice = pool?.tokenSlice ?? null;
   const checkpoint = (await loadCheckpoint(job)) ?? {};
   restoreHuntRuntime(userId, chatId, checkpoint.huntRuntime ?? null);
   const graphBriefText = checkpoint.messages ? '' : await graphBriefBlock(userId, chatId, checkpoint.phase ?? 0);
   const messages = checkpoint.messages ?? [
-    { role: 'system', content: `You are a sub-agent of ${settings.assistantName || 'B0SS'}. Your brief: ${brief}\nWork autonomously with your tools. You cannot ask the user anything — if you need a decision or a secret, stop and say so in your final summary.${canDelegate ? ' You may delegate a focused piece to your own sub-agent with spawn_subagent; its summary comes back to you.' : ''} Reply with a concise summary of what you did and found. ${untrustedFramingRule()} Post every hypothesis to the board (post_lead) and record outcomes (record_hypothesis / drop_lead with a reason) — an empty summary with no board lead and no testing is recorded as such.${intentId ? `\nMANAGER CONTRACT: you are working planner intent ${intentId}. A manager reviews your result against the system-recorded tool/coverage/evidence log before it counts: actually test the intent target as the named actor, capture evidenceRefs for interesting responses, close confirmed/refuted with a concrete reason or hand back a new lead, and never claim a verification class the proof legs have not earned. Your summary alone proves nothing.` : ''}` },
+    { role: 'system', content: `You are a sub-agent of ${settings.assistantName || 'B0SS'}. Your brief: ${brief}\nWork autonomously with your tools. You cannot ask the user anything — if you need a decision or a secret, stop and say so in your final summary.${canDelegate ? ' You may delegate a focused piece to your own sub-agent with spawn_subagent; its summary comes back to you.' : pool ? ' You cannot spawn workers — the manager spawns and reviews; execute only your assigned intent inside your step/token slice.' : ''} Reply with a concise summary of what you did and found. ${untrustedFramingRule()} Post every hypothesis to the board (post_lead) and record outcomes (record_hypothesis / drop_lead with a reason) — an empty summary with no board lead and no testing is recorded as such.${intentId ? `\nMANAGER CONTRACT: you are working planner intent ${intentId}. A manager reviews your result against the system-recorded tool/coverage/evidence log before it counts: actually test the intent target as the named actor, capture evidenceRefs for interesting responses, close confirmed/refuted with a concrete reason or hand back a new lead, and never claim a verification class the proof legs have not earned. Your summary alone proves nothing.` : ''}` },
     ...(graphBriefText ? [{ role: 'system', content: graphBriefText }] : []),
     { role: 'user', content: brief },
   ];
@@ -2950,20 +3156,34 @@ export async function runSubagent(job) {
   let closeReason = checkpoint.closeReason ?? null;
   let newLead = checkpoint.newLead ?? null;
   let emptyReplies = checkpoint.emptyReplies ?? 0;
+  let sliceExhausted = checkpoint.sliceExhausted ?? false;
+  let stepBudgetExhausted = checkpoint.stepBudgetExhausted ?? false;
   // Checkpoint EVERY round (Cycle 8 — previously only when waiting on an
   // own child, so a crash mid-work restarted the worker from zero).
   const saveWorker = (extra = {}) => saveCheckpoint(job, {
     messages, step, tokensUsed, promptTokens, completionTokens,
     coverageActivity, toolLog, scopeDecisions, evidenceRefs, cellsAccounted,
-    outcome, closeReason, newLead, emptyReplies,
+    outcome, closeReason, newLead, emptyReplies, sliceExhausted, stepBudgetExhausted,
     huntRuntime: snapshotHuntRuntime(userId, chatId), ...extra,
   });
+  // Pool lease heartbeat: registry heartbeat + lease extension each
+  // round (best effort — a heartbeat failure never fails the worker).
+  const heartbeat = async (status = 'running') => {
+    if (!pool || !chatId) return;
+    const cacheHosts = toolLog.map((t) => {
+      try { return new URL(String(t.target ?? '').includes('://') ? t.target : `https://${t.target}`).hostname; } catch { return ''; }
+    }).filter(Boolean);
+    await withHuntGraph(userId, chatId, (graph) => heartbeatWorker(graph.plan, String(job._id), {
+      status, tokensUsed, stepsUsed: step, toolCalls: toolLog.length, cacheHosts,
+    })).catch(() => null);
+  };
   // Crash after the final round but before delivery: deliver the recorded
   // summary instead of burning another generation.
   if (checkpoint.finished && typeof checkpoint.finalSummary === 'string') {
     const result = await deliverToParent(job, checkpoint.finalSummary, {
       tokensUsed, coverageActivity, outcome, closeReason, evidenceRefs,
       cellsAccounted, scopeDecisions, toolLog, newLead,
+      stepsUsed: step, sliceExhausted, stepBudgetExhausted, emptyReplies,
     });
     return { summary: result.summary, result };
   }
@@ -2985,9 +3205,21 @@ export async function runSubagent(job) {
   if (inbox.results.length) await saveWorker();
 
   let summary = '';
+  await heartbeat('running');
   // Gap 6/7 + Cycle 8: spend, testing activity and the structured contract
   // roll up to the parent on delivery; the manager checks the claim there.
-  for (; step < 12; step += 1) {
+  // Cycle 10: pool workers run inside their lane step budget
+  // (recon 8 / test 12 / verify 16) and reserved token slice; hitting
+  // either hands back a partial result for manager review and a
+  // smaller fresh-generation requeue — never a silent overrun.
+  for (; step < stepBudget; step += 1) {
+    if (tokenSlice != null && tokensUsed >= tokenSlice) {
+      sliceExhausted = true;
+      outcome = outcome ?? 'partial';
+      closeReason = closeReason ?? `token slice exhausted (${tokensUsed}/${tokenSlice})`;
+      summary = `Partial result: token slice exhausted (${tokensUsed}/${tokenSlice} tokens, step ${step}/${stepBudget}). ${coverageActivity.length ? 'Testing recorded before the slice ran out is in the coverage delta; evidenceRefs and tool log carry what was proved.' : 'No testing was recorded before the slice ran out.'} Manager: review the partial work and requeue a narrower mutation with a smaller slice in a fresh generation.`;
+      break;
+    }
     const res = await chatCompletions({ messages, tools: toolSchemas(tools), stream: false });
     tokensUsed += (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0);
     promptTokens += res.usage?.prompt_tokens ?? 0;
@@ -3111,10 +3343,18 @@ export async function runSubagent(job) {
     }
     summary = 'Completed tool work; see the hunt log for details.';
     await saveWorker({ step: step + 1 });
+    await heartbeat('running');
     if (waiting) {
       // Paused until our own sub-agent reports back (it re-queues this job).
       throw new WaitingError();
     }
+  }
+  if (pool && step >= stepBudget && !sliceExhausted
+    && summary === 'Completed tool work; see the hunt log for details.') {
+    stepBudgetExhausted = true;
+    outcome = outcome ?? 'partial';
+    closeReason = closeReason ?? `step budget exhausted (${stepBudget} steps)`;
+    summary = `Partial result: step budget exhausted (${stepBudget} steps, ${tokensUsed} tokens). Recorded testing is in the coverage delta; manager review decides accept vs fresh-generation requeue.`;
   }
   if (!summary) summary = 'Sub-agent reached its step limit without a final summary; recorded testing is in the coverage delta.';
   if (!outcome && scopeDecisions.length && scopeDecisions.every((d) => d.decision === 'refused')) {
@@ -3123,10 +3363,12 @@ export async function runSubagent(job) {
   }
   await saveWorker({ finished: true, finalSummary: summary });
   await Job.updateOne({ _id: job._id }, { $set: { usage: { promptTokens, completionTokens, steps: step } } });
+  await heartbeat('review');
   const result = await deliverToParent(job, summary, {
     tokensUsed, coverageActivity, outcome, closeReason, evidenceRefs,
     cellsAccounted, scopeDecisions, toolLog, newLead,
     claimedTested: null,
+    stepsUsed: step, sliceExhausted, stepBudgetExhausted, emptyReplies,
   });
   await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: job.title, status: 'done', progress: 1 } });
   return { summary: result.summary, result };

@@ -144,6 +144,72 @@ const SCOPE_CHECKED_TOOLS = new Set([
   'discover_params', 'differential_test',
 ]);
 
+/**
+ * Cycle 10 worker tool allowlists, by specialist family. A pool worker
+ * executes ONE manager-assigned intent with only its family's tools:
+ * never spawn_* (the Manager spawns), never approval/vault/submission/
+ * platform/schedule/goal/settings tools (gates stay with the parent
+ * turn and the user), and no install_tool. Recording tools every
+ * worker needs (playbook, board lead, hypothesis, frontier/authz
+ * close, finding verification) ride in the base set; intent-kind
+ * additions (report writing, chaining) layer on top. Normal chat
+ * sub-agents keep the full toolset — this only binds pool workers.
+ */
+const WORKER_BASE_TOOLS = [
+  'get_playbook', 'post_lead', 'list_leads', 'record_hypothesis',
+  'drop_lead', 'close_frontier_cells', 'authz_matrix', 'verify_finding',
+  'add_graph_node', 'record_observation', 'mark_asset_blocked',
+];
+export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
+  recon: [...WORKER_BASE_TOOLS,
+    'dns_lookup', 'subdomain_enum', 'http_probe', 'tls_check', 'http_fetch',
+    'analyze_js', 'github_recon', 'wayback_urls', 'discover_params', 'web_search'],
+  auth: [...WORKER_BASE_TOOLS,
+    'http_fetch', 'http_probe', 'differential_test', 'browser_open',
+    'analyze_js', 'discover_params'],
+  injection: [...WORKER_BASE_TOOLS,
+    'http_fetch', 'browser_open', 'discover_params', 'analyze_js',
+    'differential_test', 'run_command', 'run_script', 'write_script'],
+  logic: [...WORKER_BASE_TOOLS,
+    'http_fetch', 'differential_test', 'browser_open', 'discover_params', 'analyze_js'],
+  headers: [...WORKER_BASE_TOOLS,
+    'http_fetch', 'http_probe', 'tls_check', 'dns_lookup', 'browser_open'],
+  cloud: [...WORKER_BASE_TOOLS,
+    'dns_lookup', 'subdomain_enum', 'http_probe', 'http_fetch', 'tls_check',
+    'wayback_urls', 'github_recon', 'analyze_js'],
+  api: [...WORKER_BASE_TOOLS,
+    'http_fetch', 'differential_test', 'discover_params', 'analyze_js',
+    'browser_open', 'http_probe'],
+  general: [...WORKER_BASE_TOOLS,
+    'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open',
+    'analyze_js', 'discover_params', 'differential_test', 'wayback_urls'],
+});
+
+/** Allowlist for one pool worker (family + intent-kind additions). */
+export function workerToolAllowlist({ family = 'general', kind = null } = {}) {
+  const base = WORKER_TOOL_ALLOWLISTS[String(family ?? 'general').toLowerCase()]
+    ?? WORKER_TOOL_ALLOWLISTS.general;
+  const tools = new Set(base);
+  if (kind === 'report') tools.add('write_report');
+  if (kind === 'chain') { tools.add('chain_leads'); tools.add('propose_chain'); tools.add('link_findings'); }
+  if (kind === 'recon-widen') {
+    for (const t of WORKER_TOOL_ALLOWLISTS.recon) tools.add(t);
+  }
+  // Defence in depth: spawning/gates/submission never ride along.
+  for (const banned of [
+    'spawn_subagent', 'spawn_specialist', 'request_approval',
+    'request_vault_secret', 'request_platform_connect', 'submit_platform_report',
+    'draft_platform_report', 'platform_login', 'install_tool', 'hunt_complete',
+  ]) tools.delete(banned);
+  return tools;
+}
+
+/** Filter a built toolset down to one pool worker's allowlist. */
+export function toolsForPoolWorker(tools, { family = 'general', kind = null } = {}) {
+  const allowed = workerToolAllowlist({ family, kind });
+  return (tools ?? []).filter((t) => allowed.has(t.name));
+}
+
 export function targetHostForCall(name, args = {}) {
   const raw = args.url ?? args.target ?? args.host ?? args.domain ?? null;
   if (raw) return hostOf(raw);
@@ -243,6 +309,15 @@ const obj = (properties, required = []) => ({ type: 'object', properties, requir
 
 export function buildTools(ctx) {
   const { userId, chatId, job } = ctx;
+  // Cycle 10: in a non-stop hunt the Manager spawns pool workers — the
+  // parent LLM and pool workers cannot spawn. Normal chat turns (no
+  // nonStop flag, no pool payload) keep spawn tools exactly as before.
+  const managerSpawnsOnly = Boolean(job?.payload?.nonStop || job?.payload?.worker);
+  const spawnRefused = () => ({
+    ok: false,
+    code: 'manager_spawns_only',
+    error: 'In a non-stop hunt the manager assigns queued intents to pool workers; spawning is not model-discretionary. Work your assigned intent, or finish and let the supervisor replan.',
+  });
   const scopeTarget = async (target) => assertInScope(userId, target, { chatId });
   // Platform tools answer platform_not_connected (instead of failing) so the agent asks for a connect card.
   const missingPlatform = async (only) => {
@@ -1604,6 +1679,7 @@ export function buildTools(ctx) {
       'Delegate a focused piece of work to a sub-agent (recon, analysis, report writing). Give it a specialist role in the title and a full brief — e.g. title "JS-file analyst", brief "Read every JS file served by <target>, list endpoints and inputs, report anything that looks like a bug with file + line". You may spawn several independent specialists in one step and they run at the same time (at most 2 running per hunt — a further spawn is refused, so do that work yourself or wait). Each works in the background with the same tools and scope rules, and its summary comes back into this hunt. You cannot ask it to do anything that needs the user.',
       obj({ title: str('Short title for the sub-agent job'), brief: str('Full brief: what to do, which target, what to return'), intentId: str('Planner intent id this worker is assigned (optional; the manager reviews its result against that intent before it counts)') }, ['title', 'brief']),
       async ({ title, brief, intentId }) => {
+        if (managerSpawnsOnly) return spawnRefused();
         const { spawnSubagent } = await import('./agent.js');
         const sub = await spawnSubagent(userId, { chatId, parentJobId: job?._id, title, brief, depth: (job?.depth ?? 0) + 1, intentId: intentId ?? null });
         // Pause this turn until the sub-agent reports back.
@@ -1624,6 +1700,7 @@ export function buildTools(ctx) {
       'Spawn a specialist sub-agent for one bug family (recon, auth, injection, logic, headers, cloud, api). It works its family\'s playbooks against the in-scope targets and posts every "what if I change this?" hypothesis to the shared board. At most 3 specialists run per hunt (a further spawn is refused with ok:false, so do that work yourself or wait). Use in non-stop hunts, early, one per family that fits the target.',
       obj({ family: { type: 'string', enum: ['recon', 'auth', 'injection', 'logic', 'headers', 'cloud', 'api'], description: 'Bug family for this specialist' }, target: str('Target to focus on, e.g. https://api.example.com (optional)'), intentId: str('Planner intent id this specialist is assigned (optional; manager-reviewed on return)') }, ['family']),
       async ({ family, target, intentId }) => {
+        if (managerSpawnsOnly) return spawnRefused();
         const { spawnSpecialist } = await import('./agent.js');
         // Current scope: in-scope assets + the hunt's program name/rules.
         const scope = await resolveScope(userId, { chatId });

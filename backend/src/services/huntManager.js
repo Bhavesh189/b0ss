@@ -251,6 +251,16 @@ export function normalizeWorkerResult(raw = {}, defaults = {}) {
     toolCalls: num(src.toolCalls, stats.toolCalls || toolLog.length),
     repeatStats: stats,
     tokensUsed: Math.max(0, Math.round(num(src.tokensUsed ?? defaults.tokensUsed))),
+    // Cycle 10 pool facts (system-recorded at spawn/delivery, never claimed):
+    ...(src.workerId ?? defaults.workerId ? { workerId: clean(src.workerId ?? defaults.workerId, 160) } : {}),
+    ...(src.family ?? defaults.family ? { family: clean(src.family ?? defaults.family, 80).toLowerCase() } : {}),
+    ...(src.generation ?? defaults.generation ? { generation: Math.max(1, Math.round(num(src.generation ?? defaults.generation, 1))) } : {}),
+    ...(src.tokenSlice ?? defaults.tokenSlice ? { tokenSlice: Math.max(0, Math.round(num(src.tokenSlice ?? defaults.tokenSlice))) } : {}),
+    ...(src.stepBudget ?? defaults.stepBudget ? { stepBudget: Math.max(0, Math.round(num(src.stepBudget ?? defaults.stepBudget))) } : {}),
+    ...(src.stepsUsed ?? defaults.stepsUsed ? { stepsUsed: Math.max(0, Math.round(num(src.stepsUsed ?? defaults.stepsUsed))) } : {}),
+    ...(src.sliceExhausted ? { sliceExhausted: true } : {}),
+    ...(src.stepBudgetExhausted ? { stepBudgetExhausted: true } : {}),
+    ...(src.emptyReplies ? { emptyReplies: Math.max(0, Math.round(num(src.emptyReplies))) } : {}),
     ...(src.failed ? { failed: true } : {}),
     ...(src.newLead ? { newLead: clean(src.newLead, 300) } : {}),
   };
@@ -263,12 +273,17 @@ export function buildWorkerResult({
   cellsAccounted = [], evidenceRefs = [], scopeDecisions = [], toolLog = [],
   tokensUsed = 0, claimedTested = null, claimedClass = null, mutation = null,
   actor = null, target = null, failed = false, newLead = null,
+  workerId = null, family = null, generation = null, tokenSlice = null,
+  stepBudget = null, stepsUsed = null, sliceExhausted = false,
+  stepBudgetExhausted = false, emptyReplies = 0,
 } = {}) {
   return normalizeWorkerResult({
     title, jobId, intentId, summary, outcome, closeReason,
     coverageDelta: coverageActivity, claimedCoverage, cellsAccounted,
     evidenceRefs, scopeDecisions, toolLog, tokensUsed,
     claimedTested, claimedClass, mutation, actor, target, failed, newLead,
+    workerId, family, generation, tokenSlice, stepBudget, stepsUsed,
+    sliceExhausted, stepBudgetExhausted, emptyReplies,
   });
 }
 

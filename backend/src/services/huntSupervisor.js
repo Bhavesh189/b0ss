@@ -34,6 +34,7 @@
  */
 import { ensurePlan, transitionIntent, ACTIVE_STATUSES } from './huntPlan.js';
 import { hostOfTarget } from './huntManager.js';
+import { poolSummary } from './huntPool.js';
 
 export const SUPERVISOR_VERSION = 1;
 
@@ -157,6 +158,8 @@ export function supervisorSummary(plan) {
     pausedIntentId: s.budget.pausedIntentId,
     awaitingAbsorb: s.awaitingAbsorb,
     lastTick: s.lastTick,
+    // Cycle 10: worker pool status rides in supervisor state/report data.
+    pool: poolSummary(p),
   };
 }
 
@@ -455,13 +458,26 @@ export function chooseAssignments(plan, {
 }
 
 /** Record a supervisor assignment (attempts-by-key drives no-identical-retry). */
-export function recordAssignment(plan, intent, { jobId = null, assignee = null, leaseUntil = null, at = null } = {}) {
+export function recordAssignment(plan, intent, {
+  jobId = null, assignee = null, leaseUntil = null, at = null, worker = null,
+} = {}) {
   const s = ensureSupervisor(plan);
   s.assignments[intent.id] = {
     jobId: jobId ? String(jobId) : null,
     assignee: assignee ? clean(assignee, 120) : intent.assignee ?? null,
     leaseUntil: leaseUntil ? nowIso(leaseUntil) : intent.leaseUntil ?? null,
     at: nowIso(at),
+    // Cycle 10 pool lease: worker identity, generation, heartbeat, slice.
+    ...(worker ? {
+      workerId: worker.id ?? (jobId ? String(jobId) : null),
+      family: worker.family ?? null,
+      generation: worker.generation ?? null,
+      lane: worker.lane ?? null,
+      stepBudget: worker.stepBudget ?? null,
+      tokenSlice: worker.tokenSlice ?? null,
+      heartbeatAt: worker.heartbeatAt ?? nowIso(at),
+      spawnReason: worker.spawnReason ?? null,
+    } : {}),
   };
   s.attemptsByKey[intent.dedupKey] = (s.attemptsByKey[intent.dedupKey] ?? 0) + 1;
   if (s.budget.pausedIntentId === intent.id) s.budget.pausedIntentId = null;
@@ -705,11 +721,18 @@ export function specialistForIntent(intent) {
 }
 
 /** The brief a supervisor-assigned worker works from. */
-export function workerBriefForIntent(intent, { recovery = null, scopeText = '' } = {}) {
+export function workerBriefForIntent(intent, {
+  recovery = null, scopeText = '', programRules = '', graphBrief = '',
+  facts = [], pool = null,
+} = {}) {
   const asset = asArray(intent.anchors)[0] ?? '';
+  const factLines = asArray(facts).map((f) => clean(f?.text ?? f, 240)).filter(Boolean).slice(0, 6);
   const lines = [
     `SUPERVISOR_INTENT intentId=${intent.id} kind=${intent.kind} playbook=${intent.playbookId ?? '-'} asset=${asset || '-'} actor=${intent.actor ?? '-'} family=${intent.family ?? '-'} cell=${asArray(intent.cellKeys)[0] ?? '-'}`,
     `You are a worker assigned by the hunt supervisor to ONE planner intent. A manager reviews your result against the system-recorded tool/coverage/evidence log before it counts — your summary alone proves nothing.`,
+    pool ? `Worker pool: family=${pool.family ?? 'general'} lane=${pool.lane ?? 'test'} generation=${pool.generation ?? 1} stepBudget=${pool.stepBudget ?? '-'} tokenSlice=${pool.tokenSlice ?? '-'} freshContext=true. You execute this intent only and cannot spawn workers — the manager spawns and reviews. Finish inside your step/token slice; if the slice runs out, hand back a partial summary with what you proved.` : '',
+    graphBrief ? `Hunt graph brief:\n${String(graphBrief).slice(0, 2400)}` : '',
+    factLines.length ? `Known facts:\n${factLines.map((f) => `- ${f}`).join('\n')}` : '',
     `Intent: ${intent.title}`,
     intent.hypothesis ? `Hypothesis: ${intent.hypothesis}` : '',
     `Mutation (change one variable at a time): ${intent.mutation}`,
@@ -718,7 +741,8 @@ export function workerBriefForIntent(intent, { recovery = null, scopeText = '' }
     `Evidence required: ${asArray(intent.evidenceRequired).join('; ')}`,
     intent.briefDelta ? `Sharper brief from the manager (fix exactly this):\n${intent.briefDelta}` : '',
     recovery ? `Recovery mode: ${recovery}. Do NOT repeat the previous attempt identically — change the intent, asset/host, family/playbook or mutation as the recovery names.` : '',
-    scopeText ? `Scope: ${clean(scopeText, 600)}` : '',
+    scopeText ? `Scope: ${clean(scopeText, 1200)}` : '',
+    programRules ? `Program rules: ${clean(programRules, 800)}` : '',
     `Rules that never move: test ONLY in-scope targets; respect the per-host noise governor (when braked, say so and stop on that host — the supervisor defers it and works other hosts); capture evidenceRefs for interesting responses; never claim a verification class the proof legs have not earned (evidence-verified needs bound captured proof + reproduced retest + passed blind pair); never submit anything outside — submission needs the user's approval flow.`,
     intent.kind === 'blind' || intent.kind === 'verify'
       ? `Verification work: reproduce with captured evidence, then run verify_finding with the bound retest and blind {actor, control, marker} pair. A candidate is not confirmed until the blind pair passes.`
@@ -742,7 +766,7 @@ export function workerBriefForIntent(intent, { recovery = null, scopeText = '' }
 
 /** Supervisor brief pushed to the parent LLM after a tick. */
 export function supervisorBriefText({
-  recovery = null, assigned = [], blockers = [], nextIntent = null, outcome = null,
+  recovery = null, assigned = [], blockers = [], nextIntent = null, outcome = null, pool = null,
 } = {}) {
   const lines = [
     `[system] Supervisor tick: the deterministic supervisor replanned this hunt. hunt_complete is advisory only — the hunt completes when the strict completion predicate passes (coverage, frozen frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan with no new work, report written), never on a model's say-so and never on a nudge/phase/empty counter.`,
@@ -751,8 +775,11 @@ export function supervisorBriefText({
   if (blockers.length) {
     lines.push(`Completion blockers: ${blockers.map((b) => `${b.code}${b.count ? ` (${b.count})` : ''}`).join(', ')}.`);
   }
+  if (pool) {
+    lines.push(`Worker pool: active ${pool.active ?? 0}/${pool.caps?.maxWorkers ?? 3}, retired ${pool.retired ?? 0}, reserved ${pool.reservedTokens ?? 0} tokens${pool.desired ? `, desired ${pool.desired.desired}` : ''}. The manager spawns pool workers; you cannot spawn in a non-stop hunt, and the supervisor runs no LLM while workers run.`);
+  }
   if (assigned.length) {
-    lines.push(`Assigned to workers (manager-reviewed on return): ${assigned.map((i) => `${i.kind} "${i.title}"`).join(' · ')}. Do not duplicate their exact mutation; work different surface meanwhile.`);
+    lines.push(`Assigned to workers (manager-reviewed on return): ${assigned.map((i) => `${i.kind} "${i.title}"`).join(' · ')}. Do not duplicate their exact mutation.`);
   }
   if (nextIntent) {
     lines.push(`Your next work (parent): ${nextIntent.kind} "${nextIntent.title}" — mutation: ${nextIntent.mutation}. Your next message MUST contain at least one tool call testing in-scope surface, closing cells/leads/hypotheses with a recorded reason, or writing the report. A text-only reflection does not count as hunting.`);

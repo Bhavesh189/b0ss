@@ -169,6 +169,7 @@ export function emptyPlan() {
     lastWiden: null, // { at, epoch, newIntents }
     stall: [], // Cycle 9 supervisor stall events (ring-capped, huntSupervisor.js)
     supervisor: null, // Cycle 9 supervisor state (huntSupervisor.ensureSupervisor)
+    workers: {}, // Cycle 10 dynamic pool registry (huntPool.ensureWorkers)
   };
 }
 
@@ -189,6 +190,7 @@ export function ensurePlan(plan) {
   if (!p.lastWiden || typeof p.lastWiden !== 'object') p.lastWiden = null;
   if (!Array.isArray(p.stall)) p.stall = [];
   if (p.supervisor != null && typeof p.supervisor !== 'object') p.supervisor = null;
+  if (!p.workers || typeof p.workers !== 'object' || Array.isArray(p.workers)) p.workers = {};
   if (p.reviews.length > PLAN_CAPS.reviews) p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
   if (p.ledger.length > PLAN_CAPS.ledger) p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
   return p;
@@ -221,6 +223,8 @@ export function planSummary(plan) {
     terminal: Object.keys(p.intents).length - active,
     byStatus, byKind,
     reviews: p.reviews.length, ledger: p.ledger.length,
+    workers: Object.keys(p.workers).length,
+    activeWorkers: Object.values(p.workers).filter((w) => w?.status !== 'retired').length,
     lastReplan: p.lastReplan, lastWiden: p.lastWiden,
   };
 }

@@ -47,6 +47,38 @@ const MAX_BODY_BYTES = 65536;
 let cachedAvailability = null;
 /** Browsers currently open from this module — 0 means nothing leaked. */
 let openBrowserCount = 0;
+/**
+ * Cycle 10 pool cap: at most ONE Chromium at a time on the 1 GB VM,
+ * however many pool workers ask. Extra launches queue behind the slot
+ * (same shape as the sandbox heavy slot) instead of piling up RAM.
+ */
+export const BROWSER_MAX_CONCURRENT = 1;
+let browserTail = Promise.resolve();
+let browserRunning = 0;
+let browserWaiting = 0;
+const slotReleases = new WeakMap();
+
+export function browserSlotStatus() {
+  return { running: browserRunning, waiting: browserWaiting, maxConcurrent: BROWSER_MAX_CONCURRENT, open: openBrowserCount };
+}
+
+async function acquireBrowserSlot() {
+  browserWaiting += 1;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const before = browserTail;
+  browserTail = before.then(() => held);
+  await before.catch(() => {});
+  browserWaiting -= 1;
+  browserRunning += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    browserRunning = Math.max(0, browserRunning - 1);
+    release();
+  };
+}
 
 /** Tries playwright-core first (small, no browser download), then playwright. */
 export async function loadPlaywright() {
@@ -91,6 +123,7 @@ export function chromiumLaunchOptions() {
 async function launchChromium() {
   const found = await loadPlaywright();
   if (!found) return { browser: null, notInstalled: true };
+  const releaseSlot = await acquireBrowserSlot();
   const { chromium } = found;
   const launched = chromium.launch(chromiumLaunchOptions());
   let timer;
@@ -105,6 +138,7 @@ async function launchChromium() {
     // then, or the Chromium leaks. (Only attached on the failure path:
     // attaching it up front would close a launch that wins the race.)
     launched.then((b) => b.close().catch(() => {})).catch(() => {});
+    releaseSlot();
     throw err;
   } finally {
     // A won race must not leave its 45 s timer behind: it would hold the
@@ -112,6 +146,7 @@ async function launchChromium() {
     clearTimeout(timer);
   }
   openBrowserCount += 1;
+  slotReleases.set(browser, releaseSlot);
   return { browser };
 }
 
@@ -124,6 +159,8 @@ async function closeBrowser(browser) {
     // already closed / crashed — nothing to do
   } finally {
     openBrowserCount = Math.max(0, openBrowserCount - 1);
+    slotReleases.get(browser)?.();
+    slotReleases.delete(browser);
   }
 }
 

@@ -166,8 +166,12 @@ test('an early-ending sub-agent does NOT end the hunt: supervisor recovers and f
   assert.equal(reNudges[0].subagentTitle, 'Recon helper');
   assert.ok(entries.some((e) => e.kind === 'supervisor-tick'
     && (e.assigned ?? []).length > 0), 'supervisor assigned recovery workers');
-  const playbooks = entries.filter((e) => e.kind === 'tool' && e.tool === 'get_playbook');
-  assert.ok(playbooks.length >= 1, 'playbooks consulted by parent/workers');
+  // Cycle 10: coverage runs in pool workers, not the parent — playbook
+  // use shows in worker-pool-retire tool lists + coverage roll-up.
+  const workerPlaybooks = entries.filter((e) => e.kind === 'worker-pool-retire'
+    && (e.tools ?? []).includes('get_playbook'));
+  assert.ok(workerPlaybooks.length >= 1, 'playbooks consulted by pool workers');
+  assert.ok(entries.some((e) => e.kind === 'worker-pool-spawn'), 'manager pool spawns logged');
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
   assert.match(end.reason, /Strict completion predicate passed/);
@@ -194,7 +198,7 @@ test('stubborn model + empty sub-agent: supervisor workers complete it, report w
   assert.match(end.reason, /Strict completion predicate passed/);
 });
 
-test('LLM-driven guard: parent spawns a sub-agent, it ends early, supervisor finishes', async () => {
+test('LLM-driven guard: manager pool spawns workers (parent cannot), supervisor finishes', async () => {
   const chat = await newChat(hunter.token);
   const userMessage = await addMessage(hunter.user.id, chat, { role: 'user', content: 'non-stop subagent guard test on the demo target' });
   const job = await enqueueJob(hunter.user.id, {
@@ -202,38 +206,28 @@ test('LLM-driven guard: parent spawns a sub-agent, it ends early, supervisor fin
     payload: { chatId: chat, userMessageId: userMessage.id, nonStop: true },
     runAfter: new Date(Date.now() + 3600_000), // worker is off; never claimed
   });
-  // Drive the parent by hand: it spawns the sub-agent, then pauses waiting.
-  const driveParent = async () => {
-    const fresh = await Job.findById(job._id);
-    try {
-      await runMetered({ userId: hunter.user.id, chatId: chat, jobId: String(job._id), kind: 'turn' }, () => runTurn(fresh));
-      return 'done';
-    } catch (err) {
-      if (err.waiting) return 'waiting';
-      throw err;
-    }
-  };
-  assert.equal(await driveParent(), 'waiting', 'parent pauses on its sub-agent');
-  const child = await Job.findOne({ kind: 'subagent', chatId: chat }).lean();
-  assert.ok(child, 'parent spawned a sub-agent');
-  assert.equal(child.title, 'XSS check');
-  // Run the child by hand (worker is off in this file): it ends early with
-  // no testing, so the parent must re-nudge rather than end the hunt.
-  await runMetered({ userId: hunter.user.id, chatId: chat, jobId: String(child._id), kind: 'subagent' }, () => runSubagent(child));
-  const parent = await Job.findById(job._id).lean();
-  const delivered = (parent.payload?.subagentResults ?? []).find((r) => r.title === 'XSS check');
-  assert.ok(delivered, 'child delivered its result to the parent');
-  assert.equal(delivered.tested, false, 'child did no testing');
-  // Resume: supervisor assigns recovery workers; drive by hand to done.
-  assert.equal(await driveHunt(job, chat), 'done', 'parent hunt finishes via supervisor workers');
+  // Cycle 10: spawning is not model-discretionary in a non-stop hunt.
+  // The parent LLM tries spawn_subagent (mock script), the tool is not
+  // in its toolset, and the supervisor/manager assigns queued intents
+  // to fresh pool workers instead. Drive parent + workers by hand.
+  assert.equal(await driveHunt(job, chat), 'done', 'parent hunt finishes via manager pool workers');
   const reply = await lastAssistant(hunter.token, chat);
   assert.match(reply.content, /## Hunt finished/, 'summary heading');
   assert.match(reply.content, /Strict completion predicate passed/, 'predicate-only completion');
   assert.match(reply.content, /report written|Full hunt report saved to the Library/, 'end-of-hunt report still written');
+  const children = await Job.find({ kind: 'subagent', chatId: chat }).lean();
+  assert.ok(children.length >= 1, 'manager spawned pool workers');
+  assert.ok(children.every((c) => c.title !== 'XSS check'),
+    'parent-discretionary XSS check sub-agent was never spawned');
+  assert.ok(children.some((c) => c.payload?.worker?.pool === true
+    && c.payload?.worker?.freshContext === true
+    && c.payload?.worker?.tokenSlice > 0
+    && c.payload?.worker?.stepBudget > 0),
+  'pool workers carry fresh-context descriptor with slice + step budget');
   const entries = await huntLog(admin.token, hunter.user.id, chat);
-  const reNudges = entries.filter((e) => e.kind === 'nudge' && e.subagentEmpty);
-  assert.equal(reNudges.length, 1, 'exactly one re-nudge for the empty sub-agent result');
-  assert.equal(reNudges[0].subagentTitle, 'XSS check');
+  assert.ok(entries.some((e) => e.kind === 'worker-pool-spawn'), 'pool spawns logged');
+  assert.ok(entries.some((e) => e.kind === 'supervisor-tick' && e.pool),
+    'pool status in supervisor tick log');
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
   assert.match(end.reason, /Strict completion predicate passed/);
