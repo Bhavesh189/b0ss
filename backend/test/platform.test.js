@@ -129,6 +129,53 @@ test('Bugcrowd: creates a draft on the platform only', async () => {
   assert.match(doc.platformReportId, /^bc-/);
 });
 
+test('approval card shows blind verification class; candidate warns but does not block', async () => {
+  const { recordFinding } = await import('../src/services/verification.js');
+  // Evidence-candidate finding (proof + retest, no blind pass).
+  const candidate = await recordFinding(alice.user.id, chatId, {
+    title: 'Candidate IDOR', bugClass: 'idor-access-control', severity: 'high',
+    target: 'https://api.example.com/users/2', reproduction: 'GET /users/2 as B',
+    reproduced: true,
+    evidenceRefs: [{ id: 'ev_candidate', hash: 'h', tool: 'differential' }],
+    retest: { scopeChecked: true, outcome: 'reproduced' },
+  });
+  assert.equal(candidate.verificationClass, 'evidence-candidate');
+  const draft = await platform.draftReport(alice.user.id, chatId, {
+    programId: example.programId, title: 'Candidate IDOR report', severity: 'high',
+    asset: 'api.example.com', body: 'steps', impact: 'read invoices',
+    findingId: candidate.id,
+  });
+  assert.equal(draft.findingId, candidate.id);
+  assert.equal(draft.findingFingerprint, candidate.fingerprint);
+  const { approval } = await platform.requestSubmission(alice.user.id, draft.id, { chatId });
+  assert.match(approval.description, /Not blind-verified: the linked finding is evidence-candidate/);
+  // No hard block: approving still sends (bodyHash binding unchanged).
+  const ok = await request.post(`/v1/approvals/${approval.id}/approve`).set(auth(alice.token)).send({});
+  assert.equal(ok.status, 200);
+  const doc = await PlatformSubmission.findById(draft.id).lean();
+  assert.equal(doc.status, 'submitted', doc.error ?? '');
+  assert.equal(doc.findingId, candidate.id);
+
+  // Blind-passed finding: approval line shows the blind summary.
+  const proven = await recordFinding(alice.user.id, chatId, {
+    title: 'Proven IDOR', bugClass: 'idor-access-control', severity: 'high',
+    target: 'https://api.example.com/orders/2', reproduction: 'GET /orders/2 as B',
+    reproduced: true,
+    evidenceRefs: [{ id: 'ev_proven', hash: 'h', tool: 'differential' }],
+    retest: { scopeChecked: true, outcome: 'reproduced' },
+    blindCheck: {
+      version: 1, mode: 'live-pair', outcome: 'passed', claimActor: 'B',
+      controlKind: 'mutate-id', boundEvidenceId: 'ev_proven',
+      checks: { scopeChecked: true }, reasons: [],
+    },
+  });
+  assert.equal(proven.verificationClass, 'evidence-verified');
+  const line = await platform.findingVerificationLine(alice.user.id, { findingId: proven.id, chatId });
+  assert.match(line, /evidence-verified — blind check passed \(live-pair, control mutate-id, actor B\)/);
+  const unlinked = await platform.findingVerificationLine(alice.user.id, { findingId: null, chatId });
+  assert.match(unlinked, /Not blind-verified: no verify_finding record is linked/);
+});
+
 test('teardown', async () => {
   await t.teardown();
 });

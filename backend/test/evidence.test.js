@@ -67,12 +67,20 @@ test('capture: artefact persisted redacted + hashed, ref is small, hash verifies
   assert.equal(evidence.response.headers['set-cookie'], '[redacted]');
 });
 
-test('gate: steps + evidence + scope-checked reproduced retest, all required', () => {
+test('gate: steps + evidence + retest + blind check, all required', () => {
   const ref = { id: 'ev_1', hash: 'abc' };
-  assert.deepEqual(assessVerifiedGate({}).missing, ['reproduction-steps', 'evidence', 'retest']);
-  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: false, outcome: 'reproduced' } }).ok, false);
-  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'not-reproduced' } }).ok, false);
-  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'reproduced' } }).ok, true);
+  const blindCheck = { outcome: 'passed', boundEvidenceId: 'ev_1', checks: { scopeChecked: true } };
+  assert.deepEqual(assessVerifiedGate({}).missing, ['reproduction-steps', 'evidence', 'retest', 'blind-check']);
+  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: false, outcome: 'reproduced' }, blindCheck }).ok, false);
+  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'not-reproduced' }, blindCheck }).ok, false);
+  // No blind pair: candidate at best, never gate-ok.
+  const noBlind = assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'reproduced' } });
+  assert.equal(noBlind.ok, false);
+  assert.deepEqual(noBlind.missing, ['blind-check']);
+  // A retest artefact cannot be the evidence leg, even with a blind pass.
+  const retestRef = { id: 'ev_1', hash: 'abc', tool: 'retest' };
+  assert.ok(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [retestRef], retest: { scopeChecked: true, outcome: 'reproduced' }, blindCheck }).missing.includes('evidence'));
+  assert.equal(assessVerifiedGate({ reproduction: 'GET /x as B', evidenceRefs: [ref], retest: { scopeChecked: true, outcome: 'reproduced' }, blindCheck }).ok, true);
 });
 
 test('retest: scope checked before replay, outcome + evidence recorded', async () => {
@@ -108,21 +116,24 @@ test('fingerprint: templated target dedupes, different bug class does not', () =
   assert.notEqual(a, c);
 });
 
-test('counting: evidence-bound vs legacy verified, deduped uniques', () => {
+test('counting: candidate vs legacy, deduped uniques (pre-blind record is candidate)', () => {
   const records = [
-    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
+    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
     { id: '2', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/3' },
     { id: '3', kind: 'finding', status: 'verified', bugClass: 'xss', target: 'https://api.example.com/search' },
     { id: '4', kind: 'observation', status: 'unverified' },
   ];
   const counts = countFindings(records);
-  assert.equal(counts.verified, 3);
-  assert.equal(counts.evidenceBoundVerified, 1);
+  assert.equal(counts.verified, 3, 'raw status count unchanged');
+  assert.equal(counts.evidenceBoundVerified, 0, 'no blind pass, no evidence-verified');
+  assert.equal(counts.evidenceCandidate, 1);
   assert.equal(counts.legacyVerified, 2);
   assert.equal(counts.uniqueFindings, 2, 'the two IDOR records are one bug');
-  assert.equal(counts.uniqueVerified, 2);
-  assert.equal(isEvidenceBoundVerified(records[0]), true);
-  assert.equal(dedupeFindings(records)[0].id, '1', 'strongest record kept');
+  assert.equal(counts.uniqueVerified, 1, 'only the legacy XSS is a verified tier; candidate is not verified');
+  assert.equal(counts.uniqueEvidenceCandidate, 1);
+  assert.equal(isEvidenceBoundVerified(records[0]), false);
+  assert.equal(verificationClass(records[0]), 'evidence-candidate');
+  assert.equal(dedupeFindings(records)[0].id, '1', 'strongest record kept (candidate > legacy)');
 });
 
 test('verification integration: legacy path unchanged, evidence path gated + deduped', async () => {
@@ -146,9 +157,10 @@ test('verification integration: legacy path unchanged, evidence path gated + ded
   });
   assert.equal(claimed.status, 'unverified');
   assert.equal(claimed.verificationClass, 'suspected');
-  assert.deepEqual(claimed.gateMissing, ['retest']);
+  assert.deepEqual(claimed.gateMissing, ['retest', 'blind-check']);
 
-  // Same bug re-recorded with a passing retest: merges + upgrades, no duplicate.
+  // Same bug re-recorded with a passing retest but no blind check:
+  // merges + upgrades to evidence-candidate only, no duplicate.
   const retest = await performRetest(USER, chatId, {
     request: { method: 'GET', url: 'https://api.example.com/users/2' },
     expect: { status: 200 },
@@ -162,23 +174,29 @@ test('verification integration: legacy path unchanged, evidence path gated + ded
   });
   assert.equal(upgraded.deduped, true);
   assert.equal(upgraded.id, claimed.id);
-  assert.equal(upgraded.status, 'verified');
-  assert.equal(upgraded.verificationClass, 'evidence-verified');
-  assert.equal(isEvidenceBoundVerified(upgraded), true);
+  assert.equal(upgraded.status, 'unverified', 'candidate is not verified');
+  assert.equal(upgraded.verificationClass, 'evidence-candidate');
+  assert.equal(isEvidenceBoundVerified(upgraded), false);
+  assert.deepEqual(upgraded.gateMissing, ['blind-check']);
 
   const all = await listFindings(USER, chatId);
   assert.equal(all.length, 2, 'legacy + one deduped IDOR');
   const counts = countFindings(all);
-  assert.equal(counts.evidenceBoundVerified, 1);
+  assert.equal(counts.evidenceBoundVerified, 0);
+  assert.equal(counts.evidenceCandidate, 1);
   assert.equal(counts.legacyVerified, 1);
   const section = findingReportSection(all.find((r) => r.id === claimed.id));
+  assert.match(section, /EVIDENCE-CANDIDATE/);
   assert.match(section, /Captured evidence/);
   assert.match(section, /Retest:\*\* reproduced/);
+  assert.match(section, /Blind check:\*\* not run/);
 });
 
-test('verificationClass: three classes, derived not trusted, annotate copies', () => {
-  const evidence = { kind: 'finding', status: 'verified', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } };
+test('verificationClass: four classes, derived not trusted, annotate copies', () => {
+  const candidate = { kind: 'finding', status: 'verified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } };
+  const evidence = { ...candidate, blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_1', checks: { scopeChecked: true } } };
   const legacy = { kind: 'finding', status: 'verified', reproduction: 'steps' };
+  assert.equal(verificationClass(candidate), 'evidence-candidate', 'pre-blind evidence record: candidate, no grandfathering');
   assert.equal(verificationClass(evidence), 'evidence-verified');
   assert.equal(verificationClass(legacy), 'legacy-verified');
   assert.equal(verificationClass({ kind: 'finding', status: 'unverified' }), 'suspected');
@@ -193,15 +211,16 @@ test('verificationClass: three classes, derived not trusted, annotate copies', (
 
 test('counting: verificationClasses unique split, suspected defined', () => {
   const records = [
-    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
+    { id: '1', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/2', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
     { id: '2', kind: 'finding', status: 'verified', bugClass: 'idor', target: 'https://api.example.com/users/3' },
     { id: '3', kind: 'finding', status: 'verified', bugClass: 'xss', target: 'https://api.example.com/search' },
     { id: '4', kind: 'finding', status: 'unverified', bugClass: 'ssrf', target: 'https://api.example.com/fetch' },
     { id: '5', kind: 'observation', status: 'unverified' },
   ];
   const counts = countFindings(records);
-  assert.equal(counts.uniqueLegacyVerified, 1, 'deduped IDOR counts once, as evidence');
-  assert.deepEqual(counts.verificationClasses, { evidenceVerified: 1, legacyVerified: 1, suspected: 2 },
+  assert.equal(counts.uniqueLegacyVerified, 1, 'deduped IDOR counts once, as candidate');
+  assert.equal(counts.uniqueEvidenceCandidate, 1);
+  assert.deepEqual(counts.verificationClasses, { evidenceVerified: 0, evidenceCandidate: 1, legacyVerified: 1, suspected: 2 },
     'suspected = unique unverified findings + observations');
   assert.equal(counts.uniqueSuspected, 2);
 });
@@ -223,7 +242,7 @@ test('annotation on read: class present on copies, never persisted', async () =>
   assert.ok(stored.every((r) => !('verificationClass' in r)), 'verificationClass is not persisted as authoritative data');
 });
 
-test('lessons: legacy teaches nothing, evidence upgrade teaches once', async () => {
+test('lessons: legacy and candidate teach nothing, blind pass teaches once', async () => {
   const chatId = chat();
   const title = 'Lesson gate IDOR unique';
   const lessonsNamed = async () => {
@@ -246,19 +265,32 @@ test('lessons: legacy teaches nothing, evidence upgrade teaches once', async () 
     assertScope: async () => {},
     transport: async () => ({ status: 200, headers: {}, body: '{"id":2}' }),
   });
-  const upgraded = await recordFinding(USER, chatId, {
+  const candidate = await recordFinding(USER, chatId, {
     title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/9',
     reproduction: 'GET /items/2 as B', reproduced: true, evidenceRefs: [ref], retest,
   });
-  assert.equal(upgraded.deduped, true, 'evidence re-record merges into the legacy record');
+  assert.equal(candidate.deduped, true, 'evidence re-record merges into the legacy record');
+  assert.equal(candidate.verificationClass, 'evidence-candidate');
+  assert.equal((await lessonsNamed()).length, 0, 'candidate must not teach a worked lesson');
+
+  const blindCheck = {
+    version: 1, mode: 'live-pair', outcome: 'passed', at: new Date().toISOString(),
+    claimActor: 'B', controlKind: 'mutate-id', boundEvidenceId: ref.id,
+    markerHash: 'h', markerLen: 12, treatment: null, control: null,
+    checks: { scopeChecked: true }, reasons: [],
+  };
+  const upgraded = await recordFinding(USER, chatId, {
+    title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/9',
+    reproduction: 'GET /items/2 as B', reproduced: true, evidenceRefs: [ref], retest, blindCheck,
+  });
   assert.equal(upgraded.verificationClass, 'evidence-verified');
-  assert.equal((await lessonsNamed()).length, 1, 'transition to evidence-verified teaches the lesson');
+  assert.equal((await lessonsNamed()).length, 1, 'transition into blind-passed teaches the lesson');
 
   await recordFinding(USER, chatId, {
     title, bugClass: 'idor-access-control', target: 'https://api.example.com/items/9',
-    reproduction: 'GET /items/2 as B', reproduced: true, evidenceRefs: [ref], retest,
+    reproduction: 'GET /items/2 as B', reproduced: true, evidenceRefs: [ref], retest, blindCheck,
   });
-  assert.equal((await lessonsNamed()).length, 1, 'already evidence-verified: no duplicate lesson');
+  assert.equal((await lessonsNamed()).length, 1, 'already blind-passed: no duplicate lesson');
 });
 
 test('report: legacy separated from confirmed, honest no-evidence wording', () => {
@@ -270,11 +302,16 @@ test('report: legacy separated from confirmed, honest no-evidence wording', () =
   assert.match(md, /## Confirmed findings \(evidence-verified\)/);
   assert.match(md, /No evidence-verified bugs found/);
   assert.match(md, /## Legacy-verified findings \(self-attested reproduction, no captured proof\)/);
-  assert.match(md, /evidence-verified 0 · legacy-verified \(self-attested, no captured proof\) 1 · suspected\/unverified 0/);
+  assert.match(md, /evidence-verified 0 · evidence-candidate \(blind check not passed\) 0 · legacy-verified \(self-attested, no captured proof\) 1 · suspected\/unverified 0/);
   const confirmedPart = md.slice(md.indexOf('## Confirmed findings'), md.indexOf('## Legacy-verified'));
   assert.doesNotMatch(confirmedPart, /Legacy only bug/, 'legacy never appears under Confirmed findings');
   const dup = buildHuntReport({ title: 'Hunt report — dup', findings: [legacy, { ...legacy, id: 'dup' }] });
   assert.match(dup, /legacy-verified \(self-attested, no captured proof\) 1/, 're-recorded bug counts once in the report');
+  const candidate = { kind: 'finding', status: 'unverified', title: 'Candidate bug', severity: 'high', target: 'https://api.example.com/y', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'http_fetch' }], retest: { scopeChecked: true, outcome: 'reproduced', at: 'now' } };
+  const cmd = buildHuntReport({ title: 'Hunt report — candidate', findings: [candidate] });
+  assert.match(cmd, /## Evidence-candidate findings/);
+  const confirmedCandidatePart = cmd.slice(cmd.indexOf('## Confirmed findings'), cmd.indexOf('## Evidence-candidate'));
+  assert.doesNotMatch(confirmedCandidatePart, /Candidate bug/, 'candidate never appears under Confirmed findings');
   const empty = buildHuntReport({ title: 'Hunt report — empty', findings: [] });
   assert.match(empty, /No confirmed bugs found\. No evidence-verified bugs found\./);
 });

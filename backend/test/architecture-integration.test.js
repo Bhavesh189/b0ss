@@ -72,6 +72,12 @@ test('setup: user, hunt, owned asset, local target', async () => {
       res.writeHead(302, { location: '/echo' });
       return res.end();
     }
+    if (url.pathname.startsWith('/users/')) {
+      if (url.pathname !== '/users/2') { res.writeHead(404); return res.end('not found'); }
+      if (!req.headers.cookie) { res.writeHead(401); return res.end('login required'); }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: 2, invoice: 'alice-private-invoice-4471' }));
+    }
     if (url.pathname === '/admin') {
       res.writeHead(200);
       return res.end('admin');
@@ -177,7 +183,7 @@ test('noise governor brakes target-facing tools in runTool', async () => {
   assert.ok(second.retryAfterMs > 0);
 });
 
-test('verify_finding evidence gate: fake refs fail, captured evidence + retest verifies', async () => {
+test('verify_finding blind gate: fake refs fail, evidence + retest is candidate, blind pair verifies', async () => {
   const fake = await call('verify_finding', {
     title: 'IDOR on /echo', bugClass: 'idor-access-control', severity: 'high',
     target: `${base}/echo`, evidence: 'saw alice-data', reproduction: 'GET /echo as B',
@@ -195,28 +201,57 @@ test('verify_finding evidence gate: fake refs fail, captured evidence + retest v
 
   const fetched = await call('http_fetch', { url: `${base}/echo?probe=gate` });
   assert.ok(fetched.evidenceRef?.id);
-  const verified = await call('verify_finding', {
+  const candidate = await call('verify_finding', {
     title: 'IDOR on /echo', bugClass: 'idor-access-control', severity: 'high',
     target: `${base}/echo`, evidence: 'B received alice-data', reproduction: 'GET /echo as B returns alice-data',
     evidenceRefs: [fetched.evidenceRef],
     retest: { url: `${base}/echo`, expectStatus: 200, expectBodyContains: 'alice-data', actor: 'B' },
   });
+  assert.equal(candidate.ok, true, JSON.stringify(candidate));
+  assert.equal(candidate.record.status, 'unverified', 'candidate is not verified');
+  assert.equal(candidate.record.verificationClass, 'evidence-candidate');
+  assert.equal(candidate.verificationClass, 'evidence-candidate');
+  assert.match(candidate.note, /EVIDENCE-CANDIDATE/);
+  assert.ok(candidate.record.gateMissing.includes('blind-check'));
+  assert.equal(candidate.record.retest.outcome, 'reproduced');
+  assert.equal(candidate.record.retest.scopeChecked, true);
+
+  // Blind pair: differential A/B artefacts on /users/2, treatment as B,
+  // code-built mutate-id control. Only this earns evidence-verified.
+  const diff = await call('differential_test', {
+    url: `${base}/users/2`,
+    actors: [
+      { label: 'A', headers: { Cookie: 'session=alice' } },
+      { label: 'B', headers: { Cookie: 'session=bob' } },
+    ],
+  });
+  assert.equal(diff.ok, true, JSON.stringify(diff));
+  const verified = await call('verify_finding', {
+    title: 'IDOR on /users/2', bugClass: 'idor-access-control', severity: 'high',
+    target: `${base}/users/2`, evidence: 'B received A invoice',
+    reproduction: 'GET /users/2 as B returns A invoice',
+    evidenceRefs: diff.evidenceRefs,
+    retest: { url: `${base}/users/2`, headers: { Cookie: 'session=bob' }, actor: 'B' },
+    blind: { actor: 'B', control: 'mutate-id', marker: 'alice-private-invoice-4471' },
+  });
   assert.equal(verified.ok, true, JSON.stringify(verified));
   assert.equal(verified.record.status, 'verified');
   assert.equal(verified.record.verificationClass, 'evidence-verified');
-  assert.equal(verified.verificationClass, 'evidence-verified');
-  assert.match(verified.note, /Evidence-verified and recorded \(evidence-bound:/);
-  assert.ok(verified.record.evidenceRefs.length >= 1);
-  assert.equal(verified.record.retest.outcome, 'reproduced');
-  assert.equal(verified.record.retest.scopeChecked, true);
+  assert.equal(verified.blindCheck.outcome, 'passed');
+  assert.match(verified.note, /Evidence-verified and recorded — blind treatment\/control pair passed/);
+  assert.ok(!JSON.stringify(verified.record.blindCheck).includes('alice-private-invoice-4471'),
+    'marker stored as hash only');
   const counts = countFindings(await listFindings(alice.user.id, chatId));
   assert.ok(counts.uniqueEvidenceBoundVerified >= 1, JSON.stringify(counts));
   assert.ok(counts.verificationClasses.evidenceVerified >= 1, JSON.stringify(counts));
+  assert.ok(counts.verificationClasses.evidenceCandidate >= 1, JSON.stringify(counts));
   const graph = await loadGraph(alice.user.id, chatId);
-  const findingNode = Object.values(graph.nodes).find((n) => n.kind === 'finding');
-  assert.ok(findingNode, 'graph finding node recorded');
-  assert.ok(findingNode.provenance.some((pr) => pr.verificationClass === 'evidence-verified' && pr.evidenceBound === true),
-    'graph provenance carries the verification class');
+  const findingNodes = Object.values(graph.nodes).filter((n) => n.kind === 'finding');
+  assert.ok(findingNodes.length, 'graph finding node recorded');
+  assert.ok(findingNodes.some((n) => n.provenance.some((pr) => pr.verificationClass === 'evidence-verified' && pr.evidenceBound === true)),
+    'graph provenance carries the blind-passed verification class');
+  assert.ok(findingNodes.some((n) => n.provenance.some((pr) => pr.verificationClass === 'evidence-candidate' && pr.evidenceBound === false)),
+    'candidate graph provenance is not evidence-bound');
 });
 
 test('differential_test replays actors, hints, captures evidence, marks frontier', async () => {
@@ -346,24 +381,35 @@ test('canonical count: write_report and suspected nodes are not findings', async
   const legacyFinding = findingFromToolCall('verify_finding', { title: 'real' }, { ok: true, record: { status: 'verified', title: 'real', severity: 'high' } });
   assert.equal(legacyFinding.verificationClass, 'legacy-verified');
   assert.equal(legacyFinding.evidenceBound, false);
+  const candidateFinding = findingFromToolCall('verify_finding', { title: 'candidate' }, {
+    ok: true,
+    record: { kind: 'finding', status: 'unverified', title: 'candidate', severity: 'high', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
+  });
+  assert.equal(candidateFinding.verificationClass, 'evidence-candidate');
+  assert.equal(candidateFinding.evidenceBound, false, 'candidate is not evidence-bound');
   const evidenceFinding = findingFromToolCall('verify_finding', { title: 'proven' }, {
     ok: true,
-    record: { kind: 'finding', status: 'verified', title: 'proven', severity: 'high', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
+    record: {
+      kind: 'finding', status: 'verified', title: 'proven', severity: 'high', reproduction: 'steps',
+      evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' },
+      blindCheck: { outcome: 'passed', boundEvidenceId: 'ev_1', checks: { scopeChecked: true } },
+    },
   });
   assert.equal(evidenceFinding.verificationClass, 'evidence-verified');
   assert.equal(evidenceFinding.evidenceBound, true);
 
-  // This hunt has one evidence-bound verified finding; a checkpoint carrying
+  // This hunt has one blind-passed finding and one candidate; a checkpoint carrying
   // the old write_report pseudo-finding must not inflate the count.
   const summary = await buildHuntSummary(alice.user.id, chatId, { _id: '000000000000000000000000' }, {
     outcome: 'completed', reason: 'done',
     findings: [{ label: 'No confirmed bugs report', severity: 'low', reportPath: 'reports/no-bugs.md' }],
     tokensUsed: 100, promptTokens: 80, completionTokens: 20, steps: 3, calls: 3, phase: 0,
   });
-  assert.match(summary, /\*\*Findings \(1\):\*\* evidence-verified 1 · legacy-verified \(self-attested, no captured proof\) 0/);
+  assert.match(summary, /\*\*Findings \(2\):\*\* evidence-verified 1 · evidence-candidate \(blind check not passed, not confirmed\) 1 · legacy-verified \(self-attested, no captured proof\) 0/);
   assert.match(summary, /Evidence-verified \(1\):/);
+  assert.match(summary, /Evidence-candidate \(blind check not passed, not confirmed\) \(1\):/);
   assert.match(summary, /evidence-bound/);
-  assert.match(summary, /Evidence-bound verified: 1\/1\./, 'denominator is uniqueVerified');
+  assert.match(summary, /Evidence-bound verified: 1\/1\./, 'denominator is uniqueVerified (candidate excluded)');
   assert.doesNotMatch(summary, /No confirmed bugs report/);
 
   const emptyChat = await request.post('/v1/chats').set(auth(alice.token)).send({ title: 'Empty' });
@@ -387,7 +433,7 @@ test('canonical count: write_report and suspected nodes are not findings', async
     outcome: 'completed', reason: 'done', findings: [],
     tokensUsed: 100, promptTokens: 80, completionTokens: 20, steps: 3, calls: 3, phase: 0,
   });
-  assert.match(legacySummary, /\*\*Findings \(1\):\*\* evidence-verified 0 · legacy-verified \(self-attested, no captured proof\) 1/);
+  assert.match(legacySummary, /\*\*Findings \(1\):\*\* evidence-verified 0 · evidence-candidate \(blind check not passed, not confirmed\) 0 · legacy-verified \(self-attested, no captured proof\) 1/);
   assert.match(legacySummary, /Evidence-verified \(0\): none — no evidence-verified bugs found/);
   assert.match(legacySummary, /Legacy-verified \(self-attested, no captured proof\) \(1\):/);
   assert.match(legacySummary, /Legacy summary bug.*\[legacy-verified: self-attested reproduction, no captured proof\]/);
@@ -403,7 +449,7 @@ test('canonical count: write_report and suspected nodes are not findings', async
     ],
     tokensUsed: 100, promptTokens: 80, completionTokens: 20, steps: 3, calls: 3, phase: 0,
   });
-  assert.match(fallbackSummary, /evidence-verified 0 · legacy-verified \(self-attested, no captured proof\) 2/);
+  assert.match(fallbackSummary, /evidence-verified 0 · evidence-candidate \(blind check not passed, not confirmed\) 0 · legacy-verified \(self-attested, no captured proof\) 2/);
   assert.match(fallbackSummary, /Checkpoint legacy one.*\[legacy-verified:/);
   assert.doesNotMatch(fallbackSummary, /Evidence-bound verified:/, 'no canonical verified records, no fraction over display lines');
 });

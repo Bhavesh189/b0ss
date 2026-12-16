@@ -1,13 +1,19 @@
 /**
  * Evidence-bound findings — proof, not attestation (architecture upgrade).
  *
- * A finding only earns "verified" the evidence-bound way when three things
+ * A finding only earns "verified" the evidence-bound way when four things
  * exist, all checked in code (assessVerifiedGate):
  *   1. reproduction steps (text a human could follow),
- *   2. at least one captured evidence artefact (request/response, credential-
- *      redacted before it ever touches disk, content-hashed), and
+ *   2. at least one captured evidence artefact bound to the target
+ *      (request/response, credential-redacted before it ever touches disk,
+ *      content-hashed; a retest artefact never counts as this leg),
  *   3. a retest record: the bound request replayed through a scope check,
- *      with the outcome recorded.
+ *      with the outcome recorded, and
+ *   4. a passed blind check (blindCheck.js): a code-run treatment/control
+ *      pair where the marker appears in the treatment and is absent from
+ *      a code-constructed control. Steps + evidence + reproduced retest
+ *      without the blind pair is only evidence-candidate — including
+ *      pre-blind records, which read as candidate, never grandfathered.
  * Legacy records (reproduced flag + steps, no artefacts) still read back and
  * still count as legacy-verified — see verificationClass / countFindings —
  * so old hunts and the existing verify_finding tool keep working. They are
@@ -196,9 +202,17 @@ function recordFingerprint(record) {
   return record?.fingerprint ?? findingFingerprint(record ?? {});
 }
 
-const STRENGTH = (r) => (isEvidenceBoundVerified(r) ? 3 : r?.status === 'verified' ? 2 : r?.kind === 'finding' ? 1 : 0);
+const CLASS_STRENGTH = Object.freeze({
+  'evidence-verified': 4,
+  'evidence-candidate': 3,
+  'legacy-verified': 2,
+  suspected: 1,
+});
 
-/** One record per fingerprint, keeping the strongest (evidence-bound wins). */
+const STRENGTH = (r) => (r?.kind === 'finding' ? (CLASS_STRENGTH[verificationClass(r)] ?? 1) : 0);
+
+/** One record per fingerprint, keeping the strongest class
+ * (blind-passed 4 > candidate 3 > legacy 2 > suspected 1). */
 export function dedupeFindings(records = []) {
   const byFingerprint = new Map();
   for (const record of records ?? []) {
@@ -214,37 +228,83 @@ export function dedupeFindings(records = []) {
 // The verified gate (pure assessment + scope-checked retest)
 // ---------------------------------------------------------------------------
 
+/** Refs that can serve as the captured-evidence leg: a retest or
+ * blind-captured artefact can never be its own evidence. */
+export function evidenceLegRefs(evidenceRefs = []) {
+  return (Array.isArray(evidenceRefs) ? evidenceRefs : [])
+    .filter((r) => r?.id && r?.hash && !['retest', 'blind-treatment', 'blind-control'].includes(r.tool));
+}
+
+function hasSteps(record) {
+  return String(record?.reproduction ?? '').trim().length > 0;
+}
+
+function hasReproducedRetest(record) {
+  return record?.retest?.scopeChecked === true && record?.retest?.outcome === 'reproduced';
+}
+
+/** Blind pair passed and bound to an evidence ref on this record. */
+export function isBlindPassed(record) {
+  const blind = record?.blindCheck;
+  if (!blind || blind.outcome !== 'passed' || !blind.boundEvidenceId) return false;
+  if (blind.checks?.scopeChecked !== true) return false;
+  return evidenceLegRefs(record.evidenceRefs).some((r) => r.id === blind.boundEvidenceId);
+}
+
+/**
+ * The only confirmed class: steps + bound captured evidence + reproduced
+ * scope-checked retest + a passed blind treatment/control pair.
+ */
 export function isEvidenceBoundVerified(record) {
   return Boolean(
     record?.kind === 'finding' &&
     record?.status === 'verified' &&
-    Array.isArray(record.evidenceRefs) && record.evidenceRefs.length > 0 &&
-    record.retest?.scopeChecked === true &&
-    record.retest?.outcome === 'reproduced',
+    hasSteps(record) &&
+    evidenceLegRefs(record.evidenceRefs).length > 0 &&
+    hasReproducedRetest(record) &&
+    isBlindPassed(record),
+  );
+}
+
+/**
+ * Steps + captured evidence + reproduced retest, but the blind pair is
+ * absent, failed or blocked. Pre-blind evidence records land here on
+ * read — no grandfathering into evidence-verified.
+ */
+export function isEvidenceCandidate(record) {
+  return Boolean(
+    record?.kind === 'finding' &&
+    !isEvidenceBoundVerified(record) &&
+    hasSteps(record) &&
+    evidenceLegRefs(record.evidenceRefs).length > 0 &&
+    hasReproducedRetest(record),
   );
 }
 
 /**
  * The one classification every surface (report, summary, tool note, API)
- * must use, so a legacy self-attestation can never be dressed up as proof:
- *   'evidence-verified' — verified with captured artefacts + a scope-checked
- *                         retest that reproduced (isEvidenceBoundVerified).
- *   'legacy-verified'   — status 'verified' on the reproduced flag + steps
- *                         alone, with no captured proof bound to the record.
- *   'suspected'         — everything else: unverified findings and
- *                         observations. Never a confirmed bug.
+ * must use, so a self-attestation can never be dressed up as proof:
+ *   'evidence-verified'  — blind treatment/control pair passed on bound
+ *                          captured proof. The only confirmed class, and
+ *                          the only one that teaches the learning memory.
+ *   'evidence-candidate' — captured proof + reproduced retest, blind pair
+ *                          absent/failed/blocked. NOT confirmed.
+ *   'legacy-verified'    — status 'verified' on the reproduced flag +
+ *                          steps alone, with no captured proof bound.
+ *   'suspected'          — everything else. Never a confirmed bug.
  * Derived from the stored record on every read; never trusted from a
  * stored `verificationClass` field, which could be stale or forged.
  */
 export function verificationClass(record) {
   if (isEvidenceBoundVerified(record)) return 'evidence-verified';
+  if (isEvidenceCandidate(record)) return 'evidence-candidate';
   if (record?.kind === 'finding' && record?.status === 'verified') return 'legacy-verified';
   return 'suspected';
 }
 
 /** A copy of the record carrying its derived verificationClass. The stored
  * record is never mutated, and the class is not persisted as authoritative
- * data — it is recomputed from status/evidence/retest on each read. */
+ * data — it is recomputed from status/evidence/retest/blind on each read. */
 export function annotateFinding(record) {
   if (!record || typeof record !== 'object') return record;
   return { ...record, verificationClass: verificationClass(record) };
@@ -252,19 +312,28 @@ export function annotateFinding(record) {
 
 /**
  * Program-checked gate. Returns { ok, missing[] } — never trusts a bare
- * "reproduced: true" claim when evidence is being asserted.
+ * "reproduced: true" claim when evidence is being asserted, and the
+ * blind leg is mandatory: without a passed blind pair bound to one of
+ * the evidence refs the best a record can be is evidence-candidate.
  */
-export function assessVerifiedGate({ reproduction = '', steps = null, evidenceRefs = [], retest = null } = {}) {
+export function assessVerifiedGate({ reproduction = '', steps = null, evidenceRefs = [], retest = null, blindCheck = null } = {}) {
   const missing = [];
   const stepsText = String(steps ?? reproduction ?? '').trim();
   if (!stepsText) missing.push('reproduction-steps');
-  const refs = (Array.isArray(evidenceRefs) ? evidenceRefs : []).filter((r) => r?.id && r?.hash);
+  const refs = evidenceLegRefs(evidenceRefs);
   if (!refs.length) missing.push('evidence');
   if (!retest) missing.push('retest');
   else {
     if (retest.scopeChecked !== true) missing.push('retest-scope-check');
     if (retest.outcome !== 'reproduced') missing.push('retest-reproduced');
   }
+  const blindOk = Boolean(
+    blindCheck?.outcome === 'passed' &&
+    blindCheck?.checks?.scopeChecked === true &&
+    blindCheck?.boundEvidenceId &&
+    refs.some((r) => r.id === blindCheck.boundEvidenceId),
+  );
+  if (!blindOk) missing.push('blind-check');
   return { ok: missing.length === 0, missing };
 }
 
@@ -337,7 +406,13 @@ export async function performRetest(userId, chatId, {
     url: redactUrl(url),
     status: response.status ?? null,
     actor,
-    expect: { status: expect.status ?? null, bodyContains: expect.bodyContains ? String(expect.bodyContains).slice(0, 200) : null },
+    // Deprecated agent expectation: judged for the candidate leg only,
+    // stored as hash+length so a marker/secret is never persisted raw.
+    expect: {
+      status: expect.status ?? null,
+      bodyContainsHash: expect.bodyContains ? hashValue(String(expect.bodyContains)) : null,
+      bodyContainsLen: expect.bodyContains ? String(expect.bodyContains).length : 0,
+    },
     evidenceRef: ref,
   };
 }
@@ -356,32 +431,41 @@ export function countFindings(records = []) {
   const findings = all.filter((r) => r?.kind === 'finding');
   const observations = all.filter((r) => r?.kind === 'observation');
   const verified = findings.filter((r) => r.status === 'verified');
-  const evidenceBound = verified.filter(isEvidenceBoundVerified);
+  const evidenceBound = findings.filter(isEvidenceBoundVerified);
+  const candidates = findings.filter(isEvidenceCandidate);
+  const legacy = findings.filter((r) => verificationClass(r) === 'legacy-verified');
   const unique = dedupeFindings(findings);
-  const uniqueVerified = unique.filter((r) => r.status === 'verified');
-  const uniqueEvidenceBoundVerified = uniqueVerified.filter(isEvidenceBoundVerified).length;
-  const uniqueLegacyVerified = uniqueVerified.length - uniqueEvidenceBoundVerified;
-  // Suspected = unique unverified findings (deduped by fingerprint, keeping
+  const uniqueByClass = (cls) => unique.filter((r) => verificationClass(r) === cls).length;
+  const uniqueEvidenceBoundVerified = uniqueByClass('evidence-verified');
+  const uniqueEvidenceCandidate = uniqueByClass('evidence-candidate');
+  const uniqueLegacyVerified = uniqueByClass('legacy-verified');
+  // Suspected = unique suspected findings (deduped by fingerprint, keeping
   // the strongest record) + every observation. Observations are not
   // findings and carry no fingerprint, so each one counts once.
-  const uniqueSuspected = unique.filter((r) => r.status !== 'verified').length + observations.length;
+  const uniqueSuspected = uniqueByClass('suspected') + observations.length;
+  // Verified tiers only (blind-passed + legacy): a candidate is not
+  // verified, however strong its captured proof looks.
+  const uniqueVerified = uniqueEvidenceBoundVerified + uniqueLegacyVerified;
   return {
     total: all.length,
     findings: findings.length,
     observations: observations.length,
     verified: verified.length,
     evidenceBoundVerified: evidenceBound.length,
-    legacyVerified: verified.length - evidenceBound.length,
+    evidenceCandidate: candidates.length,
+    legacyVerified: legacy.length,
     unverified: all.length - verified.length,
     uniqueFindings: unique.length,
-    uniqueVerified: uniqueVerified.length,
+    uniqueVerified,
     uniqueEvidenceBoundVerified,
+    uniqueEvidenceCandidate,
     uniqueLegacyVerified,
     uniqueSuspected,
     // Unique counts split by verificationClass — the split reports,
     // summaries and the API should display.
     verificationClasses: {
       evidenceVerified: uniqueEvidenceBoundVerified,
+      evidenceCandidate: uniqueEvidenceCandidate,
       legacyVerified: uniqueLegacyVerified,
       suspected: uniqueSuspected,
     },

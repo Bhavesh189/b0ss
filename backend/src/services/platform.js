@@ -41,6 +41,8 @@ function toSubmission(s) {
     severity: s.severity,
     cvssVector: s.cvssVector || null,
     asset: s.asset || null,
+    findingId: s.findingId || null,
+    findingFingerprint: s.findingFingerprint || null,
     status: s.status,
     platformReportId: s.platformReportId,
     platformUrl: s.platformUrl,
@@ -127,6 +129,16 @@ export async function draftReport(userId, chatId, input) {
   const scope = assetInScope(program, input.asset);
   if (input.asset && !scope) throw errors.validation(`"${input.asset}" is not in scope for ${program.name}. Only in-scope assets can be reported.`, { field: 'asset' });
   const severity = SEVERITIES.includes(String(input.severity).toLowerCase()) ? String(input.severity).toLowerCase() : 'none';
+  // Snapshot the linked finding's fingerprint when it can be found in
+  // this hunt; an unknown findingId is stored as-is (the approval card
+  // then warns it could not be verified) rather than blocking the draft.
+  let findingFingerprint = null;
+  if (input.findingId && chatId) {
+    const { listFindings } = await import('./verification.js');
+    const finding = (await listFindings(userId, chatId).catch(() => []))
+      .find((r) => r.id === String(input.findingId));
+    findingFingerprint = finding?.fingerprint ?? null;
+  }
   const sub = await PlatformSubmission.create({
     userId,
     chatId,
@@ -140,6 +152,8 @@ export async function draftReport(userId, chatId, input) {
     weaknessId: input.weaknessId ? String(input.weaknessId) : null,
     scopeId: scope?.id ?? null,
     asset: input.asset ?? '',
+    findingId: input.findingId ? String(input.findingId).slice(0, 80) : null,
+    findingFingerprint,
     body: String(input.body).slice(0, 60000),
     impact: String(input.impact ?? '').slice(0, 20000),
   });
@@ -158,6 +172,38 @@ export async function updateDraft(userId, submissionId, patch) {
 }
 
 /**
+ * Verification line for the approval card, re-derived from the hunt's
+ * findings.json at approval time (never trusted from the draft): the
+ * linked finding's class + blind summary, or an explicit
+ * not-blind-verified warning. No hard block — the user decides, informed.
+ * The bodyHash binding is unchanged: this line is display only.
+ */
+export async function findingVerificationLine(userId, sub, chatId = null) {
+  const huntChatId = chatId ?? sub?.chatId ?? null;
+  if (!sub?.findingId) {
+    return '⚠️ Not blind-verified: no verify_finding record is linked to this report, so B0SS has not confirmed this bug with a blind treatment/control check.';
+  }
+  if (!huntChatId) {
+    return '⚠️ Not blind-verified: the linked finding could not be re-checked (no hunt chat on this report).';
+  }
+  const { listFindings, verificationClass } = await import('./verification.js');
+  const finding = (await listFindings(userId, huntChatId).catch(() => []))
+    .find((r) => r.id === sub.findingId);
+  if (!finding) {
+    return "⚠️ Not blind-verified: the linked finding was not found in this hunt's findings, so its verification class could not be re-derived.";
+  }
+  const cls = verificationClass(finding);
+  if (cls === 'evidence-verified') {
+    const blind = finding.blindCheck ?? {};
+    return `✅ Finding verification: evidence-verified — blind check passed (${blind.mode ?? 'live-pair'}, control ${blind.controlKind ?? '?'}, actor ${blind.claimActor ?? '?'}).`;
+  }
+  const blindNote = finding.blindCheck
+    ? ` Blind check ${finding.blindCheck.outcome}${finding.blindCheck.reasons?.length ? ` (${finding.blindCheck.reasons.join(', ')})` : ''}.`
+    : ' No blind check has passed for it.';
+  return `⚠️ Not blind-verified: the linked finding is ${cls}, not a confirmed bug.${blindNote} Approving sends this report anyway.`;
+}
+
+/**
  * Puts an approval card in front of the user. Nothing is sent until they approve.
  * Returns the approval so the agent's tool can pause the hunt on it.
  */
@@ -168,11 +214,12 @@ export async function requestSubmission(userId, submissionId, { chatId, jobId })
   await getCredentials(userId, sub.platform); // throws not_connected if the token was removed
   const { createApproval } = await import('./agentCore.js');
   const where = sub.platform === 'hackerone' ? 'HackerOne' : 'Bugcrowd (as a draft you finish on bugcrowd.com)';
+  const verificationLine = await findingVerificationLine(userId, sub, chatId);
   const approval = await createApproval(userId, {
     chatId: chatId ?? sub.chatId,
     jobId,
     title: `Submit "${sub.title}" to ${sub.programName}?`,
-    description: `Severity: ${sub.severity}${sub.asset ? ` · Asset: ${sub.asset}` : ''}. B0SS will file this report on ${where} in your name.\n\n${sub.body.slice(0, 1500)}${sub.body.length > 1500 ? '…' : ''}`,
+    description: `Severity: ${sub.severity}${sub.asset ? ` · Asset: ${sub.asset}` : ''}. B0SS will file this report on ${where} in your name.\n${verificationLine}\n\n${sub.body.slice(0, 1500)}${sub.body.length > 1500 ? '…' : ''}`,
     action: 'platform.submit_report',
   });
   const { userData } = await import('../storage/userData.js');

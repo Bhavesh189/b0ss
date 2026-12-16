@@ -31,8 +31,9 @@ import { getStore, userData } from '../storage/userData.js';
 import { recordHypothesis, dropLead } from './reasoningLoop.js';
 import * as recon from './recon.js';
 import { NoiseGovernor, ToolCallCache, isCacheableCall, scopeCheckedFetch, parseRetryAfterMs } from './brakes.js';
-import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUrl, isEvidenceBoundVerified, verificationClass } from './evidence.js';
-import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus } from './huntGraph.js';
+import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUrl, isEvidenceBoundVerified, verificationClass, findingFingerprint } from './evidence.js';
+import { runBlindCheck, blindGuidance, BLIND_CONTROLS } from './blindCheck.js';
+import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus, normalizeActor } from './huntGraph.js';
 import { runDifferential } from './differential.js';
 
 // ---------------------------------------------------------------------------
@@ -276,10 +277,15 @@ export function buildTools(ctx) {
           headers: { type: 'object', description: 'Extra request headers' },
           body: str('Request body for POST/PUT/PATCH'),
           vaultRef: str('Optional "vault:<id>" reference: a secret the user supplied via a Secure Vault card, sent as the Authorization header'),
+          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Which test account this fetch acts as (default: inferred — A when credentials are sent, else unauth). Set B when fetching with account B credentials so the evidence artefact is bound to B for verify_finding blind checks.' },
         },
         ['url'],
       ),
-      async ({ url, method = 'GET', headers = {}, body, vaultRef }) => {
+      async ({ url, method = 'GET', headers = {}, body, vaultRef, actor }) => {
+        const explicitActor = actor != null && String(actor).trim() !== '' ? normalizeActor(actor) : null;
+        if (actor != null && String(actor).trim() !== '' && !explicitActor) {
+          throw errors.validation('actor must be unauth, A or B', { field: 'actor' });
+        }
         const verb = String(method).toUpperCase();
         await assertInScope(userId, url, { chatId, method: verb });
         const finalHeaders = { 'User-Agent': 'B0SS-Hunter/1.0 (authorised security research)', ...headers };
@@ -319,7 +325,7 @@ export function buildTools(ctx) {
               request: { method: verb, url, headers: finalHeaders, body: body ?? '' },
               response: { status: res.status, headers: res.headers, body: text },
               tool: 'http_fetch',
-              actor: vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth',
+              actor: explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth'),
             }).catch(() => null)
           : null;
         // Echo the full request next to the full response, so the agent can
@@ -338,6 +344,7 @@ export function buildTools(ctx) {
           finalUrl: redactUrl(res.finalUrl ?? url),
           hops: (res.hops ?? []).map((h) => ({ url: redactUrl(h.url), status: h.status })),
           ...(evidence ? { evidenceRef: evidence } : {}),
+          actor: explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth'),
           request: { method: verb, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) },
         };
       },
@@ -468,6 +475,7 @@ export function buildTools(ctx) {
             request: { method: 'GET', url: result.url ?? url, headers: {}, body: '' },
             response: { status: result.status ?? null, headers: {}, body: result.text ?? '' },
             tool: 'browser_open',
+            actor: 'unauth',
             note: result.title ? `title: ${String(result.title).slice(0, 200)}` : null,
           }).catch(() => null);
           if (evidence) return { ...result, evidenceRef: evidence };
@@ -569,7 +577,7 @@ export function buildTools(ctx) {
 
     tool(
       'verify_finding',
-      'Record a candidate finding and say whether you reproduced it. Two verification classes: (1) evidence-verified (preferred, the only confirmed class): pass evidenceRefs from http_fetch / browser_open / differential_test AND retest (true, or {url, method, headers, body, expectStatus, expectBodyContains}) — B0SS replays the request scope-checked and only a reproduced retest with captured evidence earns it; (2) legacy-verified: reproduced=true AND reproduction steps with no captured proof — self-attested only, labelled legacy-verified everywhere, never plain verified/confirmed, and it teaches the learning memory nothing. Anything else is stored as UNVERIFIED/suspected — an observation, never a bug. Only evidence-verified findings teach the learning memory what worked.',
+      'Record a candidate finding and say whether you reproduced it. Verification classes: (1) evidence-verified (the only confirmed class): pass evidenceRefs captured as the claimed actor, retest {url, method, headers/body or vaultRef} for the bound request, AND blind {actor, control, marker, param?} — B0SS runs a code-judged treatment/control pair (treatment replay must return the bound status with your specific marker present; the code-built control — strip-auth, mutate-id, drop-param or benign-value — must NOT contain the marker). For access-control/auth-session, include differential_test refs for actor A (reference) and unauth/B (treatment). State-changing methods are judged from differential artefacts only, never replayed. Max 3 blind attempts per finding per hunt; the latest attempt wins. (2) evidence-candidate: captured evidence + reproduced retest but no passed blind check — NOT confirmed. (3) legacy-verified: reproduced=true AND steps with no captured proof — self-attested only. Anything else is UNVERIFIED/suspected. Only blind-passed evidence-verified findings teach the learning memory.',
       obj(
         {
           title: str('Finding title, e.g. "Reflected XSS on search"'),
@@ -580,13 +588,26 @@ export function buildTools(ctx) {
           reproduction: str('Exact steps to reproduce it, so anyone can re-run them'),
           reproduced: { type: 'boolean', description: 'true only if you actually reproduced it with those steps' },
           evidenceRefs: { type: 'array', description: 'Evidence references captured by http_fetch / browser_open / differential_test (the evidenceRef objects, or their ids)', items: { type: ['object', 'string'] } },
-          retest: { type: ['boolean', 'object'], description: 'true = replay GET target scope-checked; or {url, method, headers, body, expectStatus, expectBodyContains, actor} for the exact bound request. State-changing replays only on your own test accounts/objects.' },
-          requireEvidenceGate: { type: 'boolean', description: 'true = only the evidence+retest gate can verify this finding (no legacy-verified path)' },
+          retest: { type: ['boolean', 'object'], description: 'true = replay GET target scope-checked; or {url, method, headers, body, vaultRef, actor} for the exact bound request. expectStatus/expectBodyContains are deprecated (candidate leg only, ignored by the blind judgement). State-changing replays only on your own test accounts/objects.' },
+          blind: {
+            type: 'object',
+            description: 'Blind treatment/control check: {actor: unauth|A|B, control: strip-auth|mutate-id|drop-param|benign-value, marker: specific value (>=8 chars or canary/email-like, never generic page text) present in the bound evidence response, param?: parameter for drop-param/benign-value/mutate-id, vaultRef?: host-bound secret for the treatment replay}. B0SS selects the bound artefact from evidenceRefs in code and judges the pair; the marker is stored only as a hash.',
+            properties: {
+              actor: { type: 'string', enum: ['unauth', 'A', 'B'] },
+              control: { type: 'string', enum: BLIND_CONTROLS },
+              marker: { type: 'string' },
+              param: { type: 'string' },
+              vaultRef: { type: 'string' },
+            },
+            required: ['actor', 'control', 'marker'],
+            additionalProperties: false,
+          },
+          requireEvidenceGate: { type: 'boolean', description: 'true = only the evidence+retest+blind gate can verify this finding (no legacy-verified path)' },
         },
         ['title'],
       ),
       async (args) => {
-        const { recordFinding } = await import('./verification.js');
+        const { recordFinding, listFindings } = await import('./verification.js');
         // Record-only scope validation: a finding about a target outside the
         // known scope is refused, so the graph/report stay clean.
         if (args.target) {
@@ -598,30 +619,39 @@ export function buildTools(ctx) {
         // Validate evidence refs against the artefacts on disk: a made-up or
         // tampered ref never counts toward the gate.
         const validRefs = [];
+        const artefacts = [];
         const invalidRefs = [];
         for (const ref of args.evidenceRefs ?? []) {
           const id = typeof ref === 'string' ? ref : ref?.id;
           const read = id && chatId ? await readEvidence(userId, chatId, id).catch(() => null) : null;
-          if (read?.ok && read.hashOk) validRefs.push(evidenceRef(read.evidence));
-          else invalidRefs.push(String(id ?? 'unknown'));
+          if (read?.ok && read.hashOk) {
+            validRefs.push(evidenceRef(read.evidence));
+            artefacts.push(read.evidence);
+          } else invalidRefs.push(String(id ?? 'unknown'));
         }
         let retestRecord = null;
-        if (args.retest) {
-          const spec = args.retest === true ? {} : args.retest;
-          const request = {
-            url: spec.url ?? args.target,
-            method: String(spec.method ?? 'GET').toUpperCase(),
-            headers: spec.headers ?? {},
-            body: spec.body,
-          };
-          if (!request.url) return { ok: false, code: 'validation', error: 'A retest needs a URL (retest.url or target).' };
+        let blindCheck = null;
+        const spec = args.retest === true ? {} : (args.retest ?? {});
+        const request = {
+          url: spec.url ?? args.target,
+          method: String(spec.method ?? 'GET').toUpperCase(),
+          headers: spec.headers ?? {},
+          body: spec.body,
+        };
+        const runtime = huntRuntimeFor(userId, chatId, ctx);
+        const plainRetest = async () => {
+          const headers = { ...request.headers };
+          const vaultRef = spec.vaultRef ?? args.blind?.vaultRef;
+          if (vaultRef && !headers.Authorization && !headers.authorization) {
+            const secret = await resolveVaultRef(userId, vaultRef, hostOf(request.url));
+            headers.Authorization = /^(Basic|Bearer|Token) /.test(secret) ? secret : `Bearer ${secret}`;
+          }
           // performRetest scope-checks every hop; an out-of-scope retest
           // throws forbidden and is surfaced, never recorded as a finding.
-          const runtime = huntRuntimeFor(userId, chatId, ctx);
-          retestRecord = await performRetest(userId, chatId, {
-            request,
+          const record = await performRetest(userId, chatId, {
+            request: { ...request, headers },
             expect: { status: spec.expectStatus ?? null, bodyContains: spec.expectBodyContains ?? null },
-            actor: spec.actor ?? null,
+            actor: spec.actor ?? args.blind?.actor ?? null,
             assertScope: async (uid, target) => assertInScope(uid, target, { chatId, method: request.method }),
             // Scope-check every redirect hop + raw transport (TRACE-safe).
             transport: (target, opts) => scopeCheckedFetch(target, {
@@ -632,11 +662,51 @@ export function buildTools(ctx) {
               backoffStatuses: [429, 503],
             }),
           });
-          if (retestRecord.evidenceRef && !validRefs.some((r) => r.id === retestRecord.evidenceRef.id)) {
-            validRefs.push(retestRecord.evidenceRef);
+          if (record.evidenceRef && !validRefs.some((r) => r.id === record.evidenceRef.id)) {
+            validRefs.push(record.evidenceRef);
           }
+          return record;
+        };
+        if (args.blind) {
+          if (!request.url) return { ok: false, code: 'validation', error: 'A blind check needs the bound request URL (retest.url or target).' };
+          const fingerprint = findingFingerprint({ bugClass: args.bugClass ?? null, target: args.target ?? request.url, title: args.title });
+          const existingRecords = chatId ? await listFindings(userId, chatId).catch(() => []) : [];
+          const existing = existingRecords.find((r) => r.kind === 'finding'
+            && (r.fingerprint ?? findingFingerprint(r)) === fingerprint);
+          const priorAttempts = existing?.blindAttempts?.length ?? (existing?.blindCheck ? 1 : 0);
+          // Code-run treatment/control pair. A forbidden hop throws and is
+          // surfaced, never recorded; every other outcome is recorded with
+          // reason codes. Agent expect* fields play no part in the judgement.
+          const out = await runBlindCheck(userId, chatId, {
+            bugClass: args.bugClass ?? null,
+            target: args.target ?? request.url,
+            fingerprint,
+            request,
+            blind: { ...args.blind, vaultRef: args.blind.vaultRef ?? spec.vaultRef },
+            artefacts,
+            existingRecords,
+            priorAttempts,
+            assertScope: (target) => assertInScope(userId, target, { chatId, method: request.method }),
+            transport: singleHopTransport,
+            governor: runtime.governor,
+            resolveSecret: (ref, host) => resolveVaultRef(userId, ref, host),
+          });
+          blindCheck = out.blindCheck;
+          retestRecord = out.retest;
+          // Blind blocked before any treatment (bad marker, unbound
+          // evidence, attempts exhausted…): a plain retest can still earn
+          // evidence-candidate for safe methods / POST. State-changing
+          // methods are never replayed as a fallback.
+          if (!retestRecord && args.retest
+            && !(blindCheck.reasons ?? []).some((r) => r.startsWith('vault-'))
+            && ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'POST'].includes(request.method)) {
+            retestRecord = await plainRetest();
+          }
+        } else if (args.retest) {
+          if (!request.url) return { ok: false, code: 'validation', error: 'A retest needs a URL (retest.url or target).' };
+          retestRecord = await plainRetest();
         }
-        const evidenceBound = Boolean(args.requireEvidenceGate || (args.evidenceRefs?.length) || args.retest);
+        const evidenceBound = Boolean(args.requireEvidenceGate || (args.evidenceRefs?.length) || args.retest || args.blind);
         const record = await recordFinding(userId, chatId, {
           title: args.title,
           bugClass: args.bugClass ?? null,
@@ -647,10 +717,12 @@ export function buildTools(ctx) {
           reproduced: args.reproduced === true,
           evidenceRefs: evidenceBound ? validRefs : null,
           retest: retestRecord,
+          blindCheck,
           requireEvidenceGate: evidenceBound,
         });
-        // A verified finding becomes a graph finding node (anchored, deduped).
-        if (record.status === 'verified' && chatId && args.target) {
+        // A non-suspected finding becomes a graph finding node (anchored,
+        // deduped), provenance carrying its honest verification class.
+        if (verificationClass(record) !== 'suspected' && chatId && args.target) {
           await withHuntGraph(userId, chatId, (graph) => addNodeIn(graph, {
             kind: 'finding',
             text: record.title,
@@ -661,19 +733,26 @@ export function buildTools(ctx) {
           })).catch(() => null);
         }
         const gateNote = record.gateMissing?.length
-          ? ` Missing for evidence-verified: ${record.gateMissing.join(', ')}. Capture proof with http_fetch (pass its evidenceRef) and retest the bound request.`
+          ? ` Missing for evidence-verified: ${record.gateMissing.join(', ')}.`
           : '';
         const cls = record.verificationClass ?? verificationClass(record);
+        const blind = record.blindCheck ?? blindCheck;
+        const blindNote = blind
+          ? ` Blind check ${blind.outcome} (${blind.mode}, control ${blind.controlKind ?? '?'}, actor ${blind.claimActor ?? '?'}).${blind.reasons?.length ? ` ${blindGuidance(blind.reasons)}` : ''}`
+          : '';
         return {
           ok: true,
           record,
           verificationClass: cls,
+          ...(blind ? { blindCheck: blind } : {}),
           ...(invalidRefs.length ? { invalidEvidenceRefs: invalidRefs } : {}),
           note: cls === 'evidence-verified'
-            ? 'Evidence-verified and recorded (evidence-bound: captured proof + scope-checked retest reproduced).'
-            : cls === 'legacy-verified'
-              ? 'Recorded as LEGACY-VERIFIED — self-attested reproduction with no captured proof. Not evidence-verified and not a confirmed bug; capture proof with http_fetch / browser_open / differential_test (pass its evidenceRef) and retest the bound request to upgrade it.'
-              : `Recorded as UNVERIFIED (suspected) — reproduce it before calling it a bug.${gateNote}`,
+            ? `Evidence-verified and recorded — blind treatment/control pair passed on bound captured proof.${blindNote}`
+            : cls === 'evidence-candidate'
+              ? `Recorded as EVIDENCE-CANDIDATE — captured proof + reproduced retest, but the blind check has not passed, so this is NOT a confirmed bug. Supply blind {actor, control, marker} with the bound evidenceRefs to confirm it.${blindNote}${gateNote}`
+              : cls === 'legacy-verified'
+                ? `Recorded as LEGACY-VERIFIED — self-attested reproduction with no captured proof. Not evidence-verified and not a confirmed bug; capture proof with http_fetch / browser_open / differential_test (pass its evidenceRef) and pass a blind check to upgrade it.${blindNote}`
+                : `Recorded as UNVERIFIED (suspected) — reproduce it before calling it a bug.${blindNote}${gateNote}`,
         };
       },
       { action: true },
@@ -681,7 +760,7 @@ export function buildTools(ctx) {
 
     tool(
       'differential_test',
-      'A/B differential test: replay the SAME request as unauth / account A / account B and compare status + body in code (broken access control shows up when B or nobody gets what only A should get). Each actor response is captured as redacted evidence; hints are NOT findings — confirm with verify_finding (evidenceRefs + retest). Pass per-actor headers or a vaultRef for A/B. In-scope targets only, every redirect hop scope-checked, noise-governed.',
+      'A/B differential test: replay the SAME request as unauth / account A / account B and compare status + body in code (broken access control shows up when B or nobody gets what only A should get). Each actor response is captured as redacted evidence; hints are NOT findings — confirm with verify_finding (evidenceRefs + bound retest + blind treatment/control check). Pass per-actor headers or a vaultRef for A/B. In-scope targets only, every redirect hop scope-checked, noise-governed.',
       obj(
         {
           url: str('Full in-scope URL to replay'),
@@ -734,7 +813,7 @@ export function buildTools(ctx) {
           ok: true,
           ...out,
           note: out.hints.length
-            ? 'Hints only — not findings. Confirm the data is private to A, then verify_finding with these evidenceRefs and a retest.'
+            ? 'Hints only — not findings. Confirm the data is private to A, then verify_finding with these evidenceRefs, the bound retest request and blind {actor, control, marker}.'
             : 'No differential hint: actors did not receive the same data. Record the outcome on your hypothesis.',
         };
       },
@@ -1311,7 +1390,7 @@ export function buildTools(ctx) {
 
     tool(
       'draft_platform_report',
-      'Save a vulnerability report draft for a program (does NOT send it). Write it like a top hunter: clear title, severity, steps to reproduce, PoC description, impact. The asset must be in the program\'s scope.',
+      'Save a vulnerability report draft for a program (does NOT send it). Write it like a top hunter: clear title, severity, steps to reproduce, PoC description, impact. The asset must be in the program\'s scope. Pass findingId from verify_finding so the approval card shows the finding\'s verification class (blind-passed or a not-blind-verified warning).',
       obj(
         {
           programId: str('Program id from find_programs / list_programs'),
@@ -1322,6 +1401,7 @@ export function buildTools(ctx) {
           body: str('Markdown: summary, steps to reproduce, proof of concept (requests/responses), remediation'),
           impact: str('What an attacker can achieve'),
           weaknessId: str('Platform weakness id / Bugcrowd VRT id (optional)'),
+          findingId: str('Finding id from verify_finding (record.id) this report is about (optional but preferred)'),
         },
         ['programId', 'title', 'severity', 'body', 'impact'],
       ),

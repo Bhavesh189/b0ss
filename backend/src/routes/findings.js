@@ -43,8 +43,10 @@ export function findingsRoutes() {
     });
     // Canonical counts: War Room nodes split by confirmed/suspected, plus —
     // for one hunt — the evidence-store counts that the hunt summary uses,
-    // including verificationClasses {evidenceVerified, legacyVerified,
-    // suspected} unique counts (legacy = self-attested, no captured proof).
+    // including verificationClasses {evidenceVerified, evidenceCandidate,
+    // legacyVerified, suspected} unique counts (only evidenceVerified is
+    // blind-passed/confirmed; candidate = proof + retest, blind not passed;
+    // legacy = self-attested, no captured proof).
     // The cross-hunt War Room list has no single canonical record set, so
     // the class split is exposed per hunt rather than undercounted here.
     const summary = {

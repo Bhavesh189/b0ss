@@ -84,6 +84,11 @@ const submissionSchema = new Schema(
     weaknessId: { type: String, default: null },
     scopeId: { type: String, default: null },
     asset: { type: String, default: '' },
+    // Link to the verify_finding record this report is about (Cycle 3):
+    // the approval card re-derives its verification class from the hunt's
+    // findings.json, so a not-blind-verified report is labelled as such.
+    findingId: { type: String, default: null },
+    findingFingerprint: { type: String, default: null },
     body: { type: String, required: true, maxlength: 60000 }, // steps to reproduce + PoC description
     impact: { type: String, default: '', maxlength: 20000 },
     // draft -> awaiting_approval -> submitting -> submitted | draft_on_platform | failed | denied

@@ -5,8 +5,12 @@
  * (evidence/<chatId>/findings.json) with a status, and read back with a
  * derived verificationClass (evidence.js — recomputed on read, never
  * persisted as authoritative data):
- *   evidence-verified — captured proof + a scope-checked retest that
- *                       reproduced. The only class presented as confirmed.
+ *   evidence-verified — captured proof + reproduced retest + a passed
+ *                       blind treatment/control pair (blindCheck.js).
+ *                       The only class presented as confirmed.
+ *   evidence-candidate— captured proof + reproduced retest, blind pair
+ *                       absent/failed/blocked (incl. pre-blind records).
+ *                       NOT confirmed.
  *   legacy-verified   — reproduced flag + steps, no captured artefacts.
  *                       Self-attested only; labelled as such everywhere.
  *   suspected         — unverified findings and observations. NEVER a bug.
@@ -16,19 +20,21 @@
  * ends with a report that says so — what was tested, what was not found,
  * what is left.
  *
- * Only evidence-verified findings feed the learning memory (see memory.js):
- * a technique is recorded as "worked" per target type only when captured
- * proof backs it, so later hunts try proven techniques first. A legacy
- * self-attestation teaches nothing.
+ * Only evidence-verified (blind-passed) findings feed the learning memory
+ * (see memory.js): a technique is recorded as "worked" per target type
+ * only when the blind pair proved it, so later hunts try proven
+ * techniques first. A candidate or legacy self-attestation teaches
+ * nothing.
  */
 import { id } from '../lib/crypto.js';
 import { readFile, writeFile } from '../storage/workspace.js';
 import { userData } from '../storage/userData.js';
-import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isEvidenceBoundVerified, verificationClass } from './evidence.js';
+import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isBlindPassed, isEvidenceBoundVerified, isEvidenceCandidate, verificationClass } from './evidence.js';
+import { blindAttemptSummary, BLIND_ATTEMPT_SUMMARIES_CAP } from './blindCheck.js';
 
 // Canonical counting lives in evidence.js; re-exported so report/summary code
 // has one import site for "how many findings, of what strength".
-export { annotateFinding, countFindings, isEvidenceBoundVerified, verificationClass };
+export { annotateFinding, countFindings, isBlindPassed, isEvidenceBoundVerified, isEvidenceCandidate, verificationClass };
 
 export const EVIDENCE_DIR = 'evidence';
 
@@ -57,10 +63,10 @@ function cleanStr(v, max = 2000) {
 }
 
 /**
- * Learning memory: only an evidence-verified finding teaches a "worked"
- * lesson. Legacy-verified is self-attestation without captured proof, so it
- * must never train later hunts. Callers invoke this only on the transition
- * into evidence-verified, so re-recording the same bug teaches once.
+ * Learning memory: only a blind-passed evidence-verified finding teaches
+ * a "worked" lesson. Candidate/legacy records must never train later
+ * hunts. Callers invoke this only on the transition into blind-passed,
+ * so re-recording the same bug teaches once.
  */
 async function recordEvidenceLesson(userId, chatId, record) {
   if (!isEvidenceBoundVerified(record)) return;
@@ -83,23 +89,30 @@ async function recordEvidenceLesson(userId, chatId, record) {
  * 'legacy-verified' — self-attested, no captured proof, not confirmed and
  * no learning lesson; anything else is 'unverified' / 'suspected'.
  *
- * Evidence-bound path (architecture upgrade): when the caller supplies
- * evidenceRefs and/or a retest record (or requireEvidenceGate), the
- * program-checked gate in evidence.js decides instead — steps + captured
- * evidence + a scope-checked retest that reproduced. A claim that fails the
- * gate is stored unverified with `gateMissing` naming what is absent, never
- * silently upgraded. Findings on this path are deduplicated by fingerprint
- * (bug class + canonical target): re-recording the same bug merges evidence
- * into the existing record and can upgrade it, instead of double-counting.
+ * Evidence-bound path: when the caller supplies evidenceRefs, a retest
+ * and/or a blindCheck (or requireEvidenceGate), the program-checked gate
+ * in evidence.js decides instead — steps + bound captured evidence + a
+ * scope-checked retest that reproduced + a passed blind treatment/control
+ * pair. Without the blind pair the record is evidence-candidate at best
+ * (gateMissing names 'blind-check'); it is never silently upgraded and
+ * teaches no lesson. Findings on this path are deduplicated by
+ * fingerprint (bug class + canonical target): re-recording the same bug
+ * merges evidence into the existing record and can upgrade it. The
+ * latest blind attempt wins — a newer failed/blocked/error attempt
+ * downgrades a prior pass (attempts-exhausted, where no attempt ran,
+ * leaves the prior result standing) — and attempt summaries are
+ * append-only, capped. A blind pass is bound to fingerprint +
+ * boundEvidenceId + markerHash: it only survives merges that keep that
+ * bound evidence on the record.
  */
 export async function recordFinding(userId, chatId, {
   title, bugClass = null, severity = 'low', target = null, evidence = '', reproduction = '', reproduced = false,
-  evidenceRefs = null, retest = null, fingerprint = null, requireEvidenceGate = false,
+  evidenceRefs = null, retest = null, blindCheck = null, fingerprint = null, requireEvidenceGate = false,
 } = {}) {
   const records = await readRecords(userId, chatId);
-  const evidenceBound = requireEvidenceGate || (Array.isArray(evidenceRefs) && evidenceRefs.length > 0) || Boolean(retest);
+  const evidenceBound = requireEvidenceGate || (Array.isArray(evidenceRefs) && evidenceRefs.length > 0) || Boolean(retest) || Boolean(blindCheck);
   const gate = evidenceBound
-    ? assessVerifiedGate({ reproduction, evidenceRefs: evidenceRefs ?? [], retest })
+    ? assessVerifiedGate({ reproduction, evidenceRefs: evidenceRefs ?? [], retest, blindCheck })
     : null;
   const verified = evidenceBound
     ? gate.ok
@@ -109,32 +122,52 @@ export async function recordFinding(userId, chatId, {
   if (fp) {
     const existing = records.find((r) => r.kind === 'finding' && (r.fingerprint ?? findingFingerprint(r)) === fp);
     if (existing) {
-      const wasEvidenceVerified = isEvidenceBoundVerified(existing);
+      const wasBlindPassed = isEvidenceBoundVerified(existing);
       const mergedRefs = [...(existing.evidenceRefs ?? [])];
-      for (const ref of evidenceRefs ?? []) {
+      const addRef = (ref) => {
         if (ref?.id && !mergedRefs.some((r) => r.id === ref.id)) mergedRefs.push(ref);
-      }
-      existing.evidenceRefs = mergedRefs;
+      };
+      for (const ref of evidenceRefs ?? []) addRef(ref);
+      if (blindCheck?.treatment?.evidenceRef) addRef(blindCheck.treatment.evidenceRef);
+      if (blindCheck?.control?.evidenceRef) addRef(blindCheck.control.evidenceRef);
+      existing.evidenceRefs = mergedRefs.slice(-50);
       if (retest) existing.retest = retest;
       existing.fingerprint = fp;
+      // Latest blind attempt wins. attempts-exhausted ran no attempt, so
+      // it must not downgrade (or replace) the standing result.
+      const attemptRan = Boolean(blindCheck) && !(blindCheck.reasons ?? []).includes('attempts-exhausted');
+      if (attemptRan) {
+        existing.blindCheck = blindCheck;
+        const summaries = [...(existing.blindAttempts ?? []), blindAttemptSummary(blindCheck)].filter(Boolean);
+        existing.blindAttempts = summaries.slice(-BLIND_ATTEMPT_SUMMARIES_CAP);
+      } else if (existing.blindCheck?.boundEvidenceId
+        && !existing.evidenceRefs.some((r) => r.id === existing.blindCheck.boundEvidenceId)) {
+        // The bound evidence left the record: the pass no longer binds.
+        existing.blindCheck = { ...existing.blindCheck, outcome: 'blocked', reasons: ['bound-evidence-unbound'] };
+      }
       const mergedGate = assessVerifiedGate({
         reproduction: existing.reproduction || reproduction,
-        evidenceRefs: mergedRefs,
+        evidenceRefs: existing.evidenceRefs,
         retest: existing.retest ?? null,
+        blindCheck: existing.blindCheck ?? null,
       });
       if (mergedGate.ok) {
         existing.status = 'verified';
         delete existing.gateMissing;
-      } else if (existing.status !== 'verified') {
+      } else {
         existing.gateMissing = mergedGate.missing;
+        // A newer blind attempt that did not pass downgrades a prior
+        // blind pass; a pre-existing legacy/candidate status is kept
+        // (its class is derived honestly on read either way).
+        if (attemptRan && wasBlindPassed) existing.status = 'unverified';
+        else if (existing.status !== 'verified') existing.status = 'unverified';
       }
       existing.updatedAt = new Date().toISOString();
       // verificationClass is derived on read, never stored as authoritative.
       delete existing.verificationClass;
       await writeRecords(userId, chatId, records);
-      // A merge that upgrades legacy/suspected -> evidence-verified teaches
-      // its lesson now; already-evidence-verified records do not re-teach.
-      if (!wasEvidenceVerified) await recordEvidenceLesson(userId, chatId, existing);
+      // Only the transition into blind-passed teaches the lesson.
+      if (!wasBlindPassed) await recordEvidenceLesson(userId, chatId, existing);
       return { ...annotateFinding(existing), deduped: true };
     }
   }
@@ -151,7 +184,20 @@ export async function recordFinding(userId, chatId, {
     status: verified ? 'verified' : 'unverified',
     createdAt: new Date().toISOString(),
     ...(fp ? { fingerprint: fp } : {}),
-    ...(evidenceBound ? { evidenceRefs: evidenceRefs ?? [], retest: retest ?? null } : {}),
+    ...(evidenceBound ? {
+      evidenceRefs: [
+        ...(evidenceRefs ?? []),
+        ...(blindCheck?.treatment?.evidenceRef ? [blindCheck.treatment.evidenceRef] : []),
+        ...(blindCheck?.control?.evidenceRef ? [blindCheck.control.evidenceRef] : []),
+      ].filter((ref, i, all) => ref?.id && all.findIndex((r) => r.id === ref.id) === i).slice(-50),
+      retest: retest ?? null,
+      ...(blindCheck ? {
+        blindCheck,
+        blindAttempts: (blindCheck.reasons ?? []).includes('attempts-exhausted')
+          ? []
+          : [blindAttemptSummary(blindCheck)].filter(Boolean),
+      } : {}),
+    } : {}),
     ...(evidenceBound && !gate.ok ? { gateMissing: gate.missing } : {}),
   };
   records.push(record);
@@ -188,21 +234,26 @@ export async function listFindings(userId, chatId) {
 }
 
 export function verifiedFindings(records) {
-  return (records ?? []).filter((r) => r.kind === 'finding' && r.status === 'verified');
+  // Verified tiers only: blind-passed evidence-verified + legacy-verified.
+  // An evidence-candidate (incl. a pre-blind record still carrying
+  // status 'verified') is not a verified finding.
+  return (records ?? []).filter((r) => ['evidence-verified', 'legacy-verified'].includes(verificationClass(r)));
 }
 
 export function unverifiedRecords(records) {
-  return (records ?? []).filter((r) => r.status !== 'verified');
+  return (records ?? []).filter((r) => !['evidence-verified', 'legacy-verified'].includes(verificationClass(r)));
 }
 
 /** One record as a report section, with its verification status up front. */
 export function findingReportSection(r) {
   const cls = verificationClass(r);
   const banner = cls === 'evidence-verified'
-    ? '✅ EVIDENCE-VERIFIED — captured proof + scope-checked retest reproduced'
-    : cls === 'legacy-verified'
-      ? '🟡 LEGACY-VERIFIED — self-attested reproduction, no captured proof (not evidence-verified, not a confirmed bug)'
-      : '⚠️ UNVERIFIED — observation only, NOT a confirmed bug';
+    ? '✅ EVIDENCE-VERIFIED — captured proof + reproduced retest + blind treatment/control pair passed'
+    : cls === 'evidence-candidate'
+      ? '🟠 EVIDENCE-CANDIDATE — captured proof + reproduced retest, blind check not passed (NOT a confirmed bug)'
+      : cls === 'legacy-verified'
+        ? '🟡 LEGACY-VERIFIED — self-attested reproduction, no captured proof (not evidence-verified, not a confirmed bug)'
+        : '⚠️ UNVERIFIED — observation only, NOT a confirmed bug';
   const lines = [
     `### ${r.title} (${r.severity})`,
     `> ${banner}${r.target ? ` · target: ${r.target}` : ''}${r.bugClass ? ` · ${r.bugClass}` : ''}`,
@@ -214,6 +265,11 @@ export function findingReportSection(r) {
     r.retest
       ? `\n**Retest:** ${r.retest.outcome} at ${r.retest.at} (scope-checked: ${r.retest.scopeChecked === true ? 'yes' : 'no'}, status ${r.retest.status ?? '?'})`
       : '',
+    r.blindCheck
+      ? `\n**Blind check:** ${r.blindCheck.outcome} (${r.blindCheck.mode}, control ${r.blindCheck.controlKind ?? '?'}, actor ${r.blindCheck.claimActor ?? '?'}${r.blindCheck.reasons?.length ? `, reasons: ${r.blindCheck.reasons.join(', ')}` : ''})`
+      : cls === 'evidence-candidate'
+        ? '\n**Blind check:** not run — supply blind {actor, control, marker} to verify_finding to confirm this candidate.'
+        : '',
     Array.isArray(r.gateMissing) && r.gateMissing.length
       ? `\n**Missing for evidence-verified:** ${r.gateMissing.join(', ')}`
       : '',
@@ -222,10 +278,11 @@ export function findingReportSection(r) {
 }
 
 /**
- * Full hunt report markdown, split by verification class: evidence-verified
- * under Confirmed findings, legacy-verified in its own self-attested section
- * (never under plain Confirmed), suspected as unverified observations, then
- * what was tested and what it cost.
+ * Full hunt report markdown, split by verification class: only
+ * blind-passed evidence-verified under Confirmed findings,
+ * evidence-candidate and legacy-verified in their own labelled sections
+ * (never under plain Confirmed), suspected as unverified observations,
+ * then what was tested and what it cost.
  */
 export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0 } = {}) {
   // Canonical unique records: findings deduped by fingerprint (strongest
@@ -233,6 +290,7 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
   // verificationClasses and a re-recorded bug never inflates the report.
   const uniqueRecords = [...dedupeFindings(findings ?? []), ...(findings ?? []).filter((r) => r?.kind === 'observation')];
   const evidenceVerified = uniqueRecords.filter((r) => verificationClass(r) === 'evidence-verified');
+  const evidenceCandidate = uniqueRecords.filter((r) => verificationClass(r) === 'evidence-candidate');
   const legacyVerified = uniqueRecords.filter((r) => verificationClass(r) === 'legacy-verified');
   const suspected = uniqueRecords.filter((r) => verificationClass(r) === 'suspected');
   const lines = [
@@ -242,20 +300,26 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     scope.length ? `**Scope tested:** ${scope.map((s) => String(s)).join(', ')}` : '',
     toolsUsed.length ? `**Tools used:** ${[...new Set(toolsUsed)].join(', ')}` : '',
     spend ? `**Spend:** ${spend}` : '',
-    `**Verification classes:** evidence-verified ${evidenceVerified.length} · legacy-verified (self-attested, no captured proof) ${legacyVerified.length} · suspected/unverified ${suspected.length}.`,
+    `**Verification classes:** evidence-verified ${evidenceVerified.length} · evidence-candidate (blind check not passed) ${evidenceCandidate.length} · legacy-verified (self-attested, no captured proof) ${legacyVerified.length} · suspected/unverified ${suspected.length}.`,
     '',
     '## Confirmed findings (evidence-verified)',
     '',
     evidenceVerified.length
       ? evidenceVerified.map(findingReportSection).join('\n\n')
-      : legacyVerified.length
-        ? 'No evidence-verified bugs found. The legacy-verified findings below are self-attested reproduction only, without captured proof.'
+      : (evidenceCandidate.length || legacyVerified.length)
+        ? 'No evidence-verified bugs found. The findings below have not passed a blind treatment/control check, so none of them is a confirmed bug yet.'
         : 'No confirmed bugs found. No evidence-verified bugs found.',
+    ...(evidenceCandidate.length ? [
+      '',
+      '## Evidence-candidate findings (captured proof + reproduced retest, blind check not passed)',
+      '',
+      'These reproduced with captured evidence, but no blind treatment/control pair has passed for them, so they are NOT confirmed bugs. Run verify_finding with blind {actor, control, marker} to confirm or refute each one.\n\n' + evidenceCandidate.map(findingReportSection).join('\n\n'),
+    ] : []),
     ...(legacyVerified.length ? [
       '',
       '## Legacy-verified findings (self-attested reproduction, no captured proof)',
       '',
-      'These were recorded as reproduced with steps, but no captured evidence artefact and scope-checked retest backs them, so they are NOT evidence-verified and must not be presented as confirmed bugs. Capture proof (http_fetch / browser_open / differential_test evidenceRefs) and retest the bound request to upgrade each one.\n\n' + legacyVerified.map(findingReportSection).join('\n\n'),
+      'These were recorded as reproduced with steps, but no captured evidence artefact and blind check backs them, so they are NOT evidence-verified and must not be presented as confirmed bugs. Capture proof (http_fetch / browser_open / differential_test evidenceRefs) and pass a blind treatment/control check to upgrade each one.\n\n' + legacyVerified.map(findingReportSection).join('\n\n'),
     ] : []),
     '',
     '## Unverified observations (NOT bugs)',

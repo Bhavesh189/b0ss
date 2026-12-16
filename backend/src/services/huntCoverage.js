@@ -168,7 +168,7 @@ export function toolActivityFromCall(name, args, result = null) {
     case 'get_playbook':
       return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args) };
     case 'verify_finding':
-      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), reproduced: args?.reproduced === true || result?.record?.status === 'verified' };
+      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), reproduced: args?.reproduced === true || result?.record?.status === 'verified' || result?.verificationClass === 'evidence-candidate' };
     case 'http_fetch':
     case 'http_probe':
     case 'analyze_js':
