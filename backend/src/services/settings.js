@@ -35,8 +35,12 @@ export const settingsPatchSchema = z
  * Settings a user can't change: always applied on read and dropped from
  * patches, whatever the client sends.
  *  - callAutoHangup: a silent call checks in once, then ends (server cost).
+ *  - assistantName (Cycle 22, Bhavesh's rule): the name is B0SS for
+ *    every user on every surface. Only the avatar is changeable (see
+ *    avatarChange.js); a patch asking for another name is ignored and
+ *    the response still reads B0SS, so no client can rename him.
  */
-export const LOCKED_SETTINGS = Object.freeze({ callAutoHangup: true });
+export const LOCKED_SETTINGS = Object.freeze({ callAutoHangup: true, assistantName: 'B0SS' });
 
 /** Removes locked keys from a client patch. */
 export function withoutLocked(changes = {}) {

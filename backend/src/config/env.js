@@ -258,6 +258,21 @@ const schema = z.object({
   // and only then Brian once. Kept so old env files still parse.
   EDGE_TTS_HEDGE_MS: int(4000),
 
+  // --- Avatar image generation (Cycle 22, optional, off by default) ---
+  // B0SS's chat AI (Meta Muse Spark) cannot draw images. Only when an
+  // OpenAI-compatible images provider is configured here (key stays
+  // server-side, never pasted in chat) can "Change avatar to <words>"
+  // generate options; otherwise that path honestly says so and the
+  // upload path is used. IMAGE_GEN_TOKEN_COST is what ONE generated
+  // option costs the user in tokens; 0 keeps generation off even when
+  // a provider is set, so it can never be silently free.
+  IMAGE_GEN_PROVIDER: z.enum(['', 'openai-compatible']).default(''),
+  IMAGE_GEN_BASE_URL: str(''),
+  IMAGE_GEN_API_KEY: str(''),
+  IMAGE_GEN_MODEL: str(''),
+  IMAGE_GEN_TOKEN_COST: int(0),
+  IMAGE_GEN_TIMEOUT_MS: int(90000),
+
   // --- B0SS calls the user (incoming-call screen) ---
   // Seconds an incoming call rings before it counts as missed.
   RING_TIMEOUT_SEC: int(30),

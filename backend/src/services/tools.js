@@ -1903,6 +1903,13 @@ export function buildTools(ctx) {
       'Write a file into the agent workspace. Files are saved to the user\'s Library automatically, grouped by this hunt: use reports/, logs/, screenshots/, exports/, evidence/ or notes/ folders. Paths under tmp/ or scratch/ stay private scratch. Files you write are also attached to your reply in the chat as file chips the user can open.',
       obj({ path: str('Workspace-relative path'), content: str('File contents') }, ['path', 'content']),
       async ({ path: p, content }) => {
+        // Cycle 22: workspace/avatar/ holds the user's chosen B0SS
+        // avatar artefacts (hash-bound in avatar state). The agent
+        // never writes there — avatar changes go through the user's
+        // own "Change avatar to …" flow, not a tool call.
+        if (/^\.?\/?avatar(\/|$)/.test(String(p).replace(/\\/g, '/'))) {
+          throw errors.validation('avatar/ is reserved for the user\'s B0SS avatar; it changes only through the avatar flow', { field: 'path' });
+        }
         const res = await writeFile(userId, p, content);
         if (!shouldAutoSave(p)) return res;
         const file = await shareWorkspaceFile(userId, p, { chatId }).catch(() => null);
@@ -2418,14 +2425,23 @@ export function buildTools(ctx) {
         const s = await getSettings(userId);
         const { listDeviceVoices, matchVoice } = await import('./deviceVoices.js');
         const voice = s.voiceId ? matchVoice(s.voiceId, await listDeviceVoices(userId)).match : null;
+        const { getAvatarState } = await import('./avatarChange.js');
+        const avatar = await getAvatarState(userId).catch(() => null);
         return {
           ok: true,
           settings: {
             theme: s.theme, colorTheme: s.colorTheme, fontSize: s.fontSize, replyLanguage: s.replyLanguage, speakingStyle: s.speakingStyle,
-            assistantName: s.assistantName, assistantAvatar: s.assistantAvatar, notifications: s.notifications, proactiveTips: s.proactiveTips,
+            // Cycle 22: the name is always B0SS; only the avatar changes.
+            assistantName: 'B0SS', notifications: s.notifications, proactiveTips: s.proactiveTips,
             voice: s.voiceId ? { id: s.voiceId, name: voice?.name ?? null } : null,
+            avatar: avatar ? {
+              custom: Boolean(avatar.active),
+              source: avatar.active?.source ?? 'default',
+              description: avatar.active?.description ?? null,
+              generationConfigured: avatar.generation.configured,
+            } : null,
           },
-          whereToChange: { voice: 'Settings -> Voice & Avatar', theme: 'Settings -> General -> Appearance', language: 'Settings -> General -> Language' },
+          whereToChange: { voice: 'Settings -> Voice & Avatar', avatar: 'Say "Change avatar to …" in chat or Settings -> Voice & Avatar -> Change avatar (name always stays B0SS)', theme: 'Settings -> General -> Appearance', language: 'Settings -> General -> Language' },
         };
       },
     ),

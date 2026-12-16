@@ -16,6 +16,7 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { authRoutes } from './routes/auth.js';
 import { accountRoutes } from './routes/account.js';
 import { fileRoutes, signedRoutes } from './routes/files.js';
+import { avatarRoutes } from './routes/avatar.js';
 import { findingsRoutes } from './routes/findings.js';
 import { onboardingRoutes } from './routes/onboarding.js';
 import { chatRoutes } from './routes/chats.js';
@@ -86,6 +87,7 @@ export function createApp() {
   v1.use(requireAuth());
   v1.use(showcaseRoutes()); // before accountRoutes: owns GET /feed now
   v1.use(accountRoutes());
+  v1.use(avatarRoutes()); // per-user B0SS avatar (Cycle 22), owner-only
   v1.use(fileRoutes());
   v1.use(findingsRoutes());
   v1.use(onboardingRoutes());

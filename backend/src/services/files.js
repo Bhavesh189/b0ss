@@ -249,10 +249,16 @@ export function publicAvatarUrl(user) {
   return signedUrl(`/media/avatars/${user._id}/${encodeURIComponent(user.avatarKey)}`, 7 * 86400);
 }
 
-export async function saveAvatar(user, { buffer, mimetype }) {
-  if (!/^image\/(png|jpeg|webp|gif)$/.test(mimetype || '')) throw errors.validation('Avatar must be a PNG, JPEG, WebP or GIF image', { field: 'avatar' });
-  const key = `avatar-${Date.now()}.${mimetype.split('/')[1]}`;
-  await getStore().writeBuffer(getStore().userPath(String(user._id), `profile/${key}`), buffer);
+export async function saveAvatar(user, { buffer }) {
+  // Cycle 22 hardening: the user's own profile picture goes through
+  // the same pipeline as the B0SS avatar — format sniffed from bytes
+  // (never the client MIME type), dimension/pixel caps, EXIF/metadata
+  // stripped, square master when ffmpeg is available. SVG rejected.
+  const { processAvatarImage } = await import('./avatarImage.js');
+  const processed = await processAvatarImage(buffer, { variants: false });
+  const variant = processed.variants[0];
+  const key = `avatar-${Date.now()}.${variant.format === 'jpeg' ? 'jpg' : variant.format}`;
+  await getStore().writeBuffer(getStore().userPath(String(user._id), `profile/${key}`), variant.buffer);
   if (user.avatarKey) await getStore().remove(getStore().userPath(String(user._id), `profile/${user.avatarKey}`));
   user.avatarKey = key;
   await user.save();
@@ -261,7 +267,7 @@ export async function saveAvatar(user, { buffer, mimetype }) {
 export function avatarFile(userId, key, exp, sig) {
   const p = `/media/avatars/${userId}/${encodeURIComponent(key)}`;
   if (!verifySignedPath(p, exp, sig)) throw errors.forbidden('This link has expired');
-  if (!/^avatar-\d+\.(png|jpeg|webp|gif)$/.test(key)) throw errors.notFound('Avatar');
+  if (!/^avatar-\d+\.(png|jpe?g|webp|gif)$/.test(key)) throw errors.notFound('Avatar');
   return getStore().userPath(userId, `profile/${key}`);
 }
 
