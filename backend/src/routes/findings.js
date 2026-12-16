@@ -41,9 +41,12 @@ export function findingsRoutes() {
       keyOf: (n) => `${n.createdAt}|${n.id}`,
       compare: newestFirst,
     });
-    // Canonical counts (architecture upgrade): War Room nodes split by
-    // confirmed/suspected, plus — for one hunt — the evidence-store counts
-    // (verified / evidence-bound) that the hunt summary uses.
+    // Canonical counts: War Room nodes split by confirmed/suspected, plus —
+    // for one hunt — the evidence-store counts that the hunt summary uses,
+    // including verificationClasses {evidenceVerified, legacyVerified,
+    // suspected} unique counts (legacy = self-attested, no captured proof).
+    // The cross-hunt War Room list has no single canonical record set, so
+    // the class split is exposed per hunt rather than undercounted here.
     const summary = {
       warRoomFindings: items.length,
       confirmed: items.filter((n) => n.status === 'confirmed').length,

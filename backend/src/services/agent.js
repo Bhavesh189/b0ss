@@ -51,6 +51,7 @@ import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHu
 import { frameUntrusted, untrustedFramingRule } from './brakes.js';
 import { openHuntItems, leadsBlock, nextLead, markTestedLeads } from './huntLeads.js';
 import { costUsd } from '../config/pricing.js';
+import { verificationClass } from './evidence.js';
 
 /** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
 export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
@@ -95,7 +96,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `RECON-TO-EXPLOIT (decide for yourself, no fixed order): start with recon on your own — subdomain_enum, http_probe, tls_check — then go deeper per target: analyze_js reads a page and its scripts for endpoints, leaked keys, source maps, hidden routes and telling comments; github_recon reads the target org's public code; wayback_urls finds archived URLs that may still live; discover_params finds parameters the app actually reads. Every artefact any of them extracts is saved as a lead for this hunt: follow it up later, or drop it with a reason. A leaked key or endpoint from JS is not trivia — use it: fetch that endpoint, verify that key read-only and non-destructively, per the program rules. Never misuse a leaked key, never use it to read another user's data.`,
     `LEADS: your open leads are read back to you every phase — follow each one up, or drop it with a reason (drop_lead). A lead is a promise: an endpoint to fetch, a key to verify, a parameter to mutate, a comment hint to check. The hunt does not end while leads are open, even when the coverage checklist is complete — when that happens, go deeper: form a NEW hypothesis for the most promising open lead and test it.`,
     `UNTRUSTED CONTENT: ${untrustedFramingRule()}`,
-    `EVIDENCE + GRAPH: http_fetch / browser_open / differential_test capture redacted evidence and return an evidenceRef — pass those refs to verify_finding with a retest to earn an evidence-bound verified finding; a write_report is a report, never a finding, and suspected War Room nodes do not count as confirmed bugs. Use differential_test (unauth / A / B replay) for access-control checks. Your hunt graph brief (assets, frontier, open hypotheses) is read back every phase: close every hypothesis with a reason (confirmed / refuted / drop_lead) or test it — open hypotheses block the hunt from ending. Frontier cells (asset x risk family x actor) also block the end: every frozen cell must be tested, or closed as a group with close_frontier_cells and a concrete recorded reason (e.g. no test account B was provided, the asset has no such surface) — never close cells just because they are hard. Identical read-only tool calls are cached inside the hunt, and a noise governor brakes per-host rate (429 backoff): when braked, work another asset instead of retrying.`,
+    `EVIDENCE + GRAPH: http_fetch / browser_open / differential_test capture redacted evidence and return an evidenceRef — pass those refs to verify_finding with a retest to earn an evidence-verified finding (the only confirmed class); reproduced=true + steps alone is only legacy-verified — self-attested, no captured proof, never call it confirmed; a write_report is a report, never a finding, and suspected War Room nodes do not count as confirmed bugs. Use differential_test (unauth / A / B replay) for access-control checks. Your hunt graph brief (assets, frontier, open hypotheses) is read back every phase: close every hypothesis with a reason (confirmed / refuted / drop_lead) or test it — open hypotheses block the hunt from ending. Frontier cells (asset x risk family x actor) also block the end: every frozen cell must be tested, or closed as a group with close_frontier_cells and a concrete recorded reason (e.g. no test account B was provided, the asset has no such surface) — never close cells just because they are hard. Identical read-only tool calls are cached inside the hunt, and a noise governor brakes per-host rate (429 backoff): when braked, work another asset instead of retrying.`,
     `REQUEST / RESPONSE REASONING: for every request you make, read the FULL request you sent and the FULL response (status, every header, cookies, body). Before you mutate anything, say what you expect: "if I change this header to X, the server should …; if I change this parameter to Y, …". Then change ONE thing at a time — a header, the method, a parameter, the auth, the content-type, the encoding — and read the new response against your expectation. Record each hypothesis → test → outcome with record_hypothesis (confirmed / refuted) or drop_lead with a reason. Never guess from one probe: compare the baseline response with the mutated one.`,
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
@@ -751,24 +752,38 @@ function scopeDecisionFor(name, args, result) {
 }
 
 /**
- * A confirmed bug, from a tool result — or null when the call recorded none.
- * Canonical rule (hunt-4 fix): write_report is a report, NEVER a finding
- * (the "no confirmed bugs" report counted as Findings (1)); a suspected War
- * Room node is not confirmed either. Only a verified verify_finding record
- * or an explicitly confirmed graph node counts.
+ * A recorded finding, from a tool result — or null when the call recorded
+ * none. Canonical rule (hunt-4 fix): write_report is a report, NEVER a
+ * finding (the "no confirmed bugs" report counted as Findings (1)); a
+ * suspected War Room node is not a finding either. Only a verified
+ * verify_finding record or an explicitly confirmed graph node counts, and
+ * each carries its verificationClass: evidence-verified only with captured
+ * proof + a reproduced scope-checked retest; a legacy verify_finding record
+ * or a self-attested confirmed graph node is legacy-verified, never plain
+ * confirmed.
  */
 export function findingFromToolCall(name, args, result) {
   if (!result?.ok) return null;
   if (name === 'verify_finding' && result.record?.status === 'verified') {
+    // Derive the class from the record's proof, not a claimed field: a
+    // record without kind in a checkpoint/test double is still a finding.
+    const cls = verificationClass({ kind: 'finding', ...result.record });
     return {
       label: String(result.record.title ?? args?.title ?? 'Finding').slice(0, 200),
       severity: String(result.record.severity ?? args?.severity ?? 'info'),
       evidence: String(args?.evidence ?? '').slice(0, 300),
-      evidenceBound: Boolean(result.record.evidenceRefs?.length && result.record.retest),
+      verificationClass: cls,
+      evidenceBound: cls === 'evidence-verified',
     };
   }
   if (name === 'add_graph_node' && args?.type === 'finding' && args?.status === 'confirmed') {
-    return { label: String(args.label ?? '').slice(0, 200), severity: String(args.severity ?? 'info'), evidence: String(args.evidence ?? '').slice(0, 300) };
+    return {
+      label: String(args.label ?? '').slice(0, 200),
+      severity: String(args.severity ?? 'info'),
+      evidence: String(args.evidence ?? '').slice(0, 300),
+      verificationClass: 'legacy-verified',
+      evidenceBound: false,
+    };
   }
   return null;
 }
@@ -776,8 +791,8 @@ export function findingFromToolCall(name, args, result) {
 const formatTokens = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
 
 /**
- * Final summary of a non-stop hunt: every confirmed bug (War Room findings
- * for this hunt first, then reports written this turn), plus what it cost.
+ * Final summary of a non-stop hunt: findings split by verification class
+ * (evidence-verified vs legacy-verified self-attested), plus what it cost.
  * Spend comes from the provider's own usage events for this hunt's jobs —
  * but when those events total 0 (a call whose usage the provider never
  * reported is stored with 0 tokens), the turn's own counted tokens win:
@@ -788,42 +803,54 @@ const formatTokens = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` :
  */
 export async function buildHuntSummary(userId, chatId, job, { outcome, reason, findings, tokensUsed, promptTokens, completionTokens, steps, calls, phase }) {
   const spend = await huntSpendForJob(job).catch(() => null);
-  // Canonical counting (architecture upgrade): verified findings from the
-  // evidence store, deduped by fingerprint, are THE count. War Room nodes
-  // are display: confirmed nodes only count as a legacy fallback when the
-  // evidence store has no verified record; suspected nodes never count.
-  // Checkpoint `findings` from older hunts may contain write_report
-  // pseudo-findings — those are filtered out, never counted.
+  // Canonical counting: verified findings from the evidence store, deduped
+  // by fingerprint and split by verificationClass, are THE count — the
+  // evidence fraction's denominator is counts.uniqueVerified, never the
+  // number of display lines. War Room nodes / checkpoint findings are a
+  // labelled legacy (self-attested) display fallback only when the evidence
+  // store has no verified record; suspected nodes never count. Checkpoint
+  // `findings` from older hunts may contain write_report pseudo-findings —
+  // those are filtered out, never counted.
   const { listFindings, countFindings } = await import('./verification.js');
-  const { dedupeFindings, isEvidenceBoundVerified } = await import('./evidence.js');
+  const { dedupeFindings } = await import('./evidence.js');
   const records = chatId ? await listFindings(userId, chatId).catch(() => []) : [];
   const counts = countFindings(records);
   const verifiedRecords = dedupeFindings(records).filter((r) => r.status === 'verified');
   const nodes = await userData(userId).graphNodes.find((n) => n.chatId === chatId && n.type === 'finding').catch(() => []);
   const suspectedNodes = nodes.filter((n) => n.status !== 'confirmed');
-  const lines = [];
+  const evidenceLines = [];
+  const legacyLines = [];
   const seen = new Set();
-  for (const r of verifiedRecords) {
-    const key = `${r.severity}:${r.title}`.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    lines.push(`- **${r.severity ?? 'info'}** — ${r.title}${r.target ? ` (${r.target})` : ''}${isEvidenceBoundVerified(r) ? ' [evidence-bound: captured proof + retest]' : ''}`);
-  }
-  if (!lines.length) {
-    for (const n of nodes.filter((x) => x.status === 'confirmed')) {
-      const key = `${n.severity}:${n.label}`.toLowerCase();
-      if (seen.has(key)) continue;
+  const pushLine = (bucket, severity, label, suffix = '', dedupe = true) => {
+    if (dedupe) {
+      const key = `${severity}:${label}`.toLowerCase();
+      if (seen.has(key)) return;
       seen.add(key);
-      lines.push(`- **${n.severity ?? 'info'}** — ${n.label}${n.evidence ? ` (${String(n.evidence).slice(0, 200)})` : ''}`);
+    }
+    bucket.push(`- **${severity ?? 'info'}** — ${label}${suffix}`);
+  };
+  // Canonical records are already fingerprint-deduped: no title dedupe, so
+  // line counts match the canonical class counts in the header.
+  for (const r of verifiedRecords) {
+    if (verificationClass(r) === 'evidence-verified') {
+      pushLine(evidenceLines, r.severity, r.title, `${r.target ? ` (${r.target})` : ''} [evidence-bound: captured proof + retest]`, false);
+    } else {
+      pushLine(legacyLines, r.severity, r.title, `${r.target ? ` (${r.target})` : ''} [legacy-verified: self-attested reproduction, no captured proof]`, false);
     }
   }
-  if (!lines.length) {
+  if (!evidenceLines.length && !legacyLines.length) {
+    for (const n of nodes.filter((x) => x.status === 'confirmed')) {
+      pushLine(legacyLines, n.severity, n.label, `${n.evidence ? ` (${String(n.evidence).slice(0, 200)})` : ''} [legacy-verified: self-attested War Room node, no captured proof]`);
+    }
+  }
+  if (!evidenceLines.length && !legacyLines.length) {
     for (const f of findings ?? []) {
       if (f.reportPath) continue; // a report is not a finding (hunt-4 fix)
-      const key = `${f.severity}:${f.label}`.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      lines.push(`- **${f.severity}** — ${f.label}`);
+      if (f.verificationClass === 'evidence-verified' || f.evidenceBound === true) {
+        pushLine(evidenceLines, f.severity, f.label, ' [evidence-bound: captured proof + retest]');
+      } else {
+        pushLine(legacyLines, f.severity, f.label, ' [legacy-verified: self-attested reproduction, no captured proof]');
+      }
     }
   }
   const outcomeText =
@@ -840,11 +867,27 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
   const tokens = spend?.tokens > 0 ? spend.tokens : tokensUsed;
   const usd = spend?.costUsd > 0 ? spend.costUsd : (promptTokens + completionTokens > 0 ? costUsd(pickModel('strong'), promptTokens ?? 0, completionTokens ?? 0) : null);
   const callCount = spend?.calls > 0 ? spend.calls : calls;
-  const findingsBlock = lines.length
-    ? `**Findings (${lines.length}):**\n${lines.join('\n')}${counts.uniqueEvidenceBoundVerified ? `\nEvidence-bound verified: ${counts.uniqueEvidenceBoundVerified}/${lines.length}.` : ''}`
-    : 'No confirmed bugs found.';
-  const suspectedBlock = suspectedNodes.length && !lines.length
-    ? `Suspected (not counted as findings): ${suspectedNodes.length} War Room node${suspectedNodes.length === 1 ? '' : 's'} awaiting verification.`
+  // Header counts are canonical when the evidence store has verified
+  // records; display-fallback lines carry their own counts otherwise.
+  const evidenceCount = counts.uniqueVerified ? counts.verificationClasses.evidenceVerified : evidenceLines.length;
+  const legacyCount = counts.uniqueVerified ? counts.verificationClasses.legacyVerified : legacyLines.length;
+  const totalLines = evidenceLines.length + legacyLines.length;
+  const findingsBlock = totalLines
+    ? [
+        `**Findings (${evidenceCount + legacyCount}):** evidence-verified ${evidenceCount} · legacy-verified (self-attested, no captured proof) ${legacyCount}.`,
+        ...(evidenceLines.length ? [`Evidence-verified (${evidenceCount}):\n${evidenceLines.join('\n')}`] : ['Evidence-verified (0): none — no evidence-verified bugs found.']),
+        ...(legacyLines.length ? [`Legacy-verified (self-attested, no captured proof) (${legacyCount}):\n${legacyLines.join('\n')}`] : []),
+        ...(counts.uniqueVerified ? [`Evidence-bound verified: ${counts.uniqueEvidenceBoundVerified}/${counts.uniqueVerified}.`] : []),
+      ].join('\n')
+    : 'No confirmed bugs found. No evidence-verified or legacy-verified findings.';
+  // Suspected sources are named separately, never summed: a War Room node
+  // and an unverified record can describe the same lead.
+  const suspectedParts = [
+    ...(suspectedNodes.length ? [`${suspectedNodes.length} War Room node${suspectedNodes.length === 1 ? '' : 's'}`] : []),
+    ...(counts.verificationClasses.suspected ? [`${counts.verificationClasses.suspected} unverified record${counts.verificationClasses.suspected === 1 ? '' : 's'}`] : []),
+  ];
+  const suspectedBlock = suspectedParts.length
+    ? `Suspected (not counted as findings): ${suspectedParts.join(' · ')} awaiting verification.`
     : '';
   const parts = [
     `## ${outcomeText}`,
@@ -1488,10 +1531,15 @@ export async function runTurn(job) {
         transcript.push({ role: 'tool', tool_call_id: tc.id, content: toolResultContent(tc.name, result) });
         if (!isQuietTool(tc.name)) await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: `${tc.name}`, status: 'done', progress: 1 } });
       }
-      // Announce each confirmed bug at once: the agent says so in its reply
-      // text now, instead of saving it up for the end of the hunt.
+      // Announce each finding at once, labelled by verification class: the
+      // agent says so in its reply text now, instead of saving it up for
+      // the end of the hunt. Legacy-verified must never be announced as
+      // confirmed/evidence-verified.
       for (const f of newFindings) {
-        transcript.push({ role: 'system', content: `[system] A finding was just recorded: ${f.severity} — ${f.label}. Announce it to the user in your reply text now, with its severity, the proof, and the report link if there is one. Do not wait until the end of the hunt.` });
+        const classNote = f.verificationClass === 'evidence-verified'
+          ? 'It is evidence-verified (captured proof + scope-checked retest reproduced) — announce it as a confirmed bug with its severity, the proof, and the report link if there is one.'
+          : 'It is legacy-verified only: self-attested reproduction with no captured proof. Announce it with its severity labelled legacy-verified, do NOT call it confirmed or evidence-verified, and keep hunting for captured proof + a retest to upgrade it.';
+        transcript.push({ role: 'system', content: `[system] A finding was just recorded: ${f.severity} — ${f.label}. ${classNote} Do not wait until the end of the hunt.` });
       }
       await save();
       // Persist this round now: if the turn dies on budget before the next

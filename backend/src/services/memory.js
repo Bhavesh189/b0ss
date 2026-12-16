@@ -150,7 +150,8 @@ export async function memoryContextBlock(userId, query) {
 }
 
 // ---- hunt lessons: what worked, per target type (self-tooling) -------------
-// A verified finding teaches the next hunt; a failed technique is recorded
+// An evidence-verified finding teaches the next hunt (legacy self-attestation
+// teaches nothing — see verification.js); a failed technique is recorded
 // too, so the agent does not repeat a dead end on the same kind of target.
 // Lessons are per user, keyed by target type, and consulted in the system
 // prompt before a hunt starts. Spend caps and the cost meter are untouched.

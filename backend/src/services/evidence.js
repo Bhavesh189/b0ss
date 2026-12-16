@@ -9,9 +9,10 @@
  *   3. a retest record: the bound request replayed through a scope check,
  *      with the outcome recorded.
  * Legacy records (reproduced flag + steps, no artefacts) still read back and
- * still count as legacy-verified — see countFindings — so old hunts and the
- * existing verify_finding tool keep working until the agent loop wires
- * capture in. Nothing here weakens that path; it adds a stronger one.
+ * still count as legacy-verified — see verificationClass / countFindings —
+ * so old hunts and the existing verify_finding tool keep working. They are
+ * self-attested reproduction only: never presented as plain confirmed /
+ * evidence-verified, and they do not teach the learning memory.
  *
  * Artefacts live beside findings.json:
  *   workspace/evidence/<chatId>/http/<evidenceId>.json
@@ -224,6 +225,32 @@ export function isEvidenceBoundVerified(record) {
 }
 
 /**
+ * The one classification every surface (report, summary, tool note, API)
+ * must use, so a legacy self-attestation can never be dressed up as proof:
+ *   'evidence-verified' — verified with captured artefacts + a scope-checked
+ *                         retest that reproduced (isEvidenceBoundVerified).
+ *   'legacy-verified'   — status 'verified' on the reproduced flag + steps
+ *                         alone, with no captured proof bound to the record.
+ *   'suspected'         — everything else: unverified findings and
+ *                         observations. Never a confirmed bug.
+ * Derived from the stored record on every read; never trusted from a
+ * stored `verificationClass` field, which could be stale or forged.
+ */
+export function verificationClass(record) {
+  if (isEvidenceBoundVerified(record)) return 'evidence-verified';
+  if (record?.kind === 'finding' && record?.status === 'verified') return 'legacy-verified';
+  return 'suspected';
+}
+
+/** A copy of the record carrying its derived verificationClass. The stored
+ * record is never mutated, and the class is not persisted as authoritative
+ * data — it is recomputed from status/evidence/retest on each read. */
+export function annotateFinding(record) {
+  if (!record || typeof record !== 'object') return record;
+  return { ...record, verificationClass: verificationClass(record) };
+}
+
+/**
  * Program-checked gate. Returns { ok, missing[] } — never trusts a bare
  * "reproduced: true" claim when evidence is being asserted.
  */
@@ -332,6 +359,12 @@ export function countFindings(records = []) {
   const evidenceBound = verified.filter(isEvidenceBoundVerified);
   const unique = dedupeFindings(findings);
   const uniqueVerified = unique.filter((r) => r.status === 'verified');
+  const uniqueEvidenceBoundVerified = uniqueVerified.filter(isEvidenceBoundVerified).length;
+  const uniqueLegacyVerified = uniqueVerified.length - uniqueEvidenceBoundVerified;
+  // Suspected = unique unverified findings (deduped by fingerprint, keeping
+  // the strongest record) + every observation. Observations are not
+  // findings and carry no fingerprint, so each one counts once.
+  const uniqueSuspected = unique.filter((r) => r.status !== 'verified').length + observations.length;
   return {
     total: all.length,
     findings: findings.length,
@@ -342,6 +375,15 @@ export function countFindings(records = []) {
     unverified: all.length - verified.length,
     uniqueFindings: unique.length,
     uniqueVerified: uniqueVerified.length,
-    uniqueEvidenceBoundVerified: uniqueVerified.filter(isEvidenceBoundVerified).length,
+    uniqueEvidenceBoundVerified,
+    uniqueLegacyVerified,
+    uniqueSuspected,
+    // Unique counts split by verificationClass — the split reports,
+    // summaries and the API should display.
+    verificationClasses: {
+      evidenceVerified: uniqueEvidenceBoundVerified,
+      legacyVerified: uniqueLegacyVerified,
+      suspected: uniqueSuspected,
+    },
   };
 }

@@ -2,28 +2,33 @@
  * Finding verification — the line between "looks like a bug" and "is a bug".
  *
  * Every candidate finding is recorded in the hunt's evidence file
- * (evidence/<chatId>/findings.json) with a status:
- *   verified   — reproduced with the recorded steps (reproduced: true)
- *   unverified — an observation that could not be (or was not yet)
- *                reproduced. It is NEVER presented as a bug.
+ * (evidence/<chatId>/findings.json) with a status, and read back with a
+ * derived verificationClass (evidence.js — recomputed on read, never
+ * persisted as authoritative data):
+ *   evidence-verified — captured proof + a scope-checked retest that
+ *                       reproduced. The only class presented as confirmed.
+ *   legacy-verified   — reproduced flag + steps, no captured artefacts.
+ *                       Self-attested only; labelled as such everywhere.
+ *   suspected         — unverified findings and observations. NEVER a bug.
  *
- * The hunt report (buildHuntReport / writeHuntReport) prints verified
- * findings as findings and unverified ones in a separate, clearly labelled
- * section. A hunt with no verified findings still ends with a report that
- * says so — what was tested, what was not found, what is left.
+ * The hunt report (buildHuntReport / writeHuntReport) prints each class in
+ * its own labelled section. A hunt with no evidence-verified findings still
+ * ends with a report that says so — what was tested, what was not found,
+ * what is left.
  *
- * Verified findings also feed the learning memory (see memory.js):
- * the technique that worked is recorded per target type, so later hunts
- * try what worked first.
+ * Only evidence-verified findings feed the learning memory (see memory.js):
+ * a technique is recorded as "worked" per target type only when captured
+ * proof backs it, so later hunts try proven techniques first. A legacy
+ * self-attestation teaches nothing.
  */
 import { id } from '../lib/crypto.js';
 import { readFile, writeFile } from '../storage/workspace.js';
 import { userData } from '../storage/userData.js';
-import { assessVerifiedGate, countFindings, findingFingerprint, isEvidenceBoundVerified } from './evidence.js';
+import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isEvidenceBoundVerified, verificationClass } from './evidence.js';
 
 // Canonical counting lives in evidence.js; re-exported so report/summary code
 // has one import site for "how many findings, of what strength".
-export { countFindings, isEvidenceBoundVerified };
+export { annotateFinding, countFindings, isEvidenceBoundVerified, verificationClass };
 
 export const EVIDENCE_DIR = 'evidence';
 
@@ -52,10 +57,31 @@ function cleanStr(v, max = 2000) {
 }
 
 /**
+ * Learning memory: only an evidence-verified finding teaches a "worked"
+ * lesson. Legacy-verified is self-attestation without captured proof, so it
+ * must never train later hunts. Callers invoke this only on the transition
+ * into evidence-verified, so re-recording the same bug teaches once.
+ */
+async function recordEvidenceLesson(userId, chatId, record) {
+  if (!isEvidenceBoundVerified(record)) return;
+  const { recordHuntLesson, targetTypeFor } = await import('./memory.js');
+  await recordHuntLesson(userId, {
+    targetType: targetTypeFor({ host: record.target }),
+    technique: `${record.bugClass ?? 'general'}: ${record.title}`,
+    outcome: 'worked',
+    target: record.target,
+    detail: `Evidence-verified ${record.severity} — ${record.title}`,
+    chatId,
+  }).catch(() => {});
+}
+
+/**
  * Records a candidate finding.
  *
- * Legacy path (unchanged): `reproduced` true AND reproduction steps given
- * earns status 'verified'; anything else is 'unverified'.
+ * Legacy path (kept for compatibility, labelled honestly): `reproduced`
+ * true AND reproduction steps given earns status 'verified' with class
+ * 'legacy-verified' — self-attested, no captured proof, not confirmed and
+ * no learning lesson; anything else is 'unverified' / 'suspected'.
  *
  * Evidence-bound path (architecture upgrade): when the caller supplies
  * evidenceRefs and/or a retest record (or requireEvidenceGate), the
@@ -83,6 +109,7 @@ export async function recordFinding(userId, chatId, {
   if (fp) {
     const existing = records.find((r) => r.kind === 'finding' && (r.fingerprint ?? findingFingerprint(r)) === fp);
     if (existing) {
+      const wasEvidenceVerified = isEvidenceBoundVerified(existing);
       const mergedRefs = [...(existing.evidenceRefs ?? [])];
       for (const ref of evidenceRefs ?? []) {
         if (ref?.id && !mergedRefs.some((r) => r.id === ref.id)) mergedRefs.push(ref);
@@ -102,8 +129,13 @@ export async function recordFinding(userId, chatId, {
         existing.gateMissing = mergedGate.missing;
       }
       existing.updatedAt = new Date().toISOString();
+      // verificationClass is derived on read, never stored as authoritative.
+      delete existing.verificationClass;
       await writeRecords(userId, chatId, records);
-      return { ...existing, deduped: true };
+      // A merge that upgrades legacy/suspected -> evidence-verified teaches
+      // its lesson now; already-evidence-verified records do not re-teach.
+      if (!wasEvidenceVerified) await recordEvidenceLesson(userId, chatId, existing);
+      return { ...annotateFinding(existing), deduped: true };
     }
   }
 
@@ -124,19 +156,9 @@ export async function recordFinding(userId, chatId, {
   };
   records.push(record);
   await writeRecords(userId, chatId, records);
-  // Learning memory: a reproduced technique worked on this target type.
-  if (verified) {
-    const { recordHuntLesson, targetTypeFor } = await import('./memory.js');
-    await recordHuntLesson(userId, {
-      targetType: targetTypeFor({ host: record.target }),
-      technique: `${record.bugClass ?? 'general'}: ${record.title}`,
-      outcome: 'worked',
-      target: record.target,
-      detail: `Verified ${record.severity} — ${record.title}`,
-      chatId,
-    }).catch(() => {});
-  }
-  return record;
+  // Learning memory: evidence-verified only (see recordEvidenceLesson).
+  await recordEvidenceLesson(userId, chatId, record);
+  return annotateFinding(record);
 }
 
 /** Records an observation that is explicitly NOT a verified bug. */
@@ -156,11 +178,13 @@ export async function recordObservation(userId, chatId, { text, target = null, b
   };
   records.push(record);
   await writeRecords(userId, chatId, records);
-  return record;
+  return annotateFinding(record);
 }
 
+/** Findings with verificationClass derived on read (stored records are
+ * never mutated and never carry the class as authoritative data). */
 export async function listFindings(userId, chatId) {
-  return readRecords(userId, chatId);
+  return (await readRecords(userId, chatId)).map(annotateFinding);
 }
 
 export function verifiedFindings(records) {
@@ -173,7 +197,12 @@ export function unverifiedRecords(records) {
 
 /** One record as a report section, with its verification status up front. */
 export function findingReportSection(r) {
-  const banner = r.status === 'verified' ? '✅ VERIFIED — reproduced' : '⚠️ UNVERIFIED — observation only, NOT a confirmed bug';
+  const cls = verificationClass(r);
+  const banner = cls === 'evidence-verified'
+    ? '✅ EVIDENCE-VERIFIED — captured proof + scope-checked retest reproduced'
+    : cls === 'legacy-verified'
+      ? '🟡 LEGACY-VERIFIED — self-attested reproduction, no captured proof (not evidence-verified, not a confirmed bug)'
+      : '⚠️ UNVERIFIED — observation only, NOT a confirmed bug';
   const lines = [
     `### ${r.title} (${r.severity})`,
     `> ${banner}${r.target ? ` · target: ${r.target}` : ''}${r.bugClass ? ` · ${r.bugClass}` : ''}`,
@@ -186,19 +215,26 @@ export function findingReportSection(r) {
       ? `\n**Retest:** ${r.retest.outcome} at ${r.retest.at} (scope-checked: ${r.retest.scopeChecked === true ? 'yes' : 'no'}, status ${r.retest.status ?? '?'})`
       : '',
     Array.isArray(r.gateMissing) && r.gateMissing.length
-      ? `\n**Missing for verified:** ${r.gateMissing.join(', ')}`
+      ? `\n**Missing for evidence-verified:** ${r.gateMissing.join(', ')}`
       : '',
   ];
   return lines.filter((l) => l !== '').join('\n');
 }
 
 /**
- * Full hunt report markdown: verified findings, then unverified observations
- * in their own labelled section, then what was tested and what it cost.
+ * Full hunt report markdown, split by verification class: evidence-verified
+ * under Confirmed findings, legacy-verified in its own self-attested section
+ * (never under plain Confirmed), suspected as unverified observations, then
+ * what was tested and what it cost.
  */
 export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0 } = {}) {
-  const verified = verifiedFindings(findings);
-  const unverified = unverifiedRecords(findings);
+  // Canonical unique records: findings deduped by fingerprint (strongest
+  // class wins) + observations, so section counts match countFindings'
+  // verificationClasses and a re-recorded bug never inflates the report.
+  const uniqueRecords = [...dedupeFindings(findings ?? []), ...(findings ?? []).filter((r) => r?.kind === 'observation')];
+  const evidenceVerified = uniqueRecords.filter((r) => verificationClass(r) === 'evidence-verified');
+  const legacyVerified = uniqueRecords.filter((r) => verificationClass(r) === 'legacy-verified');
+  const suspected = uniqueRecords.filter((r) => verificationClass(r) === 'suspected');
   const lines = [
     `# ${title}`,
     '',
@@ -206,15 +242,26 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     scope.length ? `**Scope tested:** ${scope.map((s) => String(s)).join(', ')}` : '',
     toolsUsed.length ? `**Tools used:** ${[...new Set(toolsUsed)].join(', ')}` : '',
     spend ? `**Spend:** ${spend}` : '',
+    `**Verification classes:** evidence-verified ${evidenceVerified.length} · legacy-verified (self-attested, no captured proof) ${legacyVerified.length} · suspected/unverified ${suspected.length}.`,
     '',
-    '## Confirmed findings',
+    '## Confirmed findings (evidence-verified)',
     '',
-    verified.length ? verified.map(findingReportSection).join('\n\n') : 'No confirmed bugs found.',
+    evidenceVerified.length
+      ? evidenceVerified.map(findingReportSection).join('\n\n')
+      : legacyVerified.length
+        ? 'No evidence-verified bugs found. The legacy-verified findings below are self-attested reproduction only, without captured proof.'
+        : 'No confirmed bugs found. No evidence-verified bugs found.',
+    ...(legacyVerified.length ? [
+      '',
+      '## Legacy-verified findings (self-attested reproduction, no captured proof)',
+      '',
+      'These were recorded as reproduced with steps, but no captured evidence artefact and scope-checked retest backs them, so they are NOT evidence-verified and must not be presented as confirmed bugs. Capture proof (http_fetch / browser_open / differential_test evidenceRefs) and retest the bound request to upgrade each one.\n\n' + legacyVerified.map(findingReportSection).join('\n\n'),
+    ] : []),
     '',
     '## Unverified observations (NOT bugs)',
     '',
-    unverified.length
-      ? 'These were seen but could NOT be reproduced, so they are recorded here as observations only — do not report them as vulnerabilities without reproducing them first.\n\n' + unverified.map(findingReportSection).join('\n\n')
+    suspected.length
+      ? 'These were seen but could NOT be reproduced, so they are recorded here as observations only — do not report them as vulnerabilities without reproducing them first.\n\n' + suspected.map(findingReportSection).join('\n\n')
       : 'None.',
     '',
     '## What was tested',

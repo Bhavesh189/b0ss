@@ -21,7 +21,7 @@ const { buildTools, runTool, huntRuntimeFor, snapshotHuntRuntime, restoreHuntRun
 const { addOwnedAsset, isInScope } = await import('../src/services/scope.js');
 const { saveHuntScope } = await import('../src/services/publicPrograms.js');
 const { readEvidence, countFindings } = await import('../src/services/evidence.js');
-const { listFindings } = await import('../src/services/verification.js');
+const { listFindings, recordFinding } = await import('../src/services/verification.js');
 const { loadGraph, guardState, openHypotheses } = await import('../src/services/huntGraph.js');
 const { NoiseGovernor, ToolCallCache, verifyFraming } = await import('../src/services/brakes.js');
 const { buildCoverageChecklist, coverageStatus } = await import('../src/services/huntCoverage.js');
@@ -185,6 +185,10 @@ test('verify_finding evidence gate: fake refs fail, captured evidence + retest v
   });
   assert.equal(fake.ok, true, JSON.stringify(fake));
   assert.equal(fake.record.status, 'unverified', 'self-attested reproduced does not pass the gate');
+  assert.equal(fake.record.verificationClass, 'suspected');
+  assert.equal(fake.verificationClass, 'suspected');
+  assert.match(fake.note, /UNVERIFIED \(suspected\)/);
+  assert.match(fake.note, /Missing for evidence-verified:/);
   assert.ok(fake.record.gateMissing.includes('evidence'));
   assert.ok(fake.record.gateMissing.includes('retest'));
   assert.deepEqual(fake.invalidEvidenceRefs, ['ev_fake']);
@@ -199,13 +203,20 @@ test('verify_finding evidence gate: fake refs fail, captured evidence + retest v
   });
   assert.equal(verified.ok, true, JSON.stringify(verified));
   assert.equal(verified.record.status, 'verified');
+  assert.equal(verified.record.verificationClass, 'evidence-verified');
+  assert.equal(verified.verificationClass, 'evidence-verified');
+  assert.match(verified.note, /Evidence-verified and recorded \(evidence-bound:/);
   assert.ok(verified.record.evidenceRefs.length >= 1);
   assert.equal(verified.record.retest.outcome, 'reproduced');
   assert.equal(verified.record.retest.scopeChecked, true);
   const counts = countFindings(await listFindings(alice.user.id, chatId));
   assert.ok(counts.uniqueEvidenceBoundVerified >= 1, JSON.stringify(counts));
+  assert.ok(counts.verificationClasses.evidenceVerified >= 1, JSON.stringify(counts));
   const graph = await loadGraph(alice.user.id, chatId);
-  assert.ok(Object.values(graph.nodes).some((n) => n.kind === 'finding'), 'graph finding node recorded');
+  const findingNode = Object.values(graph.nodes).find((n) => n.kind === 'finding');
+  assert.ok(findingNode, 'graph finding node recorded');
+  assert.ok(findingNode.provenance.some((pr) => pr.verificationClass === 'evidence-verified' && pr.evidenceBound === true),
+    'graph provenance carries the verification class');
 });
 
 test('differential_test replays actors, hints, captures evidence, marks frontier', async () => {
@@ -329,8 +340,18 @@ test('graph freeze + ingest + brief: frozen denominator, idempotent rounds', asy
 test('canonical count: write_report and suspected nodes are not findings', async () => {
   assert.equal(findingFromToolCall('write_report', { title: 'No confirmed bugs', markdown: 'low' }, { ok: true, markdownPath: 'reports/x.md' }), null);
   assert.equal(findingFromToolCall('add_graph_node', { type: 'finding', label: 'maybe', status: 'suspected' }, { ok: true }), null);
-  assert.ok(findingFromToolCall('add_graph_node', { type: 'finding', label: 'real', status: 'confirmed', severity: 'high' }, { ok: true }));
-  assert.ok(findingFromToolCall('verify_finding', { title: 'real' }, { ok: true, record: { status: 'verified', title: 'real', severity: 'high' } }));
+  const graphFinding = findingFromToolCall('add_graph_node', { type: 'finding', label: 'real', status: 'confirmed', severity: 'high' }, { ok: true });
+  assert.equal(graphFinding.verificationClass, 'legacy-verified', 'self-attested confirmed node is legacy-verified');
+  assert.equal(graphFinding.evidenceBound, false);
+  const legacyFinding = findingFromToolCall('verify_finding', { title: 'real' }, { ok: true, record: { status: 'verified', title: 'real', severity: 'high' } });
+  assert.equal(legacyFinding.verificationClass, 'legacy-verified');
+  assert.equal(legacyFinding.evidenceBound, false);
+  const evidenceFinding = findingFromToolCall('verify_finding', { title: 'proven' }, {
+    ok: true,
+    record: { kind: 'finding', status: 'verified', title: 'proven', severity: 'high', evidenceRefs: [{ id: 'ev_1', hash: 'h' }], retest: { scopeChecked: true, outcome: 'reproduced' } },
+  });
+  assert.equal(evidenceFinding.verificationClass, 'evidence-verified');
+  assert.equal(evidenceFinding.evidenceBound, true);
 
   // This hunt has one evidence-bound verified finding; a checkpoint carrying
   // the old write_report pseudo-finding must not inflate the count.
@@ -339,8 +360,10 @@ test('canonical count: write_report and suspected nodes are not findings', async
     findings: [{ label: 'No confirmed bugs report', severity: 'low', reportPath: 'reports/no-bugs.md' }],
     tokensUsed: 100, promptTokens: 80, completionTokens: 20, steps: 3, calls: 3, phase: 0,
   });
-  assert.match(summary, /\*\*Findings \(1\):\*\*/);
+  assert.match(summary, /\*\*Findings \(1\):\*\* evidence-verified 1 · legacy-verified \(self-attested, no captured proof\) 0/);
+  assert.match(summary, /Evidence-verified \(1\):/);
   assert.match(summary, /evidence-bound/);
+  assert.match(summary, /Evidence-bound verified: 1\/1\./, 'denominator is uniqueVerified');
   assert.doesNotMatch(summary, /No confirmed bugs report/);
 
   const emptyChat = await request.post('/v1/chats').set(auth(alice.token)).send({ title: 'Empty' });
@@ -351,6 +374,38 @@ test('canonical count: write_report and suspected nodes are not findings', async
   });
   assert.match(emptySummary, /No confirmed bugs found\./);
   assert.doesNotMatch(emptySummary, /Findings \(1\)/);
+
+  // Legacy-only hunt: split counts/lines, honest no-evidence wording, and
+  // the evidence fraction denominator is uniqueVerified (1), not display
+  // lines inflated by fallbacks.
+  const legacyChat = await request.post('/v1/chats').set(auth(alice.token)).send({ title: 'Legacy only' });
+  await recordFinding(alice.user.id, legacyChat.body.id, {
+    title: 'Legacy summary bug', bugClass: 'xss', severity: 'medium', target: 'https://127.0.0.1/search',
+    reproduction: 'GET /search?q=x reflects', reproduced: true,
+  });
+  const legacySummary = await buildHuntSummary(alice.user.id, legacyChat.body.id, { _id: '000000000000000000000000' }, {
+    outcome: 'completed', reason: 'done', findings: [],
+    tokensUsed: 100, promptTokens: 80, completionTokens: 20, steps: 3, calls: 3, phase: 0,
+  });
+  assert.match(legacySummary, /\*\*Findings \(1\):\*\* evidence-verified 0 · legacy-verified \(self-attested, no captured proof\) 1/);
+  assert.match(legacySummary, /Evidence-verified \(0\): none — no evidence-verified bugs found/);
+  assert.match(legacySummary, /Legacy-verified \(self-attested, no captured proof\) \(1\):/);
+  assert.match(legacySummary, /Legacy summary bug.*\[legacy-verified: self-attested reproduction, no captured proof\]/);
+  assert.match(legacySummary, /Evidence-bound verified: 0\/1\./);
+
+  // Checkpoint fallback lines are labelled legacy and never become the
+  // evidence denominator.
+  const fallbackSummary = await buildHuntSummary(alice.user.id, emptyChat.body.id, { _id: '000000000000000000000000' }, {
+    outcome: 'completed', reason: 'done',
+    findings: [
+      { label: 'Checkpoint legacy one', severity: 'low', verificationClass: 'legacy-verified', evidenceBound: false },
+      { label: 'Checkpoint legacy two', severity: 'low' },
+    ],
+    tokensUsed: 100, promptTokens: 80, completionTokens: 20, steps: 3, calls: 3, phase: 0,
+  });
+  assert.match(fallbackSummary, /evidence-verified 0 · legacy-verified \(self-attested, no captured proof\) 2/);
+  assert.match(fallbackSummary, /Checkpoint legacy one.*\[legacy-verified:/);
+  assert.doesNotMatch(fallbackSummary, /Evidence-bound verified:/, 'no canonical verified records, no fraction over display lines');
 });
 
 test('checkpoint compatibility: runtime snapshot/restore, old checkpoints tolerated', () => {

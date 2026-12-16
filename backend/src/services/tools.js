@@ -31,7 +31,7 @@ import { getStore, userData } from '../storage/userData.js';
 import { recordHypothesis, dropLead } from './reasoningLoop.js';
 import * as recon from './recon.js';
 import { NoiseGovernor, ToolCallCache, isCacheableCall, scopeCheckedFetch, parseRetryAfterMs } from './brakes.js';
-import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUrl } from './evidence.js';
+import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUrl, isEvidenceBoundVerified, verificationClass } from './evidence.js';
 import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus } from './huntGraph.js';
 import { runDifferential } from './differential.js';
 
@@ -569,7 +569,7 @@ export function buildTools(ctx) {
 
     tool(
       'verify_finding',
-      'Record a candidate finding and say whether you reproduced it. Two ways to earn "verified": (1) evidence-bound (preferred): pass evidenceRefs from http_fetch / browser_open / differential_test AND retest (true, or {url, method, headers, body, expectStatus, expectBodyContains}) — B0SS replays the request scope-checked and only a reproduced retest with captured evidence verifies; (2) legacy: reproduced=true AND reproduction steps. Anything else is stored as UNVERIFIED — an observation, never a bug. Verified findings also teach the learning memory what worked.',
+      'Record a candidate finding and say whether you reproduced it. Two verification classes: (1) evidence-verified (preferred, the only confirmed class): pass evidenceRefs from http_fetch / browser_open / differential_test AND retest (true, or {url, method, headers, body, expectStatus, expectBodyContains}) — B0SS replays the request scope-checked and only a reproduced retest with captured evidence earns it; (2) legacy-verified: reproduced=true AND reproduction steps with no captured proof — self-attested only, labelled legacy-verified everywhere, never plain verified/confirmed, and it teaches the learning memory nothing. Anything else is stored as UNVERIFIED/suspected — an observation, never a bug. Only evidence-verified findings teach the learning memory what worked.',
       obj(
         {
           title: str('Finding title, e.g. "Reflected XSS on search"'),
@@ -581,7 +581,7 @@ export function buildTools(ctx) {
           reproduced: { type: 'boolean', description: 'true only if you actually reproduced it with those steps' },
           evidenceRefs: { type: 'array', description: 'Evidence references captured by http_fetch / browser_open / differential_test (the evidenceRef objects, or their ids)', items: { type: ['object', 'string'] } },
           retest: { type: ['boolean', 'object'], description: 'true = replay GET target scope-checked; or {url, method, headers, body, expectStatus, expectBodyContains, actor} for the exact bound request. State-changing replays only on your own test accounts/objects.' },
-          requireEvidenceGate: { type: 'boolean', description: 'true = only the evidence+retest gate can verify this finding (no legacy path)' },
+          requireEvidenceGate: { type: 'boolean', description: 'true = only the evidence+retest gate can verify this finding (no legacy-verified path)' },
         },
         ['title'],
       ),
@@ -657,19 +657,23 @@ export function buildTools(ctx) {
             anchors: [args.target],
             severity: record.severity,
             source: 'verify_finding',
-            provenance: { findingId: record.id, evidenceBound: Boolean(record.evidenceRefs?.length && record.retest) },
+            provenance: { findingId: record.id, verificationClass: verificationClass(record), evidenceBound: isEvidenceBoundVerified(record) },
           })).catch(() => null);
         }
         const gateNote = record.gateMissing?.length
-          ? ` Missing for verified: ${record.gateMissing.join(', ')}. Capture proof with http_fetch (pass its evidenceRef) and retest the bound request.`
+          ? ` Missing for evidence-verified: ${record.gateMissing.join(', ')}. Capture proof with http_fetch (pass its evidenceRef) and retest the bound request.`
           : '';
+        const cls = record.verificationClass ?? verificationClass(record);
         return {
           ok: true,
           record,
+          verificationClass: cls,
           ...(invalidRefs.length ? { invalidEvidenceRefs: invalidRefs } : {}),
-          note: record.status === 'verified'
-            ? `Verified and recorded${record.evidenceRefs?.length ? ' (evidence-bound)' : ''}.`
-            : `Recorded as UNVERIFIED — reproduce it before calling it a bug.${gateNote}`,
+          note: cls === 'evidence-verified'
+            ? 'Evidence-verified and recorded (evidence-bound: captured proof + scope-checked retest reproduced).'
+            : cls === 'legacy-verified'
+              ? 'Recorded as LEGACY-VERIFIED — self-attested reproduction with no captured proof. Not evidence-verified and not a confirmed bug; capture proof with http_fetch / browser_open / differential_test (pass its evidenceRef) and retest the bound request to upgrade it.'
+              : `Recorded as UNVERIFIED (suspected) — reproduce it before calling it a bug.${gateNote}`,
         };
       },
       { action: true },

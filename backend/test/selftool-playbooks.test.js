@@ -118,6 +118,7 @@ test('verification: a reproduced candidate is verified, anything else is unverif
     reproduced: true,
   });
   assert.equal(verified.status, 'verified');
+  assert.equal(verified.verificationClass, 'legacy-verified', 'reproduced+steps alone is legacy-verified');
 
   const claimed = await recordFinding(alice.user.id, chatId, {
     title: 'Missing CSP header',
@@ -155,7 +156,8 @@ test('verification: observations are recorded as unverified, never as bugs', asy
 test('verification: report sections label verified vs unverified up front', async () => {
   const all = await listFindings(alice.user.id, chatId);
   const v = findingReportSection(verifiedFindings(all)[0]);
-  assert.match(v, /VERIFIED/);
+  assert.match(v, /LEGACY-VERIFIED — self-attested reproduction, no captured proof/);
+  assert.doesNotMatch(v, /EVIDENCE-VERIFIED — captured proof/);
   assert.doesNotMatch(v, /UNVERIFIED/);
   const u = findingReportSection(unverifiedRecords(all)[0]);
   assert.match(u, /UNVERIFIED — observation only, NOT a confirmed bug/);
@@ -173,6 +175,10 @@ test('verification: verify_finding + record_observation tools record and label',
   });
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(res.record.status, 'verified');
+  assert.equal(res.record.verificationClass, 'legacy-verified');
+  assert.equal(res.verificationClass, 'legacy-verified');
+  assert.match(res.note, /LEGACY-VERIFIED — self-attested reproduction with no captured proof/);
+  assert.match(res.note, /Not evidence-verified and not a confirmed bug/);
   const obs = await call('record_observation', { text: 'robots.txt disallows /admin.', target: 'https://127.0.0.1/robots.txt' });
   assert.equal(obs.ok, true, JSON.stringify(obs));
   assert.equal(obs.record.status, 'unverified');
@@ -184,8 +190,12 @@ test('verification: verify_finding + record_observation tools record and label',
 test('verification: hunt report separates confirmed bugs from unverified observations', async () => {
   const all = await listFindings(alice.user.id, chatId);
   const md = buildHuntReport({ title: 'Hunt report — test', target: 'https://127.0.0.1/', toolsUsed: ['http_fetch', 'httpx'], findings: all, spend: '100 tokens' });
-  assert.match(md, /## Confirmed findings/);
+  assert.match(md, /## Confirmed findings \(evidence-verified\)/);
+  assert.match(md, /No evidence-verified bugs found/, 'only legacy findings here, so confirmed section is honestly empty');
+  assert.match(md, /## Legacy-verified findings \(self-attested reproduction, no captured proof\)/);
   assert.match(md, /Reflected XSS on search/);
+  const confirmedPart = md.slice(md.indexOf('## Confirmed findings'), md.indexOf('## Legacy-verified'));
+  assert.doesNotMatch(confirmedPart, /Reflected XSS on search/, 'legacy finding not under Confirmed');
   assert.match(md, /## Unverified observations \(NOT bugs\)/);
   assert.match(md, /could NOT be reproduced/);
   assert.doesNotMatch(md, /No confirmed bugs found/, 'placeholder text must NOT appear when there are findings');
@@ -230,9 +240,10 @@ test('learning memory: record_lesson + hunt_lessons tools', async () => {
   const listed = await call('hunt_lessons', { targetType: 'web-app' });
   assert.equal(listed.ok, true, JSON.stringify(listed));
   assert.ok(listed.lessons.some((l) => l.technique === 'tool-test-lesson'));
-  // A verified finding auto-records its own lesson (from the earlier
-  // verify_finding call: open-redirect on /login).
-  assert.ok(listed.lessons.some((l) => /open-redirect/i.test(l.technique) && l.outcome === 'worked'), 'verified finding taught a lesson');
+  // A legacy-verified finding (the earlier verify_finding call:
+  // open-redirect on /login, reproduced+steps, no captured proof) must NOT
+  // teach a worked lesson — only evidence-verified findings do.
+  assert.ok(!listed.lessons.some((l) => /open-redirect/i.test(l.technique) && l.outcome === 'worked'), 'legacy-verified finding taught no lesson');
 });
 
 test('teardown', async () => {
