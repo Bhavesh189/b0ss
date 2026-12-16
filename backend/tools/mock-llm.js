@@ -58,6 +58,38 @@ function unframeSummary(content) {
 function toolResultsText(messages) {
   return messages.filter((m) => m.role === 'tool').map((m) => String(m.content)).join('\n');
 }
+// Cycle 15: coverage needs consult + two DISTINCT family-relevant tests.
+// Signal-rich fetches (input + header + state + auth + object + url/file
+// surface in one request shape, values varied per call) are relevant to
+// every playbook family except subdomain-takeover (specialized tools).
+function relevantFetchCalls(target, count, seed, { auth = true, riskFamily = null } = {}) {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `call_rel_${seed}_${i}`,
+    name: 'http_fetch',
+    arguments: JSON.stringify({
+      url: `${target}?q=probe${seed}-${i}&id=${100 + i}&url=https://example.invalid/${i}&file=report${i}.txt&redirect=/next${i}`,
+      method: 'POST',
+      ...(riskFamily ? { riskFamily } : {}),
+      headers: {
+        ...(auth ? { Authorization: 'Bearer mock-token' } : {}),
+        'X-Forwarded-Host': `probe${i}.example.invalid`,
+        Origin: 'https://example.invalid',
+        Upgrade: 'websocket',
+      },
+      body: JSON.stringify({ query: `{ field${i} }`, file: `upload${i}.txt`, price: i + 1, quantity: i + 2 }),
+    }),
+  }));
+}
+function specializedCalls(target, seed) {
+  let host = '127.0.0.1';
+  try { host = new URL(target).hostname; } catch { /* keep default */ }
+  return [
+    { id: `call_spec_${seed}_dns`, name: 'dns_lookup', arguments: JSON.stringify({ host }) },
+    { id: `call_spec_${seed}_port`, name: 'port_scan', arguments: JSON.stringify({ host }) },
+    { id: `call_spec_${seed}_tls`, name: 'tls_check', arguments: JSON.stringify({ host }) },
+  ];
+}
+const ALL_PLAYBOOKS = ['headers-cors-cookies','auth-session','idor-access-control','xss','ssrf','open-redirect','injection','info-disclosure','subdomain-takeover','business-logic','sqli','nosqli','xxe','ssti','command-injection','csrf','clickjacking','dom-xss','directory-traversal','file-upload','jwt','oauth','http-request-smuggling','web-cache-poisoning','host-header','websockets','graphql-api','race-conditions','prototype-pollution','insecure-deserialization','crypto-failures','security-misconfiguration','vulnerable-components','logging-monitoring','api-bola','api-broken-auth','api-excessive-data-exposure','api-rate-limit','api-mass-assignment','api-improper-assets','api-unsafe-consumption','broken-function-auth'];
 
 function decide(messages) {
   const system = systemText(messages);
@@ -147,11 +179,16 @@ function decide(messages) {
     const sup = system.match(/SUPERVISOR_INTENT intentId=(\S+) kind=(\S+) playbook=(\S+) asset=(\S+) actor=(\S+) family=(\S+)(?: cell=(\S+))?/);
     if (sup) {
       const [, intentId, kind, playbook, asset, actor, family, cell] = sup;
-      const target = /localhost/.test(asset)
-        ? `http://localhost:${H1_PORT}/target-page`
-        : /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/\S*)?$/.test(asset)
-          ? `http://127.0.0.1:${H1_PORT}${(asset.match(/^https?:\/\/[^/]+(\/\S*)?$/) ?? [])[1] ?? '/target-page'}`
-          : TARGET;
+      const endpointMatch = asset.match(/^endpoint:([^/]+)(\/\S*)$/);
+      const endpointPath = endpointMatch?.[2];
+      const endpointHost = endpointMatch?.[1] === 'localhost' ? 'localhost' : '127.0.0.1';
+      const target = endpointPath
+        ? `http://${endpointHost}:${H1_PORT}${endpointPath.replace(/\{[^}]+\}/g, '1')}`
+        : /localhost/.test(asset)
+          ? `http://localhost:${H1_PORT}/target-page`
+          : /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/\S*)?$/.test(asset)
+            ? `http://127.0.0.1:${H1_PORT}${(asset.match(/^https?:\/\/[^/]+(\/\S*)?$/) ?? [])[1] ?? '/target-page'}`
+            : TARGET;
       const familyPlaybook = {
         'auth-session': 'auth-session', 'access-control': 'idor-access-control',
         injection: 'injection', xss: 'xss', 'ssrf-redirect': 'ssrf',
@@ -159,6 +196,24 @@ function decide(messages) {
         'api-exposure': 'api-exposure', 'info-disclosure': 'info-disclosure',
       }[family];
       const done = (tool) => hasToolCall(messages, tool);
+      // After a differential shows unauth and A receiving the same
+      // non-sensitive data, a cooperative hunter redeclares the resource
+      // public/function (code only honours an admin downgrade when the
+      // observations verify public data — a sensitive leak stays leak).
+      const declaredPublic = messages.some((m) => m.role === 'assistant'
+        && (m.tool_calls ?? []).some((tc) => tc.function?.name === 'authz_matrix'
+          && /"action":"declare"/.test(tc.function?.arguments ?? '')));
+      const leakSeen = /"state":"(leak|suspected)"/.test(toolResultsText(messages));
+      const declarePublicCall = (method) => ({
+        id: `call_sup_${intentId.slice(-6)}_decl`, name: 'authz_matrix',
+        arguments: JSON.stringify({
+          action: 'declare',
+          url: method === 'POST'
+            ? `${target}?q=probe&id=100&url=https://example.invalid/0&file=report0.txt&redirect=/next0`
+            : target,
+          method, ownerActor: 'public', sensitivity: 'public', functionKind: 'function',
+        }),
+      });
       if (kind === 'report') {
         if (!done('write_report')) {
           return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_r`, name: 'write_report', arguments: JSON.stringify({ title: 'Supervisor hunt report', markdown: '# Supervisor hunt report\n\nEvidence-verified / evidence-candidate / legacy-verified / suspected separated honestly. No submission made.' }) }] };
@@ -166,15 +221,55 @@ function decide(messages) {
         return { content: `Supervisor worker wrote the hunt report for intent ${intentId}. Outcome: done, report only, no submission.`, toolCalls: [] };
       }
       if (kind === 'authz-cell') {
-        if (!done('authz_matrix')) {
-          return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_z`, name: 'authz_matrix', arguments: JSON.stringify({ action: 'close', ...(cell && cell !== '-' ? { resourceKey: cell.split('|')[0] } : { url: target }), actor: actor === '-' ? 'unauth' : actor, reason: `No test account ${actor} credentials were provided, so this authz cell cannot be differentially tested.` }) }] };
+        // Only an unregistered B closes on reason alone; unauth/A are
+        // testable and get a real differential test (Cycle 15).
+        const cellState = /Resolve authz cell \w+ \S+ as \w+ \((\w+)\)/.exec(system)?.[1] ?? 'unknown';
+        if (actor === 'B' && cellState === 'unknown' && !done('authz_matrix')) {
+          return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_z`, name: 'authz_matrix', arguments: JSON.stringify({ action: 'close', ...(cell && cell !== '-' ? { resourceKey: cell.split('|')[0] } : { url: target }), actor, reason: `No test account ${actor} credentials were provided, so this authz cell cannot be differentially tested.` }) }] };
         }
-        return { content: `Supervisor worker closed the authz cell for intent ${intentId} with a recorded reason. Outcome: blocked, no testing claimed.`, toolCalls: [] };
+        if ((actor === 'unauth' || actor === 'A' || cellState !== 'unknown') && !done('differential_test')) {
+          kgCalls += 1;
+          const method = /Resolve authz cell (GET|POST|PUT|PATCH|DELETE)/.exec(system)?.[1] ?? 'GET';
+          const diffUrl = method === 'POST'
+            ? `${target}?q=probe&id=100&url=https://example.invalid/0&file=report0.txt&redirect=/next0`
+            : target;
+          return { content: '', toolCalls: [
+            { id: `call_sup_${intentId.slice(-6)}_d`, name: 'differential_test', arguments: JSON.stringify({ url: diffUrl, method, actors: [{ label: 'unauth' }, { label: 'A' }], ownerActor: 'A', sensitivity: 'private' }) },
+            ...relevantFetchCalls(target, 2, kgCalls, { auth: false }),
+          ] };
+        }
+        if (done('differential_test') && leakSeen && !declaredPublic) {
+          const method = /Resolve authz cell (GET|POST|PUT|PATCH|DELETE)/.exec(system)?.[1] ?? 'GET';
+          return { content: '', toolCalls: [declarePublicCall(method)] };
+        }
+        return { content: `Supervisor worker worked the authz cell for intent ${intentId} (${actor === 'B' ? 'closed with a recorded reason, no account B' : `differential test as ${actor}`}). Outcome: ${actor === 'B' ? 'blocked' : 'negative'}, no finding claimed.`, toolCalls: [] };
+      }
+      if (kind === 'blind') {
+        // Authz leak blind intent: re-run the differential (fresh-cell
+        // cache may answer), then — when unauth/A receive the same
+        // non-sensitive data — redeclare public/function for code to
+        // judge. A sensitive leak would stay leak and keep blocking;
+        // no blind-verified finding is claimed here.
+        const method = /Blind-check authz leak (GET|POST|PUT|PATCH|DELETE)/.exec(system)?.[1] ?? 'GET';
+        if (!done('differential_test')) {
+          kgCalls += 1;
+          const diffUrl = method === 'POST'
+            ? `${target}?q=probe&id=100&url=https://example.invalid/0&file=report0.txt&redirect=/next0`
+            : target;
+          return { content: '', toolCalls: [
+            { id: `call_sup_${intentId.slice(-6)}_d`, name: 'differential_test', arguments: JSON.stringify({ url: diffUrl, method, actors: [{ label: 'unauth' }, { label: 'A' }], ownerActor: 'A', sensitivity: 'private' }) },
+            ...relevantFetchCalls(target, 2, kgCalls, { auth: false }),
+          ] };
+        }
+        if (leakSeen && !declaredPublic) {
+          return { content: '', toolCalls: [declarePublicCall(method)] };
+        }
+        return { content: `Supervisor worker differential-tested the authz leak for intent ${intentId} as ${actor}; unauth and A received the same non-sensitive data and the resource was redeclared public for code judgement. Outcome: negative, no finding claimed, evidence captured by the differential.`, toolCalls: [] };
       }
       if (kind === 'frontier-cell' && (actor === 'A' || actor === 'B' || family === 'file-handling')) {
         if (!done('close_frontier_cells')) {
           const args = family === 'file-handling'
-            ? { riskFamily: 'file-handling', reason: 'The target exposes no upload or file-download surface to test.' }
+            ? { asset: (() => { try { return new URL(target).hostname; } catch { return target; } })(), riskFamily: 'file-handling', reason: 'The target exposes no upload or file-download surface to test on this asset.' }
             : { actor, reason: `No test account ${actor} was provided for this hunt, so authenticated cells could not be tested.` };
           return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_c`, name: 'close_frontier_cells', arguments: JSON.stringify(args) }] };
         }
@@ -183,21 +278,23 @@ function decide(messages) {
       const playbookId = playbook !== '-' ? playbook : familyPlaybook;
       if (playbookId && !done('get_playbook')) {
         kgCalls += 1;
-        // A specialist worker consults its family's sibling playbooks in
-        // the same pass (coverage counts consult+test per playbook).
-        const TOP = ['headers-cors-cookies','missing-headers','cors','cookies','server-info','cache-headers','auth-session','login-bruteforce','reset-token','session-fixation','oauth','jwt','mfa','idor-access-control','idor-ids','idor-verbs','admin-functions','file-access','xss','reflected-params','stored','dom','context','ssrf','url-fetch','redirect-ssrf','allowlist-bypass','open-redirect','redirect-param','oauth-redirect','injection','error-based','time-based','nosql','command','template','info-disclosure','exposed-files','verbose-errors','api-exposure','robots-sitemap','subdomain-takeover','dangling-dns','takeover-templates','business-logic','price-quantity','race-condition','workflow-skip','rate-abuse','sqli'];
-        const idx = TOP.indexOf(playbookId);
+        // Consult a chunk of 4 sibling playbooks, then run 3 distinct
+        // family-relevant tests (allocation: each signature covers at
+        // most 3 items, 3 signatures = 9 slots >= 4 items x 2 tests;
+        // batch stays within the worker tool-call cap incl. specialized).
+        const idx = ALL_PLAYBOOKS.indexOf(playbookId);
         const siblings = kind === 'coverage' && idx >= 0
-          ? TOP.slice(Math.floor(idx / 14) * 14, Math.floor(idx / 14) * 14 + 14)
+          ? ALL_PLAYBOOKS.slice(Math.floor(idx / 4) * 4, Math.floor(idx / 4) * 4 + 4)
           : [playbookId];
         return { content: '', toolCalls: [
           ...siblings.map((id, i) => ({ id: `call_sup_${kgCalls}_${i}`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: id, target }) })),
-          { id: `call_sup_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: target }) },
+          ...relevantFetchCalls(target, kind === 'coverage' ? 3 : 2, kgCalls, { auth: actor !== 'unauth', riskFamily: family !== '-' ? family : null }),
+          ...(siblings.includes('subdomain-takeover') ? specializedCalls(target, kgCalls) : []),
         ] };
       }
       if (!done('http_fetch')) {
         kgCalls += 1;
-        return { content: '', toolCalls: [{ id: `call_sup_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: target }) }] };
+        return { content: '', toolCalls: relevantFetchCalls(target, 2, kgCalls, { auth: actor !== 'unauth', riskFamily: family !== '-' ? family : null }) };
       }
       if ((kind === 'lead' || kind === 'hypothesis') && !done('record_hypothesis')) {
         const hyp = (system.match(/Hypothesis: (.+)/) ?? [])[1] ?? `Supervisor ${kind} intent ${intentId}`;
@@ -306,7 +403,7 @@ function decide(messages) {
     return { content: '', toolCalls: [
       { id: 'call_fc_a', name: 'close_frontier_cells', arguments: JSON.stringify({ actor: 'A', reason: 'No test account A was provided for this hunt, so authenticated cells could not be tested.' }) },
       { id: 'call_fc_b', name: 'close_frontier_cells', arguments: JSON.stringify({ actor: 'B', reason: 'No second test account B was provided for this hunt, so cross-account cells could not be tested.' }) },
-      { id: 'call_fc_fh', name: 'close_frontier_cells', arguments: JSON.stringify({ riskFamily: 'file-handling', reason: 'The target exposes no upload or file-download surface to test.' }) },
+      { id: 'call_fc_fh', name: 'close_frontier_cells', arguments: JSON.stringify({ asset: (() => { try { return new URL(TARGET).hostname; } catch { return TARGET; } })(), riskFamily: 'file-handling', reason: 'The target exposes no upload or file-download surface to test on this asset.' }) },
     ] };
   }
   // Non-stop hunts: report a P1, give a progress reply, then end the hunt
@@ -371,7 +468,8 @@ function decide(messages) {
         kgCalls += 1;
         return { content: '', toolCalls: [
           { id: `call_kg_${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: playbookId, target: TARGET }) },
-          { id: `call_kg_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) },
+          ...relevantFetchCalls(TARGET, 2, kgCalls),
+          ...(playbookId === 'subdomain-takeover' ? specializedCalls(TARGET, kgCalls) : []),
         ] };
       }
     }
@@ -404,7 +502,7 @@ function decide(messages) {
     const nudged = messages.some((m) => m.role === 'system' && /Next uncovered check:/.test(String(m.content)));
     if (!nudged) return { content: 'Nothing more to add.', toolCalls: [] };
     if (!hasToolCall(messages, 'mark_asset_blocked')) {
-      return { content: '', toolCalls: [{ id: 'call_cb1', name: 'mark_asset_blocked', arguments: JSON.stringify({ target: '127.0.0.1', reason: 'DataDome 403 on every probe' }) }] };
+      return { content: '', toolCalls: [{ id: 'call_cb1', name: 'mark_asset_blocked', arguments: JSON.stringify({ target: '127.0.0.1', reason: 'DataDome 403 captcha on every probe of this asset surface', evidenceRefs: [] }) }] };
     }
     // Worked checks are keyed per (playbook, asset host): the same playbook
     // must run once per asset, or the mock would keep calling hunt_complete
@@ -432,7 +530,8 @@ function decide(messages) {
       kgCalls += 1;
       return { content: '', toolCalls: [
         { id: `call_cb_${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: match[1], target }) },
-        { id: `call_cb_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: target }) },
+        ...relevantFetchCalls(target, 2, kgCalls),
+        ...(match[1] === 'subdomain-takeover' ? specializedCalls(target, kgCalls) : []),
       ] };
     }
     kgCalls += 1;
@@ -513,7 +612,8 @@ function decide(messages) {
       kgCalls += 1;
       return { content: '', toolCalls: [
         { id: `call_hd_lc${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: match[1], target: TARGET }) },
-        { id: `call_hd_lc${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) },
+        ...relevantFetchCalls(TARGET, 2, kgCalls),
+        ...(match[1] === 'subdomain-takeover' ? specializedCalls(TARGET, kgCalls) : []),
       ] };
     }
     kgCalls += 1;
@@ -639,7 +739,8 @@ function decide(messages) {
       kgCalls += 1;
       return { content: '', toolCalls: [
         { id: `call_nsg_${kgCalls}a`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: match[1], target: TARGET }) },
-        { id: `call_nsg_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: TARGET }) },
+        ...relevantFetchCalls(TARGET, 2, kgCalls),
+        ...(match[1] === 'subdomain-takeover' ? specializedCalls(TARGET, kgCalls) : []),
       ] };
     }
     if (!hasToolCall(messages, 'http_probe')) {

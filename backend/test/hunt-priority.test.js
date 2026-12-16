@@ -346,10 +346,20 @@ test('coverage ordering: high-value first, interleave, rotation, counts unchange
   assert.match(nudge, /priority score \d+\.\d; reasons:/);
   assert.doesNotMatch(nudge, /\$\d|USD/);
   // Least-covered asset still leads after the high-value asset is resolved.
-  const activity = PLAYBOOKS.flatMap((p) => [
-    { tool: 'get_playbook', playbookId: p.id, host: 'api.example.com' },
-    { tool: 'http_fetch', host: 'api.example.com' },
-  ]);
+  // Resolve api.example.com with real work: consult every playbook, then
+  // 28 distinct family-relevant tests (allocation cap 3/signature) plus
+  // specialized tools for subdomain-takeover.
+  const activity = [
+    ...PLAYBOOKS.map((p) => ({ tool: 'get_playbook', playbookId: p.id, host: 'api.example.com', target: 'https://api.example.com/' })),
+    ...Array.from({ length: 28 }, (_, i) => toolActivityFromCall('http_fetch', {
+      url: `https://api.example.com/target?q=probe${i}&id=${100 + i}&url=https://example.invalid/${i}&file=report${i}.txt`,
+      method: 'POST',
+      headers: { Authorization: 'Bearer mock', 'X-Forwarded-Host': `p${i}.example.invalid`, Origin: 'https://example.invalid', Upgrade: 'websocket' },
+      body: JSON.stringify({ query: `{ f${i} }`, file: `u${i}.txt`, price: i + 1 }),
+    }, { status: 200 })),
+    ...Array.from({ length: 4 }, (_, i) => toolActivityFromCall('dns_lookup', { host: 'api.example.com', record: ['A', 'AAAA', 'CNAME', 'TXT'][i] }, { ok: true })),
+    ...Array.from({ length: 4 }, (_, i) => toolActivityFromCall('port_scan', { host: 'api.example.com', ports: [80 + i] }, { ok: true })),
+  ];
   const after = coverageStatus(checklist, activity, [], { priorityContext: context });
   assert.equal(after.next.asset, 'low.example.com');
   assert.equal(after.covered, PLAYBOOKS.length);

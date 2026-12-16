@@ -24,7 +24,7 @@ const { readEvidence, countFindings } = await import('../src/services/evidence.j
 const { listFindings, recordFinding } = await import('../src/services/verification.js');
 const { loadGraph, guardState, openHypotheses } = await import('../src/services/huntGraph.js');
 const { NoiseGovernor, ToolCallCache, verifyFraming } = await import('../src/services/brakes.js');
-const { buildCoverageChecklist, coverageStatus } = await import('../src/services/huntCoverage.js');
+const { buildCoverageChecklist, coverageStatus, toolActivityFromCall } = await import('../src/services/huntCoverage.js');
 const { reflectPrompt } = await import('../src/services/reasoningLoop.js');
 const {
   toolResultContent, subagentResultMessage, findingFromToolCall, buildHuntSummary,
@@ -301,7 +301,7 @@ test('hypothesis sync: graph ledger + board drop on drop_lead', async () => {
   let graph = await loadGraph(alice.user.id, chatId);
   assert.ok(openHypotheses(graph).some((n) => n.text === hypothesis));
 
-  const dropped = await call('drop_lead', { target: `${base}/echo`, hypothesis, reason: 'differential showed data is public by design' });
+  const dropped = await call('drop_lead', { target: `${base}/echo`, hypothesis, reason: 'differential test showed the echo data is public by design for every actor' });
   assert.equal(dropped.ok, true, JSON.stringify(dropped));
   assert.equal(dropped.boardLeadsDropped, 1, 'board lead synced to dropped (hunt-4 fix)');
   graph = await loadGraph(alice.user.id, chatId);
@@ -314,7 +314,7 @@ test('hypothesis sync: graph ledger + board drop on drop_lead', async () => {
   const posted2 = await call('post_lead', {
     playbookId: 'xss', title: 'Echo xss', hypothesis: 'What if /echo reflects q?', target: `${base}/echo`,
   });
-  const dropped2 = await call('drop_lead', { leadId: posted2.lead.id, reason: 'no reflection observed' });
+  const dropped2 = await call('drop_lead', { leadId: posted2.lead.id, reason: 'no reflection observed in any response after mutating the q parameter twice' });
   assert.equal(dropped2.ok, true, JSON.stringify(dropped2));
   assert.equal(dropped2.dropped.status, 'dropped');
 });
@@ -344,8 +344,9 @@ test('guard rotation: least-covered asset next, never same asset twice running',
   };
   const checklist = buildCoverageChecklist(scope);
   const activity = [
-    { tool: 'get_playbook', playbookId: 'headers-cors-cookies', host: 'a.example.com' },
-    { tool: 'http_fetch', host: 'a.example.com' },
+    { tool: 'get_playbook', playbookId: 'headers-cors-cookies', host: 'a.example.com', target: 'https://a.example.com/' },
+    toolActivityFromCall('http_fetch', { url: 'https://a.example.com/', headers: { Origin: 'https://example.invalid' } }, { status: 200 }),
+    toolActivityFromCall('http_probe', { target: 'a.example.com' }, { status: 200 }),
   ];
   const status = coverageStatus(checklist, activity, []);
   assert.equal(status.next.asset, 'b.example.com', 'least-covered asset is nudged next');

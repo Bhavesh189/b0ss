@@ -194,10 +194,10 @@ test('record_hypothesis and drop_lead tools record and drop with a reason', asyn
   assert.equal(recorded.ok, true, `record: ${JSON.stringify(recorded)}`);
   const droppedNoReason = await runTool(ctx, tools, { id: 'call_h2', name: 'drop_lead', arguments: JSON.stringify({ target: '127.0.0.1', hypothesis: 'the debug endpoint returns env data' }) });
   assert.equal(droppedNoReason.ok, false, 'drop needs a reason');
-  const dropped = await runTool(ctx, tools, { id: 'call_h3', name: 'drop_lead', arguments: JSON.stringify({ target: '127.0.0.1', hypothesis: 'the debug endpoint returns env data', reason: 'probed it and it is a static fixture' }) });
+  const dropped = await runTool(ctx, tools, { id: 'call_h3', name: 'drop_lead', arguments: JSON.stringify({ target: '127.0.0.1', hypothesis: 'the debug endpoint returns env data', reason: 'probed it twice and it returned the same static fixture body both times' }) });
   assert.equal(dropped.ok, true, `drop: ${JSON.stringify(dropped)}`);
   const lead = await addLead(u.user.id, chatId, { kind: 'endpoint', target: 'http://127.0.0.1:9001/api/v1', detail: 'endpoint in JS' });
-  const dropById = await runTool(ctx, tools, { id: 'call_h4', name: 'drop_lead', arguments: JSON.stringify({ leadId: lead.id, reason: 'out of scope for this hunt' }) });
+  const dropById = await runTool(ctx, tools, { id: 'call_h4', name: 'drop_lead', arguments: JSON.stringify({ leadId: lead.id, reason: 'endpoint is outside the authorised scope for this hunt, so it must not be tested' }) });
   assert.equal(dropById.ok, true, `drop by id: ${JSON.stringify(dropById)}`);
   assert.equal((await openLeads(u.user.id, chatId)).length, 0);
 });

@@ -221,10 +221,15 @@ test('close accounting + completion guard: leak/stale/unknown/sensitivity block,
   assert.equal(guardState(graph).complete, false);
   // Close requires a reason.
   assert.throws(() => closeAuthzCellsIn(graph, { resourceKey: resource.key, actor: 'B', reason: '' }), /reason/i);
-  closeAuthzCellsIn(graph, { resourceKey: resource.key, actor: 'B', reason: 'no second account this hunt' });
+  // B is registered, hence testable: closing it on prose is rejected;
+  // a denied observation accounts for the cell instead.
+  assert.throws(
+    () => closeAuthzCellsIn(graph, { resourceKey: resource.key, actor: 'B', reason: 'no second account was provided for this hunt at all' }),
+    /testable/);
+  recordObservationIn(graph, resource.key, 'B', obs({ status: 403, dataClass: 'error' }));
   recordObservationIn(graph, resource.key, 'unauth', obs({ status: 401, dataClass: 'error' }));
   recordObservationIn(graph, resource.key, 'A', obs({ dataClass: 'owner' }));
-  assert.equal(authzCompletionBlockers(graph).blocks, false, 'closed + tested accounts for the row');
+  assert.equal(authzCompletionBlockers(graph).blocks, false, 'tested cells account for the row');
   // Leak blocks until closed or linked.
   recordObservationIn(graph, resource.key, 'B', obs({ dataSameAsOwner: true, dataClass: 'owner' }));
   assert.equal(ensureAuthz(graph).cells[`${resource.key}|B`].state, 'leak');
@@ -237,8 +242,71 @@ test('close accounting + completion guard: leak/stale/unknown/sensitivity block,
   const discovered = upsertResourceIn(g2, { url: URL1, method: 'GET', source: 'discovery' });
   assert.equal(authzCompletionBlockers(g2).blocks, true);
   assert.ok(authzNext(g2).length > 0, 'and they are next-work nudges');
-  closeAuthzCellsIn(g2, { resourceKey: discovered.key, reason: 'no test accounts provided for this hunt' });
-  assert.equal(authzCompletionBlockers(g2).blocks, false, 'closed unknowns are accounted for');
+  // Per-actor closes for unregistered A/B; unauth is testable and tested.
+  closeAuthzCellsIn(g2, { resourceKey: discovered.key, actor: 'B', reason: 'no test account B was provided for this hunt at all' });
+  recordObservationIn(g2, discovered.key, 'unauth', obs({ status: 401, dataClass: 'error' }));
+  upsertResourceIn(g2, { url: URL1, method: 'GET', ownerActor: 'A', sensitivity: 'private' });
+  recordObservationIn(g2, discovered.key, 'A', obs({ dataClass: 'owner', sensitiveFieldNames: ['email'] }));
+  assert.equal(authzCompletionBlockers(g2).blocks, false, 'closed + tested unknowns are accounted for');
+});
+
+test('not-found for every actor accounts the row (denied, not unknown forever)', () => {
+  const graph = emptyGraph('c15-404');
+  const resource = upsertResourceIn(graph, {
+    url: 'https://api.example.com/admin', method: 'GET',
+    ownerActor: 'A', sensitivity: 'private', source: 'test',
+  });
+  assert.equal(resource.functionKind, 'admin-function');
+  recordObservationIn(graph, resource.key, 'A', obs({ status: 404, dataClass: 'error' }));
+  recordObservationIn(graph, resource.key, 'unauth', obs({ status: 404, dataClass: 'error' }));
+  closeAuthzCellsIn(graph, {
+    resourceKey: resource.key, actor: 'B',
+    reason: 'no test account B was provided for this hunt at all',
+  });
+  const cells = ensureAuthz(graph).cells;
+  assert.equal(cells[`${resource.key}|A`].state, 'denied');
+  assert.equal(cells[`${resource.key}|unauth`].state, 'denied');
+  assert.equal(authzCompletionBlockers(graph).blocks, false,
+    'a nonexistent endpoint must not block completion forever');
+});
+
+test('admin-function redeclare: verified-public data reclassifies, sensitive leak cannot be redeclared away', () => {
+  // Public data on an admin-looking path: unauth and A get the same
+  // non-sensitive body, code verifies public, redeclare updates the
+  // SAME row (functionKind is a declaration, not resource identity).
+  const graph = emptyGraph('c15-admin-public');
+  const resource = upsertResourceIn(graph, {
+    url: 'https://api.example.com/api/admin/debug', method: 'GET',
+    ownerActor: 'A', sensitivity: 'private', source: 'test',
+  });
+  recordObservationIn(graph, resource.key, 'A', obs({ dataClass: 'owner', bodyHash: 'same' }));
+  recordObservationIn(graph, resource.key, 'unauth', obs({ dataClass: 'owner', dataSameAsOwner: true, bodyHash: 'same' }));
+  assert.equal(ensureAuthz(graph).cells[`${resource.key}|unauth`].state, 'leak');
+  const redeclared = upsertResourceIn(graph, {
+    url: 'https://api.example.com/api/admin/debug', method: 'GET',
+    ownerActor: 'public', sensitivity: 'public', functionKind: 'function', source: 'declare',
+  });
+  assert.equal(redeclared.key, resource.key, 'redeclare updates the same row, no orphan duplicate');
+  assert.equal(Object.keys(ensureAuthz(graph).resources).length, 1);
+  assert.equal(redeclared.functionKind, 'function');
+  assert.equal(ensureAuthz(graph).cells[`${resource.key}|unauth`].state, 'allowed');
+  assert.equal(ensureAuthz(graph).cells[`${resource.key}|A`].state, 'allowed');
+
+  // Sensitive admin data: the downgrade is refused in code, leak stands.
+  const g2 = emptyGraph('c15-admin-sensitive');
+  const r2 = upsertResourceIn(g2, {
+    url: 'https://api.example.com/api/admin/users', method: 'GET',
+    ownerActor: 'A', sensitivity: 'private', source: 'test',
+  });
+  recordObservationIn(g2, r2.key, 'A', obs({ dataClass: 'owner', sensitiveFieldNames: ['email'], bodyHash: 'same' }));
+  recordObservationIn(g2, r2.key, 'unauth', obs({ dataClass: 'owner', dataSameAsOwner: true, sensitiveFieldNames: ['email'], bodyHash: 'same' }));
+  const refused = upsertResourceIn(g2, {
+    url: 'https://api.example.com/api/admin/users', method: 'GET',
+    ownerActor: 'public', sensitivity: 'public', functionKind: 'function', source: 'declare',
+  });
+  assert.equal(refused.functionKind, 'admin-function', 'sensitive admin leak cannot be redeclared away');
+  assert.equal(ensureAuthz(g2).cells[`${r2.key}|unauth`].state, 'leak');
+  assert.equal(authzCompletionBlockers(g2).blocks, true);
 });
 
 test('blind fail downgrades leak to suspected; feeder carries evidence pair', async () => {

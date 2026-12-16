@@ -34,7 +34,10 @@
  * weaken.
  */
 import crypto from 'node:crypto';
-import { createIntent, dedupKeyFor, ensurePlan, normalizeMutation, transitionIntent } from './huntPlan.js';
+import {
+  concreteReason, createIntent, dedupKeyFor, ensurePlan, normalizeMutation, transitionIntent,
+} from './huntPlan.js';
+import { isItemCovered, relevantTestsForItem } from './huntCoverage.js';
 import { verificationClass } from './evidence.js';
 
 export const REVIEW_VERDICTS = ['accept', 'reject-requeue', 'escalate', 'drop'];
@@ -130,15 +133,36 @@ function normalizeEvidenceRef(ref) {
 
 function normalizeActivity(entry) {
   if (!entry || typeof entry !== 'object' || !entry.tool) return null;
+  const strList = (v, n, max) => asArray(v).map((x) => clean(x, max)).filter(Boolean).slice(0, n);
   return {
     tool: clean(entry.tool, 64),
     ...(entry.host ? { host: clean(entry.host, 200).toLowerCase() } : {}),
+    ...(entry.target ? { target: clean(entry.target, 300) } : {}),
     ...(entry.playbookId ? { playbookId: clean(entry.playbookId, 80) } : {}),
     ...(entry.command ? { command: clean(entry.command, 120) } : {}),
     ...(entry.actor ? { actor: clean(entry.actor, 16) } : {}),
+    ...(entry.actors ? { actors: strList(entry.actors, 4, 16) } : {}),
     ...(entry.riskFamily ? { riskFamily: clean(entry.riskFamily, 64) } : {}),
     ...(entry.reconOnly ? { reconOnly: true } : {}),
     ...(entry.reproduced ? { reproduced: true } : {}),
+    // Code-derived request-shape signals (Cycle 15): preserved so the
+    // manager can verify family-relevant distinct tests, not just count
+    // tool names. Hashes only — values never ride here.
+    ...(entry.method ? { method: clean(entry.method, 10).toUpperCase() } : {}),
+    ...(entry.path ? { path: clean(entry.path, 300) } : {}),
+    ...(entry.paramNames ? { paramNames: strList(entry.paramNames, 20, 64) } : {}),
+    ...(entry.argsHash ? { argsHash: clean(entry.argsHash, 64) } : {}),
+    ...(entry.paramValueHashes ? { paramValueHashes: strList(entry.paramValueHashes, 20, 32) } : {}),
+    ...(entry.paramValueHash ? { paramValueHash: clean(entry.paramValueHash, 32) } : {}),
+    ...(entry.headerNames ? { headerNames: strList(entry.headerNames, 20, 64) } : {}),
+    ...(entry.bodyKeys ? { bodyKeys: strList(entry.bodyKeys, 20, 64) } : {}),
+    ...(entry.bodyPresent ? { bodyPresent: true } : {}),
+    ...(entry.bodyHash ? { bodyHash: clean(entry.bodyHash, 32) } : {}),
+    ...(entry.authPresent ? { authPresent: true } : {}),
+    ...(entry.status != null ? { status: num(entry.status, null) } : {}),
+    ...(entry.interactive ? { interactive: true } : {}),
+    ...(entry.verificationClass ? { verificationClass: clean(entry.verificationClass, 40) } : {}),
+    ...(entry.evidenceRef ? { evidenceRef: normalizeEvidenceRef(entry.evidenceRef) } : {}),
   };
 }
 
@@ -154,6 +178,11 @@ function normalizeToolLogEntry(entry) {
     ...(entry.actor ? { actor: clean(entry.actor, 16) } : {}),
     ...(entry.scopeDecision ? { scopeDecision: clean(entry.scopeDecision, 60) } : {}),
     ...(entry.mutation ? { mutation: clean(entry.mutation, 300) } : {}),
+    ...(entry.botwallValidated ? { botwallValidated: true } : {}),
+    ...(entry.scopeChecked ? { scopeChecked: true } : {}),
+    ...(entry.evidenceRefs ? {
+      evidenceRefs: asArray(entry.evidenceRefs).map(normalizeEvidenceRef).filter(Boolean).slice(0, 10),
+    } : {}),
   };
 }
 
@@ -222,7 +251,17 @@ export function normalizeWorkerResult(raw = {}, defaults = {}) {
     }
     : repeatStats(toolLog);
   const testing = coverageDelta.filter((a) => TESTING_TOOLS.has(a.tool) && !a.reconOnly);
+  const truncation = {
+    coverageDelta: Math.max(0, asArray(src.coverageDelta ?? src.coverageActivity ?? defaults.coverageActivity).length - coverageDelta.length),
+    claimedCoverage: Math.max(0, asArray(src.claimedCoverage ?? src.claimedCoverageDelta).length - claimedCoverage.length),
+    toolLog: Math.max(0, asArray(src.toolLog ?? defaults.toolLog).length - toolLog.length),
+    cellsAccounted: Math.max(0, [...new Set(asArray(src.cellsAccounted).map((c) => clean(c, 300)).filter(Boolean))].length - MANAGER_CAPS.cellsAccounted),
+    evidenceRefs: Math.max(0, asArray(src.evidenceRefs).length - MANAGER_CAPS.evidenceRefs),
+    scopeDecisions: Math.max(0, asArray(src.scopeDecisions ?? defaults.scopeDecisions).length - MANAGER_CAPS.scopeDecisions),
+    summaryChars: Math.max(0, String(src.summary ?? defaults.summary ?? '').length - MANAGER_CAPS.summaryChars),
+  };
   return {
+    truncation,
     title: clean(src.title ?? defaults.title ?? 'Sub-agent', 200),
     jobId: src.jobId ?? defaults.jobId ? String(src.jobId ?? defaults.jobId) : null,
     intentId: clean(src.intentId ?? defaults.intentId ?? '', 120) || null,
@@ -405,8 +444,36 @@ export function reviewResult(intent, evidence = {}) {
   const outcome = result.outcome;
   const claimsDone = ['done', 'confirmed', 'refuted', 'negative', 'tested-negative', 'lead', 'new-lead']
     .includes(outcome) || result.claimedTested === true;
+  // Honest block (Cycle 15): concrete reason AND code-recorded tool
+  // evidence. A worker cannot self-waive by outcome label + prose:
+  // blocked needs a successful validated close/mark tool, scope-refused
+  // needs actual refused scope decisions, dropped needs a successful
+  // drop/close tool in the system tool log.
+  const earlyDecisions = asArray(ev.scopeDecisions ?? result.scopeDecisions)
+    .map(normalizeScopeDecision).filter(Boolean);
+  const earlyToolLog = asArray(ev.toolLog ?? result.toolLog)
+    .map(normalizeToolLogEntry).filter(Boolean);
+  const okTool = (names) => earlyToolLog.some((t) => t.ok && names.includes(t.tool));
+  const waiverToolEvidence = outcome === 'blocked'
+    ? okTool(['mark_asset_blocked', 'close_frontier_cells', 'authz_matrix'])
+    : outcome === 'scope-refused'
+      ? earlyDecisions.some((d) => d.decision === 'refused')
+      : outcome === 'dropped'
+        ? okTool(['drop_lead', 'close_frontier_cells', 'authz_matrix', 'record_hypothesis', 'mark_asset_blocked'])
+        : false;
   const honestBlock = ['blocked', 'scope-refused', 'dropped'].includes(outcome)
-    && clean(result.closeReason ?? result.summary, 500).length >= 3;
+    && concreteReason(result.closeReason ?? result.summary, 40)
+    && waiverToolEvidence;
+  if (['blocked', 'scope-refused', 'dropped'].includes(outcome) && !honestBlock && intent) {
+    fail('shallow',
+      `self-waiver rejected: outcome "${outcome}" needs a concrete 40+ char reason and code-recorded tool evidence (validated close/mark/drop tool or refused scope decisions), not prose alone`);
+  }
+  const trunc = result.truncation ?? {};
+  const truncTotal = Object.values(trunc).reduce((a, b) => a + (Number(b) || 0), 0);
+  if (truncTotal > 0) {
+    warn('shallow',
+      `worker result truncated by manager caps (${Object.entries(trunc).filter(([, v]) => v > 0).map(([k, v]) => `${k}:${v}`).join(', ')} dropped with reason: manager result caps) — merged delta is partial`);
+  }
 
   // --- empty -------------------------------------------------------------
   if (!result.summary.trim()) {
@@ -469,7 +536,10 @@ export function reviewResult(intent, evidence = {}) {
   if (ev.cells && typeof ev.cells === 'object') {
     for (const [key, cell] of Object.entries(ev.cells)) {
       if (cell?.status === 'tested' || ((cell?.status === 'blocked' || cell?.status === 'skipped')
-        && clean(cell.closeReason, 500).length >= 3)) transitioned.add(key);
+        && concreteReason(cell.closeReason, 40)
+        && (cell.status !== 'blocked'
+          || (asArray(cell.closeEvidenceRefs).filter(Boolean).length >= 1
+            || cell.closeEvidence?.validatedBy === 'code')))) transitioned.add(key);
     }
   }
   const intentCells = asArray(intent?.cellKeys).map((c) => clean(c, 300)).filter(Boolean);
@@ -478,9 +548,31 @@ export function reviewResult(intent, evidence = {}) {
     && verifiedCells.length < result.cellsAccounted.length) {
     fail('shallow', `claimed cells accounted (${result.cellsAccounted.join(', ')}) are not all in the graph transitions — untransitioned cells do not close`);
   }
-  if (intentCells.length && transitioned.size && !honestBlock
+  if (intentCells.length && !honestBlock
     && !intentCells.some((c) => transitioned.has(c)) && claimsDone) {
-    fail('wrong-target', `none of the intent cells (${intentCells.join(', ')}) transitioned in the graph`);
+    fail('wrong-target', `none of the intent cells (${intentCells.join(', ')}) transitioned validly in the graph (tested, or closed with concrete reason + evidence where blocked)`);
+  }
+  // Coverage intent fidelity: the specific playbook item must be covered
+  // by consult + two distinct family-relevant tests in the merged delta.
+  if (intent?.kind === 'coverage' && intent.playbookId && claimsDone && !honestBlock) {
+    const asset = intent.anchors?.[0] ?? result.target ?? '';
+    const item = { playbookId: intent.playbookId, asset, host: hostOfTarget(asset) };
+    if (!isItemCovered(item, mergeCoverage)) {
+      const rel = relevantTestsForItem(item, mergeCoverage);
+      fail('shallow',
+        `coverage intent ${intent.playbookId} on ${asset} is not covered: consulted=${rel.consulted}, distinct family-relevant tests=${rel.signatures.length}/2 — consult + generic fetch does not close a coverage intent`);
+    } else {
+      pass('shallow', `coverage item ${intent.playbookId} covered by relevant distinct tests`);
+    }
+  }
+  // Authz intent: its own actor cell must have transitioned.
+  if (intent?.kind === 'authz-cell' && claimsDone && !honestBlock) {
+    const want = clean(intent.actor ?? '', 16);
+    const mine = asArray(ev.authzTransitions).filter((t) => t && typeof t === 'object' && (!want || clean(t.actor, 16) === want) && (!intentCells.length || intentCells.includes(clean(t.cellKey ?? '', 300))));
+    const cellOk = intentCells.some((c) => transitioned.has(c));
+    if (!mine.length && !cellOk) {
+      fail('wrong-actor', 'authz intent claimed done but no authz transition for its actor/cell was recorded');
+    }
   }
   if (intent?.mutation && result.mutation) {
     const want = new Set(normalizeMutation(intent.mutation).split(' ').filter((w) => w.length > 2));
@@ -493,7 +585,11 @@ export function reviewResult(intent, evidence = {}) {
 
   // --- actor fidelity + authz transition -----------------------------------
   const wantActor = clean(intent?.actor ?? '', 16) || null;
-  const authzTransitions = asArray(ev.authzTransitions).filter((t) => t && typeof t === 'object');
+  // Scope transitions to this intent's cells: global authz history from
+  // other workers/resources must not credit or blame this worker.
+  const authzTransitions = asArray(ev.authzTransitions)
+    .filter((t) => t && typeof t === 'object')
+    .filter((t) => !intentCells.length || intentCells.includes(clean(t.cellKey ?? '', 300)));
   if (wantActor && (intent.kind === 'authz-cell' || intent.kind === 'blind')) {
     const actorsSeen = new Set([
       ...authzTransitions.map((t) => clean(t.actor, 16)).filter(Boolean),
@@ -501,7 +597,7 @@ export function reviewResult(intent, evidence = {}) {
       ...(result.actor ? [result.actor] : []),
       ...result.evidenceRefs.map((r) => r.actor).filter(Boolean),
     ]);
-    if (actorsSeen.size && !actorsSeen.has(wantActor)) {
+    if (actorsSeen.size && !actorsSeen.has(wantActor) && !honestBlock) {
       fail('wrong-actor', `intent actor is ${wantActor}; work was recorded as ${[...actorsSeen].join(', ')}`);
     } else if (!authzTransitions.length && !actorsSeen.has(wantActor) && claimsDone && !honestBlock) {
       fail('wrong-actor', `no authz transition or evidence as actor ${wantActor} — the cell cannot close on another actor's session`);
@@ -566,7 +662,8 @@ export function reviewResult(intent, evidence = {}) {
   // --- hypothesis / lead closure discipline ----------------------------------
   if (intent && ['hypothesis', 'lead'].includes(intent.kind) && claimsDone && !honestBlock) {
     const closedWithReason = ['confirmed', 'refuted', 'negative', 'tested-negative'].includes(outcome)
-      && clean(result.closeReason ?? '', 500).length >= 3;
+      && concreteReason(result.closeReason ?? '', 40)
+      && testing.length > 0;
     const newLead = outcome === 'lead' || outcome === 'new-lead' || Boolean(result.newLead);
     if (!closedWithReason && !newLead && outcome !== 'done') {
       fail('shallow', 'hypothesis/lead work must close confirmed/refuted with a reason, or hand back a new lead');
@@ -631,6 +728,7 @@ export function reviewResult(intent, evidence = {}) {
     intentId: intent?.id ?? result.intentId,
     jobId: result.jobId,
     summaryHash: result.summaryHash,
+    truncation: result.truncation ?? {},
   };
   review.briefDelta = verdict === 'reject-requeue' || verdict === 'escalate'
     ? sharperBriefDelta(intent, review, result)

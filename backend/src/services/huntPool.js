@@ -27,7 +27,7 @@
  * evidence gate, or to submit anything. Sized for the 1 GB VM: never
  * more than three concurrent LLM workers, one heavy run, one browser.
  */
-import { ensurePlan } from './huntPlan.js';
+import { ensurePlan, recordPlanDropped } from './huntPlan.js';
 import { hostOfTarget } from './huntManager.js';
 
 export const POOL_VERSION = 1;
@@ -317,6 +317,10 @@ export function pruneWorkers(plan) {
     delete p.workers[worker.id];
     pruned += 1;
   }
+  if (pruned) {
+    recordPlanDropped(p, 'pool-workers', pruned,
+      'worker registry cap; oldest retired worker records pruned');
+  }
   return { pruned };
 }
 
@@ -605,6 +609,32 @@ export function planPoolAssignments(plan, {
       || String(a.intent.id).localeCompare(String(b.intent.id));
   });
 
+  // Fair assignment (Cycle 15): round-robin across kinds in rank order,
+  // one intent per kind per pass, so a large frontier/authz queue can
+  // never starve coverage/lead/report work indefinitely.
+  const byKind = new Map();
+  for (const entry of scored) {
+    if (!byKind.has(entry.intent.kind)) byKind.set(entry.intent.kind, []);
+    byKind.get(entry.intent.kind).push(entry);
+  }
+  const kindOrder = [...byKind.keys()].sort((a, b) =>
+    (KIND_WEIGHT[b] ?? 50) - (KIND_WEIGHT[a] ?? 50) || String(a).localeCompare(String(b)));
+  const fairScored = [];
+  if (pausedIntentId) {
+    const paused = scored.find((e) => e.intent.id === pausedIntentId);
+    if (paused) fairScored.push(paused);
+  }
+  for (let pass = 0; ; pass += 1) {
+    let added = false;
+    for (const kind of kindOrder) {
+      const entry = byKind.get(kind)[pass];
+      if (!entry || entry.intent.id === pausedIntentId) continue;
+      fairScored.push(entry);
+      added = true;
+    }
+    if (!added) break;
+  }
+
   let heavy = heavyRunning == null
     ? registry.filter((w) => w.status !== 'retired' && w.resource.heavy).length
     : Math.max(0, Math.round(num(heavyRunning)));
@@ -615,7 +645,7 @@ export function planPoolAssignments(plan, {
   let verifyBudget = reservations?.verify ?? Infinity;
   const assign = [];
   const skipped = [];
-  for (const { intent, family, affinity } of scored) {
+  for (const { intent, family, affinity } of fairScored) {
     if (assign.length >= desired.spawnSlots) {
       skipped.push({
         intentId: intent.id,

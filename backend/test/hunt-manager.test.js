@@ -46,7 +46,7 @@ const leadIntent = (over = {}) => createIntent({
 });
 const goodResult = (over = {}) => buildWorkerResult({
   title: 'Worker', jobId: 'job_1', summary: 'Changed the user id; server returned 403. Refuted.',
-  outcome: 'refuted', closeReason: '403 for another user id, own id 200',
+  outcome: 'refuted', closeReason: '403 for another user id while own id returned 200 with profile data',
   coverageActivity: [{ tool: 'http_fetch', host: 'api.example.com' }],
   evidenceRefs: [{ id: 'ev_1', hash: 'hash1', url: 'https://api.example.com/users/2', tool: 'http_fetch' }],
   scopeDecisions: [{ tool: 'http_fetch', target: 'https://api.example.com/users/2', decision: 'allowed', ok: true }],
@@ -143,7 +143,7 @@ test('scope: claimed work over a refusal rejects; honest all-refused drops', () 
   review = reviewResult(intent, {
     result: goodResult({
       summary: 'Scope refused api.example.com for this program; did not test it.',
-      outcome: 'scope-refused', closeReason: 'target outside program scope',
+      outcome: 'scope-refused', closeReason: 'target is outside the bound program scope for this hunt',
       coverageActivity: [], evidenceRefs: [],
       scopeDecisions: [{ tool: 'http_fetch', target: 'https://api.example.com/', decision: 'refused', ok: false }],
     }),
@@ -191,14 +191,14 @@ test('class overclaim: claimed class may never exceed earned proof legs', () => 
     retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } },
   };
   review = reviewResult(intent, {
-    result: goodResult({ summary: 'Evidence-candidate IDOR recorded; blind check still needed.', outcome: 'confirmed', closeReason: 'candidate recorded' }),
+    result: goodResult({ summary: 'Evidence-candidate IDOR recorded; blind check still needed.', outcome: 'confirmed', closeReason: 'candidate recorded with captured evidence and reproduced retest' }),
     findings: [candidate],
   });
   assert.equal(review.earnedClass, 'evidence-candidate');
   assert.equal(review.verdict, 'accept', JSON.stringify(review.checks));
 
   review = reviewResult(intent, {
-    result: goodResult({ summary: 'Evidence-verified confirmed bug!', outcome: 'confirmed', closeReason: 'done' }),
+    result: goodResult({ summary: 'Evidence-verified confirmed bug!', outcome: 'confirmed', closeReason: 'candidate recorded with captured evidence and reproduced retest' }),
     findings: [candidate],
   });
   assert.ok(review.codes.includes('class-overclaim'));

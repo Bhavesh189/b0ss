@@ -77,6 +77,17 @@ const huntLog = async (adminToken, userId, chatId) =>
 let admin;
 let hunter;
 
+// Cycle 15: coverage needs consult + two DISTINCT family-relevant tests.
+const relevantFetches = (host, count = 2, seed = 0) => Array.from({ length: count }, (_, i) =>
+  toolActivityFromCall('http_fetch', {
+    url: `https://${host}/target?q=probe${seed}-${i}&id=${100 + i}&url=https://example.invalid/${i}&file=report${i}.txt`,
+    method: 'POST',
+    headers: { Authorization: 'Bearer mock', 'X-Forwarded-Host': `p${i}.example.invalid`, Origin: 'https://example.invalid', Upgrade: 'websocket' },
+    body: JSON.stringify({ query: `{ f${i} }`, file: `u${i}.txt`, price: i + 1 }),
+  }, { status: 200 }));
+const consultAct = (id, host = 'example.com') => ({ tool: 'get_playbook', playbookId: id, host, target: `https://${host}/` });
+
+
 // ---- checklist + coverage math (no server) ---------------------------------
 
 test('checklist: one item per playbook per web asset; non-web skipped; cap respected', () => {
@@ -108,61 +119,67 @@ test('coverage: consult + test covers; either alone does not; other assets do no
   assert.equal(isItemCovered(item, []), false);
   assert.equal(isItemCovered(item, [{ tool: 'get_playbook', playbookId: 'xss', host: 'example.com' }]), false);
   assert.equal(isItemCovered(item, [{ tool: 'http_fetch', host: 'example.com' }]), false);
+  // Consult + one generic fetch is NOT covered (Cycle 15 shallow trap).
   assert.equal(
-    isItemCovered(item, [
-      { tool: 'get_playbook', playbookId: 'xss', host: 'example.com' },
-      { tool: 'http_fetch', host: 'example.com' },
-    ]),
+    isItemCovered(item, [consultAct('xss'), { tool: 'http_fetch', host: 'example.com' }]),
+    false,
+  );
+  assert.equal(
+    isItemCovered(item, [consultAct('xss'), ...relevantFetches('example.com')]),
     true,
   );
   assert.equal(
-    isItemCovered(item, [
-      { tool: 'get_playbook', playbookId: 'xss', host: 'other.com' },
-      { tool: 'http_fetch', host: 'other.com' },
-    ]),
+    isItemCovered(item, [consultAct('xss', 'other.com'), ...relevantFetches('other.com')]),
     false,
   );
   // A wildcard asset matches its subdomains.
   const wild = buildCoverageChecklist({ assets: [{ identifier: '*.example.com', assetType: 'wildcard' }] });
   const wildItem = wild.items.find((i) => i.playbookId === 'xss');
   assert.equal(
-    isItemCovered(wildItem, [
-      { tool: 'get_playbook', playbookId: 'xss', host: 'app.example.com' },
-      { tool: 'http_fetch', host: 'app.example.com' },
-    ]),
+    isItemCovered(wildItem, [consultAct('xss', 'app.example.com'), ...relevantFetches('app.example.com')]),
     true,
   );
 });
 
-test('coverage: http_fetch / http_probe count for every playbook (universal recon tools)', () => {
+test('coverage: generic fetch does not cover specialized playbooks (family relevance)', () => {
   const list = buildCoverageChecklist({ assets: [{ identifier: 'example.com', assetType: 'url' }] });
-  const consult = (id) => ({ tool: 'get_playbook', playbookId: id, host: 'example.com' });
+  const consult = (id) => consultAct(id);
   const fetch = { tool: 'http_fetch', host: 'example.com' };
-  // subdomain-takeover lists no http_fetch, yet reading the target with it
-  // still counts as testing the asset for that class.
+  // subdomain-takeover needs specialized tools; a generic fetch (even two
+  // relevant-looking ones) does not cover it.
   const takeover = list.items.find((i) => i.playbookId === 'subdomain-takeover');
-  assert.equal(isItemCovered(takeover, [consult('subdomain-takeover'), fetch]), true);
+  assert.equal(isItemCovered(takeover, [consult('subdomain-takeover'), fetch]), false);
+  assert.equal(isItemCovered(takeover, [consult('subdomain-takeover'), ...relevantFetches('example.com')]), false);
+  assert.equal(isItemCovered(takeover, [
+    consult('subdomain-takeover'),
+    toolActivityFromCall('dns_lookup', { host: 'example.com', record: 'CNAME' }, { ok: true }),
+    toolActivityFromCall('port_scan', { host: 'example.com', ports: [443] }, { ok: true }),
+  ]), true);
   // A tool no playbook lists and that reads nothing (dns) does not count.
   const xss = list.items.find((i) => i.playbookId === 'xss');
   assert.equal(isItemCovered(xss, [consult('xss'), { tool: 'dns_lookup', host: 'example.com' }]), false);
 });
 
-test('coverage: a reproduced finding covers outright; an unreproduced one does not', () => {
+test('coverage: evidence-verified covers outright; model-asserted reproduced does not', () => {
   const list = buildCoverageChecklist({ assets: [{ identifier: 'example.com', assetType: 'url' }] });
   const item = list.items.find((i) => i.playbookId === 'xss');
-  assert.equal(isItemCovered(item, [{ tool: 'verify_finding', playbookId: 'xss', host: 'example.com', reproduced: true }]), true);
+  assert.equal(isItemCovered(item, [{ tool: 'verify_finding', playbookId: 'xss', host: 'example.com', reproduced: true, verificationClass: 'evidence-verified' }]), true);
+  assert.equal(isItemCovered(item, [{ tool: 'verify_finding', playbookId: 'xss', host: 'example.com', reproduced: true }]), false, 'model-asserted reproduced is not coverage');
   assert.equal(isItemCovered(item, [{ tool: 'verify_finding', playbookId: 'xss', host: 'example.com', reproduced: false }]), false);
 });
 
 test('coverage: run_command counts as its binary for the playbook that lists it', () => {
   const list = buildCoverageChecklist({ assets: [{ identifier: 'example.com', assetType: 'url' }] });
   const consult = (id) => ({ tool: 'get_playbook', playbookId: id, host: 'example.com' });
-  const nuclei = { tool: 'run_command', command: 'nuclei', host: 'example.com' };
+  const nuclei = { tool: 'run_command', command: 'nuclei', host: 'example.com', argsHash: 'a1' };
+  const nuclei2 = { tool: 'run_command', command: 'nuclei', host: 'example.com', argsHash: 'a2', path: '/admin' };
   const info = list.items.find((i) => i.playbookId === 'info-disclosure');
-  assert.equal(isItemCovered(info, [consult('info-disclosure'), nuclei]), true);
-  // nuclei is not an XSS tool, so the same run does not cover the XSS item.
+  assert.equal(isItemCovered(info, [consult('info-disclosure'), nuclei]), false, 'one test is not coverage');
+  assert.equal(isItemCovered(info, [consult('info-disclosure'), nuclei, nuclei2]), true);
+  // nuclei is a specialized scanner: two distinct runs also count as
+  // family-relevant tests for XSS (template scans), unlike a generic fetch.
   const xss = list.items.find((i) => i.playbookId === 'xss');
-  assert.equal(isItemCovered(xss, [consult('xss'), nuclei]), false);
+  assert.equal(isItemCovered(xss, [consult('xss'), nuclei, nuclei2]), true);
 });
 
 test('status + nudge: next uncovered item is named in order; full coverage completes', () => {
@@ -174,13 +191,14 @@ test('status + nudge: next uncovered item is named in order; full coverage compl
   assert.equal(status.next.playbookId, 'headers-cors-cookies');
   assert.match(coverageNudgeText(status), /Next uncovered check: headers-cors-cookies on example\.com/);
   assert.match(coverageNudgeText(status), new RegExp(`Coverage so far: 0/${PLAYBOOKS.length}`));
-  // Every playbook consulted + one of its own tools run: all covered.
-  const activity = [];
-  for (const p of PLAYBOOKS) {
-    activity.push({ tool: 'get_playbook', playbookId: p.id, host: 'example.com' });
-    const tool = p.checks.flatMap((c) => c.tools).find((x) => x !== 'web_search');
-    activity.push(['nuclei', 'ffuf', 'dalfox', 'katana'].includes(tool) ? { tool: 'run_command', command: tool, host: 'example.com' } : { tool, host: 'example.com' });
-  }
+  // Every playbook consulted + enough distinct family-relevant tests
+  // (allocation cap 3/signature => 28 signatures for 42 items x 2).
+  const activity = [
+    ...PLAYBOOKS.map((p) => consultAct(p.id)),
+    ...relevantFetches('example.com', 28),
+    ...Array.from({ length: 4 }, (_, i) => toolActivityFromCall('dns_lookup', { host: 'example.com', record: ['A', 'AAAA', 'CNAME', 'TXT'][i] }, { ok: true })),
+    ...Array.from({ length: 4 }, (_, i) => toolActivityFromCall('port_scan', { host: 'example.com', ports: [80 + i] }, { ok: true })),
+  ];
   const done = coverageStatus(list, activity);
   assert.equal(done.complete, true);
   assert.equal(done.next, null);
@@ -214,23 +232,30 @@ test('checklist: a verified hunt program scopes the list; owned assets only for 
 
 test('coverage: blocked / refused assets resolve without counting as covered; next moves on', () => {
   const list = buildCoverageChecklist({ assets: [{ identifier: 'a.example.com', assetType: 'url' }, { identifier: 'b.example.com', assetType: 'url' }] });
-  const status = coverageStatus(list, [], [{ asset: 'a.example.com', reason: 'blocked' }]);
+  const blockedSkip = (asset) => ({
+    asset, reason: 'blocked', detail: 'DataDome 403 captcha on every probe of this asset surface',
+    botwallEvidence: { validatedBy: 'code', artefactIds: ['ev-1', 'ev-2'], signals: ['status-403'] },
+  });
+  const refusedSkip = (asset) => ({
+    asset, reason: 'out-of-scope', detail: 'code scope check: asset is outside the bound program scope',
+    scopeEvidence: { checkedBy: 'code', inScope: false },
+  });
+  // Unvalidated skip waives nothing.
+  assert.equal(coverageStatus(list, [], [{ asset: 'a.example.com', reason: 'blocked' }]).blocked, 0);
+  const status = coverageStatus(list, [], [blockedSkip('a.example.com')]);
   assert.equal(status.blocked, PLAYBOOKS.length);
   assert.equal(status.covered, 0);
   assert.equal(status.remaining, PLAYBOOKS.length);
   assert.equal(status.complete, false);
   assert.equal(status.next.asset, 'b.example.com');
   // Refusing the last asset completes the list with nothing covered.
-  const allSkipped = coverageStatus(list, [], [
-    { asset: 'a.example.com', reason: 'blocked' },
-    { asset: 'b.example.com', reason: 'out-of-scope' },
-  ]);
+  const allSkipped = coverageStatus(list, [], [blockedSkip('a.example.com'), refusedSkip('b.example.com')]);
   assert.equal(allSkipped.complete, true);
   assert.equal(allSkipped.refused, PLAYBOOKS.length);
   assert.equal(allSkipped.next, null);
   // A skip entry names the asset by host: a wildcard asset matches its subdomains.
   const wild = buildCoverageChecklist({ assets: [{ identifier: '*.example.com', assetType: 'wildcard' }] });
-  assert.equal(coverageStatus(wild, [], [{ asset: 'app.example.com', reason: 'blocked' }]).blocked, PLAYBOOKS.length);
+  assert.equal(coverageStatus(wild, [], [blockedSkip('app.example.com')]).blocked, PLAYBOOKS.length);
 });
 
 test('refusal: only an out-of-scope reply naming the asset counts', () => {
@@ -244,8 +269,16 @@ test('refusal: only an out-of-scope reply naming the asset counts', () => {
 test('toolActivityFromCall: only testing tools map; the rest are null', () => {
   assert.equal(toolActivityFromCall('memory_search', { query: 'x' }), null);
   assert.equal(toolActivityFromCall('write_report', { title: 't' }), null);
-  assert.deepEqual(toolActivityFromCall('http_fetch', { url: 'https://example.com/a?b=c' }), { tool: 'http_fetch', host: 'example.com', target: 'https://example.com/a' });
-  assert.deepEqual(toolActivityFromCall('run_command', { command: 'nuclei', args: ['-u', 'https://example.com'] }), { tool: 'run_command', command: 'nuclei', host: 'example.com', target: 'https://example.com' });
+  const fetchAct = toolActivityFromCall('http_fetch', { url: 'https://example.com/a?b=c' });
+  assert.equal(fetchAct.tool, 'http_fetch');
+  assert.equal(fetchAct.host, 'example.com');
+  assert.equal(fetchAct.target, 'https://example.com/a', 'query never rides along');
+  assert.deepEqual(fetchAct.paramNames, ['b']);
+  assert.ok(fetchAct.paramValueHash && !JSON.stringify(fetchAct).includes('b=c'), 'values hashed, never stored');
+  const cmdAct = toolActivityFromCall('run_command', { command: 'nuclei', args: ['-u', 'https://example.com'] });
+  assert.equal(cmdAct.tool, 'run_command');
+  assert.equal(cmdAct.command, 'nuclei');
+  assert.equal(cmdAct.host, 'example.com');
   assert.deepEqual(toolActivityFromCall('get_playbook', { bugClass: 'xss', target: 'https://example.com/search' }), { tool: 'get_playbook', playbookId: 'xss', host: 'example.com', target: 'https://example.com/search' });
 });
 

@@ -70,16 +70,16 @@ test('nodes: anchored, deduplicated, hypothesis needs an anchor', () => {
 test('hypothesis ledger: close/reopen require a reason, first close wins', () => {
   const g = emptyGraph('c1');
   const { node } = addNodeIn(g, { kind: 'hypothesis', text: 'SSRF via webhook url', anchors: ['api.example.com'] });
-  assert.throws(() => closeHypothesisIn(g, node.id, { status: 'refuted', reason: '' }), /reason is required/);
+  assert.throws(() => closeHypothesisIn(g, node.id, { status: 'refuted', reason: '' }), /concrete reason/);
   assert.throws(() => closeHypothesisIn(g, node.id, { status: 'open', reason: 'nope nope' }), /Closing status/);
-  const closed = closeHypothesisIn(g, node.id, { status: 'refuted', reason: 'internal URL refused with 400 twice' });
+  const closed = closeHypothesisIn(g, node.id, { status: 'refuted', reason: 'internal URL refused with 400 on both probes; SSRF did not occur' });
   assert.equal(closed.changed, true);
   assert.equal(node.status, 'refuted');
-  const reclose = closeHypothesisIn(g, node.id, { status: 'confirmed', reason: 'changed my mind' });
+  const reclose = closeHypothesisIn(g, node.id, { status: 'confirmed', reason: 'changed my mind after re-reading the earlier test evidence', evidenceRefs: ['ev-1'] });
   assert.equal(reclose.changed, false);
   assert.equal(node.status, 'refuted');
-  assert.throws(() => reopenHypothesisIn(g, node.id, { reason: '' }), /reason is required/);
-  reopenHypothesisIn(g, node.id, { reason: 'new redirect parameter found' });
+  assert.throws(() => reopenHypothesisIn(g, node.id, { reason: '' }), /concrete reason/);
+  reopenHypothesisIn(g, node.id, { reason: 'new redirect parameter found on the login route' });
   assert.equal(node.status, 'open');
   assert.equal(node.ledger.length, 3, 'open + close + reopen all recorded');
 });
@@ -153,7 +153,7 @@ test('brief + guard: compact, bounded, complete only when frontier resolved and 
   guard = guardState(g, { phase: 2 });
   assert.equal(guard.frontier.complete, true);
   assert.equal(guard.complete, false, 'open hypothesis still blocks completion');
-  closeHypothesisIn(g, node.id, { status: 'refuted', reason: 'lockout after 5 attempts' });
+  closeHypothesisIn(g, node.id, { status: 'refuted', reason: 'lockout after 5 attempts on the login form; rate limit exists' });
   assert.equal(guardState(g, { phase: 2 }).complete, true);
   const brief = graphBrief(g, { phase: 2, maxChars: 300 });
   assert.ok(brief.length <= 300);
@@ -172,7 +172,7 @@ test('persistence: per-user/per-hunt file, locked wrappers round-trip', async ()
   let guard = await guardStateFor(USER, chatId, { phase: 1 });
   assert.equal(guard.openHypothesisCount, 1);
   assert.ok(guard.frontier.tested >= 1);
-  await closeHypothesis(USER, chatId, node.id, { status: 'confirmed', reason: 'B got A profile JSON, retested' });
+  await closeHypothesis(USER, chatId, node.id, { status: 'confirmed', reason: 'B got A profile JSON and the retest reproduced it again', evidenceRefs: ['ev-1'] });
   guard = await guardStateFor(USER, chatId, { phase: 1 });
   assert.equal(guard.openHypothesisCount, 0);
   const loaded = await loadGraph(USER, chatId);
@@ -228,13 +228,13 @@ test('frontier policy: close requires a reason and a selector; tested cells are 
   const g = emptyGraph('c1');
   upsertAssetIn(g, 'https://api.example.com/login');
   freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['xss'], actors: ['unauth', 'A'] });
-  assert.throws(() => closeFrontierCellsIn(g, { actor: 'A', reason: '' }), /reason is required/);
-  assert.throws(() => closeFrontierCellsIn(g, { reason: 'closing everything because done' }), /without a selector/);
-  assert.throws(() => closeFrontierCellsIn(g, { actor: 'admin', reason: 'no admin account' }), /Unknown actor/);
-  assert.throws(() => closeFrontierCellsIn(g, { actor: 'A', status: 'tested', reason: 'trust me' }), /only be closed as blocked or skipped/);
+  assert.throws(() => closeFrontierCellsIn(g, { actor: 'A', reason: '' }), /concrete reason/);
+  assert.throws(() => closeFrontierCellsIn(g, { reason: 'closing everything because the hunt looks done now' }), /without a selector/);
+  assert.throws(() => closeFrontierCellsIn(g, { actor: 'admin', reason: 'no admin account was provided for this hunt at all' }), /Unknown actor/);
+  assert.throws(() => closeFrontierCellsIn(g, { actor: 'A', status: 'tested', reason: 'trust me, this group was definitely tested earlier' }), /only be closed as blocked or skipped/);
 
   recordTestIn(g, { assetKey: 'host:api.example.com', riskFamily: 'xss', actor: 'unauth', outcome: 'no-issue' });
-  const out = closeFrontierCellsIn(g, { asset: 'api.example.com', reason: 'host retired mid-hunt, DNS gone' });
+  const out = closeFrontierCellsIn(g, { asset: 'api.example.com', riskFamily: 'xss', reason: 'host retired mid-hunt and DNS no longer resolves for this asset' });
   assert.equal(out.matched, 2);
   assert.equal(out.closed, 1, 'only the untested cell closes');
   assert.equal(out.testedUntouched, 1, 'tested work stays tested');
@@ -242,7 +242,7 @@ test('frontier policy: close requires a reason and a selector; tested cells are 
   assert.equal(g.cells['host:api.example.com|xss|unauth'].closeReason, null);
 
   // First recorded reason wins.
-  const again = closeFrontierCellsIn(g, { actor: 'A', reason: 'a different story' });
+  const again = closeFrontierCellsIn(g, { actor: 'A', reason: 'a different story about why this actor group was not tested' });
   assert.equal(again.alreadyClosed, 1);
   assert.match(g.cells['host:api.example.com|xss|A'].closeReason, /host retired/);
 });
@@ -263,7 +263,7 @@ test('frontier policy: legacy reason-less closes do not complete; reason backfil
   assert.equal(frontierBlocksCompletion(status), true);
   assert.equal(status.next[0].status, 'skipped', 'nudge surface names the unexplained close');
 
-  const out = closeFrontierCellsIn(g, { asset: 'api.example.com', reason: 'no reflected-input surface on this host' });
+  const out = closeFrontierCellsIn(g, { asset: 'api.example.com', riskFamily: 'xss', reason: 'no reflected-input surface exists anywhere on this host asset' });
   assert.equal(out.backfilled, 1);
   status = frontierStatus(g, { phase: 1 });
   assert.equal(status.complete, true);
@@ -277,10 +277,10 @@ test('frontier policy: no frozen frontier keeps old semantics; hypotheses still 
   upsertAssetIn(g, 'https://api.example.com/login');
   freezePhaseIn(g, { phase: 1, assetKeys: ['host:api.example.com'], riskFamilies: ['xss'], actors: ['unauth'] });
   const { node } = addNodeIn(g, { kind: 'hypothesis', text: 'reflected q param', anchors: ['api.example.com'] });
-  closeFrontierCellsIn(g, { actor: 'unauth', reason: 'static host, no parameters anywhere' });
+  recordTestIn(g, { assetKey: 'host:api.example.com', riskFamily: 'xss', actor: 'unauth', outcome: 'no-issue' });
   assert.equal(frontierStatus(g, { phase: 1 }).complete, true);
   assert.equal(guardState(g, { phase: 1 }).complete, false, 'open hypothesis still blocks on its own');
-  closeHypothesisIn(g, node.id, { status: 'refuted', reason: 'q is encoded on every route' });
+  closeHypothesisIn(g, node.id, { status: 'refuted', reason: 'q is encoded on every route tested; reflection did not occur' });
   assert.equal(guardState(g, { phase: 1 }).complete, true);
 });
 
@@ -290,7 +290,7 @@ test('frontier policy: host selector closes endpoint cells; phase scope is respe
   freezePhaseIn(g, { phase: 1, riskFamilies: ['access-control'], actors: ['B'] });
   // host + endpoint assets => 2 cells.
   assert.equal(frontierStatus(g, { phase: 1 }).total, 2);
-  const out = closeFrontierCellsIn(g, { phase: 1, asset: 'api.example.com', status: 'blocked', reason: 'bot wall 403 on every probe' });
+  const out = closeFrontierCellsIn(g, { phase: 1, asset: 'api.example.com', actor: 'B', status: 'blocked', reason: 'bot wall 403 captcha on every probe of this asset surface', evidenceRefs: ['ev-1', 'ev-2'], closeEvidence: { validatedBy: 'code', artefactIds: ['ev-1', 'ev-2'], signals: ['status-403'] } });
   assert.equal(out.closed, 2, 'host group includes its endpoint cells');
   assert.equal(frontierStatus(g, { phase: 1 }).complete, true);
 
@@ -305,7 +305,7 @@ test('frontier policy: host selector closes endpoint cells; phase scope is respe
   // Persistence wrapper round-trips through the locked file store.
   const chatId = chat();
   await freezePhase(USER, chatId, { phase: 1, assetKeys: [], riskFamilies: ['xss'], actors: ['unauth'] }).catch(() => null);
-  const persisted = await closeFrontierCells(USER, chatId, { actor: 'B', reason: 'no account B in this hunt' });
+  const persisted = await closeFrontierCells(USER, chatId, { actor: 'B', reason: 'no account B was provided for this hunt at all' });
   assert.equal(persisted.matched, 0, 'no cells frozen yet: honest zero, no invented close');
 });
 

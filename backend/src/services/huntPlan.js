@@ -154,6 +154,78 @@ function boundedPush(list, entry, cap) {
 const asArray = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]);
 const countOf = (v) => (Array.isArray(v) ? v.length : Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
 
+/**
+ * Truncation accounting (Cycle 15): nothing a cap refuses or a ring drops
+ * is silent. Unadmitted work BLOCKS completion until admitted/resolved;
+ * dropped audit entries carry an aggregate count + reason. Distinct
+ * unadmitted entries are bounded; overflow aggregates by kind and also
+ * blocks (it is still unaccounted work, just summarised).
+ */
+export const TRUNCATION_CAPS = Object.freeze({ unadmittedEntries: 200, droppedKinds: 100, tombstoneHashes: 5000 });
+export function ensureTruncation(owner) {
+  if (!owner.truncation || typeof owner.truncation !== 'object') owner.truncation = { unadmitted: [], dropped: [], overflow: {} };
+  const t = owner.truncation;
+  if (!Array.isArray(t.unadmitted)) t.unadmitted = [];
+  if (!Array.isArray(t.dropped)) t.dropped = [];
+  if (!t.overflow || typeof t.overflow !== 'object') t.overflow = {};
+  return t;
+}
+export function recordUnadmitted(owner, kind, key, reason, { at = null } = {}) {
+  if (!owner || typeof owner !== 'object') return null;
+  const t = ensureTruncation(owner);
+  const k = clean(kind, 60) || 'unknown';
+  const id = clean(key, 300) || k;
+  const ts = nowIso(at);
+  const existing = t.unadmitted.find((e) => e.kind === k && e.key === id);
+  if (existing) { existing.count = (existing.count ?? 1) + 1; existing.lastAt = ts; existing.reason = clean(reason, 300) || existing.reason; return existing; }
+  if (t.unadmitted.length >= TRUNCATION_CAPS.unadmittedEntries) {
+    t.overflow[k] = (t.overflow[k] ?? 0) + 1;
+    return null;
+  }
+  const entry = { kind: k, key: id, count: 1, reason: clean(reason, 300) || 'cap reached', firstAt: ts, lastAt: ts };
+  t.unadmitted.push(entry);
+  return entry;
+}
+export function clearUnadmitted(owner, kind, key) {
+  if (!owner?.truncation) return false;
+  const t = ensureTruncation(owner);
+  const before = t.unadmitted.length;
+  t.unadmitted = t.unadmitted.filter((e) => !(e.kind === kind && e.key === clean(key, 300)));
+  return t.unadmitted.length !== before;
+}
+export function recordPlanDropped(owner, kind, count, reason, { at = null } = {}) {
+  if (!owner || typeof owner !== 'object' || !(count > 0)) return null;
+  const t = ensureTruncation(owner);
+  const k = clean(kind, 60) || 'unknown';
+  const existing = t.dropped.find((e) => e.kind === k);
+  if (existing) {
+    existing.count += count; existing.reason = clean(reason, 300) || existing.reason; existing.lastAt = nowIso(at);
+    return existing;
+  }
+  if (t.dropped.length >= TRUNCATION_CAPS.droppedKinds) {
+    t.overflow[`dropped:${k}`] = (t.overflow[`dropped:${k}`] ?? 0) + count;
+    return null;
+  }
+  const entry = { kind: k, count, reason: clean(reason, 300) || 'ring cap', lastAt: nowIso(at) };
+  t.dropped.push(entry);
+  return entry;
+}
+/** Total unadmitted (entries + overflow) across truncation ledgers. */
+export function unadmittedTotal(...owners) {
+  let total = 0;
+  const byKind = {};
+  for (const owner of owners) {
+    const t = owner?.truncation ?? owner;
+    if (!t || typeof t !== 'object') continue;
+    for (const e of asArray(t.unadmitted)) { total += 1; byKind[e.kind] = (byKind[e.kind] ?? 0) + 1; }
+    for (const [k, v] of Object.entries(t.overflow ?? {})) {
+      if (k.startsWith('dropped:')) continue;
+      total += countOf(v); byKind[k] = (byKind[k] ?? 0) + countOf(v);
+    }
+  }
+  return { total, byKind };
+}
+
 // ---------------------------------------------------------------------------
 // Plan document shape
 // ---------------------------------------------------------------------------
@@ -171,6 +243,13 @@ export function emptyPlan() {
     supervisor: null, // Cycle 9 supervisor state (huntSupervisor.ensureSupervisor)
     workers: {}, // Cycle 10 dynamic pool registry (huntPool.ensureWorkers)
     replan: null, // Cycle 11 LLM planner replan + epoch widen (huntReplan.ensureReplan)
+    // Cycle 15 completion truth: cap/truncation accounting, fair planner
+    // cursors, explicit scope exclusions, tombstone hashes that survive
+    // ledger ring-trimming.
+    truncation: { unadmitted: [], dropped: [], overflow: {} },
+    plannerCursors: {},
+    scopeExclusions: [],
+    tombstoneHashes: [],
   };
 }
 
@@ -193,8 +272,21 @@ export function ensurePlan(plan) {
   if (p.supervisor != null && typeof p.supervisor !== 'object') p.supervisor = null;
   if (!p.workers || typeof p.workers !== 'object' || Array.isArray(p.workers)) p.workers = {};
   if (p.replan != null && typeof p.replan !== 'object') p.replan = null;
-  if (p.reviews.length > PLAN_CAPS.reviews) p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
-  if (p.ledger.length > PLAN_CAPS.ledger) p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
+  if (!p.truncation || typeof p.truncation !== 'object') p.truncation = { unadmitted: [], dropped: [], overflow: {} };
+  if (!Array.isArray(p.truncation.unadmitted)) p.truncation.unadmitted = [];
+  if (!Array.isArray(p.truncation.dropped)) p.truncation.dropped = [];
+  if (!p.truncation.overflow || typeof p.truncation.overflow !== 'object') p.truncation.overflow = {};
+  if (!p.plannerCursors || typeof p.plannerCursors !== 'object') p.plannerCursors = {};
+  if (!Array.isArray(p.scopeExclusions)) p.scopeExclusions = [];
+  if (!Array.isArray(p.tombstoneHashes)) p.tombstoneHashes = [];
+  if (p.reviews.length > PLAN_CAPS.reviews) {
+    recordPlanDropped(p, 'reviews', p.reviews.length - PLAN_CAPS.reviews, 'review ring cap; decision preserved on intent.reviewDecision');
+    p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
+  }
+  if (p.ledger.length > PLAN_CAPS.ledger) {
+    recordPlanDropped(p, 'ledger', p.ledger.length - PLAN_CAPS.ledger, 'ledger ring cap; dedup preserved as tombstone hashes');
+    p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
+  }
   return p;
 }
 
@@ -388,8 +480,22 @@ function ledgerEntryFor(intent, at, reason = null) {
 
 function recordLedger(plan, intent, at, reason = null) {
   const p = ensurePlan(plan);
+  // Tombstone hash survives ledger ring-trimming, so dropped/refuted work
+  // is never regenerated just because its ledger entry aged out.
+  if (intent.status === 'dropped' || intent.result?.outcome === 'refuted') {
+    const h = hash(intent.dedupKey).slice(0, 24);
+    if (!p.tombstoneHashes.includes(h)) {
+      if (p.tombstoneHashes.length >= TRUNCATION_CAPS.tombstoneHashes) {
+        recordUnadmitted(p, 'tombstone-hash', h, 'tombstone hash cap reached; dropped/refuted dedup memory full', { at });
+      } else p.tombstoneHashes.push(h);
+    }
+  }
   if (p.ledger.some((e) => e.intentId === intent.id && e.status === intent.status)) return;
+  const before = p.ledger.length;
   boundedPush(p.ledger, ledgerEntryFor(intent, at, reason), PLAN_CAPS.ledger);
+  if (before >= PLAN_CAPS.ledger) {
+    recordPlanDropped(p, 'ledger', 1, 'ledger ring cap; dedup preserved as tombstone hashes', { at });
+  }
 }
 
 /**
@@ -401,13 +507,22 @@ function recordLedger(plan, intent, at, reason = null) {
  */
 export function prunePlan(plan, { at = null } = {}) {
   const p = ensurePlan(plan);
+  let historyDropped = 0;
   for (const intent of Object.values(p.intents)) {
     if (Array.isArray(intent.history) && intent.history.length > PLAN_CAPS.historyPerIntent) {
+      historyDropped += intent.history.length - PLAN_CAPS.historyPerIntent;
       intent.history.splice(0, intent.history.length - PLAN_CAPS.historyPerIntent);
     }
   }
-  if (p.reviews.length > PLAN_CAPS.reviews) p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
-  if (p.ledger.length > PLAN_CAPS.ledger) p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
+  if (historyDropped) recordPlanDropped(p, 'intent-history', historyDropped, 'per-intent history ring cap; latest transitions kept', { at });
+  if (p.reviews.length > PLAN_CAPS.reviews) {
+    recordPlanDropped(p, 'reviews', p.reviews.length - PLAN_CAPS.reviews, 'review ring cap; decision preserved on intent.reviewDecision', { at });
+    p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
+  }
+  if (p.ledger.length > PLAN_CAPS.ledger) {
+    recordPlanDropped(p, 'ledger', p.ledger.length - PLAN_CAPS.ledger, 'ledger ring cap; dedup preserved as tombstone hashes', { at });
+    p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
+  }
   let pruned = 0;
   const excess = Object.keys(p.intents).length - PLAN_CAPS.intents;
   if (excess > 0) {
@@ -436,8 +551,14 @@ export function prunePlan(plan, { at = null } = {}) {
 
 function requireReason(reason, action) {
   const text = clean(reason, 500);
-  if (text.length < 3) throw errors.validation(`A reason is required to ${action} an intent`);
+  // Concrete, not a token: "hard" / "done" / "n/a" never waive work.
+  if (text.length < 20) throw errors.validation(`A concrete reason (20+ chars) is required to ${action} an intent`);
   return text;
+}
+/** Concrete close/waiver reason shared by completion accounting. */
+export function concreteReason(value, min = 20) {
+  const text = clean(value, 500);
+  return text.length >= min && !/^(n\/?a|none|done|hard|blocked|skipped|no|yes|ok)[.! ]*$/i.test(text);
 }
 
 /**
@@ -548,13 +669,23 @@ export function transitionIntent(planOrIntent, intentIdOrTo, toOrOpts = {}, mayb
   intent.status = to;
   intent.updatedAt = ts;
   if (!Array.isArray(intent.history)) intent.history = [];
+  if (Array.isArray(intent.history) && intent.history.length >= PLAN_CAPS.historyPerIntent && plan) {
+    recordPlanDropped(plan, 'intent-history', 1, 'per-intent history ring cap; latest transitions kept', { at: ts });
+  }
   boundedPush(intent.history, { at: ts, from, to, by, reason }, PLAN_CAPS.historyPerIntent);
 
+  if (to === 'accepted' || to === 'rejected') {
+    intent.reviewDecision = { decision: to, at: ts, by, reason };
+  }
   if (plan && (to === 'accepted' || to === 'rejected')) {
+    const beforeReviews = plan.reviews.length;
     boundedPush(plan.reviews, {
       intentId: intent.id, at: ts, by, decision: to, reason,
       resultOutcome: intent.result?.outcome ?? null,
     }, PLAN_CAPS.reviews);
+    if (beforeReviews >= PLAN_CAPS.reviews) {
+      recordPlanDropped(plan, 'reviews', 1, 'review ring cap; decision preserved on intent.reviewDecision', { at: ts });
+    }
   }
   if (plan && (to === 'dropped' || intent.result?.outcome === 'refuted')) {
     recordLedger(plan, intent, ts, reason);
@@ -591,6 +722,29 @@ function findingRefOf(f) {
   const id = f?.fingerprint ?? f?.id ?? null;
   return id ? { store: 'finding', id: String(id) } : null;
 }
+/**
+ * A candidate is carried only with a CONCRETE blocker (40+ chars naming
+ * what prevents the blind pair) and never after a FAILED blind check:
+ * a failed pair refutes/downgrades, it does not waive. "abc" carries
+ * nothing. Shared by planner generation and the completion predicate.
+ */
+export function candidateCarried(f) {
+  const raw = f?.carried ?? f?.carriedCandidate ?? null;
+  const reason = clean(
+    (raw && typeof raw === 'object' ? raw.reason : null)
+    ?? f?.carriedReason ?? f?.blindCarriedReason ?? f?.carriedWithReason, 500);
+  const blind = f?.blindCheck?.outcome ?? f?.blindOutcome ?? raw?.blindOutcome ?? null;
+  if (blind === 'failed' || blind === 'passed') return false;
+  if (reason.length < 40) return false;
+  return /(account|credential|vault|marker|control|evidence|actor|access|blocked|cannot|gate|approval|session|object)/i.test(reason);
+}
+export function candidateResolved(f) {
+  if (findingClass(f) !== 'evidence-candidate') return true;
+  const blind = f?.blindCheck?.outcome ?? f?.blindOutcome ?? null;
+  if (blind === 'passed') return true;
+  if (blind === 'failed') return false; // failed blind = unresolved, always
+  return candidateCarried(f);
+}
 function anchorOf(target) {
   const t = clean(target, 300);
   return t ? [t] : [];
@@ -607,7 +761,7 @@ function candidatePartials(sources) {
 
   // Frontier next cells (frontierStatus with priorityContext upstream).
   const frontierNext = asArray(sources.frontierNext ?? sources.frontier?.next ?? sources.frontierStatus?.next);
-  for (const cell of frontierNext.slice(0, 32)) {
+  for (const cell of frontierNext) {
     if (!cell?.key && !cell?.assetKey) continue;
     const family = clean(cell.riskFamily ?? cell.family, 80).toLowerCase() || 'general';
     const actor = clean(cell.actor, 40) || 'unauth';
@@ -633,7 +787,7 @@ function candidatePartials(sources) {
   // Authz matrix next cells. Leak -> blind (blind feeder rides along);
   // suspected/unknown -> authz-cell differential work.
   const authzNext = asArray(sources.authzNext ?? sources.authz?.next);
-  for (const cell of authzNext.slice(0, 16)) {
+  for (const cell of authzNext) {
     if (!cell?.resourceKey) continue;
     const actor = clean(cell.actor, 40) || 'unauth';
     const target = `${clean(cell.host, 160)}${clean(cell.pathTemplate, 200)}`;
@@ -686,7 +840,7 @@ function candidatePartials(sources) {
   // Extracted open leads (huntLeads store).
   const extracted = asArray(sources.extractedLeads ?? sources.leads)
     .filter((l) => l && (l.status == null || l.status === 'open'));
-  for (const lead of extracted.slice(0, 32)) {
+  for (const lead of extracted) {
     const mutationByKind = {
       endpoint: 'fetch the endpoint then mutate one parameter header or method',
       url: 'fetch the url then mutate one parameter header or method',
@@ -717,7 +871,7 @@ function candidatePartials(sources) {
   // counted by the guard this cycle; the predicate already blocks on them.
   const board = asArray(sources.boardLeads)
     .filter((l) => l && ['open', 'assigned', 'escalated'].includes(l.status ?? 'open'));
-  for (const lead of board.slice(0, 32)) {
+  for (const lead of board) {
     push({
       kind: 'lead', source: 'lead-board',
       title: clean(lead.title, 200) || `Board lead on ${clean(lead.target, 160)}`,
@@ -750,7 +904,7 @@ function candidatePartials(sources) {
     ...asArray(sources.graphHypotheses).map((h) => ({ h, store: 'graph' })),
     ...asArray(sources.logHypotheses ?? sources.hypotheses).map((h) => ({ h, store: 'log' })),
   ].filter(({ h }) => h && (h.status == null || h.status === 'open'));
-  for (const { h, store } of hypotheses.slice(0, 32)) {
+  for (const { h, store } of hypotheses) {
     const text = clean(h.text ?? h.hypothesis, 500);
     if (!text) continue;
     const anchors = cleanList(h.anchors ?? anchorOf(h.target), 20, 300);
@@ -776,10 +930,10 @@ function candidatePartials(sources) {
   // get_playbook alone never satisfies a coverage intent (the audit's
   // shallow-coverage finding, encoded in the criteria).
   const coverage = sources.coverage ?? sources.coverageStatus ?? null;
-  const candidates = asArray(sources.coverageCandidates ?? coverage?.candidates
+  const candidates = asArray(sources.coverageCandidates ?? coverage?.plannerCandidates ?? coverage?.candidates
     ?? (coverage?.next ? [coverage.next] : []))
     .filter((c) => c && !c.covered && !c.blocked && !c.refused);
-  for (const item of candidates.slice(0, 16)) {
+  for (const item of candidates) {
     const tools = cleanList(item.tools, 12, 60).filter((t) => TESTING_TOOLS.includes(t));
     push({
       kind: 'coverage', source: 'coverage',
@@ -788,11 +942,11 @@ function candidatePartials(sources) {
       anchors: anchorOf(item.asset),
       playbookId: item.playbookId || null,
       family: item.family || null,
-      mutation: `run the ${clean(item.playbookId, 80)} checks against ${clean(item.asset, 160)} with a testing tool`,
+      mutation: `run the ${clean(item.playbookId, 80)} checks against ${clean(item.asset, 160)}: consult the playbook, then two distinct family-relevant tests (mutate input/header/method/auth as its checks require)`,
       expectedSignal: 'a check produces an interesting response, or every check is a clean negative',
       successCriteria: [
-        `playbook consulted AND a testing tool (${(tools.length ? tools : TESTING_TOOLS.slice(0, 4)).join(' / ')}) run against the asset`,
-        'get_playbook alone does NOT satisfy this intent',
+        `playbook consulted AND at least two distinct family-relevant tests (${(tools.length ? tools : TESTING_TOOLS.slice(0, 4)).join(' / ')}) run against the asset after the consult`,
+        'get_playbook alone, or consult + one generic fetch, does NOT satisfy this intent',
         'interesting responses recorded as leads/hypotheses with evidence',
       ],
       evidenceRequired: ['testing tool result against the asset (not a playbook read)'],
@@ -803,7 +957,7 @@ function candidatePartials(sources) {
 
   // Findings: candidate -> blind, legacy -> evidence upgrade, suspected ->
   // verify, evidence-verified + open lead -> chain.
-  const findings = asArray(sources.findings).slice(0, 32);
+  const findings = asArray(sources.findings);
   const confirmed = [];
   for (const f of findings) {
     if (!f || f.kind === 'observation') continue;
@@ -814,7 +968,7 @@ function candidatePartials(sources) {
       // A candidate carried with a recorded reason (blind attempted and
       // unresolved) is predicate-resolved; regenerating blind work for
       // it would loop the hunt on a known dead end (Cycle 11).
-      if (clean(f.carriedReason ?? f.blindCarriedReason ?? f.carriedWithReason, 500).length >= 3) continue;
+      if (candidateCarried(f)) continue;
       push({
         kind: 'blind', source: 'finding-candidate',
         title: `Blind-check candidate: ${title}`,
@@ -826,7 +980,7 @@ function candidatePartials(sources) {
         expectedSignal: 'marker present in treatment, absent from the code-built control',
         successCriteria: [
           'blind pair run and outcome recorded (passed promotes, failed refutes/downgrades)',
-          'or candidate carried with a concrete reason why blind cannot run yet',
+          'or candidate carried with a concrete blocker (40+ chars naming account/marker/control/evidence gate); a failed blind pair never carries',
         ],
         evidenceRequired: ['bound captured evidence', 'blind treatment/control evidence pair'],
         priorityScore: 95,
@@ -871,12 +1025,18 @@ function candidatePartials(sources) {
   }
   // Chain: a confirmed finding plus an open lead may combine into bigger
   // impact. Board leads first (escalated before open), then extracted.
-  const chainLeads = [
+  const page = Math.max(0, Math.round(Number(sources.pageOffset) || 0));
+  const rotate = (list, n) => {
+    if (!list.length) return [];
+    const start = (page * n) % list.length;
+    return Array.from({ length: Math.min(n, list.length) }, (_, i) => list[(start + i) % list.length]);
+  };
+  const chainLeads = rotate([
     ...board.filter((l) => l.status === 'escalated'),
     ...board.filter((l) => l.status !== 'escalated'),
     ...extracted,
-  ].slice(0, 3);
-  for (const f of confirmed.slice(0, 8)) {
+  ], 3);
+  for (const f of rotate(confirmed, 8)) {
     for (const lead of chainLeads) {
       const leadTitle = clean(lead.title ?? lead.detail, 140) || clean(lead.target, 140);
       push({
@@ -911,15 +1071,15 @@ function candidatePartials(sources) {
       chainPairs.push({ a: confirmed[i], b: confirmed[j], via: 'confirmed-finding' });
     }
   }
-  for (const f of confirmed.slice(0, 4)) {
-    for (const cell of authzNext.filter((c) => c.state === 'leak' || c.state === 'suspected').slice(0, 2)) {
+  for (const f of rotate(confirmed, 4)) {
+    for (const cell of rotate(authzNext.filter((c) => c.state === 'leak' || c.state === 'suspected'), 2)) {
       chainPairs.push({ a: f, authzCell: cell, via: `authz-${cell.state}` });
     }
-    for (const { h } of hypotheses.slice(0, 2)) {
+    for (const { h } of rotate(hypotheses, 2)) {
       chainPairs.push({ a: f, hypothesisNode: h, via: 'open-hypothesis' });
     }
   }
-  for (const pair of chainPairs.slice(0, 12)) {
+  for (const pair of rotate(chainPairs, 12)) {
     const f = pair.a;
     if (pair.b) {
       push({
@@ -984,6 +1144,53 @@ function candidatePartials(sources) {
     }
   }
 
+  // Non-web scope assets (Cycle 15): explicit obligations, never silent
+  // skips. Work = test by appropriate means or record an explicit
+  // exclusion (basis + concrete reason) in plan.scopeExclusions.
+  const accounting = coverage?.scopeAccounting ?? sources.scopeAccounting ?? null;
+  const excludedIds = new Set(asArray(sources.scopeExclusions ?? coverage?.excludedAssets)
+    .map((e) => String(e?.identifier ?? e?.asset ?? e)));
+  for (const asset of asArray(accounting?.nonWebAssets)) {
+    const identifier = clean(asset?.identifier ?? asset, 300);
+    if (!identifier || excludedIds.has(identifier)) continue;
+    push({
+      kind: 'recon-widen', source: 'nonweb-asset',
+      title: `Account for non-web asset ${identifier} (${clean(asset?.assetType, 40) || 'other'})`,
+      hypothesis: `${identifier} has testable surface reachable with appropriate tooling, or a recorded exclusion applies`,
+      anchors: anchorOf(identifier),
+      sourceRef: { store: 'scope', id: `nonweb:${identifier}` },
+      mutation: `assess ${identifier} with asset-appropriate tooling or record an explicit exclusion with basis and concrete reason`,
+      expectedSignal: 'asset tested, or plan.scopeExclusions carries a concrete recorded exclusion for it',
+      successCriteria: [
+        'non-web asset tested by appropriate means, or explicit recorded exclusion (basis + 40+ char reason)',
+        'silently ignoring a non-web in-scope asset never completes the hunt',
+      ],
+      evidenceRequired: ['tool result for the asset, or the recorded exclusion entry'],
+      priorityScore: 58,
+      priorityReasons: ['nonweb-unaccounted'],
+    });
+  }
+  // Unadmitted truncation (Cycle 15): cap-refused work gets a widen/
+  // rotation intent instead of vanishing from the plan.
+  for (const entry of asArray(sources.truncationUnadmitted)) {
+    const kind = clean(entry?.kind, 60) || 'unknown';
+    const key = clean(entry?.key, 300);
+    if (!key) continue;
+    push({
+      kind: 'recon-widen', source: 'truncation-unadmitted',
+      title: `Admit or account for cap-refused ${kind}: ${key.slice(0, 120)}`,
+      hypothesis: `Cap-refused ${kind} work (${key.slice(0, 120)}) becomes admittable after rotation/compaction, or is explicitly accounted`,
+      anchors: anchorOf(key.includes('.') ? key : (sources.scopeAssets?.[0] ?? key)),
+      sourceRef: { store: 'truncation', id: `${kind}:${key}`.slice(0, 160) },
+      mutation: `rotate or compact accounted work so ${kind} ${key.slice(0, 120)} is admitted, then test it`,
+      expectedSignal: 'unadmitted entry cleared by admission, or hunt ends scope-exhausted honestly (never completed)',
+      successCriteria: ['unadmitted truncation entry admitted and worked, or explicitly accounted with a concrete reason'],
+      evidenceRequired: ['graph/plan state showing the entry admitted or accounted'],
+      priorityScore: 62,
+      priorityReasons: ['truncation-unadmitted'],
+    });
+  }
+
   // Recon widen: explicit signal only (the supervisor/guard decides when
   // the known surface is exhausted; the planner never widens endlessly).
   const widen = sources.reconWiden ?? sources.widen ?? null;
@@ -1033,7 +1240,7 @@ function candidatePartials(sources) {
 
   // Explicit proposed intents (a future LLM planner's proposals land here
   // and get the same dedup/caps/lifecycle as deterministic ones).
-  for (const proposed of asArray(sources.proposedIntents).slice(0, 32)) {
+  for (const proposed of asArray(sources.proposedIntents)) {
     if (!proposed || !INTENT_KINDS.includes(proposed.kind)) continue;
     push({ ...proposed, source: proposed.source ?? 'proposed' });
   }
@@ -1063,10 +1270,34 @@ export function generateIntents(sources = {}, { plan = null, epoch = null, at = 
         : p ? p.epoch : 0;
   if (p && planEpoch > p.epoch) p.epoch = planEpoch;
 
-  const partials = candidatePartials(sources ?? {})
-    .map((partial, index) => ({ partial, index, score: clampScore(partial.priorityScore, KIND_BASE_PRIORITY[partial.kind] ?? 50) }))
-    .sort((a, b) => b.score - a.score || a.index - b.index)
-    .map(({ partial }) => partial);
+  // Fair admission (Cycle 15): priority within kind, round-robin across
+  // kinds, per-kind cursor rotation across generations. Findings >32 (or
+  // leads/hypotheses/authz/coverage) can no longer starve behind the
+  // first slice or behind higher-priority kinds forever.
+  const scored = candidatePartials(sources ?? {})
+    .map((partial, index) => ({ partial, index, score: clampScore(partial.priorityScore, KIND_BASE_PRIORITY[partial.kind] ?? 50) }));
+  const byKindGroups = new Map();
+  for (const entry of scored) {
+    if (!byKindGroups.has(entry.partial.kind)) byKindGroups.set(entry.partial.kind, []);
+    byKindGroups.get(entry.partial.kind).push(entry);
+  }
+  for (const group of byKindGroups.values()) group.sort((a, b) => b.score - a.score || a.index - b.index);
+  const kindOrder = [...byKindGroups.keys()]
+    .sort((a, b) => (KIND_BASE_PRIORITY[b] ?? 50) - (KIND_BASE_PRIORITY[a] ?? 50) || a.localeCompare(b));
+  const queues = kindOrder.map((kind) => {
+    const group = byKindGroups.get(kind);
+    const cursor = p ? Math.max(0, Math.round(Number(p.plannerCursors[kind]) || 0)) % Math.max(1, group.length) : 0;
+    return { kind, items: [...group.slice(cursor), ...group.slice(0, cursor)], cursor, groupLength: group.length, taken: 0 };
+  });
+  const partials = [];
+  let remainingPartials = scored.length;
+  while (remainingPartials > 0) {
+    for (const q of queues) {
+      if (!q.items.length) continue;
+      partials.push(q.items.shift().partial);
+      remainingPartials -= 1;
+    }
+  }
 
   const existingByKey = new Map();
   if (p) {
@@ -1094,7 +1325,9 @@ export function generateIntents(sources = {}, { plan = null, epoch = null, at = 
     }
     seenBatch.add(dedupKey);
     const existing = existingByKey.get(dedupKey) ?? [];
-    const suppressor = existing.find(suppressesRegeneration);
+    const tombstoned = p && p.tombstoneHashes.includes(hash(dedupKey).slice(0, 24));
+    const suppressor = existing.find(suppressesRegeneration)
+      ?? (tombstoned ? { status: 'dropped' } : null);
     if (suppressor) {
       skipped.push({
         dedupKey, kind: partial.kind,
@@ -1121,18 +1354,62 @@ export function generateIntents(sources = {}, { plan = null, epoch = null, at = 
 
   const byKind = {};
   for (const intent of intents) byKind[intent.kind] = (byKind[intent.kind] ?? 0) + 1;
+  const skippedCap = skipped.filter((x) => x.reason === 'cap');
   if (p) {
-    p.lastReplan = {
-      at: ts, epoch: planEpoch, candidates: partials.length,
-      newIntents: intents.length, skipped: skipped.length, byKind,
-    };
-    if (sources.reconWiden ?? sources.widen) {
-      p.lastWiden = { at: ts, epoch: planEpoch, newIntents: widenNew };
+    // Advance cursors past admitted work so cap-skipped candidates lead
+    // the next generation instead of starving behind the same head.
+    for (const q of queues) {
+      const admitted = byKind[q.kind] ?? 0;
+      if (q.groupLength) p.plannerCursors[q.kind] = (q.cursor + admitted) % q.groupLength;
+    }
+    // Cap-refused candidates are unadmitted work: recorded, predicate-
+    // blocking, and cleared when a later generation admits them.
+    for (const entry of skippedCap) {
+      recordUnadmitted(p, 'intent-candidate', entry.dedupKey,
+        `planner admission cap (maxNew/intents) refused ${entry.kind} candidate`, { at: ts });
+    }
+    for (const intent of intents) clearUnadmitted(p, 'intent-candidate', intent.dedupKey);
+    // A cap-refused candidate whose source has since resolved (no longer
+    // generated at all) is no longer unadmitted work — prune it instead
+    // of blocking completion forever on a stale entry.
+    const capKeys = new Set(skippedCap.map((x) => x.dedupKey));
+    for (const entry of [...(p.truncation?.unadmitted ?? [])]) {
+      if (entry.kind === 'intent-candidate' && !capKeys.has(entry.key) && !seenBatch.has(entry.key)) {
+        clearUnadmitted(p, 'intent-candidate', entry.key);
+      }
+    }
+    // Freshness stamps move only on real change (new work, cap state, or
+    // a new discovery watermark) — a guard read / repeat generation must
+    // not overwrite lastReplan/lastWiden and fake freshness.
+    const watermark = sources.discoveryWatermark ?? null;
+    const prev = p.lastReplan;
+    const changed = intents.length !== (prev?.newIntents ?? -1)
+      || partials.length !== (prev?.candidates ?? -1)
+      || skippedCap.length !== (prev?.skippedCap ?? 0)
+      || (watermark != null && watermark !== prev?.discoveryWatermark)
+      || !prev;
+    if (changed) {
+      p.lastReplan = {
+        at: ts, epoch: planEpoch, candidates: partials.length,
+        newIntents: intents.length, skipped: skipped.length,
+        skippedCap: skippedCap.length, byKind,
+        ...(watermark != null ? { discoveryWatermark: watermark } : {}),
+        ...(sources.latestDiscoveryAt ? { latestDiscoveryAt: sources.latestDiscoveryAt } : {}),
+      };
+    }
+    if ((sources.reconWiden ?? sources.widen) && (widenNew > 0 || !p.lastWiden
+      || (watermark != null && watermark !== p.lastWiden.discoveryWatermark))) {
+      p.lastWiden = {
+        at: ts, epoch: planEpoch, newIntents: widenNew,
+        ...(watermark != null ? { discoveryWatermark: watermark } : {}),
+        ...(sources.latestDiscoveryAt ? { latestDiscoveryAt: sources.latestDiscoveryAt } : {}),
+      };
     }
     prunePlan(p, { at: ts });
   }
   return {
     intents, skipped, candidates: partials.length, byKind,
+    skippedCap: skippedCap.length,
     summary: p ? planSummary(p) : null,
   };
 }
@@ -1162,19 +1439,20 @@ function epochsFromGraph(graph) {
       const cell = cells[k];
       if (!cell) return true;
       if (cell.status === 'tested') return false;
-      return !((cell.status === 'blocked' || cell.status === 'skipped')
-        && clean(cell.closeReason, 500).length >= 3);
+      if (!((cell.status === 'blocked' || cell.status === 'skipped')
+        && concreteReason(cell.closeReason, 40))) return true;
+      // A blocked close needs captured artefacts, not prose.
+      if (cell.status === 'blocked'
+        && !(asArray(cell.closeEvidenceRefs).filter(Boolean).length >= 1
+          || cell.closeEvidence?.validatedBy === 'code')) return true;
+      return false;
     }).length;
-    return { phase: phase.phase, total: phase.denominator ?? keys.length, unresolved };
+    return {
+      phase: phase.phase, total: phase.denominator ?? keys.length, unresolved,
+      truncatedAssetKeys: asArray(phase.truncatedAssetKeys),
+      assetKeys: asArray(phase.assetKeys),
+    };
   });
-}
-
-function candidateResolved(f) {
-  if (findingClass(f) !== 'evidence-candidate') return true;
-  const blind = f?.blindCheck?.outcome ?? f?.blindOutcome ?? null;
-  if (blind === 'passed' || blind === 'failed') return true;
-  const carried = clean(f?.carriedReason ?? f?.blindCarriedReason ?? f?.carriedWithReason, 500);
-  return carried.length >= 3;
 }
 
 /**
@@ -1213,8 +1491,37 @@ export function completionPredicate(state = {}) {
   } else if (!coverageComplete) {
     block('coverage-incomplete', countOf(coverage?.remaining), 'coverage checklist is not complete');
   }
-  if (scopeTotal <= 0 && coverageTotal <= 0) {
-    // Already covered by vacuous-scope; kept explicit in checks.
+  // Scope accounting (Cycle 15): the rotation window completing is not
+  // the scope completing. Over-cap assets, non-web assets without an
+  // explicit recorded exclusion, and invalid (unvalidated) skips all
+  // block — economics orders the window, it never decides membership.
+  const accounting = coverage?.scopeAccounting ?? s.scopeAccounting ?? null;
+  const skipped = coverage?.skipped ?? {};
+  const overCapAssets = asArray(accounting?.overCapAssets ?? skipped.overCapAssets);
+  const overCap = overCapAssets.length || countOf(accounting?.overCap ?? skipped.overCap);
+  if (overCap > 0) {
+    block('coverage-overcap-assets', overCap,
+      `${overCap} in-scope asset(s) beyond the coverage rotation window are unaccounted — resolve window assets so the window slides, then cover them`);
+  }
+  const nonWebAssets = asArray(accounting?.nonWebAssets ?? skipped.nonWebAssets);
+  const planForExclusions = s.plan && typeof s.plan === 'object' ? s.plan : null;
+  const exclusions = asArray(s.scopeExclusions ?? planForExclusions?.scopeExclusions ?? coverage?.excludedAssets);
+  const validExclusion = (e) => {
+    const id = clean(e?.identifier ?? e?.asset ?? e, 300);
+    return id && clean(e?.basis, 80).length >= 3 && clean(e?.reason, 500).length >= 40;
+  };
+  const excludedIds = new Set(exclusions.filter(validExclusion).map((e) => clean(e.identifier ?? e.asset, 300)));
+  const nonWebUnaccounted = nonWebAssets.length
+    ? nonWebAssets.filter((a) => !excludedIds.has(clean(a?.identifier ?? a, 300))).length
+    : Math.max(0, countOf(accounting?.nonWeb ?? skipped.nonWeb) - excludedIds.size);
+  if (nonWebUnaccounted > 0) {
+    block('nonweb-assets-unaccounted', nonWebUnaccounted,
+      `${nonWebUnaccounted} non-web in-scope asset(s) neither tested nor explicitly excluded (recorded exclusion needs basis + concrete reason)`);
+  }
+  const invalidSkips = countOf(coverage?.invalidSkips ?? s.invalidSkips);
+  if (invalidSkips > 0) {
+    block('coverage-invalid-skips', invalidSkips,
+      'blocked/refused coverage skips without code-validated evidence do not waive assets');
   }
 
   const epochs = asArray(s.frozenEpochs ?? s.epochs
@@ -1227,7 +1534,16 @@ export function completionPredicate(state = {}) {
     block('frozen-epochs-missing', 0, 'no frozen frontier epoch with a real denominator');
   } else if (!epochs.every(epochAccounted)) {
     block('frozen-epochs-unaccounted', frozenUnresolved,
-      'frozen frontier cells neither tested nor closed with a recorded reason');
+      'frozen frontier cells neither tested nor closed with a concrete, evidence-backed reason');
+  }
+  const phasedAssets = new Set(epochs.flatMap((e) => asArray(e?.assetKeys)));
+  const truncatedFrontier = [...new Set(epochs.flatMap((e) => asArray(e?.truncatedAssetKeys)))]
+    .filter((k) => !phasedAssets.has(k));
+  const truncatedFrontierCount = truncatedFrontier.length
+    || countOf(s.frontierTruncatedAssets ?? s.graph?.frontierTruncatedAssets);
+  if (truncatedFrontierCount > 0) {
+    block('frontier-truncated-assets', truncatedFrontierCount,
+      'assets truncated out of frozen frontier phases have not entered a later phase yet');
   }
 
   const authzOpen = countOf(s.authzOpen ?? s.authz?.count ?? s.authzBlockers?.count ?? s.authz);
@@ -1244,9 +1560,9 @@ export function completionPredicate(state = {}) {
     ?? asArray(s.hypotheses).filter((h) => h?.status == null || h.status === 'open'));
   if (hypothesesOpen > 0) block('hypotheses-open', hypothesesOpen, 'hypotheses still open');
 
-  const plan = s.plan && typeof s.plan === 'object' && s.plan.intents ? ensurePlan(s.plan) : null;
+  const plan = s.plan && typeof s.plan === 'object' && s.plan.intents ? s.plan : null;
   const active = s.activeIntents != null ? countOf(s.activeIntents)
-    : plan ? activeIntents(plan).length
+    : plan ? Object.values(plan.intents).filter((i) => ACTIVE_STATUSES.includes(i?.status)).length
       : asArray(s.intents).filter((i) => ACTIVE_STATUSES.includes(i?.status)).length;
   if (active > 0) block('active-intents', active, 'planner intents still active (queued/assigned/running/review/blocked/deferred/…)');
 
@@ -1254,7 +1570,7 @@ export function completionPredicate(state = {}) {
     + countOf(s.unresolvedCandidates);
   if (unresolvedCandidates > 0) {
     block('candidates-unresolved', unresolvedCandidates,
-      'evidence-candidates neither blind-resolved nor carried with a reason');
+      'evidence-candidates neither blind-passed nor carried with a concrete blocker (blind-failed never resolves)');
   }
 
   const lastWiden = s.lastWiden ?? plan?.lastWiden ?? null;
@@ -1266,6 +1582,42 @@ export function completionPredicate(state = {}) {
   } else if ((widenNew ?? 0) > 0 || (replanNew ?? 0) > 0) {
     block('widen-replan-new-work', (widenNew ?? 0) + (replanNew ?? 0),
       'the last widen/replan produced new intents — work them, then replan again');
+  }
+
+  // Freshness (Cycle 15): widen/replan must post-date the latest
+  // discovery. New endpoints/assets/findings after the last pass make
+  // it stale even when it produced zero intents at the time.
+  const latestDiscoveryAt = s.latestDiscoveryAt ?? s.discovery?.latestAt ?? null;
+  const discoveryWatermark = s.discoveryWatermark ?? s.discovery?.watermark ?? null;
+  const stale = (stamp) => {
+    if (!stamp) return false;
+    if (discoveryWatermark != null && stamp.discoveryWatermark != null) {
+      return stamp.discoveryWatermark !== discoveryWatermark;
+    }
+    if (latestDiscoveryAt && stamp.at) return String(latestDiscoveryAt) > String(stamp.at);
+    if (latestDiscoveryAt && stamp.latestDiscoveryAt) {
+      return String(latestDiscoveryAt) > String(stamp.latestDiscoveryAt);
+    }
+    return false;
+  };
+  if (stale(lastWiden) || stale(lastReplan)) {
+    block('widen-replan-stale', 1,
+      'new discovery landed after the last widen/replan — rerun widen/replan against the latest surface');
+  }
+  if ((lastReplan?.skippedCap ?? 0) > 0) {
+    block('planner-cap-skipped', countOf(lastReplan.skippedCap),
+      'planner admission cap refused candidates that are not yet admitted');
+  }
+
+  // Truncation (Cycle 15): unadmitted cap-refused work blocks; dropped
+  // audit material is accounted with reasons and does not block.
+  const truncationOwners = [plan, s.graph, s.authzMatrix, s.truncation, s.replanState]
+    .filter(Boolean);
+  const unadmitted = unadmittedTotal(...truncationOwners);
+  const unadmittedCount = unadmitted.total + countOf(s.unadmittedTruncation);
+  if (unadmittedCount > 0) {
+    block('truncation-unadmitted', unadmittedCount,
+      `cap-refused work is unadmitted (${Object.entries(unadmitted.byKind).map(([k, v]) => `${k}:${v}`).join(', ') || 'see truncation ledger'}) — admit it via rotation/compaction or end scope-exhausted, never completed`);
   }
 
   const reportWritten = s.reportWritten === true || s.report?.written === true;
@@ -1280,6 +1632,10 @@ export function completionPredicate(state = {}) {
       authzOpen, extractedOpen, boardOpen, hypothesesOpen,
       activeIntents: active, unresolvedCandidates,
       lastWidenNewIntents: widenNew, lastReplanNewIntents: replanNew,
+      overCap, nonWebUnaccounted, invalidSkips,
+      truncatedFrontierAssets: truncatedFrontierCount,
+      unadmittedTruncation: unadmittedCount,
+      widenReplanStale: stale(lastWiden) || stale(lastReplan),
       reportWritten,
     },
   };

@@ -30,6 +30,9 @@ import crypto from 'node:crypto';
 import { canonicalizeTarget, hashValue, templatePath } from './huntGraph.js';
 import { errors } from '../lib/errors.js';
 import { redactSecrets } from '../lib/redact.js';
+import {
+  clearUnadmitted, concreteReason, recordPlanDropped, recordUnadmitted,
+} from './huntPlan.js';
 
 /** Model text in a report: markdown-escaped + secret-redacted, one line. */
 export function escapeReportText(value) {
@@ -67,6 +70,11 @@ function nowIso(at) {
 }
 function clean(value, max = 200) {
   return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+function boundedPushAccounted(graph, list, entry, cap, kind, reason) {
+  const before = list.length;
+  boundedPush(list, entry, cap);
+  if (before >= cap) recordPlanDropped(graph, kind, 1, reason);
 }
 function boundedPush(list, entry, cap) {
   list.push(entry);
@@ -129,7 +137,7 @@ export function registerActorIn(graph, { label, vaultRef = null, authKind = null
   const ts = nowIso(at);
   const kind = actor === 'unauth' ? 'none'
     : authKind && ['vault', 'headers', 'none'].includes(authKind) ? authKind
-      : vaultRef ? 'vault' : 'headers';
+      : vaultRef ? 'vault' : 'none';
   const existing = authz.actors[actor];
   if (!existing) {
     authz.actors[actor] = {
@@ -219,9 +227,12 @@ function objectRefFor(url, pathTemplate, slot, objectParam = null) {
   return { kind: slot.kind, name: slot.name, valueHash: value ? hashValue(String(value)).slice(0, 32) : null };
 }
 
-export function resourceKeyFor({ host, pathTemplate, params = [], method = 'GET', objectSlot = null, functionKind = 'unknown' }) {
+export function resourceKeyFor({ host, pathTemplate, params = [], method = 'GET', objectSlot = null }) {
+  // functionKind is a declaration about the resource, not part of its
+  // identity: redeclaring it must update the same row, never orphan the
+  // old row (with its blocking cells) beside a duplicate.
   const material = [host, pathTemplate, [...params].sort().join('&'), String(method).toUpperCase(),
-    objectSlot ? `${objectSlot.kind}:${objectSlot.name}` : '', functionKind].join('|');
+    objectSlot ? `${objectSlot.kind}:${objectSlot.name}` : ''].join('|');
   return `authz_${crypto.createHash('sha256').update(material).digest('hex').slice(0, 24)}`;
 }
 
@@ -260,7 +271,12 @@ function ensureCellsFor(graph, resource, at = null) {
   for (const actor of AUTHZ_FRONTIER_ACTORS) {
     const key = `${resource.key}|${actor}`;
     if (authz.cells[key]) continue;
-    if (Object.keys(authz.cells).length >= AUTHZ_CAPS.cells) return;
+    if (Object.keys(authz.cells).length >= AUTHZ_CAPS.cells) {
+      recordUnadmitted(graph, 'authz-cell', key,
+        `authz cell cap ${AUTHZ_CAPS.cells} reached; actor cell not admitted`, { at: ts });
+      continue;
+    }
+    clearUnadmitted(graph, 'authz-cell', key);
     authz.cells[key] = {
       key, resourceKey: resource.key, actor, state: 'unknown', stale: false,
       closeReason: null, closedAt: null, blindOutcome: null,
@@ -286,19 +302,36 @@ export function upsertResourceIn(graph, {
   const finalHost = (host ?? canon?.host ?? '').toLowerCase();
   if (!finalHost) return null;
   const finalPath = pathTemplate ?? canon?.pathTemplate ?? '/';
-  const finalParams = [...new Set(params ?? canon?.params ?? [])].sort().slice(0, 30);
+  const allParams = [...new Set(params ?? canon?.params ?? [])].sort();
+  if (allParams.length > 30) {
+    recordPlanDropped(graph, 'authz-params', allParams.length - 30,
+      'authz resource param cap 30; excess param names dropped from resource identity');
+  }
+  const finalParams = allParams.slice(0, 30);
   const verb = String(method ?? 'GET').toUpperCase().slice(0, 10);
   const slot = objectSlotFor(finalPath, finalParams, objectParam);
   const kind = inferFunctionKind({ method: verb, pathTemplate: finalPath, params: finalParams, objectSlot: slot, explicit: functionKind });
   const key = resourceKeyFor({ host: finalHost, pathTemplate: finalPath, params: finalParams, method: verb, objectSlot: slot, functionKind: kind });
   const ts = nowIso(at);
   const declared = Boolean(ownerActor || sensitivity || functionKind || expectedOverrides);
-  let resource = authz.resources[key];
+  let resource = authz.resources[key]
+    // Legacy rows keyed with functionKind in the material: find the same
+    // resource by identity fields so a redeclare updates it in place.
+    ?? Object.values(authz.resources).find((r) => r.host === finalHost
+      && r.pathTemplate === finalPath && r.method === verb
+      && [...(r.params ?? [])].sort().join('&') === finalParams.join('&')
+      && (r.objectSlot ? `${r.objectSlot.kind}:${r.objectSlot.name}` : '')
+        === (slot ? `${slot.kind}:${slot.name}` : ''));
   // Discovery re-syncs are idempotent: an existing row is returned untouched
   // (no provenance churn on every brief/guard read).
   if (resource && discovery && !declared) return resource;
   if (!resource) {
-    if (Object.keys(authz.resources).length >= AUTHZ_CAPS.resources) return null;
+    if (Object.keys(authz.resources).length >= AUTHZ_CAPS.resources) {
+      recordUnadmitted(graph, 'authz-resource', `${finalHost}${finalPath}`,
+        `authz resource cap ${AUTHZ_CAPS.resources} reached; resource not admitted`, { at: ts });
+      return null;
+    }
+    clearUnadmitted(graph, 'authz-resource', `${finalHost}${finalPath}`);
     resource = {
       key,
       assetKey: canon?.key ?? `endpoint:${finalHost}${finalPath}${finalParams.length ? `?${finalParams.join('&')}` : ''}`,
@@ -322,6 +355,21 @@ export function upsertResourceIn(graph, {
     }
     if (OWNER_ACTORS.includes(ownerActor)) resource.ownerActor = ownerActor;
     if (SENSITIVITIES.includes(sensitivity)) resource.sensitivity = sensitivity;
+    if (functionKind && FUNCTION_KINDS.includes(functionKind) && functionKind !== resource.functionKind) {
+      // Downgrading an admin-function is a waiver-shaped move: code only
+      // allows it when observations already verify the data is public
+      // (unauth gets the same non-sensitive data as the owner). A
+      // sensitive admin leak can never be redeclared away.
+      const sensitiveSeen = AUTHZ_FRONTIER_ACTORS.some((a) => {
+        const c = authz.cells[`${resource.key}|${a}`];
+        const o = c ? latestGoodObs(c) : null;
+        return (o?.sensitiveFieldNames ?? []).length > 0;
+      });
+      const downgrade = resource.functionKind === 'admin-function';
+      if (!downgrade || (verifiedSensitivityFor(graph, resource) === 'public' && !sensitiveSeen)) {
+        resource.functionKind = functionKind;
+      }
+    }
     if (declared) { resource.declared = true; resource.basis = basis ?? 'declared'; }
   }
   if (expectedOverrides && typeof expectedOverrides === 'object') {
@@ -333,9 +381,11 @@ export function upsertResourceIn(graph, {
   resource.expected = deriveExpected(resource);
   resource.updatedAt = ts;
   if (source && !resource.sources.includes(source)) {
-    boundedPush(resource.sources, clean(source, 64), AUTHZ_CAPS.sourcesPerResource);
+    boundedPushAccounted(graph, resource.sources, clean(source, 64), AUTHZ_CAPS.sourcesPerResource,
+      'authz-sources', 'per-resource sources ring cap; oldest source label dropped');
   }
-  boundedPush(resource.provenance, { at: ts, source: source ? clean(source, 64) : null, basis: resource.basis }, AUTHZ_CAPS.provenancePerResource);
+  boundedPushAccounted(graph, resource.provenance, { at: ts, source: source ? clean(source, 64) : null, basis: resource.basis },
+    AUTHZ_CAPS.provenancePerResource, 'authz-provenance', 'per-resource provenance ring cap; oldest provenance dropped');
   ensureCellsFor(graph, resource, at);
   if (declared) reclassifyResourceIn(graph, key, { at });
   return resource;
@@ -435,6 +485,11 @@ export function classifyObservation(resource, actor, obs, ownerObs = null) {
   if (obs.dataClass === 'login') return 'denied';
   const ownerOk = ownerObs && ownerObs.status >= 200 && ownerObs.status < 300;
   if (status === 404 && actor !== resource?.ownerActor && ownerOk) return 'denied';
+  // Not-found for everyone (owner included) with no data in the body:
+  // the endpoint/object does not exist for this actor — denied, not
+  // unknown forever. A data-bearing or sensitive 404 stays unjudged.
+  if (status === 404 && ['error', 'empty'].includes(obs.dataClass)
+    && !(obs.sensitiveFieldNames ?? []).length) return 'denied';
   const ok = status >= 200 && status < 300;
   if (!ok) return 'unknown';
   if (obs.dataClass === 'empty' || obs.dataClass === 'error') {
@@ -469,9 +524,14 @@ function latestGoodObs(cell) {
   return null;
 }
 
-function transition(cell, to, at, why) {
+function transition(cell, to, at, why, graph = null) {
   if (cell.state === to) return;
-  boundedPush(cell.transitions, { at: nowIso(at), from: cell.state, to, why: clean(why, 80) }, AUTHZ_CAPS.transitionsPerCell);
+  if (graph) {
+    boundedPushAccounted(graph, cell.transitions, { at: nowIso(at), from: cell.state, to, why: clean(why, 80) },
+      AUTHZ_CAPS.transitionsPerCell, 'authz-transitions', 'per-cell transitions ring cap; latest state preserved on cell');
+  } else {
+    boundedPush(cell.transitions, { at: nowIso(at), from: cell.state, to, why: clean(why, 80) }, AUTHZ_CAPS.transitionsPerCell);
+  }
   cell.state = to;
 }
 
@@ -479,6 +539,8 @@ function transition(cell, to, at, why) {
 function obsDenied(obs) {
   return Boolean(obs) && (obs.status === 401 || obs.status === 403
     || obs.dataClass === 'login'
+    || (obs.status === 404 && ['error', 'empty'].includes(obs.dataClass)
+      && !(obs.sensitiveFieldNames ?? []).length)
     || (obs.status >= 200 && obs.status < 300 && (obs.dataClass === 'empty' || obs.dataClass === 'error')));
 }
 function obsData(obs) {
@@ -515,6 +577,11 @@ export function verifiedSensitivityFor(graph, resource) {
     return 'shared';
   }
   if (obsData(owner) && obsDenied(unauth)) return 'private';
+  // Not-found/denied for owner and unauth alike, data for nobody: nothing
+  // is exposed, so the row is accounted as private rather than blocking
+  // completion forever on a nonexistent endpoint.
+  if (owner && unauth && obsDenied(owner) && obsDenied(unauth)
+    && !obsData(a) && !obsData(b) && !obsData(unauth)) return 'private';
   return 'unknown';
 }
 
@@ -541,7 +608,8 @@ export function reclassifyResourceIn(graph, resourceKey, { at = null } = {}) {
     resource.sensitivity = 'shared';
     if (resource.ownerActor === 'A' || resource.ownerActor === 'B') resource.ownerActor = 'shared';
     resource.basis = 'collection-own-data';
-    boundedPush(resource.provenance, { at: nowIso(at), source: 'authz-matrix', basis: 'collection-own-data' }, AUTHZ_CAPS.provenancePerResource);
+    boundedPushAccounted(graph, resource.provenance, { at: nowIso(at), source: 'authz-matrix', basis: 'collection-own-data' },
+      AUTHZ_CAPS.provenancePerResource, 'authz-provenance', 'per-resource provenance ring cap; oldest provenance dropped');
   }
   // Code-verified sensitivity drives expectations; the declared label
   // alone never does. A verified label that contradicts the declaration
@@ -563,7 +631,7 @@ export function reclassifyResourceIn(graph, resourceKey, { at = null } = {}) {
     if (!cell) continue;
     const obs = latestGoodObs(cell);
     if (!obs) continue;
-    transition(cell, classifyObservation(resource, actor, obs, ownerObs), at, 'reclassify');
+    transition(cell, classifyObservation(resource, actor, obs, ownerObs), at, 'reclassify', graph);
     cell.updatedAt = nowIso(at);
   }
   return resource;
@@ -592,12 +660,19 @@ export function recordObservationIn(graph, resourceKey, actorLabel, obs = {}, { 
     dataSameAsOwner: obs.dataSameAsOwner === true,
     sensitiveFieldNames: (obs.sensitiveFieldNames ?? []).slice(0, 30).map((f) => clean(f, 120)),
     fieldPaths: (obs.fieldPaths ?? []).slice(0, AUTHZ_CAPS.fieldPaths).map((f) => clean(f, 120)),
+    truncatedFields: Math.max(0, (obs.sensitiveFieldNames ?? []).length - 30)
+      + Math.max(0, (obs.fieldPaths ?? []).length - AUTHZ_CAPS.fieldPaths),
     evidenceRef: obs.evidenceRef ?? null,
     tool: obs.tool ? clean(obs.tool, 64) : null,
     credentialEpoch: obs.credentialEpoch ?? authz.actors[actor]?.credentialEpoch ?? 1,
     errorKind: obs.errorKind ?? null,
   };
-  boundedPush(cell.observations, entry, AUTHZ_CAPS.observationsPerCell);
+  if (entry.truncatedFields > 0) {
+    recordPlanDropped(graph, 'authz-field-paths', entry.truncatedFields,
+      'observation field-path/sensitive-field cap; excess field names dropped', { at: ts });
+  }
+  boundedPushAccounted(graph, cell.observations, entry, AUTHZ_CAPS.observationsPerCell,
+    'authz-observations', 'per-cell observations ring cap; latest observation preserved');
   cell.updatedAt = ts;
   if (!entry.errorKind) {
     cell.stale = false;
@@ -609,10 +684,16 @@ export function recordObservationIn(graph, resourceKey, actorLabel, obs = {}, { 
 }
 
 /** Close cells (one actor, or all actors of a resource) with mandatory reason. */
-export function closeAuthzCellsIn(graph, { resourceKey = null, url = null, method = 'GET', actor = null, reason = null, at = null } = {}) {
+export function closeAuthzCellsIn(graph, {
+  resourceKey = null, url = null, method = 'GET', actor = null, reason = null, at = null,
+  evidenceRefs = null, closeEvidence = null,
+} = {}) {
   const authz = ensureAuthz(graph);
   const cleanReason = clean(reason, 500);
-  if (cleanReason.length < 12) throw errors.validation('A concrete reason (12+ chars) is required to close authz matrix cells (why does this not apply, or what blocks it?)');
+  if (!actor) throw errors.validation('Authz close must name one actor — closing all actors of a resource in one call is a broad self-waiver');
+  const refs = (Array.isArray(evidenceRefs) ? evidenceRefs : [])
+    .map((r) => (typeof r === 'string' ? r : r?.id)).filter(Boolean).slice(0, 10);
+  const botwallValidated = closeEvidence?.validatedBy === 'code' && refs.length >= 2;
   let key = resourceKey;
   if (!key && url) {
     const canon = canonicalizeTarget(url, { method });
@@ -622,17 +703,32 @@ export function closeAuthzCellsIn(graph, { resourceKey = null, url = null, metho
       key = resourceKeyFor({ host: canon.host, pathTemplate: canon.pathTemplate, params: canon.params, method, objectSlot: slot, functionKind: kind });
     }
   }
-  const resource = key ? authz.resources[key] : null;
+  let resource = key ? authz.resources[key] : null;
+  if (!resource && key && url) {
+    const canon = canonicalizeTarget(url, { method });
+    if (canon) {
+      resource = Object.values(authz.resources).find((r) => r.host === canon.host
+        && r.pathTemplate === canon.pathTemplate
+        && r.method === String(method).toUpperCase()
+        && [...(r.params ?? [])].sort().join('&') === [...canon.params].sort().join('&')) ?? null;
+      if (resource) key = resource.key;
+    }
+  }
   if (!resource) throw errors.notFound('Authz resource');
-  const actors = actor ? [normalizeAuthzActor(actor)] : AUTHZ_FRONTIER_ACTORS;
+  const actors = [normalizeAuthzActor(actor)];
   if (actors.some((a) => !a || a === 'admin')) throw errors.validation(`Unknown authz actor: ${actor}`);
-  // Leak/suspected and stale cells can never be closed away: a leak is
-  // resolved by a passed blind check (or a fresh denied observation), a
-  // stale cell by retesting. Closing only accounts for unknown cells
-  // that genuinely cannot be tested (e.g. no account B).
+  // State refusal takes precedence over reason/testability validation:
+  // leak/suspected and stale cells can never be closed away, whatever
+  // reason was offered — a leak is resolved by a passed blind check (or
+  // a fresh denied observation), a stale cell by retesting. Closing only
+  // accounts for unknown cells that genuinely cannot be tested (e.g. no
+  // account B). Reporting "reason too short" for a leak would invite the
+  // caller to retry with a longer waiver instead of verifying it.
   for (const a of actors) {
     const cell = authz.cells[`${key}|${a}`];
-    if (!cell) continue;
+    if (!cell) {
+      throw errors.validation(`Authz cell ${a} does not exist (cap-refused or never admitted) and cannot be closed away`);
+    }
     if (cell.state === 'leak' || cell.state === 'suspected') {
       throw errors.validation(`Authz cell ${a} is ${cell.state} (unverified) and cannot be closed with a reason — run verify_finding with a blind treatment/control pair or retest until it is denied/allowed`);
     }
@@ -643,13 +739,22 @@ export function closeAuthzCellsIn(graph, { resourceKey = null, url = null, metho
       throw errors.validation(`Authz cell ${a} is ${cell.state} and cannot be closed — closing only accounts for unknown cells that cannot be tested`);
     }
   }
+  if (!concreteReason(cleanReason, 40)) throw errors.validation('A concrete reason (40+ chars) is required to close authz matrix cells (why does this not apply, or what blocks it?)');
   let closed = 0;
   for (const a of actors) {
+    // Registered actors and unauth are testable in principle: closing
+    // them needs code-validated bot-wall artefacts. Only an unregistered
+    // A/B (no account provided) closes on a concrete reason alone.
+    if ((a === 'unauth' || actorRegistered(graph, a)) && !botwallValidated) {
+      throw errors.validation(
+        `Authz actor ${a} is testable (unauth always; A/B when registered) — test the cell, or close with code-validated bot-wall evidenceRefs`);
+    }
     const cell = authz.cells[`${key}|${a}`];
-    if (!cell) continue;
     cell.closeReason = cleanReason;
     cell.closedAt = nowIso(at);
     cell.updatedAt = nowIso(at);
+    if (refs.length) cell.closeEvidenceRefs = refs;
+    if (closeEvidence) cell.closeEvidence = closeEvidence;
     closed += 1;
   }
   return { resourceKey: key, closed, reason: cleanReason };
@@ -677,11 +782,20 @@ export function cellIsFresh(graph, cell, now = Date.now()) {
   return !cellIsStale(graph, cell, now);
 }
 
+/** A close accounts only with concrete reason + evidence where required. */
+export function validAuthzClose(graph, cell) {
+  if (!cell?.closeReason || !concreteReason(cell.closeReason, 40)) return false;
+  if (cell.actor === 'unauth' || actorRegistered(graph, cell.actor)) {
+    return cell.closeEvidence?.validatedBy === 'code'
+      && (cell.closeEvidenceRefs ?? []).filter(Boolean).length >= 2;
+  }
+  return true;
+}
 function nextTier(graph, resource, cell, now = Date.now()) {
   if (cell.state === 'leak') return 0;
   if (cell.state === 'suspected') return 1;
   if (cellIsStale(graph, cell, now) && latestGoodObs(cell)) return 2;
-  if (cell.closeReason) return null;
+  if (validAuthzClose(graph, cell)) return null;
   if (cell.state === 'unknown') {
     return resource.sensitivity === 'private' && resource.declared ? 2 : 3;
   }
@@ -799,7 +913,7 @@ export function authzCompletionBlockers(graph, { now = Date.now() } = {}) {
     } else if (cellIsStale(graph, cell, now) && latestGoodObs(cell) && !linkedPassed) {
       stale.push(entry(resource, cell, 'stale'));
       resourceHasCellBlocker.add(resource.key);
-    } else if (cell.state === 'unknown' && !cell.closeReason) {
+    } else if (cell.state === 'unknown' && !validAuthzClose(graph, cell)) {
       const declaredPrivate = resource.declared && resource.sensitivity === 'private';
       const isOwner = cell.actor === resource.ownerActor
         || (resource.ownerActor === 'unknown' && cell.actor === 'A');
@@ -811,6 +925,21 @@ export function authzCompletionBlockers(graph, { now = Date.now() } = {}) {
       resourceHasCellBlocker.add(resource.key);
     }
   }
+  // Missing actor cells (cap-refused / never admitted) are blockers,
+  // not invisible: a resource without all three actor cells is not
+  // accounted for.
+  const missingCells = [];
+  for (const resource of Object.values(authz.resources)) {
+    for (const actor of AUTHZ_FRONTIER_ACTORS) {
+      if (!authz.cells[`${resource.key}|${actor}`]) {
+        missingCells.push({
+          resourceKey: resource.key, host: resource.host, pathTemplate: resource.pathTemplate,
+          method: resource.method, actor, state: 'missing-cell',
+        });
+        resourceHasCellBlocker.add(resource.key);
+      }
+    }
+  }
   for (const resource of Object.values(authz.resources)) {
     if (resourceHasCellBlocker.has(resource.key)) continue;
     const effective = resource.effectiveSensitivity ?? 'unknown';
@@ -818,7 +947,10 @@ export function authzCompletionBlockers(graph, { now = Date.now() } = {}) {
       const cell = authz.cells[`${resource.key}|${actor}`];
       return cell && latestGoodObs(cell);
     });
-    const allClosed = AUTHZ_FRONTIER_ACTORS.every((actor) => authz.cells[`${resource.key}|${actor}`]?.closeReason);
+    const allClosed = AUTHZ_FRONTIER_ACTORS.every((actor) => {
+      const c = authz.cells[`${resource.key}|${actor}`];
+      return c && validAuthzClose(graph, c);
+    });
     if (allClosed) continue;
     if (effective === 'unknown' && resource.functionKind !== 'admin-function' && (resource.declared || hasObs)) {
       sensitivity.push({
@@ -828,8 +960,8 @@ export function authzCompletionBlockers(graph, { now = Date.now() } = {}) {
     }
   }
   const count = leakSuspected.length + unknownPrivate.length + stale.length
-    + unknown.length + sensitivity.length;
-  return { blocks: count > 0, count, leakSuspected, unknownPrivate, stale, unknown, sensitivity, now };
+    + unknown.length + sensitivity.length + missingCells.length;
+  return { blocks: count > 0, count, leakSuspected, unknownPrivate, stale, unknown, sensitivity, missingCells, now };
 }
 
 export function authzNudgeText(blockers) {
@@ -838,7 +970,7 @@ export function authzNudgeText(blockers) {
     ...(blockers.stale ?? []), ...(blockers.sensitivity ?? []), ...(blockers.unknown ?? [])]
     .slice(0, 5)
     .map((b) => `${b.method} ${b.host}${b.pathTemplate} [${b.actor ?? '-'}:${b.state}]`).join(' · ');
-  return `[system] The authorization matrix is not accounted for: ${blockers.count} cell(s) block completion (${items}). Leak/suspected cells are unverified matrix signals, not findings — run verify_finding with a blind treatment/control pair (a failed/blocked blind attempt does not waive them), or retest until denied. Stale cells must be retested fresh. Unknown cells (including actor A) must be tested with differential_test (declare owner/sensitivity; sensitivity is verified in code from observations) or closed with authz_matrix close and a concrete reason. Do not call hunt_complete until these are resolved.`;
+  return `[system] The authorization matrix is not accounted for: ${blockers.count} cell(s) block completion (${items}). Leak/suspected cells are unverified matrix signals, not findings — run verify_finding with a blind treatment/control pair (a failed/blocked blind attempt does not waive them), or retest until denied. Stale cells must be retested fresh. Unknown cells (including actor A) must be tested with differential_test (declare owner/sensitivity; sensitivity is verified in code from observations) or closed per-actor with authz_matrix close and a concrete 40+ char reason (registered/unauth closes need bot-wall evidenceRefs; missing actor cells block too). Do not call hunt_complete until these are resolved.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +985,12 @@ function isCandidateAsset(asset) {
   const path = String(asset.pathTemplate ?? '/');
   if (path === '/' && !(asset.params ?? []).length) return false;
   if (STATIC_ASSET_RE.test(path) || NON_AUTHZ_PATH_RE.test(path)) return false;
+  // Signed capability URLs (file downloads with exp/sig) are not authz
+  // matrix resources: the signature IS the credential, and replaying
+  // them as actors would leak it into evidence.
+  const params = (asset.params ?? []).map((p) => String(p).toLowerCase());
+  if (params.includes('sig') && params.includes('exp')) return false;
+  if (/\/v1\/files\//.test(path)) return false;
   return true;
 }
 
@@ -869,7 +1007,7 @@ export function discoverFromAssetsIn(graph, { at = null, source = 'graph-ingest'
       method: asset.method ?? 'GET', source, basis: 'discovered', at, discovery: true,
     });
     if (resource && Object.keys(authz.resources).length > before) added += 1;
-    if (Object.keys(authz.resources).length >= AUTHZ_CAPS.resources) break;
+    // No break at cap: remaining candidates record unadmitted entries.
   }
   return { added, resources: Object.keys(authz.resources).length };
 }
@@ -879,7 +1017,12 @@ export function syncLeadsIn(graph, leads = [], { at = null } = {}) {
   const authz = ensureAuthz(graph);
   const knownHosts = new Set(Object.values(graph.assets ?? {}).map((a) => a.host));
   let added = 0;
-  for (const lead of (leads ?? []).slice(0, 200)) {
+  const leadList = leads ?? [];
+  if (leadList.length > 200) {
+    recordPlanDropped(graph, 'authz-lead-sync', leadList.length - 200,
+      'lead-to-authz sync cap 200 per pass; excess leads sync on a later pass', { at });
+  }
+  for (const lead of leadList.slice(0, 200)) {
     if (!lead || lead.status !== 'open' || !['endpoint', 'param', 'url'].includes(lead.kind)) continue;
     const canon = canonicalizeTarget(lead.target ?? '');
     if (!canon || canon.kind !== 'endpoint' || !knownHosts.has(canon.host)) continue;
@@ -890,7 +1033,6 @@ export function syncLeadsIn(graph, leads = [], { at = null } = {}) {
       method: 'GET', source: 'lead', basis: 'discovered', at, discovery: true,
     });
     if (resource && Object.keys(authz.resources).length > before) added += 1;
-    if (Object.keys(authz.resources).length >= AUTHZ_CAPS.resources) break;
   }
   return { added, resources: Object.keys(authz.resources).length };
 }
@@ -960,7 +1102,7 @@ export function applyBlindOutcomeIn(graph, { target = null, actor = null, outcom
       cell.blindOutcome = 'failed';
       cell.findingFingerprint = null;
       if (resource.findingFingerprint === fingerprint || !fingerprint) resource.findingFingerprint = null;
-      if (cell.state === 'leak') transition(cell, 'suspected', at, 'blind-failed');
+      if (cell.state === 'leak') transition(cell, 'suspected', at, 'blind-failed', graph);
     } else {
       // blocked / error: no link, no waiver, no downgrade. A prior
       // passed link stands (that attempt did pass).

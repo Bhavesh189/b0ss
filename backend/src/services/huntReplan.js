@@ -55,7 +55,8 @@
  */
 import crypto from 'node:crypto';
 import {
-  ensurePlan, ensurePlanIn, generateIntents, dedupKeyFor, normalizeMutation, ACTIVE_STATUSES,
+  clearUnadmitted, ensurePlan, ensurePlanIn, generateIntents, dedupKeyFor,
+  normalizeMutation, recordPlanDropped, recordUnadmitted, ACTIVE_STATUSES,
 } from './huntPlan.js';
 import {
   GRAPH_CAPS, DEFAULT_RISK_FAMILIES, ACTORS, canonicalizeTarget, canonicalHost,
@@ -142,6 +143,11 @@ function boundedPush(list, entry, cap) {
   if (list.length > cap) list.splice(0, list.length - cap);
   return list;
 }
+function boundedPushAccounted(plan, list, entry, cap, kind, reason) {
+  const before = list.length;
+  boundedPush(list, entry, cap);
+  if (before >= cap) recordPlanDropped(plan, kind, 1, reason);
+}
 
 // ---------------------------------------------------------------------------
 // Replan state on the plan document (additive; graph version stays 1)
@@ -179,9 +185,15 @@ export function ensureReplan(plan) {
   }
   r.version = REPLAN_VERSION;
   if (!r.acceptedByEpoch || typeof r.acceptedByEpoch !== 'object') r.acceptedByEpoch = {};
-  r.log = asArray(r.log).slice(-REPLAN_CAPS.logEntries);
-  r.discarded = asArray(r.discarded).slice(-REPLAN_CAPS.discardedEntries);
-  r.widenEpochs = asArray(r.widenEpochs).slice(-REPLAN_CAPS.maxWidenEpochs * 2);
+  for (const [field, cap, kind, reason] of [
+    ['log', REPLAN_CAPS.logEntries, 'replan-log', 'replan log ring cap; oldest decision entries dropped'],
+    ['discarded', REPLAN_CAPS.discardedEntries, 'replan-discarded', 'discarded proposal ring cap; totalDiscarded count preserved'],
+    ['widenEpochs', 64, 'widen-records', 'widen record ring cap; frozen phases remain in graph.phases'],
+  ]) {
+    const list = asArray(r[field]);
+    if (list.length > cap) recordPlanDropped(p, kind, list.length - cap, reason);
+    r[field] = list.slice(-cap);
+  }
   r.totalAccepted = Math.max(0, Math.round(num(r.totalAccepted)));
   r.totalDiscarded = Math.max(0, Math.round(num(r.totalDiscarded)));
   r.providerFailures = Math.max(0, Math.round(num(r.providerFailures)));
@@ -191,6 +203,8 @@ export function ensureReplan(plan) {
   // Epoch-count memory is bounded too: keep the newest epochs.
   const epochKeys = Object.keys(p.replan.acceptedByEpoch);
   if (epochKeys.length > 32) {
+    recordPlanDropped(p, 'replan-accepted-by-epoch', epochKeys.length - 32,
+      'accepted-by-epoch memory cap; totalAccepted preserved');
     for (const k of epochKeys.slice(0, epochKeys.length - 32)) delete p.replan.acceptedByEpoch[k];
   }
   return p.replan;
@@ -220,7 +234,8 @@ export function replanSummary(plan) {
 
 function recordReplanLog(plan, entry) {
   const r = ensureReplan(plan);
-  boundedPush(r.log, { ...entry, at: nowIso(entry.at) }, REPLAN_CAPS.logEntries);
+  boundedPushAccounted(plan, r.log, { ...entry, at: nowIso(entry.at) }, REPLAN_CAPS.logEntries,
+    'replan-log', 'replan log ring cap; oldest decision entries dropped');
   return entry;
 }
 
@@ -250,9 +265,15 @@ export function decideReplan(state = {}) {
   if (state.predicateComplete) return { trigger: null, widen: false, reason: 'predicate-complete' };
   if (inFlight > 0) return { trigger: null, widen: false, reason: 'workers-in-flight' };
 
-  const widenDue = widenedEpochs < REPLAN_CAPS.maxWidenEpochs
-    && discoveredEndpoints > 0
-    && (lastWidenEpoch == null || epoch > lastWidenEpoch)
+  const truncatedRemaining = Math.max(0, Math.round(num(state.truncatedWidenAssets)));
+  const staleDiscovery = state.widenStale === true || state.discoveryStale === true;
+  // Beyond the old 4-epoch cap, widen still runs while truncated or
+  // newly discovered endpoints remain unadmitted (Cycle 15): the cap
+  // bounds a quiet hunt, it never declares truncated work complete.
+  const widenDue = (widenedEpochs < REPLAN_CAPS.maxWidenEpochs
+      || truncatedRemaining > 0 || staleDiscovery)
+    && (discoveredEndpoints > 0 || truncatedRemaining > 0)
+    && (lastWidenEpoch == null || epoch > lastWidenEpoch || staleDiscovery || truncatedRemaining > 0)
     && (state.nearComplete === true || queued === 0 || ladderStep >= 5);
 
   if (widenDue && (state.nearComplete === true || ladderStep >= 5)) {
@@ -274,9 +295,9 @@ export function decideReplan(state = {}) {
 }
 
 /** Cooldown fingerprint: same trigger+epoch+progress never re-asks. */
-export function replanKey({ trigger, epoch, progressTotal = 0, queued = 0 } = {}) {
+export function replanKey({ trigger, epoch, progressTotal = 0, queued = 0, discoveryWatermark = null } = {}) {
   return crypto.createHash('sha256')
-    .update(`${trigger}|${epoch}|${Math.round(num(progressTotal))}|${Math.round(num(queued))}`)
+    .update(`${trigger}|${epoch}|${Math.round(num(progressTotal))}|${Math.round(num(queued))}|${discoveryWatermark ?? ''}`)
     .digest('hex').slice(0, 24);
 }
 
@@ -399,8 +420,17 @@ export function buildReplanInput({
     .sort((a, b) => (b.seenCount ?? 0) - (a.seenCount ?? 0));
   const hosts = assets.filter((a) => a.kind === 'host')
     .filter((a) => validateAnchor(a.key, { scopeAssets, excluded }).ok);
-  const allowedAnchors = [...endpoints, ...hosts]
-    .slice(0, REPLAN_CAPS.anchorsListed).map((a) => a.key);
+  const rotate = (list, n) => {
+    if (!list.length) return [];
+    const start = (Math.max(0, Math.round(num(epoch))) * n) % list.length;
+    return Array.from({ length: Math.min(n, list.length) }, (_, i) => list[(start + i) % list.length]);
+  };
+  const allAnchors = [...endpoints, ...hosts];
+  const allowedAnchors = rotate(allAnchors, REPLAN_CAPS.anchorsListed).map((a) => a.key);
+  const omitted = {
+    anchors: Math.max(0, allAnchors.length - allowedAnchors.length),
+    deadEnds: 0, facts: 0, hypotheses: 0, findings: 0,
+  };
   for (const asset of asArray(scopeAssets)) {
     if (allowedAnchors.length >= REPLAN_CAPS.anchorsListed) break;
     const canon = canonicalizeTarget(asset?.identifier ?? asset);
@@ -417,22 +447,28 @@ export function buildReplanInput({
   ] : [];
   const refutedNodes = Object.values(graph?.nodes ?? {})
     .filter((n) => n.kind === 'hypothesis' && n.status === 'refuted');
-  const deadEnds = [
+  const allDeadEnds = [
     ...dropped.map((i) => `- [${i.kind ?? 'intent'}] ${redactLine(i.hypothesis ?? i.title ?? i.intentId ?? '', 200)}`
       + `${i.anchors?.[0] ? ` @ ${redactLine(i.anchors[0], 160)}` : ''}`
       + ` — closed: ${redactLine(i.statusReason ?? i.reason ?? i.result?.summary ?? 'dropped/refuted', 200)}`),
     ...refutedNodes.map((n) => `- [hypothesis] ${redactLine(n.text, 200)}`
       + `${n.anchors?.[0] ? ` @ ${redactLine(n.anchors[0], 160)}` : ''}`
       + ` — refuted: ${redactLine(n.closeReason ?? 'refuted', 200)}`),
-  ].slice(0, REPLAN_CAPS.droppedListed);
+  ];
+  const deadEnds = rotate(allDeadEnds, REPLAN_CAPS.droppedListed);
+  omitted.deadEnds = Math.max(0, allDeadEnds.length - deadEnds.length);
 
-  const facts = Object.values(graph?.nodes ?? {})
-    .filter((n) => n.kind === 'fact').slice(-REPLAN_CAPS.factsListed)
+  const allFacts = Object.values(graph?.nodes ?? {}).filter((n) => n.kind === 'fact');
+  omitted.facts = Math.max(0, allFacts.length - REPLAN_CAPS.factsListed);
+  const facts = rotate(allFacts, REPLAN_CAPS.factsListed)
     .map((n) => `- ${redactLine(n.text, 240)}${n.anchors?.[0] ? ` @ ${redactLine(n.anchors[0], 120)}` : ''}`);
-  const openHypotheses = Object.values(graph?.nodes ?? {})
-    .filter((n) => n.kind === 'hypothesis' && n.status === 'open').slice(0, 8)
+  const allHypotheses = Object.values(graph?.nodes ?? {})
+    .filter((n) => n.kind === 'hypothesis' && n.status === 'open');
+  omitted.hypotheses = Math.max(0, allHypotheses.length - 8);
+  const openHypotheses = rotate(allHypotheses, 8)
     .map((n) => `- ${redactLine(n.text, 200)}${n.anchors?.[0] ? ` @ ${redactLine(n.anchors[0], 120)}` : ''}`);
-  const findingLines = asArray(findings).slice(0, 12).map((f) => {
+  omitted.findings = Math.max(0, asArray(findings).length - 12);
+  const findingLines = rotate(asArray(findings), 12).map((f) => {
     const cls = f.verificationClass ?? 'suspected';
     return `- [${redactLine(cls, 40)}] ${redactLine(f.title ?? 'finding', 160)}`
       + `${f.target ? ` @ ${redactLine(f.target, 140)}` : ''}`;
@@ -468,7 +504,10 @@ export function buildReplanInput({
     `Replan trigger: ${trigger} (epoch ${epoch}). Completion blockers: ${asArray(blockers).map((b) => b.code ?? b).join(', ') || 'none listed'}.`,
     `In-scope assets: ${asArray(scopeAssets).map((a) => redactLine(a?.identifier ?? a, 160)).join(', ') || 'none'}.`,
     excluded?.length ? `Out of scope (never propose): ${asArray(excluded).map((a) => redactLine(a?.identifier ?? a, 160)).join(', ')}.` : '',
-    `Allowed anchors (discovered, in scope):\n${allowedAnchors.map((a) => `- ${a}`).join('\n') || '- none discovered yet'}`,
+    `Allowed anchors (discovered, in scope; ${omitted.anchors} more rotate in on later epochs):\n${allowedAnchors.map((a) => `- ${a}`).join('\n') || '- none discovered yet'}`,
+    (omitted.deadEnds || omitted.facts || omitted.hypotheses || omitted.findings)
+      ? `Omitted from this brief by rotation caps (not resolved, rotate in later): deadEnds=${omitted.deadEnds} facts=${omitted.facts} hypotheses=${omitted.hypotheses} findings=${omitted.findings}.`
+      : '',
     `Frontier: ${frontierLine}.`,
     `Authz: ${authzLine}.`,
     untrusted ? frameUntrusted(untrusted, { source: 'hunt-state', nonce, maxChars: REPLAN_CAPS.inputChars }) : '',
@@ -477,7 +516,7 @@ export function buildReplanInput({
 
   return {
     messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-    allowedAnchors, actors, trigger, epoch,
+    allowedAnchors, actors, trigger, epoch, omitted,
     deadEnds: deadEnds.length, facts: facts.length,
   };
 }
@@ -511,8 +550,12 @@ export function parsePlannerOutput(raw) {
     }
   }
   const proposals = Array.isArray(value) ? value : asArray(value?.proposals);
-  if (!proposals.length) return { proposals: [], error: 'no-proposals' };
-  return { proposals: proposals.slice(0, REPLAN_CAPS.proposalsPerCall * 2), error: null };
+  if (!proposals.length) return { proposals: [], error: 'no-proposals', truncated: 0 };
+  const cap = REPLAN_CAPS.proposalsPerCall * 2;
+  return {
+    proposals: proposals.slice(0, cap), error: null,
+    truncated: Math.max(0, proposals.length - cap),
+  };
 }
 
 const FORBIDDEN_KEYS = [
@@ -755,8 +798,9 @@ export function applyReplanProposals(plan, proposals, ctx = {}) {
   r.totalAccepted += generated.intents.length;
   r.totalDiscarded += discarded.length;
   for (const d of discarded) {
-    boundedPush(r.discarded, { at: nowIso(ctx.at), epoch, trigger: ctx.trigger ?? null, ...d },
-      REPLAN_CAPS.discardedEntries);
+    boundedPushAccounted(p, r.discarded, { at: nowIso(ctx.at), epoch, trigger: ctx.trigger ?? null, ...d },
+      REPLAN_CAPS.discardedEntries, 'replan-discarded',
+      'discarded proposal ring cap; totalDiscarded count preserved');
   }
   return {
     intents: generated.intents,
@@ -793,32 +837,34 @@ function endpointScore(asset) {
 export function widenEpochIn(graph, {
   epoch = 0, scopeAssets = [], excluded = [], actorsAvailable = null,
   families = null, maxCells = REPLAN_CAPS.widenCellsPerEpoch, at = null,
-  reason = 'epoch widen',
+  reason = 'epoch widen', discoveryWatermark = null, latestDiscoveryAt = null,
 } = {}) {
   const plan = ensurePlanIn(graph);
   const r = ensureReplan(plan);
   const epochNum = Math.max(0, Math.round(num(epoch)));
-  const phaseKey = `widen-${epochNum}`;
-  const existing = graph.phases?.[phaseKey] ?? null;
-  if (existing) {
+  // Sub-epoch phases: new discovery / truncated endpoints after an epoch
+  // already froze get widen-<epoch>-<n>, never a stale frozen return.
+  let sub = 0;
+  let phaseKey = `widen-${epochNum}`;
+  while (graph.phases?.[phaseKey]) { sub += 1; phaseKey = `widen-${epochNum}-${sub}`; }
+  const existing = sub > 0 ? graph.phases[`widen-${epochNum}`] : null;
+  const priorRecord = r.widenEpochs.filter((w) => w.epoch === epochNum).at(-1) ?? null;
+  const hasTruncated = (priorRecord?.truncatedEndpointKeys?.length ?? 0) > 0
+    || asArray(graph.truncation?.unadmitted).some((e) => e.kind === 'widen-endpoint');
+  const staleDiscovery = discoveryWatermark != null
+    && priorRecord?.discoveryWatermark != null
+    && discoveryWatermark !== priorRecord.discoveryWatermark;
+  if (existing && !hasTruncated && !staleDiscovery) {
     return {
       frozen: false, epoch: epochNum, phase: existing,
       denominator: existing.denominator, truncatedAssets: existing.truncatedAssets ?? 0,
-      record: r.widenEpochs.find((w) => w.epoch === epochNum) ?? null,
+      record: priorRecord,
     };
   }
-  if (r.widenEpochs.filter((w) => w.denominator > 0).length >= REPLAN_CAPS.maxWidenEpochs) {
-    r.widenExhausted = true;
-    const record = {
-      epoch: epochNum, at: nowIso(at), denominator: 0, reason,
-      exhausted: true, candidateEndpoints: 0, selectedEndpoints: 0,
-      truncatedAssets: 0, truncatedCells: 0, excludedOutOfScope: 0,
-      hostAssetsSkipped: 0, families: [], actors: [],
-    };
-    boundedPush(r.widenEpochs, record, REPLAN_CAPS.maxWidenEpochs * 2);
-    recordReplanLog(plan, { at, trigger: 'epoch-widen', epoch: epochNum, action: 'widen-exhausted', denominator: 0 });
-    return { frozen: false, epoch: epochNum, phase: null, denominator: 0, truncatedAssets: 0, record, exhausted: true };
-  }
+  const positiveEpochs = r.widenEpochs.filter((w) => w.denominator > 0).length;
+  // Past the old cap, widen continues while truncated/new endpoints
+  // remain; exhausted is stamped only when nothing is left unadmitted.
+  const beyondCap = positiveEpochs >= REPLAN_CAPS.maxWidenEpochs;
 
   const actors = availableActors(graph, { actorsAvailable });
   // High-value families first, in a rotating window of 6 per widen
@@ -850,7 +896,26 @@ export function widenEpochIn(graph, {
   const fresh = candidates.filter((asset) => familyList.some((family) => actors.some(
     (actor) => !frozenCellKeys.has(`${asset.key}|${family}|${actor}`),
   )));
-  const pool = fresh.length ? fresh : candidates;
+  const previouslySelected = new Set(r.widenEpochs.flatMap((w) => asArray(w.selectedEndpointKeys)));
+  const orderedFresh = [...fresh].sort((a, b) =>
+    (previouslySelected.has(a.key) ? 1 : 0) - (previouslySelected.has(b.key) ? 1 : 0)
+    || endpointScore(b) - endpointScore(a) || String(a.key).localeCompare(String(b.key)));
+  const pool = orderedFresh.length ? orderedFresh : candidates;
+  if (beyondCap && !pool.length) {
+    r.widenExhausted = true;
+    const record = {
+      epoch: epochNum, at: nowIso(at), denominator: 0, reason,
+      exhausted: true, candidateEndpoints: candidates.length, selectedEndpoints: 0,
+      selectedEndpointKeys: [], truncatedEndpointKeys: [],
+      truncatedAssets: 0, truncatedCells: 0, excludedOutOfScope,
+      hostAssetsSkipped, families: familyList, actors,
+      ...(discoveryWatermark != null ? { discoveryWatermark } : {}),
+    };
+    boundedPushAccounted(plan, r.widenEpochs, record, 64, 'widen-records',
+      'widen record ring cap; frozen phases remain in graph.phases');
+    recordReplanLog(plan, { at, trigger: 'epoch-widen', epoch: epochNum, action: 'widen-exhausted', denominator: 0 });
+    return { frozen: false, epoch: epochNum, phase: null, denominator: 0, truncatedAssets: 0, record, exhausted: true };
+  }
 
   const perAsset = Math.max(1, familyList.length * actors.length);
   const cellCap = Math.max(0, Math.min(
@@ -860,20 +925,32 @@ export function widenEpochIn(graph, {
   ));
   const maxAssets = Math.floor(cellCap / perAsset);
   const selected = pool.slice(0, Math.max(0, maxAssets));
-  const truncatedAssets = Math.max(0, pool.length - selected.length);
+  const truncatedList = pool.slice(selected.length);
+  const selectedEndpointKeys = selected.map((a) => a.key);
+  const truncatedEndpointKeys = truncatedList.map((a) => a.key);
+  const truncatedAssets = truncatedList.length;
   const truncatedCells = truncatedAssets * perAsset;
+  for (const key of selectedEndpointKeys) clearUnadmitted(graph, 'widen-endpoint', key);
+  for (const key of truncatedEndpointKeys) {
+    recordUnadmitted(graph, 'widen-endpoint', key,
+      'endpoint truncated out of widen epoch cell cap; must enter a later widen epoch', { at });
+  }
 
   if (!selected.length || !familyList.length) {
     const record = {
       epoch: epochNum, at: nowIso(at), denominator: 0, reason,
       candidateEndpoints: candidates.length, selectedEndpoints: 0,
+      selectedEndpointKeys, truncatedEndpointKeys,
       truncatedAssets, truncatedCells, excludedOutOfScope, hostAssetsSkipped,
       families: familyList, actors,
+      ...(discoveryWatermark != null ? { discoveryWatermark } : {}),
+      ...(latestDiscoveryAt ? { latestDiscoveryAt } : {}),
       note: candidates.length
         ? 'discovered endpoints exist but the cell cap admits none this epoch'
         : 'no discovered in-scope endpoint assets yet; recon must map surface before widen can freeze a denominator',
     };
-    boundedPush(r.widenEpochs, record, REPLAN_CAPS.maxWidenEpochs * 2);
+    boundedPushAccounted(plan, r.widenEpochs, record, 64, 'widen-records',
+      'widen record ring cap; frozen phases remain in graph.phases');
     recordReplanLog(plan, {
       at, trigger: 'epoch-widen', epoch: epochNum, action: 'widen-empty',
       denominator: 0, candidateEndpoints: candidates.length, excludedOutOfScope,
@@ -892,13 +969,20 @@ export function widenEpochIn(graph, {
   const record = {
     epoch: epochNum, at: nowIso(at), denominator: phase.denominator, reason,
     candidateEndpoints: candidates.length, selectedEndpoints: selected.length,
+    selectedEndpointKeys, truncatedEndpointKeys,
     truncatedAssets, truncatedCells, excludedOutOfScope, hostAssetsSkipped,
     families: familyList, actors, phaseKey,
+    ...(discoveryWatermark != null ? { discoveryWatermark } : {}),
+    ...(latestDiscoveryAt ? { latestDiscoveryAt } : {}),
   };
-  boundedPush(r.widenEpochs, record, REPLAN_CAPS.maxWidenEpochs * 2);
+  boundedPushAccounted(plan, r.widenEpochs, record, 64, 'widen-records',
+    'widen record ring cap; frozen phases remain in graph.phases');
+  r.widenExhausted = truncatedAssets === 0 && !staleDiscovery;
   plan.lastWiden = {
     at: nowIso(at), epoch: epochNum, newIntents: phase.denominator,
     widenEpoch: true, denominator: phase.denominator, truncatedAssets,
+    ...(discoveryWatermark != null ? { discoveryWatermark } : {}),
+    ...(latestDiscoveryAt ? { latestDiscoveryAt } : {}),
   };
   recordReplanLog(plan, {
     at, trigger: 'epoch-widen', epoch: epochNum, action: 'widen-frozen',
@@ -935,7 +1019,9 @@ export function widenNextCells(graph, { limit = 16 } = {}) {
  * exhausted so the completion predicate's widen check can pass. Until
  * then lastWiden keeps its new-work count and blocks honestly.
  */
-export function refreshWidenAccounting(graph, { at = null } = {}) {
+export function refreshWidenAccounting(graph, {
+  at = null, discoveryWatermark = null, latestDiscoveryAt = null,
+} = {}) {
   const plan = graph?.plan ? ensurePlan(graph.plan) : null;
   if (!plan?.lastWiden?.widenEpoch) return { accounted: false };
   const widenPhases = Object.entries(graph.phases ?? {})
@@ -944,8 +1030,30 @@ export function refreshWidenAccounting(graph, { at = null } = {}) {
   const unresolved = widenPhases.reduce((sum, [, phase]) => sum
     + asArray(phase.cellKeys).filter((k) => !cellAccountedFor(graph.cells?.[k])).length, 0);
   if (unresolved > 0) return { accounted: false, unresolved };
+  // Truncated endpoints never selected into any widen phase block the
+  // exhausted stamp, as does discovery newer than the last widen.
+  const selectedKeys = new Set(ensureReplan(plan).widenEpochs
+    .flatMap((w) => asArray(w.selectedEndpointKeys)));
+  const truncatedKeys = [...new Set(ensureReplan(plan).widenEpochs
+    .flatMap((w) => asArray(w.truncatedEndpointKeys)))]
+    .filter((k) => !selectedKeys.has(k));
+  const unadmittedWiden = asArray(graph.truncation?.unadmitted)
+    .filter((e) => e.kind === 'widen-endpoint').length;
+  if (truncatedKeys.length || unadmittedWiden) {
+    return { accounted: false, unresolved: 0, truncatedAssets: Math.max(truncatedKeys.length, unadmittedWiden) };
+  }
+  if (discoveryWatermark != null && plan.lastWiden.discoveryWatermark != null
+    && discoveryWatermark !== plan.lastWiden.discoveryWatermark) {
+    return { accounted: false, unresolved: 0, stale: true };
+  }
+  if (latestDiscoveryAt && plan.lastWiden.at
+    && String(latestDiscoveryAt) > String(plan.lastWiden.at)
+    && latestDiscoveryAt !== plan.lastWiden.latestDiscoveryAt) {
+    return { accounted: false, unresolved: 0, stale: true };
+  }
   plan.lastWiden = {
     ...plan.lastWiden, at: nowIso(at), newIntents: 0, exhausted: true, accounted: true,
+    ...(discoveryWatermark != null ? { discoveryWatermark } : {}),
   };
   return { accounted: true, unresolved: 0 };
 }
@@ -963,10 +1071,11 @@ export function refreshWidenAccounting(graph, { at = null } = {}) {
 export function replanGate(plan, {
   trigger, epoch = 0, progressTotal = 0, queued = 0,
   plannerReservation = Infinity, hasLlm = true, now = Date.now(),
+  discoveryWatermark = null,
 } = {}) {
   const r = ensureReplan(plan);
   const epochNum = Math.max(0, Math.round(num(epoch)));
-  const key = replanKey({ trigger, epoch: epochNum, progressTotal, queued });
+  const key = replanKey({ trigger, epoch: epochNum, progressTotal, queued, discoveryWatermark });
   if (!trigger || !REPLAN_TRIGGERS.includes(trigger)) {
     return { allowed: false, action: 'no-trigger', key, reason: 'no replan trigger' };
   }
@@ -1127,9 +1236,10 @@ export async function runPlannerReplan({
     });
   if (parsed.error) {
     r.totalDiscarded += 1;
-    boundedPush(r.discarded, {
+    boundedPushAccounted(plan, r.discarded, {
       at: nowIso(at), epoch: epochNum, trigger, reason: parsed.error, hypothesis: null, anchor: null,
-    }, REPLAN_CAPS.discardedEntries);
+    }, REPLAN_CAPS.discardedEntries, 'replan-discarded',
+    'discarded proposal ring cap; totalDiscarded count preserved');
   }
   const outcome = recordReplanOutcome(plan, {
     trigger, epoch: epochNum, key: gate.key, action: 'replan',

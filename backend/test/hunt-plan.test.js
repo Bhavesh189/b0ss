@@ -147,8 +147,8 @@ test('generation: every deterministic source produces its intent kind', () => {
   assert.equal(hyps.length, 2);
   // Coverage: success requires a testing tool, never get_playbook alone.
   const coverage = bySource('coverage')[0];
-  assert.ok(coverage.successCriteria.some((c) => c.includes('testing tool')));
-  assert.ok(coverage.successCriteria.some((c) => c.includes('get_playbook alone does NOT satisfy')));
+  assert.ok(coverage.successCriteria.some((c) => c.includes('family-relevant')));
+  assert.ok(coverage.successCriteria.some((c) => c.includes('does NOT satisfy this intent')));
   assert.equal(coverage.playbookId, 'xss');
   // Findings mapping.
   assert.equal(bySource('finding-candidate')[0].kind, 'blind');
@@ -291,12 +291,12 @@ test('lifecycle: illegal transitions and missing requirements throw, changing no
     assert.equal(intent.status, 'queued', 'failed transition changes nothing');
   }
   assert.throws(() => transitionIntent(plan, intent.id, 'assigned', {}), /assignee is required/);
-  assert.throws(() => transitionIntent(plan, intent.id, 'blocked', {}), /reason is required/);
-  assert.throws(() => transitionIntent(plan, intent.id, 'deferred', { reason: 'later later' }), /deferUntil/);
+  assert.throws(() => transitionIntent(plan, intent.id, 'blocked', {}), /concrete reason/);
+  assert.throws(() => transitionIntent(plan, intent.id, 'deferred', { reason: 'governor braked this host for a while' }), /deferUntil/);
   assert.throws(() => transitionIntent(plan, intent.id, 'deferred', {
-    reason: 'later later', deferUntil: '2026-12-16T11:00:00Z', at: '2026-12-16T12:00:00Z',
+    reason: 'governor braked this host for a while', deferUntil: '2026-12-16T11:00:00Z', at: '2026-12-16T12:00:00Z',
   }), /in the future/);
-  assert.throws(() => transitionIntent(plan, intent.id, 'dropped', { reason: 'too hard' }),
+  assert.throws(() => transitionIntent(plan, intent.id, 'dropped', { reason: 'this work is simply too hard to do' }),
     /attempts exhausted or an inapplicable/, 'work is not dropped for being hard');
   assert.throws(() => transitionIntent(plan, 'intent_missing', 'assigned', { assignee: 'w' }), /not found/i);
   assert.throws(() => transitionIntent(plan, intent.id, 'sideways', {}), /Unknown intent status/);
@@ -311,7 +311,7 @@ test('lifecycle: illegal transitions and missing requirements throw, changing no
   transitionIntent(plan, intent.id, 'review', { result: { outcome: 'confirmed', summary: 'proof' } });
   assert.throws(() => transitionIntent(plan, intent.id, 'done', {}), /Illegal intent transition/,
     'review cannot skip the manager');
-  assert.throws(() => transitionIntent(plan, intent.id, 'rejected', {}), /reason is required/);
+  assert.throws(() => transitionIntent(plan, intent.id, 'rejected', {}), /concrete reason/);
   transitionIntent(plan, intent.id, 'accepted', { by: 'manager' });
   transitionIntent(plan, intent.id, 'done', {});
   assert.throws(() => transitionIntent(plan, intent.id, 'queued', {}), /terminal/, 'done is terminal');
@@ -364,15 +364,20 @@ test('completionPredicate: truth table incl. vacuous empty scope', () => {
       `${code} in ${JSON.stringify(verdict.blockers.map((b) => b.code))}`);
   }
 
-  // Candidate carried with a reason, or blind-failed, resolves the blocker.
+  // Candidate carried with a CONCRETE blocker resolves; blind-failed
+  // never resolves (Cycle 15); legacy-verified is not a candidate.
   for (const finding of [
-    { ...{ status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } }, carriedReason: 'blind needs account B, requested from user' },
-    { ...{ status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } }, blindCheck: { outcome: 'failed' } },
+    { ...{ status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } } }, carriedReason: 'blind marker pair needs account B credential from the vault gate' },
     { status: 'verified', reproduction: 'steps', reproduced: true },
   ]) {
     assert.equal(completionPredicate({ ...completeState(), findings: [finding] }).complete, true,
       JSON.stringify(finding));
   }
+  const blindFailed = completionPredicate({ ...completeState(), findings: [
+    { status: 'unverified', reproduction: 'steps', evidenceRefs: [{ id: 'ev_1', hash: 'h', tool: 'differential' }], retest: { scopeChecked: true, outcome: 'reproduced', expect: { status: 200 } }, blindCheck: { outcome: 'failed' } },
+  ] });
+  assert.equal(blindFailed.complete, false, 'blind-failed candidate stays unresolved');
+  assert.ok(blindFailed.blockers.some((b) => b.code === 'candidates-unresolved'));
   // Board leads as a list: open/assigned/escalated count, closed do not.
   assert.equal(completionPredicate({
     ...completeState(), boardOpen: undefined,

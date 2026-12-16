@@ -32,7 +32,7 @@
  * assignment is never permission to test out of scope, past the governor,
  * past spend gates, or to submit anything.
  */
-import { ensurePlan, transitionIntent, ACTIVE_STATUSES } from './huntPlan.js';
+import { ensurePlan, recordPlanDropped, transitionIntent, ACTIVE_STATUSES } from './huntPlan.js';
 import { hostOfTarget } from './huntManager.js';
 import { poolSummary } from './huntPool.js';
 
@@ -123,6 +123,8 @@ export function ensureSupervisor(plan) {
   const p = ensurePlan(plan);
   if (!Array.isArray(p.stall)) p.stall = [];
   if (p.stall.length > SUPERVISOR_CAPS.stallEvents) {
+    recordPlanDropped(p, 'stall-events', p.stall.length - SUPERVISOR_CAPS.stallEvents,
+      'stall event ring cap; ladder state preserved on supervisor');
     p.stall.splice(0, p.stall.length - SUPERVISOR_CAPS.stallEvents);
   }
   const base = emptySupervisor();
@@ -148,6 +150,9 @@ export function ensureSupervisor(plan) {
   p.supervisor = s;
   const assignmentIds = Object.keys(p.supervisor.assignments);
   if (assignmentIds.length > SUPERVISOR_CAPS.assignments) {
+    recordPlanDropped(p, 'supervisor-assignments',
+      assignmentIds.length - SUPERVISOR_CAPS.assignments,
+      'supervisor assignment registry cap; oldest assignment records dropped');
     for (const id of assignmentIds.slice(0, assignmentIds.length - SUPERVISOR_CAPS.assignments)) {
       delete p.supervisor.assignments[id];
     }
@@ -189,10 +194,12 @@ export const PROGRESS_FIELDS = [
 
 /**
  * Normalise a progress snapshot. Every field is a count that only grows
- * when the hunt actually advances (cells accounted, authz cells resolved,
- * leads/hypotheses closed, evidence captured, findings recorded, assets
- * mapped, coverage items resolved). Tool activity alone moves none of
- * them, so shallow activity never resets the recovery ladder.
+ * when the hunt actually advances by TESTING: frontier cells tested (not
+ * waived), authz cells fresh-known, leads/hypotheses closed with testing
+ * or evidence, evidence captured, findings verified/candidate, assets
+ * mapped, coverage items covered by relevant tests (not blocked/refused).
+ * Waivers, closes and drops are not progress (Cycle 15): a worker cannot
+ * reset the recovery ladder by waiving its own work.
  */
 export function progressVector(input = {}) {
   const src = input ?? {};
@@ -322,6 +329,8 @@ export function recordStall(plan, {
   };
   p.stall.push(event);
   if (p.stall.length > SUPERVISOR_CAPS.stallEvents) {
+    recordPlanDropped(p, 'stall-events', p.stall.length - SUPERVISOR_CAPS.stallEvents,
+      'stall event ring cap; ladder state preserved on supervisor');
     p.stall.splice(0, p.stall.length - SUPERVISOR_CAPS.stallEvents);
   }
   return { event, recovery: recovery.action };
@@ -441,12 +450,38 @@ export function chooseAssignments(plan, {
         || String(a.createdAt).localeCompare(String(b.createdAt))
         || String(a.id).localeCompare(String(b.id));
     });
+  // Fair assignment (Cycle 15): round-robin across kinds in weight
+  // order, one intent per kind per pass, so a large frontier/authz
+  // queue can never starve coverage/lead/report work indefinitely.
+  // The paused intent (budget resume) still goes first.
+  const byKind = new Map();
+  for (const intent of queued) {
+    if (!byKind.has(intent.kind)) byKind.set(intent.kind, []);
+    byKind.get(intent.kind).push(intent);
+  }
+  const kindOrder = [...byKind.keys()].sort((a, b) =>
+    (KIND_WEIGHT[b] ?? 50) - (KIND_WEIGHT[a] ?? 50) || String(a).localeCompare(String(b)));
+  const fairQueued = [];
+  if (pausedIntentId) {
+    const paused = queued.find((i) => i.id === pausedIntentId);
+    if (paused) fairQueued.push(paused);
+  }
+  for (let pass = 0; ; pass += 1) {
+    let added = false;
+    for (const kind of kindOrder) {
+      const intent = byKind.get(kind)[pass];
+      if (!intent || intent.id === pausedIntentId) continue;
+      fairQueued.push(intent);
+      added = true;
+    }
+    if (!added) break;
+  }
   const assign = [];
   const deferred = [];
   const skipped = [];
   let workerBudget = reservations?.workers ?? Infinity;
   let verifyBudget = reservations?.verify ?? Infinity;
-  for (const intent of queued) {
+  for (const intent of fairQueued) {
     const host = hostOfIntent(intent);
     const brakedUntil = host ? braked.get(host) : null;
     if (brakedUntil && new Date(brakedUntil).getTime() > now) {
@@ -672,8 +707,25 @@ export function reconcilePlan(plan, state = {}, { at = null, now = Date.now() } 
     const blindCandidate = intent.kind === 'blind' && candidateKey && unresolvedCandidates.has(candidateKey);
 
     if (blindCandidate && attempts >= 2) {
-      const reason = 'blind treatment/control attempted twice without resolution; carried as evidence-candidate (not confirmed) with this recorded reason';
-      s.carriedCandidates[intent.sourceRef.id] = reason;
+      const blindOutcome = state.candidateBlindOutcomes?.[intent.sourceRef.id]
+        ?? state.candidateBlindOutcomes?.[candidateKey] ?? null;
+      if (blindOutcome === 'failed') {
+        // A FAILED blind pair refutes/downgrades — it never carries.
+        // Candidate stays unresolved (predicate blocks); intent stays
+        // queued for a changed-control retest / downgrade, and the hunt
+        // can only end scope-exhausted, never completed, on this path.
+        delete s.carriedCandidates[intent.sourceRef.id];
+        intent.blindFailedEscalated = true;
+        actions.push({
+          intentId: intent.id, action: 'candidate-blind-failed-unresolved',
+          reason: 'blind treatment/control pair failed; candidate is unresolved and must be refuted/downgraded or retested with a changed control — never carried',
+        });
+        continue;
+      }
+      const reason = `blind treatment/control pair attempted ${attempts} times and blocked (${blindOutcome ?? 'no outcome'}): marker/control pair cannot run yet without the missing account/evidence gate; carried as evidence-candidate (not confirmed)`;
+      s.carriedCandidates[intent.sourceRef.id] = {
+        reason, at: nowIso(at), attempts, blindOutcome,
+      };
       dropIntent(p, intent, `attempts exhausted: ${reason}`, 'attempts-exhausted', at);
       actions.push({ intentId: intent.id, action: 'candidate-carried', reason });
       continue;

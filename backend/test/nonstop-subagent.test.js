@@ -38,7 +38,7 @@ const { runMetered } = await import('../src/services/metering.js');
 const { enqueueJob } = await import('../src/services/jobs.js');
 const { addOwnedAsset } = await import('../src/services/scope.js');
 const { addMessage } = await import('../src/services/chats.js');
-const { buildCoverageChecklist, coverageStatus } = await import('../src/services/huntCoverage.js');
+const { buildCoverageChecklist, coverageStatus, toolActivityFromCall } = await import('../src/services/huntCoverage.js');
 const { PLAYBOOKS } = await import('../src/services/playbooks.js');
 
 async function waitFor(fn, { timeoutMs = 120000, label = 'condition' } = {}) {
@@ -59,6 +59,21 @@ const huntLog = async (adminToken, userId, chatId) =>
   // Cycle 12 lifecycle kinds); a small limit would drop the earliest
   // nudges / coverage-skips, so read the whole log.
   (await request.get(`/v1/admin/hunt-logs/${userId}/${chatId}?limit=9999`).set(auth(adminToken))).body.entries;
+
+
+// Cycle 15 deep-coverage activity: consult all + 28 distinct relevant
+// tests + specialized tools (allocation cap 3/signature).
+const deepActivity = (host) => [
+  ...PLAYBOOKS.map((p) => ({ tool: 'get_playbook', playbookId: p.id, host, target: `https://${host}/` })),
+  ...Array.from({ length: 28 }, (_, i) => toolActivityFromCall('http_fetch', {
+    url: `https://${host}/target?q=probe${i}&id=${100 + i}&url=https://example.invalid/${i}&file=report${i}.txt`,
+    method: 'POST',
+    headers: { Authorization: 'Bearer mock', 'X-Forwarded-Host': `p${i}.example.invalid`, Origin: 'https://example.invalid', Upgrade: 'websocket' },
+    body: JSON.stringify({ query: `{ f${i} }`, file: `u${i}.txt`, price: i + 1 }),
+  }, { status: 200 })),
+  ...Array.from({ length: 4 }, (_, i) => toolActivityFromCall('dns_lookup', { host, record: ['A', 'AAAA', 'CNAME', 'TXT'][i] }, { ok: true })),
+  ...Array.from({ length: 4 }, (_, i) => toolActivityFromCall('port_scan', { host, ports: [80 + i] }, { ok: true })),
+];
 
 let admin;
 let hunter;
@@ -124,11 +139,7 @@ test('merge: a sub-agent result with no activity adds nothing; real activity cou
   assert.deepEqual(mergeSubagentCoverage([], emptyResult()), []);
   assert.deepEqual(mergeSubagentCoverage([{ tool: 'http_fetch', host: '127.0.0.1' }], { coverageActivity: null }), [{ tool: 'http_fetch', host: '127.0.0.1' }]);
   // Real work from a sub-agent: every playbook consulted + tested.
-  const activity = [];
-  for (const p of PLAYBOOKS) {
-    activity.push({ tool: 'get_playbook', playbookId: p.id, host: '127.0.0.1' });
-    activity.push({ tool: 'http_fetch', host: '127.0.0.1' });
-  }
+  const activity = deepActivity('127.0.0.1');
   const merged = mergeSubagentCoverage([], { coverageActivity: activity });
   assert.equal(merged.length, activity.length);
   const done = coverageStatus(list, merged);
@@ -143,10 +154,7 @@ test('re-nudge text: names the next uncovered check; silent when coverage is com
   assert.match(text, /Sub-agent "Recon helper" finished without testing anything/);
   assert.match(text, /Next uncovered check: headers-cors-cookies on 127\.0\.0\.1/);
   assert.match(text, /Do not call hunt_complete/);
-  const closed = coverageStatus(list, PLAYBOOKS.flatMap((p) => [
-    { tool: 'get_playbook', playbookId: p.id, host: '127.0.0.1' },
-    { tool: 'http_fetch', host: '127.0.0.1' },
-  ]));
+  const closed = coverageStatus(list, deepActivity('127.0.0.1'));
   assert.match(subagentEmptyNudgeText({ title: 'Recon helper' }, closed), /no uncovered check left/);
 });
 

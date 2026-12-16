@@ -24,7 +24,7 @@ import { buildTools, toolSchemas, runTool, logActivity, snapshotHuntRuntime, res
 import { memoryContextBlock, extractMemories, nameFromMessage, preferredName, rememberPreferredName, huntLessonsBlock } from './memory.js';
 import { agentMemoryBlock, postHuntPersist } from './agentMemory.js';
 import { hypothesisBlock, reflectPrompt, readHypotheses } from './reasoningLoop.js';
-import { resolveScope } from './scope.js';
+import { isInScope, resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy, resumeJobDoc } from './jobs.js';
 import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
 import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent, setMessageAttachments, setMessageChoices } from './chats.js';
@@ -49,11 +49,14 @@ import { userData } from '../storage/userData.js';
 import { playbookPromptBlock, PLAYBOOKS } from './playbooks.js';
 import { SPECIALISTS, specialistById, buildSpecialistBrief } from './huntTeam.js';
 import { checkCoverage, coverageNudgeText, deeperPassNudgeText, toolActivityFromCall, isOutOfScopeRefusal, buildCoverageChecklist } from './huntCoverage.js';
-import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText, closeHypothesisIn } from './huntGraph.js';
+import { cellAccountedFor, freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText, closeHypothesisIn } from './huntGraph.js';
 import { frameUntrusted, untrustedFramingRule } from './brakes.js';
 import { openHuntItems, leadsBlock, nextLead, markTestedLeads, listLeads, openHuntHypotheses, sortOpenLeads, followLead, dropLeadStore } from './huntLeads.js';
-import { authzNudgeText, authzNext, blindFeederFor, discoverFromAssetsIn, syncLeadsIn } from './authzMatrix.js';
-import { generateIntents, completionPredicate, planSummary, transitionIntent } from './huntPlan.js';
+import { authzNudgeText, authzNext, blindFeederFor, cellIsFresh, discoverFromAssetsIn, syncLeadsIn } from './authzMatrix.js';
+import {
+  candidateCarried, candidateResolved,
+  completionPredicate, concreteReason, generateIntents, planSummary, transitionIntent,
+} from './huntPlan.js';
 import { buildPriorityContext } from './huntPriority.js';
 import { listLeads as listBoardLeads, updateLead as updateBoardLead } from './huntBoard.js';
 import { listFindings, escapeMdInline } from './verification.js';
@@ -1007,6 +1010,33 @@ export async function priorityContextFor(userId, chatId, { coverageActivity = []
 }
 
 /**
+ * Discovery watermark (Cycle 15): fingerprint of everything discovery can
+ * add — graph assets/nodes/authz resources, findings, leads, hypotheses —
+ * plus the latest discovery timestamp. Widen/replan stamps carry it; a
+ * newer watermark makes the last pass stale in the predicate.
+ */
+export function discoveryWatermarkFor(graph, { findings = [], leads = [], hypotheses = [] } = {}) {
+  const assets = Object.values(graph?.assets ?? {});
+  const nodes = Object.values(graph?.nodes ?? {});
+  const resources = Object.values(graph?.authz?.resources ?? {});
+  const stamps = [
+    ...assets.map((a) => a.lastSeenAt ?? a.firstSeenAt),
+    ...nodes.map((n) => n.lastSeenAt ?? n.createdAt),
+    ...resources.map((r) => r.updatedAt ?? r.createdAt),
+    ...findings.map((f) => f.updatedAt ?? f.createdAt),
+    ...leads.map((l) => l.updatedAt ?? l.createdAt),
+    ...hypotheses.map((h) => h.updatedAt ?? h.createdAt),
+  ].filter(Boolean).sort();
+  const latestDiscoveryAt = stamps.at(-1) ?? null;
+  const watermark = [
+    assets.length, nodes.length, resources.length,
+    findings.length, leads.length, hypotheses.length,
+    latestDiscoveryAt ?? '',
+  ].join('|');
+  return { watermark, latestDiscoveryAt };
+}
+
+/**
  * Planner generation for the supervisor (Cycle 7 ledger, Cycle 9 live):
  * generate deterministic intents from current hunt state into graph.plan
  * (under withHuntGraph's lock only) and read the strict
@@ -1016,9 +1046,22 @@ export async function priorityContextFor(userId, chatId, { coverageActivity = []
  * are unchanged. Never throws; a planning failure must never break a hunt.
  * (Export name kept from the shadow cycle for callers/tests.)
  */
-export async function shadowPlanIntents(userId, chatId, sources = {}, { epoch = null, completion = {} } = {}) {
+export async function shadowPlanIntents(userId, chatId, sources = {}, { epoch = null, completion = {}, readOnly = false } = {}) {
   if (!chatId) return null;
   try {
+    if (readOnly) {
+      // Guard read (Cycle 15): predicate snapshot only — no generation,
+      // no stamp overwrite, no persistence. Supervisor tick generates
+      // explicitly as its own action.
+      const graph = await loadGraph(userId, chatId).catch(() => null);
+      if (!graph) return null;
+      return {
+        generated: 0, candidates: 0, skipped: 0, byKind: {}, intents: [],
+        summary: planSummary(graph.plan),
+        completion: completionPredicate({ ...completion, plan: graph.plan, graph }),
+        readOnly: true,
+      };
+    }
     const out = await withHuntGraph(userId, chatId, (graph) => {
       const generated = generateIntents(sources, {
         plan: graph.plan,
@@ -1067,10 +1110,17 @@ export async function freezeGraphPhase(userId, chatId, phase) {
   try {
     const scope = await resolveScope(userId, { chatId });
     // Static selection only: dynamic signals must not alter frozen membership.
+    // All in-program web assets are candidates (window + over-cap);
+    // freezePhaseIn rotation prefers unphased assets so large programs
+    // eventually phase every asset (Cycle 15).
     const checklist = buildCoverageChecklist(scope, { priorityContext: buildPriorityContext({ scope }) });
+    const allWeb = [
+      ...checklist.assets,
+      ...(checklist.scopeAccounting?.overCapAssets ?? []),
+    ];
     const assetKeys = await withHuntGraph(userId, chatId, (graph) => {
       const keys = [];
-      for (const identifier of checklist.assets) {
+      for (const identifier of allWeb) {
         const asset = upsertAssetIn(graph, identifier, { source: 'scope' });
         if (asset && !keys.includes(asset.key)) keys.push(asset.key);
       }
@@ -1088,14 +1138,9 @@ export async function freezeGraphPhase(userId, chatId, phase) {
 export async function graphBriefBlock(userId, chatId, phase, { priorityContext = null, coverageActivity = [] } = {}) {
   if (!chatId) return '';
   try {
-    // Cycle 5: open endpoint/param leads + endpoint assets sync into the
-    // authz matrix as candidates (known hosts only, idempotent).
-    const leads = await listLeads(userId, chatId).catch(() => []);
-    const graph = await withHuntGraph(userId, chatId, (g) => {
-      discoverFromAssetsIn(g, { source: 'graph-brief' });
-      syncLeadsIn(g, leads);
-      return g;
-    }).catch(() => loadGraph(userId, chatId));
+    // Brief generation is READ-ONLY (Cycle 15): authz discovery belongs
+    // to ingest / explicit tool actions, never to rendering a prompt.
+    const graph = await loadGraph(userId, chatId);
     if (!Object.keys(graph.assets).length && !Object.keys(graph.nodes).length
       && !Object.keys(graph.authz?.resources ?? {}).length) return '';
     const ctx = priorityContext ?? await priorityContextFor(userId, chatId, { graph, coverageActivity });
@@ -1524,18 +1569,32 @@ export async function runTurn(job) {
     let authzNextList = [];
     try {
       if (graph) {
-        authzNextList = authzNext(graph, { limit: 8 }).map((cell) => ({
+        authzNextList = authzNext(graph, { limit: 64 }).map((cell) => ({
           ...cell,
           feeder: cell.state === 'leak' ? blindFeederFor(graph, cell.resourceKey, cell.actor) : null,
         }));
       }
     } catch { /* planner source only; never break the guard */ }
+    const accounting = coverage?.scopeAccounting ?? {};
+    const overCapCount = accounting.overCapAssets?.length ?? 0;
+    const nonWebCount = accounting.nonWebAssets?.length ?? 0;
+    const unadmittedCount = (graph?.truncation?.unadmitted?.length ?? 0)
+      + (graph?.plan?.truncation?.unadmitted?.length ?? 0);
     const nearComplete = Boolean(coverage?.complete)
+      && overCapCount === 0 && nonWebCount === 0 && unadmittedCount === 0
+      && !(coverage?.invalidSkips > 0)
       && open.leads.length === 0 && hypotheses.length === 0 && boardLeads.length === 0
       && !frontierBlocksCompletion(frontier) && !authzBlockers?.blocks;
     // Cycle 11: unresolved epoch-widen cells are frontier work too —
     // their denominator blocks completion, so the planner must see them.
-    const widenCells = graph ? widenNextCells(graph, { limit: 16 }) : [];
+    const widenCells = graph ? widenNextCells(graph, { limit: 64 }) : [];
+    const discovery = discoveryWatermarkFor(graph, {
+      findings, leads: [...open.leads, ...boardLeads], hypotheses,
+    });
+    const truncationUnadmitted = [
+      ...(graph?.truncation?.unadmitted ?? []),
+      ...(graph?.plan?.truncation?.unadmitted ?? []),
+    ];
     const planSources = {
       phase, frontier,
       frontierNext: [...(frontier?.next ?? []), ...widenCells],
@@ -1543,6 +1602,11 @@ export async function runTurn(job) {
       extractedLeads: sortOpenLeads(open.leads, priorityContext),
       boardLeads, hypotheses, coverage, findings,
       scopeAssets: coverage?.assets ?? [],
+      scopeExclusions: graph?.plan?.scopeExclusions ?? [],
+      truncationUnadmitted,
+      discoveryWatermark: discovery.watermark,
+      latestDiscoveryAt: discovery.latestDiscoveryAt,
+      pageOffset: phase,
       // Widen before declaring done, and report once coverage is complete.
       reconWiden: nearComplete
         ? { anchors: coverage.assets ?? [], reason: 'coverage, frontier, leads and hypotheses exhausted — widen recon before completion' }
@@ -1557,16 +1621,21 @@ export async function runTurn(job) {
       hypothesesOpen: hypotheses.length,
       findings, reportWritten,
       scopeAssets: coverage?.assets ?? [],
+      discoveryWatermark: discovery.watermark,
+      latestDiscoveryAt: discovery.latestDiscoveryAt,
     };
+    // Guard read: no generation, no stamp overwrite (Cycle 15).
     const planShadow = await shadowPlanIntents(userId, chatId, planSources, {
-      epoch: phase, completion: completionInputs,
+      epoch: phase, completion: completionInputs, readOnly: true,
     });
     // Supervisor reconciliation + progress state, assembled from the same
     // system-recorded facts the manager checks (never model claims).
     const cells = graph?.cells ?? {};
     const accountedCellKeys = Object.entries(cells)
-      .filter(([, c]) => c.status === 'tested'
-        || ((c.status === 'blocked' || c.status === 'skipped') && String(c.closeReason ?? '').length >= 3))
+      .filter(([, c]) => cellAccountedFor(c))
+      .map(([k]) => k);
+    const testedCellKeys = Object.entries(cells)
+      .filter(([, c]) => c.status === 'tested')
       .map(([k]) => k);
     const authzCells = Object.values(graph?.authz?.cells ?? {});
     const authzBlockingKeys = [
@@ -1590,21 +1659,29 @@ export async function runTurn(job) {
       resolvedSourceRefs: [],
       authzBlockingKeys,
       unresolvedCandidateKeys: findings
-        .filter((f) => verificationClass({ kind: 'finding', ...f }) === 'evidence-candidate'
-          && !['passed', 'failed'].includes(f.blindCheck?.outcome ?? ''))
+        .filter((f) => !candidateResolved(f))
         .map((f) => `finding:${f.fingerprint ?? f.id}`),
+      candidateBlindOutcomes: Object.fromEntries(findings
+        .map((f) => [f.fingerprint ?? f.id, f.blindCheck?.outcome ?? null])
+        .filter(([, v]) => v)),
       reportWritten,
     };
+    // Progress = tested/verified advancement only (Cycle 15). Waivers
+    // (blocked/refused coverage, closed frontier/authz cells, dropped
+    // leads/hypotheses) never reset the recovery ladder.
     const vector = progressVector({
-      cells: accountedCellKeys.length,
-      authz: authzCells.filter((c) => c.closeReason || (c.state && c.state !== 'unknown')).length,
-      leads: allExtractedLeads.filter((l) => l.status !== 'open').length
-        + allBoardLeads.filter((l) => !['open', 'assigned', 'escalated'].includes(l.status)).length,
-      hypotheses: graphHypothesisNodes.filter((n) => n.status && n.status !== 'open').length,
+      cells: testedCellKeys.length,
+      authz: graph ? authzCells.filter((c) => cellIsFresh(graph, c)).length : 0,
+      leads: allExtractedLeads.filter((l) => l.status === 'tested' || l.status === 'followed').length
+        + allBoardLeads.filter((l) => l.status === 'confirmed' || l.status === 'tested').length,
+      hypotheses: graphHypothesisNodes
+        .filter((n) => n.status === 'confirmed' || n.status === 'refuted').length,
       evidence: findings.reduce((sum, f) => sum + (f.evidenceRefs?.length ?? 0), 0),
-      findings: findings.filter((f) => f.kind !== 'observation').length,
+      findings: findings.filter((f) => f.kind !== 'observation'
+        && ['evidence-verified', 'evidence-candidate'].includes(
+          verificationClass({ kind: 'finding', ...f }))).length,
       assets: Object.keys(graph?.assets ?? {}).length,
-      coverage: coverage ? coverage.covered + coverage.blocked + coverage.refused : 0,
+      coverage: coverage ? coverage.covered : 0,
     });
     return {
       leads: sortOpenLeads(open.leads, priorityContext),
@@ -1617,18 +1694,37 @@ export async function runTurn(job) {
       shadowBoardLeadCount: boardLeads.length,
       planShadow, planCompletion: planShadow?.completion ?? null,
       planSources, completionInputs, resolvedState, vector, findings, graph,
-      nearComplete,
+      discovery, nearComplete,
       count: open.leads.length + hypotheses.length + boardLeads.length,
     };
   };
   // An asset the hunt deliberately will not test (bot wall / out of scope)
   // closes its frontier cells with that same recorded reason, so the
   // frontier policy and the coverage skip never disagree. Never throws.
-  const closeFrontierForAsset = async (asset, status, reason) => {
+  const closeFrontierForAsset = async (asset, status, reason, evidence = null) => {
     if (!chatId || !asset) return null;
     try {
-      return await withHuntGraph(userId, chatId, (graph) =>
-        closeFrontierCellsIn(graph, { asset, status, reason: String(reason ?? '').slice(0, 500) || status, by: 'guard' }));
+      // Asset-wide close in bounded batches (selector cap 30/call):
+      // bot-wall validated evidence for blocked, concrete scope reason
+      // for skipped. Loop until no closable cells remain for the asset.
+      let total = { closed: 0, backfilled: 0, matched: 0 };
+      for (let i = 0; i < 40; i += 1) {
+        const out = await withHuntGraph(userId, chatId, (graph) =>
+          closeFrontierCellsIn(graph, {
+            asset, status,
+            reason: String(reason ?? '').slice(0, 500) || status,
+            by: 'guard',
+            evidenceRefs: evidence?.artefactIds ?? null,
+            closeEvidence: evidence?.botwallEvidence ?? evidence ?? null,
+          }));
+        total = {
+          closed: total.closed + (out.closed ?? 0),
+          backfilled: total.backfilled + (out.backfilled ?? 0),
+          matched: out.matched ?? 0,
+        };
+        if (!out.closed && !out.backfilled) break;
+      }
+      return total;
     } catch (err) {
       logger.debug({ err: err.message }, 'frontier close for skipped asset failed');
       return null;
@@ -1784,6 +1880,11 @@ export async function runTurn(job) {
         lastWidenEpoch: replanState?.widenEpochs?.length
           ? Math.max(...replanState.widenEpochs.map((w) => w.epoch ?? 0)) : null,
         discoveredEndpoints,
+        truncatedWidenAssets: (snapshotGraph?.truncation?.unadmitted ?? [])
+          .filter((e) => e.kind === 'widen-endpoint').length,
+        widenStale: Boolean(open.discovery?.watermark
+          && snapshotPlan?.lastWiden?.discoveryWatermark
+          && open.discovery.watermark !== snapshotPlan.lastWiden.discoveryWatermark),
       });
       if (decision0.trigger && cov.total > 0 && !envelope.low) {
         const scopeNow = await resolveScope(userId, { chatId }).catch(() => ({ assets: [], excluded: [] }));
@@ -1793,6 +1894,8 @@ export async function runTurn(job) {
           widenResult = await withHuntGraph(userId, chatId, (graph) => widenEpochIn(graph, {
             epoch: supEpoch, scopeAssets: scopeNow.assets, excluded: scopeNow.excluded,
             actorsAvailable: actors, reason: `supervisor trigger ${decision0.trigger}`,
+            discoveryWatermark: open.discovery?.watermark ?? null,
+            latestDiscoveryAt: open.discovery?.latestDiscoveryAt ?? null,
           })).catch(() => null);
           if (widenResult) {
             widenResult = {
@@ -1806,6 +1909,7 @@ export async function runTurn(job) {
           progressTotal: open.vector?.total ?? 0, queued: queuedCount,
           plannerReservation: envelope.reservations.planner,
           hasLlm: llmConfigured(),
+          discoveryWatermark: open.discovery?.watermark ?? null,
         }) : { allowed: false, action: 'deterministic-fallback', reason: 'no plan snapshot' };
         if (!gate.allowed) {
           if (gate.action === 'deterministic-fallback' && gate.key
@@ -1871,13 +1975,24 @@ export async function runTurn(job) {
                 knownAssets: graph.assets ?? {}, actorsAvailable: actors,
                 costEnvelopeTokens: costEnvelope,
               });
-            if (parsed.error) {
+            if (parsed.error || parsed.truncated > 0) {
               const r = ensureReplan(graph.plan);
-              r.totalDiscarded += 1;
-              r.discarded.push({
-                at: new Date().toISOString(), epoch: supEpoch,
-                trigger: decision0.trigger, reason: parsed.error, hypothesis: null, anchor: null,
-              });
+              const extra = parsed.error ? 1 : 0;
+              r.totalDiscarded += extra + (parsed.truncated ?? 0);
+              if (parsed.error) {
+                r.discarded.push({
+                  at: new Date().toISOString(), epoch: supEpoch,
+                  trigger: decision0.trigger, reason: parsed.error, hypothesis: null, anchor: null,
+                });
+              }
+              if (parsed.truncated > 0) {
+                r.discarded.push({
+                  at: new Date().toISOString(), epoch: supEpoch,
+                  trigger: decision0.trigger,
+                  reason: `proposals-truncated:${parsed.truncated}`,
+                  hypothesis: null, anchor: null,
+                });
+              }
               if (r.discarded.length > REPLAN_CAPS.discardedEntries) {
                 r.discarded.splice(0, r.discarded.length - REPLAN_CAPS.discardedEntries);
               }
@@ -1946,7 +2061,10 @@ export async function runTurn(job) {
       const widenExhausted = sup.widen.exhaustedEpoch === phase;
       // Cycle 11: accounted widen denominators stamp lastWiden exhausted
       // so the predicate can pass; unaccounted ones keep blocking.
-      refreshWidenAccounting(graph);
+      refreshWidenAccounting(graph, {
+        discoveryWatermark: open.discovery?.watermark ?? null,
+        latestDiscoveryAt: open.discovery?.latestDiscoveryAt ?? null,
+      });
       const reconcileState = { ...open.resolvedState, widenExhausted, jobsByIntent };
       const firstPass = reconcilePlan(plan, reconcileState);
       // Replan: generate from current sources (dedup makes this the
@@ -1955,7 +2073,7 @@ export async function runTurn(job) {
       const sources = { ...open.planSources };
       // Widen cells frozen this tick (after the guard snapshot) join the
       // planner sources now, deduped by cell key.
-      const widenCellsNow = widenNextCells(graph, { limit: 16 });
+      const widenCellsNow = widenNextCells(graph, { limit: 64 });
       if (widenCellsNow.length) {
         const seenCells = new Set((sources.frontierNext ?? []).map((c) => c.key));
         sources.frontierNext = [
@@ -1965,8 +2083,13 @@ export async function runTurn(job) {
       }
       if (widenExhausted) sources.reconWiden = null;
       const generated = generateIntents(sources, { plan, epoch: phase });
-      if (widenExhausted) {
-        plan.lastWiden = { at: new Date().toISOString(), epoch: phase, newIntents: 0, exhausted: true };
+      if (widenExhausted
+        && !(graph.truncation?.unadmitted ?? []).some((e) => e.kind === 'widen-endpoint')) {
+        plan.lastWiden = {
+          at: new Date().toISOString(), epoch: phase, newIntents: 0, exhausted: true,
+          ...(open.discovery?.watermark ? { discoveryWatermark: open.discovery.watermark } : {}),
+          ...(open.discovery?.latestDiscoveryAt ? { latestDiscoveryAt: open.discovery.latestDiscoveryAt } : {}),
+        };
       }
       const secondPass = reconcilePlan(plan, reconcileState);
       // Cycle 10: registry honesty before assignment (dead jobs retire,
@@ -1974,7 +2097,10 @@ export async function runTurn(job) {
       const poolReconcile = reconcilePool(plan, { jobsByIntent });
       const findingsForPredicate = open.findings.map((f) => {
         const carried = sup.carriedCandidates[f.fingerprint ?? f.id];
-        return carried ? { ...f, carriedReason: carried } : f;
+        if (!carried) return f;
+        return typeof carried === 'object'
+          ? { ...f, carried, carriedReason: carried.reason }
+          : { ...f, carriedReason: carried };
       });
       const predicate = completionPredicate({
         ...open.completionInputs, plan, findings: findingsForPredicate, graph,
@@ -2453,11 +2579,14 @@ export async function runTurn(job) {
   // Records an asset the hunt is deliberately not testing, with the reason.
   // Returns true when it was newly added (a repeat refusal of the same asset
   // is not a new skip — the asset is already out of the list).
-  const addCoverageSkip = (asset, reason, detail = '') => {
+  const addCoverageSkip = (asset, reason, detail = '', evidence = {}) => {
     const host = String(asset ?? '').trim();
     if (!host) return false;
     if (coverageSkipped.some((s) => String(s.asset ?? '').toLowerCase() === host.toLowerCase() && s.reason === reason)) return false;
-    coverageSkipped.push({ asset: host, reason, detail: String(detail ?? '').slice(0, 200), at: new Date().toISOString() });
+    coverageSkipped.push({
+      asset: host, reason, detail: String(detail ?? '').slice(0, 500),
+      at: new Date().toISOString(), ...evidence,
+    });
     return true;
   };
   let lastSegment = null; // the newest reply bubble already saved in this turn
@@ -2902,19 +3031,32 @@ export async function runTurn(job) {
         // supervisor-tick the remaining work.
         if (coverage.next && isOutOfScopeRefusal(res.content, coverage.next.asset)) {
           const refusedAsset = coverage.next.asset;
-          if (addCoverageSkip(refusedAsset, 'out-of-scope', res.content)) {
-            await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: refusedAsset, reason: 'out-of-scope', covered: coverage.covered, total: coverage.total, ...machineSnapshot() });
-            await closeFrontierForAsset(refusedAsset, 'skipped', `Out of scope for this hunt's program: ${String(res.content ?? '').slice(0, 300)}`);
-            coverage = await guardCoverage();
-            transcript.push({ role: 'system', content: `[system] Noted: ${refusedAsset} is outside this hunt's program scope — dropped from the coverage list with that recorded reason. The supervisor assigns the remaining in-scope work.` });
-            const decision = await supervisorTick({
-              stallKind: 'refusal',
-              detail: `parent refused ${refusedAsset} as out of scope; asset resolved, remaining work assigned`,
-              coverage, wait: true,
-            });
-            supervisorState.waitForWorkers = decision.action === 'wait';
-            if (await applySupervisorDecision(decision)) break;
-            continue;
+          // Code scope check decides (Cycle 15): refusing an asset that
+          // IS in this hunt's bound scope waives nothing — it is a stall.
+          const inScope = await isInScope(userId, refusedAsset, { chatId, method: 'GET' })
+            .catch(() => true);
+          if (!inScope) {
+            const detail = `Code scope check confirms ${refusedAsset} is outside this hunt's bound program scope; model refusal recorded: ${String(res.content ?? '').slice(0, 300)}`;
+            if (addCoverageSkip(refusedAsset, 'out-of-scope', detail, {
+              scopeEvidence: { checkedBy: 'code', inScope: false },
+            })) {
+              await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: refusedAsset, reason: 'out-of-scope', covered: coverage.covered, total: coverage.total, ...machineSnapshot() });
+              await closeFrontierForAsset(refusedAsset, 'skipped',
+                `Out of scope for this hunt's bound program (code scope check inScope=false): ${refusedAsset} is not an authorised asset for this hunt`,
+                { checkedBy: 'code', inScope: false });
+              coverage = await guardCoverage();
+              transcript.push({ role: 'system', content: `[system] Noted: code scope check confirms ${refusedAsset} is outside this hunt's program scope — dropped from the coverage list with that recorded reason. The supervisor assigns the remaining in-scope work.` });
+              const decision = await supervisorTick({
+                stallKind: 'refusal',
+                detail: `parent refused ${refusedAsset} as out of scope; code check confirms; remaining work assigned`,
+                coverage, wait: true,
+              });
+              supervisorState.waitForWorkers = decision.action === 'wait';
+              if (await applySupervisorDecision(decision)) break;
+              continue;
+            }
+          } else {
+            transcript.push({ role: 'system', content: `[system] ${refusedAsset} IS in this hunt's bound scope (code scope check) — refusing it waives nothing. Test it or capture bot-wall evidence and mark_asset_blocked with evidenceRefs.` });
           }
         }
         const decision = await supervisorTick({
@@ -2969,20 +3111,20 @@ export async function runTurn(job) {
         // probe): the agent marked it blocked, so its checklist items resolve
         // and the guard moves to the next asset. Marking is not testing —
         // it never resets the nudge count.
-        if (tc.name === 'mark_asset_blocked' && result?.ok) {
-          if (addCoverageSkip(result.asset ?? args.target, 'blocked', result.reason ?? args.reason)) {
-            await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: result.asset ?? args.target, reason: 'blocked', detail: String(result.reason ?? args.reason ?? '').slice(0, 200), ...machineSnapshot() });
+        if (tc.name === 'mark_asset_blocked' && result?.ok && result?.botwallValidated) {
+          const detail = `Bot wall validated from captured artefacts: ${String(result.reason ?? args.reason ?? '').slice(0, 300)}`;
+          if (addCoverageSkip(result.asset ?? args.target, 'blocked', detail, {
+            botwallEvidence: result.botwallEvidence,
+            evidenceRefs: result.evidenceRefs ?? [],
+          })) {
+            await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: result.asset ?? args.target, reason: 'blocked', detail: detail.slice(0, 200), ...machineSnapshot() });
           }
-          // Its frontier cells close as blocked with the same reason.
-          await closeFrontierForAsset(result.asset ?? args.target, 'blocked', `Blocked behind a bot wall: ${String(result.reason ?? args.reason ?? '').slice(0, 300)}`);
+          await closeFrontierForAsset(result.asset ?? args.target, 'blocked',
+            `Blocked behind a bot wall validated from captured artefacts: ${String(result.reason ?? args.reason ?? '').slice(0, 300)}`,
+            { botwallEvidence: result.botwallEvidence, artefactIds: result.evidenceRefs ?? [] });
         }
-        // Closing frontier cells with a recorded reason is real progress
-        // toward a legitimate end, so it resets the consecutive-nudge
-        // count like testing does (mark_asset_blocked above does not —
-        // that rule is older and stays).
-        if (tc.name === 'close_frontier_cells' && result?.ok && (result.closed > 0 || result.backfilled > 0)) {
-          roundDidCoverageWork = true;
-        }
+        // Closing frontier cells is a waiver, not testing (Cycle 15):
+        // it never resets the nudge count or the recovery ladder.
         turnFiles = addTurnFiles(turnFiles, filesFromToolCall(tc.name, args, result));
         settled.push({ tc, result });
         // A confirmed bug: record it, and tell the agent to announce it in
@@ -3738,6 +3880,9 @@ export async function runSubagent(job) {
         ...(result?.cached ? { cached: true } : {}),
         ...(args.actor || args.authAs ? { actor: String(args.actor ?? args.authAs) } : {}),
         ...(decision ? { scopeDecision: decision } : {}),
+        ...(result?.botwallValidated ? { botwallValidated: true } : {}),
+        ...(Array.isArray(result?.evidenceRefs) && result.evidenceRefs.length
+          ? { evidenceRefs: result.evidenceRefs } : {}),
       });
       if (decision) {
         scopeDecisions.push({ tool: tc.name, target: String(args.url ?? args.target ?? args.host ?? '').slice(0, 300), decision, ok: result?.ok !== false });
@@ -3808,11 +3953,7 @@ export async function runSubagent(job) {
       const graph = await loadGraph(userId, chatId).catch(() => null);
       const intent = graph?.plan?.intents?.[intentId];
       if (intent?.cellKeys?.length) {
-        cellsAccounted = intent.cellKeys.filter((key) => {
-          const cell = graph.cells?.[key];
-          return cell?.status === 'tested'
-            || ((cell?.status === 'blocked' || cell?.status === 'skipped') && String(cell.closeReason ?? '').length >= 3);
-        });
+        cellsAccounted = intent.cellKeys.filter((key) => cellAccountedFor(graph.cells?.[key]));
       }
     }
     summary = 'Completed tool work; see the hunt log for details.';

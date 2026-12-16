@@ -53,7 +53,10 @@ import {
 import {
   authzBrief, authzCompletionBlockers, discoverFromAssetsIn, emptyAuthz, ensureAuthz,
 } from './authzMatrix.js';
-import { emptyPlan, ensurePlanIn } from './huntPlan.js';
+import {
+  clearUnadmitted, concreteReason, emptyPlan, ensurePlanIn, ensureTruncation,
+  recordPlanDropped, recordUnadmitted,
+} from './huntPlan.js';
 
 export const GRAPH_VERSION = 1;
 
@@ -220,6 +223,13 @@ function boundedPush(list, entry, cap) {
   if (list.length > cap) list.splice(0, list.length - cap);
   return list;
 }
+/** Ring push that records dropped entries with a reason (Cycle 15). */
+function boundedPushAccounted(graph, list, entry, cap, kind, reason) {
+  const before = list.length;
+  boundedPush(list, entry, cap);
+  if (before >= cap) recordPlanDropped(graph, kind, 1, reason);
+  return list;
+}
 
 // ---------------------------------------------------------------------------
 // Graph document (pure mutations on a plain object)
@@ -238,6 +248,8 @@ export function emptyGraph(chatId) {
     phases: {}, // phase -> frozen denominator record
     ingestedRounds: [], // roundIds, ring-capped (idempotent ingest)
     counters: { toolCalls: 0, tests: 0 },
+    // Cycle 15: cap/truncation accounting (unadmitted blocks completion).
+    truncation: { unadmitted: [], dropped: [], overflow: {} },
     // Cycle 5: additive authorization matrix (version stays 1).
     authz: emptyAuthz(),
     // Cycle 7: additive planner intent ledger (version stays 1). Shadow
@@ -259,11 +271,14 @@ function ensureShape(doc, chatId) {
     phases: doc.phases && typeof doc.phases === 'object' ? doc.phases : {},
     ingestedRounds: Array.isArray(doc.ingestedRounds) ? doc.ingestedRounds : [],
     counters: { toolCalls: 0, tests: 0, ...(doc.counters ?? {}) },
+    truncation: doc.truncation && typeof doc.truncation === 'object'
+      ? doc.truncation : { unadmitted: [], dropped: [], overflow: {} },
     // Legacy graphs have no authz: backfill an empty matrix in place.
     authz: doc.authz && typeof doc.authz === 'object' ? doc.authz : emptyAuthz(),
     // Legacy graphs have no plan: backfill an empty intent ledger in place.
     plan: doc.plan && typeof doc.plan === 'object' ? doc.plan : emptyPlan(),
   };
+  ensureTruncation(shaped);
   ensureAuthz(shaped); // normalise actors/resources/cells sub-shape
   ensurePlanIn(shaped); // normalise intents/reviews/ledger sub-shape
   return shaped;
@@ -282,12 +297,19 @@ export function upsertAssetIn(graph, input, { method = null, source = null, at =
   if (existing) {
     existing.lastSeenAt = ts;
     existing.seenCount = (existing.seenCount ?? 1) + 1;
-    if (source && !existing.sources.includes(source)) boundedPush(existing.sources, String(source).slice(0, 64), GRAPH_CAPS.sourcesPerAsset);
+    if (source && !existing.sources.includes(source)) {
+      boundedPushAccounted(graph, existing.sources, String(source).slice(0, 64),
+        GRAPH_CAPS.sourcesPerAsset, 'asset-sources', 'per-asset sources ring cap; oldest source label dropped');
+    }
     // An endpoint also implies its host asset exists.
     if (canon.kind === 'endpoint') upsertAssetIn(graph, canon.host, { source, at });
     return existing;
   }
-  if (Object.keys(graph.assets).length >= GRAPH_CAPS.assets) return null;
+  if (Object.keys(graph.assets).length >= GRAPH_CAPS.assets) {
+    recordUnadmitted(graph, 'asset', canon.key, `graph asset cap ${GRAPH_CAPS.assets} reached; asset not admitted`, { at: ts });
+    return null;
+  }
+  clearUnadmitted(graph, 'asset', canon.key);
   const asset = {
     key: canon.key,
     kind: canon.kind,
@@ -342,10 +364,16 @@ export function addNodeIn(graph, { kind, text, anchors = [], status = null, seve
     existing.lastSeenAt = ts;
     existing.seenCount = (existing.seenCount ?? 1) + 1;
     for (const k of anchorKeys) if (!existing.anchors.includes(k)) existing.anchors.push(k);
-    boundedPush(existing.provenance, prov, GRAPH_CAPS.provenancePerNode);
+    boundedPushAccounted(graph, existing.provenance, prov, GRAPH_CAPS.provenancePerNode,
+      'node-provenance', 'per-node provenance ring cap; oldest provenance dropped');
     return { node: existing, created: false };
   }
-  if (Object.keys(graph.nodes).length >= GRAPH_CAPS.nodes) return null;
+  if (Object.keys(graph.nodes).length >= GRAPH_CAPS.nodes) {
+    recordUnadmitted(graph, 'node', `${kind}:${dedupKey.slice(0, 24)}`,
+      `graph node cap ${GRAPH_CAPS.nodes} reached; ${kind} node not admitted`, { at: ts });
+    return null;
+  }
+  clearUnadmitted(graph, 'node', `${kind}:${dedupKey.slice(0, 24)}`);
   const node = {
     id: newId('node'),
     kind,
@@ -364,9 +392,11 @@ export function addNodeIn(graph, { kind, text, anchors = [], status = null, seve
   return { node, created: true };
 }
 
-function requireReason(reason, action) {
+function requireReason(reason, action, min = 40) {
   const clean = cleanText(reason, 500);
-  if (clean.length < 3) throw errors.validation(`A reason is required to ${action} a hypothesis (what did the test show?)`);
+  if (!concreteReason(clean, min)) {
+    throw errors.validation(`A concrete reason (${min}+ chars) is required to ${action} a hypothesis (what did the test show?)`);
+  }
   return clean;
 }
 
@@ -374,19 +404,26 @@ function requireReason(reason, action) {
  * Close a hypothesis. Mandatory reason — the ledger is the audit trail that
  * stops the agent re-chasing refuted ideas or silently dropping live ones.
  */
-export function closeHypothesisIn(graph, nodeId, { status, reason, at = null } = {}) {
+export function closeHypothesisIn(graph, nodeId, { status, reason, evidenceRefs = null, at = null } = {}) {
   const node = graph.nodes[nodeId];
   if (!node || node.kind !== 'hypothesis') throw errors.notFound('Hypothesis');
   if (!HYPOTHESIS_STATUSES.includes(status) || status === 'open') {
     throw errors.validation(`Closing status must be one of: ${HYPOTHESIS_STATUSES.filter((s) => s !== 'open').join(', ')}`);
   }
   const cleanReason = requireReason(reason, 'close');
+  const refs = (Array.isArray(evidenceRefs) ? evidenceRefs : [])
+    .map((r) => (typeof r === 'string' ? r : r?.id)).filter(Boolean).slice(0, 10);
+  if (status === 'confirmed' && !refs.length) {
+    throw errors.validation('Confirming a hypothesis requires at least one evidenceRef — a claim is not proof');
+  }
   if (node.status !== 'open') return { node, changed: false }; // already closed: first close wins
   const ts = nowIso(at);
-  boundedPush(node.ledger, { at: ts, from: node.status, to: status, reason: cleanReason }, GRAPH_CAPS.ledgerPerNode);
+  boundedPushAccounted(graph, node.ledger, { at: ts, from: node.status, to: status, reason: cleanReason },
+    GRAPH_CAPS.ledgerPerNode, 'hypothesis-ledger', 'per-node ledger ring cap; close reason preserved on node');
   node.status = status;
   node.closedAt = ts;
   node.closeReason = cleanReason;
+  if (refs.length) node.closeEvidenceRefs = refs;
   node.lastSeenAt = ts;
   return { node, changed: true };
 }
@@ -395,10 +432,11 @@ export function closeHypothesisIn(graph, nodeId, { status, reason, at = null } =
 export function reopenHypothesisIn(graph, nodeId, { reason, at = null } = {}) {
   const node = graph.nodes[nodeId];
   if (!node || node.kind !== 'hypothesis') throw errors.notFound('Hypothesis');
-  const cleanReason = requireReason(reason, 'reopen');
+  const cleanReason = requireReason(reason, 'reopen', 20);
   if (node.status === 'open') return { node, changed: false };
   const ts = nowIso(at);
-  boundedPush(node.ledger, { at: ts, from: node.status, to: 'open', reason: cleanReason }, GRAPH_CAPS.ledgerPerNode);
+  boundedPushAccounted(graph, node.ledger, { at: ts, from: node.status, to: 'open', reason: cleanReason },
+    GRAPH_CAPS.ledgerPerNode, 'hypothesis-ledger', 'per-node ledger ring cap; close reason preserved on node');
   node.status = 'open';
   delete node.closedAt;
   delete node.closeReason;
@@ -423,7 +461,12 @@ export function cellKeyFor(assetKey, riskFamily, actor) {
 function ensureCell(graph, assetKey, riskFamily, actor, at = null) {
   const key = cellKeyFor(assetKey, riskFamily, actor);
   if (graph.cells[key]) return graph.cells[key];
-  if (Object.keys(graph.cells).length >= GRAPH_CAPS.cells) return null;
+  if (Object.keys(graph.cells).length >= GRAPH_CAPS.cells) {
+    recordUnadmitted(graph, 'frontier-cell', key,
+      `graph frontier cell cap ${GRAPH_CAPS.cells} reached; cell not admitted`, { at });
+    return null;
+  }
+  clearUnadmitted(graph, 'frontier-cell', key);
   const cell = {
     key,
     assetKey,
@@ -458,10 +501,22 @@ export function freezePhaseIn(graph, { phase, assetKeys = null, riskFamilies = D
   if (!families.length || !actorList.length) throw errors.validation('freezePhase needs at least one risk family and one actor');
   const perAsset = families.length * actorList.length;
   const maxAssets = Math.max(0, Math.floor(Math.min(maxCells, GRAPH_CAPS.cells) / perAsset));
-  const candidates = (assetKeys ?? Object.values(graph.assets)
+  const rawCandidates = (assetKeys ?? Object.values(graph.assets)
     .sort((a, b) => (a.kind === b.kind ? (b.seenCount ?? 0) - (a.seenCount ?? 0) : a.kind === 'endpoint' ? -1 : 1))
     .map((a) => a.key)).filter((k) => graph.assets[k]);
-  const chosen = [...new Set(candidates)].slice(0, maxAssets);
+  // Rotation (Cycle 15): assets never in a phase (including previously
+  // truncated ones) come first, so large programs eventually phase every
+  // asset instead of re-freezing the same head forever.
+  const phasedBefore = new Set(Object.values(graph.phases ?? {}).flatMap((ph) => ph.assetKeys ?? []));
+  const unique = [...new Set(rawCandidates)];
+  const candidates = [...unique.filter((k) => !phasedBefore.has(k)), ...unique.filter((k) => phasedBefore.has(k))];
+  const chosen = candidates.slice(0, maxAssets);
+  const truncatedAssetKeys = candidates.slice(maxAssets);
+  for (const key of chosen) clearUnadmitted(graph, 'frontier-asset', key);
+  for (const key of truncatedAssetKeys) {
+    recordUnadmitted(graph, 'frontier-asset', key,
+      'asset truncated out of frozen frontier phase; must enter a later phase', { at });
+  }
   const cellKeys = [];
   for (const assetKey of chosen) {
     for (const family of families) {
@@ -496,7 +551,8 @@ export function freezePhaseIn(graph, { phase, assetKeys = null, riskFamilies = D
     assetKeys: chosen,
     riskFamilies: families,
     actors: actorList,
-    truncatedAssets: Math.max(0, new Set(candidates).size - chosen.length),
+    truncatedAssets: truncatedAssetKeys.length,
+    truncatedAssetKeys,
   };
   graph.phases[phaseKey] = record;
   return { phase: record, frozen: true };
@@ -564,7 +620,13 @@ export function cellClosedWithoutTest(cell) {
 export function cellAccountedFor(cell) {
   if (!cell) return false;
   if (cell.status === 'tested') return true;
-  return cellClosedWithoutTest(cell) && cleanText(cell.closeReason, 500).length >= 3;
+  if (!cellClosedWithoutTest(cell) || !concreteReason(cell.closeReason, 40)) return false;
+  // Blocked = bot-wall claim: needs captured artefacts, not prose.
+  if (cell.status === 'blocked') {
+    return (Array.isArray(cell.closeEvidenceRefs) && cell.closeEvidenceRefs.filter(Boolean).length >= 1)
+      || cell.closeEvidence?.validatedBy === 'code';
+  }
+  return true;
 }
 
 /**
@@ -648,6 +710,8 @@ export function frontierStatus(graph, { phase = null, nextLimit = 8, priorityCon
     resolved: tested + blocked + skipped,
     remaining: untestedCells.length,
     complete: total > 0 && unresolvedCells.length === 0,
+    truncatedAssetKeys: frozen ? (frozen.truncatedAssetKeys ?? []) : [],
+    truncatedAssets: frozen ? (frozen.truncatedAssets ?? 0) : 0,
     next,
   };
 }
@@ -676,14 +740,21 @@ export function frontierBlocksCompletion(frontier) {
  * keeps its first reason; a legacy reason-less close gets the reason
  * backfilled. With `phase`, only that phase's frozen cells are eligible.
  */
+export const FRONTIER_CLOSE_CAP = 30;
 export function closeFrontierCellsIn(graph, {
   phase = null, asset = null, assetKey = null, riskFamily = null, actor = null,
   cellKeys = null, status = 'skipped', reason = null, by = 'agent', at = null,
+  evidenceRefs = null, closeEvidence = null, actorRegistered = null,
 } = {}) {
   const cleanReason = cleanText(reason, 500);
-  if (cleanReason.length < 3) {
-    throw errors.validation('A reason is required to close frontier cells without testing them (why does this group not apply, or what blocks it?)');
+  if (!concreteReason(cleanReason, 40)) {
+    throw errors.validation('A concrete reason (40+ chars) is required to close frontier cells without testing them (why does this group not apply, or what blocks it?)');
   }
+  const refs = (Array.isArray(evidenceRefs) ? evidenceRefs : [])
+    .map((r) => (typeof r === 'string' ? r : r?.id)).filter(Boolean).slice(0, 10);
+  const botwallValidated = closeEvidence?.validatedBy === 'code' && refs.length >= 2;
+  const scopeValidated = closeEvidence?.checkedBy === 'code' && closeEvidence?.inScope === false;
+  const assetWideValidated = botwallValidated || scopeValidated;
   if (status !== 'blocked' && status !== 'skipped') {
     throw errors.validation('Frontier cells can only be closed as blocked or skipped; tested cells are earned by testing');
   }
@@ -707,11 +778,49 @@ export function closeFrontierCellsIn(graph, {
   if (!keySet && !exactAssetKey && !assetHost && !family && !actorNorm) {
     throw errors.validation('Name the group to close: asset, riskFamily, actor, or cellKeys — frontier cells cannot be closed in bulk without a selector');
   }
+  // Selector narrowness (Cycle 15): no self-waiver by broad selector.
+  // Legitimate: explicit cellKeys, asset+family, asset+actor, actor-only
+  // for an UNREGISTERED actor (no account B), asset-wide only with
+  // code-validated bot-wall artefacts. Family-only / asset-only /
+  // registered-actor-only are rejected.
+  const hasAsset = Boolean(exactAssetKey || assetHost);
+  if (!keySet && !assetWideValidated) {
+    if (family && !hasAsset) {
+      throw errors.validation('riskFamily-only close is too broad: name asset+riskFamily, asset+actor, or explicit cellKeys');
+    }
+    if (hasAsset && !family && !actorNorm) {
+      throw errors.validation('asset-only close is too broad: name asset+riskFamily, asset+actor, explicit cellKeys, or supply code-validated bot-wall evidenceRefs');
+    }
+    if (actorNorm && !hasAsset && !family) {
+      const registered = actorRegistered === true
+        || graph.authz?.actors?.[actorNorm]?.registered === true;
+      if (actorNorm === 'unauth' || registered) {
+        throw errors.validation(`actor-only close for ${actorNorm} is not allowed: that actor is testable — name asset+actor or explicit cellKeys`);
+      }
+    }
+  }
+  if (status === 'blocked' && !botwallValidated && refs.length < 1) {
+    throw errors.validation('Closing cells as blocked requires captured evidenceRefs (bot-wall artefacts), not prose alone');
+  }
   const frozen = phase == null ? null : graph?.phases?.[String(phase)] ?? null;
   const eligible = frozen ? new Set(frozen.cellKeys) : null;
   const ts = nowIso(at);
   const out = { matched: 0, closed: 0, backfilled: 0, alreadyClosed: 0, testedUntouched: 0, status, reason: cleanReason };
-  for (const cell of Object.values(graph.cells ?? {})) {
+  const matchedCells = Object.values(graph.cells ?? {}).filter((cell) => {
+    if (eligible && !eligible.has(cell.key)) return false;
+    if (keySet && !keySet.has(cell.key)) return false;
+    if (exactAssetKey && cell.assetKey !== exactAssetKey) return false;
+    if (assetHost && graph.assets?.[cell.assetKey]?.host !== assetHost) return false;
+    if (family && cell.riskFamily !== family) return false;
+    if (actorNorm && cell.actor !== actorNorm) return false;
+    return true;
+  });
+  const closable = matchedCells.filter((c) => c.status !== 'tested' && !cellAccountedFor(c));
+  if (closable.length > FRONTIER_CLOSE_CAP && !assetWideValidated) {
+    throw errors.validation(
+      `close_frontier_cells would waive ${closable.length} cells (cap ${FRONTIER_CLOSE_CAP} per call) — narrow the selector or split with per-group reasons`);
+  }
+  for (const cell of matchedCells) {
     if (eligible && !eligible.has(cell.key)) continue;
     if (keySet && !keySet.has(cell.key)) continue;
     if (exactAssetKey && cell.assetKey !== exactAssetKey) continue;
@@ -725,6 +834,8 @@ export function closeFrontierCellsIn(graph, {
       cell.closeReason = cleanReason;
       cell.closedBy = String(by ?? 'agent').slice(0, 64);
       cell.closedAt = ts;
+      if (refs.length) cell.closeEvidenceRefs = refs;
+      if (closeEvidence) cell.closeEvidence = closeEvidence;
       out.backfilled += 1;
       continue;
     }
@@ -732,6 +843,8 @@ export function closeFrontierCellsIn(graph, {
     cell.closeReason = cleanReason;
     cell.closedBy = String(by ?? 'agent').slice(0, 64);
     cell.closedAt = ts;
+    if (refs.length) cell.closeEvidenceRefs = refs;
+    if (closeEvidence) cell.closeEvidence = closeEvidence;
     out.closed += 1;
   }
   graph.updatedAt = ts;
@@ -754,7 +867,7 @@ export function frontierNudgeText(frontier, { phase = null, huntCompleteCalled =
   return [
     `[system] ${head}`,
     nextCells ? `Frontier cells still unaccounted for (next): ${nextCells}.` : null,
-    `Your next message MUST contain at least one tool call. Either test the next cells with your tools (http_fetch / differential_test / browser_open, as the named actor), or — only where a group genuinely cannot apply, e.g. no test account B was provided, the asset has no such surface, or it is bot-walled — close that group with close_frontier_cells (asset / riskFamily / actor selector) and the concrete reason. The reason is recorded on every closed cell; never close cells just because they are hard or slow. Do not call hunt_complete until every frontier cell is tested or closed with a reason.`,
+    `Your next message MUST contain at least one tool call. Either test the next cells with your tools (http_fetch / differential_test / browser_open, as the named actor), or — only where a group genuinely cannot apply, e.g. no test account B was provided, the asset has no such surface, or it is bot-walled — close that group with close_frontier_cells using a NARROW selector (asset+riskFamily, asset+actor, or cellKeys; max 30 cells) and a concrete 40+ char reason; blocked closes need captured evidenceRefs. The reason is recorded on every closed cell; never close cells just because they are hard or slow. Do not call hunt_complete until every frontier cell is tested or closed with a reason.`,
   ].filter(Boolean).join('\n');
 }
 
@@ -788,7 +901,12 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
   }
   const ts = nowIso(at);
   const knownHosts = new Set(Object.values(graph.assets).map((a) => a.host));
-  for (const call of Array.isArray(calls) ? calls.slice(0, 100) : []) {
+  const callList = Array.isArray(calls) ? calls : [];
+  if (callList.length > 100) {
+    recordPlanDropped(graph, 'ingest-calls', callList.length - 100,
+      'tool-round ingest cap 100 calls; excess calls not ingested', { at: ts });
+  }
+  for (const call of callList.slice(0, 100)) {
     if (!call || typeof call !== 'object') continue;
     const name = String(call.name ?? call.tool ?? 'tool').slice(0, 64);
     const args = call.args && typeof call.args === 'object' ? call.args : {};
@@ -824,6 +942,10 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
     const resultText = typeof call.result === 'string' ? call.result : stableStringify(call.result ?? '').slice(0, 20000);
     const found = resultText.match(URL_IN_TEXT_RE) ?? [];
     let added = 0;
+    if (found.length > 50) {
+      recordPlanDropped(graph, 'ingest-urls', found.length - 50,
+        'result URL ingest cap 50 per call; excess URLs not ingested', { at: ts });
+    }
     for (const rawUrl of found) {
       if (added >= 50) break;
       const host = canonicalHost(rawUrl);
@@ -847,7 +969,10 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
   // admin-ish segments become authz matrix candidates (known hosts, capped,
   // deduped; sensitivity stays unknown until declared — never a finding).
   try { summary.authzCandidates = discoverFromAssetsIn(graph, { at: ts }).added; } catch { summary.authzCandidates = 0; }
-  if (roundId) boundedPush(graph.ingestedRounds, String(roundId), GRAPH_CAPS.ingestedRounds);
+  if (roundId) {
+    boundedPushAccounted(graph, graph.ingestedRounds, String(roundId), GRAPH_CAPS.ingestedRounds,
+      'ingested-rounds', 'ingested round id ring cap; oldest round ids dropped');
+  }
   graph.updatedAt = ts;
   return summary;
 }

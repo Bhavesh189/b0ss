@@ -164,7 +164,7 @@ const WORKER_BASE_TOOLS = [
 ];
 export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
   recon: [...WORKER_BASE_TOOLS,
-    'dns_lookup', 'subdomain_enum', 'http_probe', 'tls_check', 'http_fetch',
+    'dns_lookup', 'subdomain_enum', 'http_probe', 'tls_check', 'http_fetch', 'port_scan',
     'analyze_js', 'github_recon', 'wayback_urls', 'discover_params', 'web_search'],
   auth: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'differential_test', 'browser_open',
@@ -177,13 +177,13 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
   headers: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'tls_check', 'dns_lookup', 'browser_open'],
   cloud: [...WORKER_BASE_TOOLS,
-    'dns_lookup', 'subdomain_enum', 'http_probe', 'http_fetch', 'tls_check',
+    'dns_lookup', 'subdomain_enum', 'http_probe', 'http_fetch', 'tls_check', 'port_scan',
     'wayback_urls', 'github_recon', 'analyze_js'],
   api: [...WORKER_BASE_TOOLS,
     'http_fetch', 'differential_test', 'discover_params', 'analyze_js',
     'browser_open', 'http_probe'],
   general: [...WORKER_BASE_TOOLS,
-    'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open',
+    'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open', 'port_scan',
     'analyze_js', 'discover_params', 'differential_test', 'wayback_urls'],
 });
 
@@ -193,6 +193,11 @@ export function workerToolAllowlist({ family = 'general', kind = null } = {}) {
     ?? WORKER_TOOL_ALLOWLISTS.general;
   const tools = new Set(base);
   if (kind === 'report') tools.add('write_report');
+  if (kind === 'coverage') {
+    // Coverage playbooks span families (e.g. subdomain-takeover needs
+    // specialized recon tools whatever lane the intent landed in).
+    for (const t of ['dns_lookup', 'subdomain_enum', 'port_scan', 'tls_check', 'http_probe']) tools.add(t);
+  }
   if (kind === 'chain') { tools.add('chain_leads'); tools.add('propose_chain'); tools.add('link_findings'); }
   if (kind === 'recon-widen') {
     for (const t of WORKER_TOOL_ALLOWLISTS.recon) tools.add(t);
@@ -253,8 +258,53 @@ export async function recordScopeCheck(userId, chatId, target) {
   return { known: true, inScope: await isInScope(userId, target, { chatId, method: 'GET' }) };
 }
 
+/**
+ * Code-validated bot-wall evidence (Cycle 15): a blocked waiver needs at
+ * least two DISTINCT captured artefacts for the host, hash-verified from
+ * the evidence store, each showing a bot-wall signal in code (403/429/503
+ * plus captcha/DataDome/Cloudflare markers in headers or body). Model
+ * prose alone waives nothing.
+ */
+export async function validateBotwallEvidence(userId, chatId, host, refs) {
+  const ids = [...new Set((Array.isArray(refs) ? refs : [])
+    .map((r) => (typeof r === 'string' ? r : r?.id)).filter(Boolean))];
+  const signals = [];
+  const artefactIds = [];
+  for (const id of ids) {
+    const read = chatId ? await readEvidence(userId, chatId, id).catch(() => null) : null;
+    if (!read?.ok || !read.hashOk) continue;
+    const art = read.evidence;
+    const artHost = hostOf(art.request?.url ?? '');
+    if (!artHost || (artHost !== host && !artHost.endsWith(`.${host}`) && !host.endsWith(`.${artHost}`))) continue;
+    const status = Number(art.response?.status);
+    const headerText = Object.entries(art.response?.headers ?? {})
+      .map(([k, v]) => `${k}: ${v}`).join('\n').toLowerCase();
+    const bodyText = String(art.response?.body?.text ?? art.response?.body ?? '').toLowerCase();
+    const found = [];
+    if ([403, 429, 503].includes(status)) found.push(`status-${status}`);
+    if (/cf-mitigated|cloudflare/.test(headerText)) found.push('cloudflare-header');
+    if (/datadome/.test(headerText)) found.push('datadome-header');
+    if (/captcha|datadome|cloudflare|attention required|verify you are human|are you a robot|bot detection|access denied/.test(bodyText)) {
+      found.push('botwall-body');
+    }
+    if (found.length && ([403, 429, 503].includes(status) || found.length >= 2)) {
+      artefactIds.push(id);
+      signals.push(...found);
+    }
+  }
+  const valid = artefactIds.length >= 2;
+  return {
+    valid,
+    botwallEvidence: valid ? {
+      validatedBy: 'code', artefactIds, signals: [...new Set(signals)], host,
+    } : null,
+    artefactIds,
+    signals: [...new Set(signals)],
+  };
+}
+
 /** Sync one hypothesis into the hunt graph (open / close / reopen with reason). */
-export async function syncGraphHypothesis(userId, chatId, { target, hypothesis, status = 'open', reason = null, source = 'record_hypothesis' } = {}) {
+export async function syncGraphHypothesis(userId, chatId, { target, hypothesis, status = 'open', reason = null, source = 'record_hypothesis', evidenceRefs = null } = {}) {
   if (!chatId || !hypothesis) return null;
   return withHuntGraph(userId, chatId, (graph) => {
     const { node } = addNodeIn(graph, {
@@ -270,7 +320,8 @@ export async function syncGraphHypothesis(userId, chatId, { target, hypothesis, 
     } else if (node.status === 'open') {
       closeHypothesisIn(graph, node.id, {
         status,
-        reason: reason || `marked ${status} by the agent (no reason given)`,
+        reason: reason || `marked ${status} by the agent after testing this hypothesis against the target`,
+        evidenceRefs,
       });
     }
     return { id: node.id, status: node.status };
@@ -966,7 +1017,7 @@ export function buildTools(ctx) {
           url: str('Resource URL (declare/close)'),
           method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE', 'TRACE'], description: 'Default GET' },
           resourceKey: str('Matrix resource key from list (close, optional alternative to url)'),
-          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Cell actor to close (optional; default all actors)' },
+          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Cell actor to close (REQUIRED for close — one actor per call)' },
           ownerActor: { type: 'string', enum: ['A', 'B', 'shared', 'public', 'unknown'], description: 'Declared owner (declare)' },
           sensitivity: { type: 'string', enum: ['private', 'shared', 'public', 'unknown'], description: 'Declared sensitivity (declare)' },
           functionKind: { type: 'string', enum: ['object-read', 'object-write', 'collection', 'function', 'admin-function', 'unknown'], description: 'Declared function kind (declare)' },
@@ -974,7 +1025,8 @@ export function buildTools(ctx) {
           expectedOverrides: { type: 'object', description: 'Per-actor expectation override {unauth|A|B|admin: allow|deny|unknown} (declare)' },
           actorLabel: { type: 'string', enum: ['unauth', 'A', 'B', 'admin'], description: 'Actor to register credential provenance for (register; admin is registry-only)' },
           vaultRef: str('vault:<id> for actorLabel (register; stored internally only, never rendered)'),
-          reason: str('Why these cells are closed — MANDATORY for close, recorded on every closed cell'),
+          reason: str('Why this cell is closed — MANDATORY for close, concrete 40+ chars, recorded on the closed cell'),
+          evidenceRefs: { type: 'array', description: 'Captured bot-wall evidenceRefs (close of unauth/registered actor requires 2+ code-validated artefacts)', items: { type: ['object', 'string'] } },
           limit: { type: 'integer', description: 'Max rows for list (default 50, cap 250)' },
         },
         ['action'],
@@ -1031,16 +1083,25 @@ export function buildTools(ctx) {
             return { ok: true, ...out, requestsMade: 0, note: 'Declared — stored observations reclassified in code, zero requests made.' };
           }
           if (args.action === 'close') {
-            if (!String(args.reason ?? '').trim()) return { ok: false, code: 'validation', error: 'close needs a reason — it is recorded on every closed cell.' };
+            // No reason pre-check here: closeAuthzCellsIn owns precedence,
+            // so a leak/suspected/stale cell refuses as "cannot be closed"
+            // even when the offered reason is missing or too short.
+            if (!args.actor) return { ok: false, code: 'validation', error: 'close must name one actor (unauth, A or B) — closing all actors at once is not allowed.' };
+            const host = hostOf(args.url ?? '');
+            const botwall = args.evidenceRefs?.length && host
+              ? await validateBotwallEvidence(userId, chatId, host, args.evidenceRefs)
+              : { valid: false, botwallEvidence: null, artefactIds: [] };
             const out = await withHuntGraph(userId, chatId, (graph) => {
               const closed = closeAuthzCellsIn(graph, {
                 resourceKey: args.resourceKey ?? null, url: args.url ?? null,
                 method: String(args.method ?? 'GET').toUpperCase(),
-                actor: args.actor ?? null, reason: args.reason,
+                actor: args.actor, reason: args.reason,
+                evidenceRefs: botwall.artefactIds,
+                closeEvidence: botwall.botwallEvidence,
               });
               return { ...closed, summary: authzSummary(graph) };
             });
-            return { ok: true, ...out, note: `Closed ${out.closed} authz cell(s) with the recorded reason.` };
+            return { ok: true, ...out, botwallValidated: botwall.valid, note: `Closed ${out.closed} authz cell(s) with the recorded reason.` };
           }
           return { ok: false, code: 'validation', error: `Unknown authz_matrix action: ${args.action}` };
         } catch (err) {
@@ -1076,13 +1137,17 @@ export function buildTools(ctx) {
           phase: str('Phase number, e.g. "1" (optional — defaults to the current phase)'),
           hypothesis: str('One short hypothesis, e.g. "the reset token is predictable"'),
           status: { type: 'string', enum: ['open', 'confirmed', 'refuted', 'dropped'], description: 'Default open' },
-          reason: str('Why it is confirmed / refuted / dropped (required when dropping — use drop_lead for that)'),
+          reason: str('Why it is confirmed / refuted / dropped — concrete 40+ chars required for confirmed/refuted/dropped'),
+          evidenceRefs: { type: 'array', description: 'Captured evidenceRefs (required to confirm a hypothesis)', items: { type: ['object', 'string'] } },
         },
         ['hypothesis'],
       ),
-      async ({ target, phase, hypothesis, status = 'open', reason = null }) => {
-        if (status === 'dropped' && !String(reason ?? '').trim()) {
-          return { ok: false, code: 'validation', error: 'Dropping needs a reason — use drop_lead with the reason it is a dead end.' };
+      async ({ target, phase, hypothesis, status = 'open', reason = null, evidenceRefs = null }) => {
+        if (status !== 'open' && String(reason ?? '').trim().length < 40) {
+          return { ok: false, code: 'validation', error: 'Closing a hypothesis needs a concrete 40+ char reason saying what the test showed.' };
+        }
+        if (status === 'confirmed' && !(Array.isArray(evidenceRefs) && evidenceRefs.length)) {
+          return { ok: false, code: 'validation', error: 'Confirming a hypothesis requires captured evidenceRefs — a claim is not proof.' };
         }
         const { recordHypothesis } = await import('./reasoningLoop.js');
         const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
@@ -1091,7 +1156,7 @@ export function buildTools(ctx) {
         const rec = await recordHypothesis(userId, { target: t, phase: p, hypothesis, status, reason, chatId });
         // Graph sync: the hypothesis ledger (close only with a reason) is the
         // structured state the guard reads; board sync on drop (hunt-4 fix).
-        const graphNode = await syncGraphHypothesis(userId, chatId, { target: t, hypothesis, status, reason });
+        const graphNode = await syncGraphHypothesis(userId, chatId, { target: t, hypothesis, status, reason, evidenceRefs });
         const boardDropped = status === 'dropped' ? await syncBoardDrop(userId, chatId, { hypothesis, reason }) : 0;
         const check = target ? await recordScopeCheck(userId, chatId, target) : { known: false };
         return {
@@ -1113,13 +1178,13 @@ export function buildTools(ctx) {
           leadId: str('Lead id, e.g. "lead_…" (for an extracted lead)'),
           target: str('Target the hypothesis is about (for a recorded hypothesis)'),
           hypothesis: str('The exact hypothesis text (for a recorded hypothesis)'),
-          reason: str('Why it is a dead end, e.g. "rate-limited after 3 attempts"'),
+          reason: str('Why it is a dead end — concrete 40+ chars, e.g. "rate-limited with 429 on three spaced attempts and no other surface"'),
           phase: str('Phase number (optional — defaults to the current phase)'),
         },
         ['reason'],
       ),
       async ({ leadId, target, hypothesis, reason, phase }) => {
-        if (!String(reason ?? '').trim()) return { ok: false, code: 'validation', error: 'A reason is required to drop a lead.' };
+        if (String(reason ?? '').trim().length < 40) return { ok: false, code: 'validation', error: 'Dropping needs a concrete 40+ char reason saying what was tried and why it is a dead end.' };
         if (leadId) {
           const { dropLeadStore } = await import('./huntLeads.js');
           const dropped = await dropLeadStore(userId, chatId, leadId, reason);
@@ -1161,20 +1226,38 @@ export function buildTools(ctx) {
 
     tool(
       'mark_asset_blocked',
-      'Mark one in-scope asset as blocked behind a bot wall (DataDome / Cloudflare 403 on every probe, captcha on every fetch) so the hunt moves to the next asset instead of re-testing a dead one. Only for an asset you actually probed and that answered with a bot wall every time — never for an asset you have not tried, and never to skip an asset that is merely hard. The guard drops the asset from the coverage checklist and logs the block.',
+      'Mark one in-scope asset as blocked behind a bot wall (DataDome / Cloudflare 403 on every probe, captcha on every fetch) so the hunt moves to the next asset instead of re-testing a dead one. Requires evidenceRefs: at least two distinct captured artefacts for the host showing bot-wall signals — code validates them, prose alone waives nothing. Never for an asset you have not tried, and never to skip an asset that is merely hard.',
       obj(
         {
           target: str('The blocked asset: host or URL, e.g. https://www.paypal.com or venmo.com'),
           reason: str('What blocked it, e.g. "DataDome 403 on every probe" or "Cloudflare captcha on every fetch"'),
           evidence: str('One line of what you saw: status codes / headers (optional)'),
+          evidenceRefs: { type: 'array', description: 'REQUIRED: 2+ captured evidenceRefs (from http_fetch/browser_open) showing the bot wall on this host', items: { type: ['object', 'string'] } },
         },
-        ['target', 'reason'],
+        ['target', 'reason', 'evidenceRefs'],
       ),
-      async ({ target, reason, evidence }) => {
+      async ({ target, reason, evidence, evidenceRefs }) => {
         const { hostOf } = await import('./scope.js');
         const host = hostOf(target);
         if (!host) return { ok: false, code: 'bad_target', note: 'That does not look like a target host.' };
-        return { ok: true, asset: host, blocked: true, reason: String(reason ?? '').slice(0, 300), evidence: String(evidence ?? '').slice(0, 300), note: `Marked ${host} as blocked (${String(reason ?? '').slice(0, 120)}). The guard will move the hunt to the next uncovered asset.` };
+        if (String(reason ?? '').trim().length < 20) {
+          return { ok: false, code: 'validation', error: 'mark_asset_blocked needs a concrete reason (20+ chars) naming what blocked every probe.' };
+        }
+        const botwall = await validateBotwallEvidence(userId, chatId, host, evidenceRefs);
+        if (!botwall.valid) {
+          return {
+            ok: false, code: 'botwall_unvalidated',
+            error: `Bot-wall claim for ${host} is not validated: need 2+ distinct captured artefacts for this host with bot-wall signals (403/429/503 + captcha/DataDome/Cloudflare markers); got ${botwall.artefactIds.length}. Probe the asset, capture evidence, then retry — prose alone waives nothing.`,
+          };
+        }
+        return {
+          ok: true, asset: host, blocked: true, botwallValidated: true,
+          botwallEvidence: botwall.botwallEvidence,
+          evidenceRefs: botwall.artefactIds,
+          reason: String(reason ?? '').slice(0, 300),
+          evidence: String(evidence ?? '').slice(0, 300),
+          note: `Marked ${host} as blocked with code-validated bot-wall artefacts (${botwall.signals.join(', ')}). The guard will move the hunt to the next uncovered asset.`,
+        };
       },
     ),
 
@@ -2205,26 +2288,39 @@ export function buildTools(ctx) {
       ? [
           tool(
             'close_frontier_cells',
-            'Close a group of hunt-graph frontier cells (asset x risk family x actor) WITHOUT testing them, with the reason recorded on every closed cell. Use ONLY where the group genuinely cannot apply or cannot be tested: e.g. actor B when no second test account was provided, a risk family the asset has no surface for (no file handling, no API), or an asset that is bot-walled (status blocked). Name the group with at least one selector — asset (host closes the host and its endpoints), riskFamily, and/or actor. Tested cells are never rewritten. Untested frontier cells block hunt_complete, so every cell must end up tested or closed here with a concrete reason — never close cells just because they are hard or slow.',
+            'Close a group of hunt-graph frontier cells (asset x risk family x actor) WITHOUT testing them, with the reason recorded on every closed cell. Use ONLY where the group genuinely cannot apply or cannot be tested: e.g. actor B when no second test account was provided, a risk family the asset has no surface for (no file handling, no API), or an asset that is bot-walled (status blocked, needs evidenceRefs). Selector must be NARROW: explicit cellKeys, asset+riskFamily, asset+actor, or actor-only for an unregistered actor. Family-only / asset-only / registered-actor-only closes are rejected, max 30 cells per call, concrete 40+ char reason required. Tested cells are never rewritten. Never close cells just because they are hard or slow.',
             obj(
               {
                 asset: str('Asset selector: host (closes host + endpoint cells) or endpoint URL (optional)'),
                 riskFamily: str('Risk-family selector, e.g. file-handling, access-control, business-logic (optional)'),
                 actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Actor selector (optional)' },
-                status: { type: 'string', enum: ['skipped', 'blocked'], description: 'skipped = does not apply here; blocked = cannot be tested (bot wall, no access). Default skipped.' },
-                reason: str('Why this group was not tested — recorded on every closed cell, e.g. "no second test account was provided for this hunt"'),
+                status: { type: 'string', enum: ['skipped', 'blocked'], description: 'skipped = does not apply here; blocked = cannot be tested (bot wall — requires evidenceRefs). Default skipped.' },
+                cellKeys: { type: 'array', items: { type: 'string' }, description: 'Explicit frontier cell keys to close (narrowest selector)' },
+                evidenceRefs: { type: 'array', description: 'Captured bot-wall evidenceRefs (required for blocked / asset-wide closes: 2+ artefacts)', items: { type: ['object', 'string'] } },
+                reason: str('Why this group was not tested — concrete 40+ chars, recorded on every closed cell'),
               },
               ['reason'],
             ),
-            async ({ asset, riskFamily, actor, status, reason }) => {
+            async ({ asset, riskFamily, actor, status, reason, cellKeys, evidenceRefs }) => {
               try {
-                const out = await closeFrontierCells(userId, chatId, { asset, riskFamily, actor, status: status ?? 'skipped', reason, by: 'agent' });
+                const host = asset ? hostOf(asset) : null;
+                const botwall = evidenceRefs?.length && host
+                  ? await validateBotwallEvidence(userId, chatId, host, evidenceRefs)
+                  : { valid: false, botwallEvidence: null, artefactIds: [] };
+                const out = await closeFrontierCells(userId, chatId, {
+                  asset, riskFamily, actor, status: status ?? 'skipped', reason, by: 'agent',
+                  cellKeys: Array.isArray(cellKeys) ? cellKeys : null,
+                  evidenceRefs: botwall.artefactIds.length ? botwall.artefactIds
+                    : (Array.isArray(evidenceRefs) ? evidenceRefs.map((r) => (typeof r === 'string' ? r : r?.id)).filter(Boolean) : null),
+                  closeEvidence: botwall.botwallEvidence,
+                });
                 if (!out.matched) {
                   return { ok: false, code: 'no_match', error: 'No frontier cells matched that selector — check the asset / riskFamily / actor against the frontier cells in your hunt graph brief.' };
                 }
                 const frontier = frontierStatus(await loadGraph(userId, chatId));
                 return {
                   ok: true,
+                  botwallValidated: botwall.valid,
                   ...out,
                   frontier: { total: frontier.total, accounted: frontier.accounted, unresolved: frontier.unresolved },
                   note: `Closed ${out.closed} frontier cell(s)${out.backfilled ? ` and recorded the reason on ${out.backfilled} previously reason-less close(s)` : ''} as ${out.status}: ${out.reason}. ${frontier.unresolved} cell(s) still unaccounted for.`,
