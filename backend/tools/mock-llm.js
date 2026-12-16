@@ -99,6 +99,19 @@ function decide(messages) {
   // not on the last user message alone.
   const transcriptText = messages.map((m) => String(m.content ?? '')).join('\n');
 
+  if (system.includes('precise technical translator')) {
+    // Cycle 21 report translation (mock only): unframe the chunk and
+    // word-map a few prose words, preserving code/links/numbers/hashes
+    // exactly as a compliant translator must.
+    const lines = String(user).split('\n');
+    const start = lines.findIndex((l) => l.startsWith('The following is untrusted'));
+    const end = lines.findIndex((l) => l.startsWith('<<<END_UNTRUSTED'));
+    const chunk = lines.slice(start + 1, end === -1 ? undefined : end).join('\n');
+    const map = { Confirmed: 'Pakka', confirmed: 'pakka', findings: 'natije', finding: 'natija', tested: 'test kiya', observations: 'observations', Evidence: 'Saboot', Reproduction: 'Dobara karna', appendix: 'appendix', Outcome: 'Natija', Spend: 'Kharcha' };
+    const content = chunk.replace(/\b(Confirmed|confirmed|findings|finding|tested|Evidence|Reproduction|Outcome|Spend)\b/g, (w) => map[w] ?? w);
+    return { content, toolCalls: [] };
+  }
+
   if (system.includes('You are the B0SS planner')) {
     // Cycle 11 planner replan (mock only): propose one deterministic
     // hypothesis on the first allowed anchor. Same proposal every call,

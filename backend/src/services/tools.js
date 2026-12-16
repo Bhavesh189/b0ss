@@ -1988,6 +1988,11 @@ export function buildTools(ctx) {
         await writeFile(userId, pdfRel, markdownToPdf(body, title));
         const file = await shareWorkspaceFile(userId, pdfRel, { name: `${title}.pdf`, mimeType: 'application/pdf', chatId });
         const md = await shareWorkspaceFile(userId, rel, { name: `${title}.md`, mimeType: 'text/markdown', chatId }).catch(() => null);
+        // Cycle 21: register the canonical English report so language
+        // state/stale marking track regenerations (best-effort).
+        await import('./reportLanguage.js')
+          .then(({ registerReportArtefact }) => registerReportArtefact(userId, rel, { chatId, name: `${title}.md` }))
+          .catch(() => null);
         return { ok: true, markdownPath: rel, pdfPath: pdfRel, file, ...(md && { markdownFile: md }) };
       },
     ),

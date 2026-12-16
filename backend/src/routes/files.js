@@ -11,6 +11,8 @@ import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
 import * as files from '../services/files.js';
 import * as workspace from '../services/workspaceBrowser.js';
+import { reportLanguageStatus, setReportLanguage, isReportPath } from '../services/reportLanguage.js';
+import { userData } from '../storage/userData.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: LIMITS.fileBytes, files: 1 } });
 
@@ -30,6 +32,35 @@ export function fileRoutes() {
   r.get('/files/:fileId/preview', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
     res.json(await files.previewText(req.userId, req.params.fileId));
   }));
+  // Cycle 21 report language: available languages + active language +
+  // translations (stale flags), and triggering a translation. Owner-only
+  // by construction — paths/files resolve inside the session user's own
+  // workspace/collection, so another user's report is a 404.
+  const reportPathQuery = z.object({ path: z.string().min(1).max(500) });
+  r.get('/workspace/report-language', validate({ query: reportPathQuery }), asyncHandler(async (req, res) => {
+    if (!isReportPath(req.query.path)) throw errors.validation('That file is not a report', { field: 'path' });
+    res.json(await reportLanguageStatus(req.userId, req.query.path));
+  }));
+  r.post('/workspace/report-language', limits.messages(), validate({
+    body: z.object({ path: z.string().min(1).max(500), language: z.string().trim().min(2).max(40) }).strict(),
+  }), asyncHandler(async (req, res) => {
+    if (!isReportPath(req.body.path)) throw errors.validation('That file is not a report', { field: 'path' });
+    res.json(await setReportLanguage(req.userId, req.body.path, req.body.language));
+  }));
+  r.get('/files/:fileId/report-language', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
+    const meta = await userData(req.userId).files.get(req.params.fileId);
+    if (!meta || !isReportPath(meta.workspacePath ?? '')) throw errors.notFound('Report');
+    res.json(await reportLanguageStatus(req.userId, meta.workspacePath, { chatId: meta.chatId ?? null }));
+  }));
+  r.post('/files/:fileId/report-language', limits.messages(), validate({
+    params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }),
+    body: z.object({ language: z.string().trim().min(2).max(40) }).strict(),
+  }), asyncHandler(async (req, res) => {
+    const meta = await userData(req.userId).files.get(req.params.fileId);
+    if (!meta || !isReportPath(meta.workspacePath ?? '')) throw errors.notFound('Report');
+    res.json(await setReportLanguage(req.userId, meta.workspacePath, req.body.language, { chatId: meta.chatId ?? null }));
+  }));
+
   // Per-click signed download URL (the frontend fetches this, then opens the URL).
   r.get('/files/:fileId/download', validate({ params: z.object({ fileId: z.string().regex(/^file_[A-Za-z0-9_-]+$/) }) }), asyncHandler(async (req, res) => {
     res.json(await files.downloadUrl(req.userId, req.params.fileId));

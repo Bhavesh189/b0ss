@@ -810,6 +810,12 @@ export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
   const { shareWorkspaceFile } = await import('./files.js');
   const file = await shareWorkspaceFile(userId, pdfRel, { name: `${title}.pdf`, mimeType: 'application/pdf', chatId });
   const md = await shareWorkspaceFile(userId, rel, { name: `${title}.md`, mimeType: 'text/markdown', chatId }).catch(() => null);
+  // Cycle 21: canonical English artefact registration — a regenerated
+  // report marks older translations stale instead of presenting them
+  // as current. Best-effort: language state never blocks the report.
+  await import('./reportLanguage.js')
+    .then(({ registerReportArtefact }) => registerReportArtefact(userId, rel, { chatId, name: `${title}.md` }))
+    .catch(() => null);
   return { ok: true, markdownPath: rel, pdfPath: pdfRel, file, ...(md && { markdownFile: md }) };
 }
 

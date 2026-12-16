@@ -40,6 +40,7 @@ import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { publishUserEvent } from './userEvents.js';
 import { detectLanguage } from './language.js';
+import { detectReportLanguageIntent, findChatReport, setReportLanguage } from './reportLanguage.js';
 import { appendHuntLog, appendHuntLogs, machineSnapshot } from './huntLog.js';
 import { resolveHuntEntry, normalizeHuntOptions, analyzeTargetContext } from './huntEntry.js';
 import { tickLogEvents, supervisorStatus, reportAppendix } from './huntObservability.js';
@@ -244,6 +245,39 @@ async function clearControlForNewTurn(userId, chatId, { onlyPaused = false } = {
   return clearedPaused;
 }
 
+/**
+ * Cycle 21 report-language clarifying exchange: code-written, zero AI
+ * tokens (like the recharge notice). Used when the command is clear
+ * but cannot run — no report in this hunt yet, no language named, an
+ * unknown language, or two languages at once. Never hijacks the turn
+ * into a hunt and never guesses.
+ */
+async function saveReportLanguageClarify(userId, chatId, { content, replyTo, intent, hasReport }) {
+  const hinglish = ['hinglish', 'hi'].includes(detectLanguage(content)?.code ?? '');
+  let text;
+  if (!hasReport) {
+    text = hinglish
+      ? 'Is hunt mein abhi koi report nahi hai, isliye language change karne ke liye kuch nahi hai. Pehle hunt khatam karke report ban jaaye, phir "Change the language into Hindi" bhej dena — report usi language mein convert ho jayegi.'
+      : 'There is no report in this hunt yet, so there is nothing to change the language of. Once the hunt finishes and the report is written, send "Change the language into Hindi" and the report will be converted.';
+  } else if (intent.unknown && !intent.ambiguous) {
+    text = hinglish
+      ? `"${intent.unknown}" meri supported report languages mein nahi hai, isliye report unchanged hai. Koi known language bolo — jaise Hindi, Hinglish, Urdu, Bengali, Spanish ya Arabic.`
+      : `"${intent.unknown}" is not a report language I support, so the report is unchanged. Name a known language — for example Hindi, Hinglish, Urdu, Bengali, Spanish or Arabic.`;
+  } else {
+    text = hinglish
+      ? 'Report kis language mein karun? Ek language ka naam bhej do — jaise "Change the language into Hindi" ya "report ko Urdu mein kar do".'
+      : 'Which language should the report be in? Send one language name — for example "Change the language into Hindi" or "report ko Urdu mein kar do".';
+  }
+  const userMessage = await addMessage(userId, chatId, { role: 'user', content, replyTo });
+  await appendEvent(userId, chatId, 'user_message', { message: userMessage });
+  const reply = await addMessage(userId, chatId, { role: 'assistant', content: text, meta: { source: 'report-language' } });
+  const updatedChat = await touchChat(userId, chatId, { preview: text.slice(0, 120) });
+  const seq = await lastSeq(userId, chatId);
+  await appendEvent(userId, chatId, 'done', { message: reply, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
+  await publishUserEvent(userId, 'chat_status', { chatId, running: false });
+  return { job: null, userMessage, reportLanguage: { clarify: true } };
+}
+
 export async function startTurn(userId, chatId, { content, attachmentIds = [], editOf = null, regenerateOf = null, replyToId = null, nonStop = undefined, huntOptions = undefined }, { deviceHash = null } = {}) {
   const chat = await getChatRecord(userId, chatId);
   // Reply to a message: checked (400) before anything is used or written; the
@@ -254,6 +288,26 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
   // typing while you think. Edit / regenerate still need the hunt to be idle.
   const active = await activeTurn(userId, chatId);
   if (active && (regenerateOf || editOf)) throw errors.conflict('This hunt is already running', 'already_running');
+
+  // Cycle 21 report language: code-detected from the user's own message
+  // (never model text), only when idle — a command folded into a running
+  // hunt stays a normal folded message, an explicit non-stop toggle
+  // stays a hunt, edits/regenerates keep their semantics. With a report
+  // in this hunt + a known language, the turn becomes a code-only
+  // translation job (gate/budget below still apply: translation spends
+  // tokens). Ambiguous/unknown/no-report answers with a zero-token
+  // clarifying exchange instead of hijacking a normal turn.
+  let reportLanguageJob = null;
+  if (!active && !regenerateOf && !editOf && nonStop !== true && !attachmentIds?.length) {
+    const intent = detectReportLanguageIntent(content);
+    if (intent.intent) {
+      const reportPath = await findChatReport(userId, chatId).catch(() => null);
+      if (!reportPath || intent.ambiguous || intent.unknown || !intent.code) {
+        return saveReportLanguageClarify(userId, chatId, { content, replyTo, intent, hasReport: Boolean(reportPath) });
+      }
+      reportLanguageJob = { code: intent.code, name: intent.name, reportPath };
+    }
+  }
 
   // The user's language, detected locally (no AI) and kept on the account, so a
   // blocked message can be answered with the predefined text in that language.
@@ -344,8 +398,8 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     awaitingChoice,
     freeTurn: Boolean(gate.free),
   });
-  const entryNonStop = entry.nonStop;
-  const entryOptions = normalizeHuntOptions({
+  const entryNonStop = reportLanguageJob ? false : entry.nonStop;
+  const entryOptions = reportLanguageJob ? {} : normalizeHuntOptions({
     ...(huntOptions ?? {}),
     // Explicit user instruction to skip browsing (code-detected from the
     // user's own message, never model text) waives browse-first.
@@ -442,7 +496,7 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     kind: 'turn',
     chatId,
     title: `Hunt: ${chat.title || content.slice(0, 60)}`,
-    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf), ...(gate.free ? { freeTurn: true } : {}), ...(entryNonStop ? { nonStop: true } : {}), entrySource: entry.source, ...(Object.keys(entryOptions).length ? { huntOptions: entryOptions } : {}) },
+    payload: { chatId, userMessageId: userMessage.id, regenerate: Boolean(regenerateOf), ...(gate.free ? { freeTurn: true } : {}), ...(entryNonStop ? { nonStop: true } : {}), entrySource: entry.source, ...(reportLanguageJob ? { reportLanguage: reportLanguageJob } : {}), ...(Object.keys(entryOptions).length ? { huntOptions: entryOptions } : {}) },
   });
   await publishUserEvent(userId, 'chat_status', { chatId, running: true });
   kickInlineWorker();
@@ -1707,6 +1761,55 @@ export async function runTurn(job) {
   // folds again; the claim is re-taken when its reply is finalised.
   await Job.updateOne({ _id: job._id, status: 'running' }, { $unset: { 'payload.finishing': '' } }).catch(() => null);
   const chat = await getChatRecord(userId, chatId);
+  // Cycle 21 report language: a code-only turn. No hunt agent, no tools,
+  // no model-asserted anything — setReportLanguage translates (or serves
+  // the canonical/cached artefact), validates preservation, and only
+  // then sets the active language. Failure answers honestly and leaves
+  // the previous version active.
+  if (job.payload?.reportLanguage?.code) {
+    const { code, name, reportPath } = job.payload.reportLanguage;
+    const userMessage = (await allMessages(userId, chatId).catch(() => []))
+      .find((m) => m.id === job.payload.userMessageId);
+    const hinglish = ['hinglish', 'hi'].includes(detectLanguage(userMessage?.content ?? '')?.code ?? '');
+    await emitStatus(userId, chatId, 'thinking', `Report ko ${name} mein convert kar raha hoon…`);
+    let replyText;
+    let attachments = [];
+    try {
+      const result = await setReportLanguage(userId, reportPath, code, {
+        chatId, freeTurn: Boolean(job.payload?.freeTurn),
+      });
+      attachments = await buildMessageAttachments(userId, [result.path]).catch(() => []);
+      if (code === 'en') {
+        replyText = hinglish
+          ? 'Report wapas English par set kar di hai — ye canonical original hai, koi re-translation nahi hua.'
+          : 'The report is set back to English — the canonical original, with no re-translation.';
+      } else if (result.cached) {
+        replyText = hinglish
+          ? `Report ${name} par set kar di hai (pehle se translated version, koi naya kharcha nahi). Ye machine-translated hai; canonical English original report ke top par linked hai.`
+          : `The report is set to ${name} (already-translated version, no new cost). It is machine-translated; the canonical English original is linked at the top of the report.`;
+      } else {
+        replyText = hinglish
+          ? `Report ${name} mein convert karke set kar di hai. Ye machine-translated hai — severity, counts, evidence references aur hashes bilkul waisi hi hain, aur canonical English original report ke top par linked hai.`
+          : `The report has been converted into ${name} and set. It is machine-translated — severity, counts, evidence references and hashes are unchanged, and the canonical English original is linked at the top of the report.`;
+      }
+    } catch (err) {
+      logger.warn({ err: err.message, chatId }, 'report language conversion failed');
+      replyText = hinglish
+        ? `Report ${name} mein convert nahi ho paayi (${err.message}). Pichli version hi active hai, kuch change nahi hua.`
+        : `The report could not be converted into ${name} (${err.message}). The previous version is still active; nothing changed.`;
+    }
+    const assistantMessage = await addMessage(userId, chatId, {
+      role: 'assistant', content: replyText, attachments, meta: { source: 'report-language' },
+    });
+    const updatedChat = await touchChat(userId, chatId, { preview: replyText.slice(0, 120) });
+    await emitStatus(userId, chatId, 'idle');
+    const seq = await lastSeq(userId, chatId);
+    await Job.updateOne({ _id: job._id }, { $set: { status: 'done', finishedAt: new Date(), leaseOwner: null, leaseUntil: null } });
+    await emit(userId, chatId, 'done', { jobId: String(job._id), message: assistantMessage, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
+    await publishUserEvent(userId, 'chat_status', { chatId, running: false });
+    await logActivity(userId, { kind: 'report_language', chatId, language: code });
+    return { messageId: assistantMessage.id };
+  }
   const checkpoint = (await loadCheckpoint(job)) ?? {};
   const ctx = { userId, chatId, job };
   // The one free message gets the hunting tools but no sub-agents (cost

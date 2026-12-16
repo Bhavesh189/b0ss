@@ -47,6 +47,17 @@ export function toFile(userId, meta) {
     category: meta.category ?? categoryOf(meta.workspacePath ?? '', meta.name, meta.kind),
     chatId: meta.chatId ?? null,
     previewable: isPreviewable(meta),
+    // Cycle 21: report language state rides on the canonical report's
+    // metadata (legacy reports have none -> English). Summary only;
+    // full status/translations come from the report-language endpoint.
+    ...(meta.reportLanguage ? {
+      reportLanguage: {
+        active: meta.reportLanguage.active ?? 'en',
+        canonicalPath: meta.reportLanguage.canonicalPath ?? meta.workspacePath,
+        stale: Object.values(meta.reportLanguage.translations ?? {})
+          .some((t) => t.code === meta.reportLanguage.active && t.stale),
+      },
+    } : {}),
     createdAt: meta.createdAt ?? meta.updatedAt,
     updatedAt: meta.updatedAt,
   };
