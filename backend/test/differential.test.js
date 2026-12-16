@@ -105,16 +105,18 @@ test('runDifferential: proper 403 for B and unauth -> no hints', async () => {
   assert.equal(out.results.find((r) => r.label === 'B').status, 403);
 });
 
-test('runDifferential: out-of-scope target is refused before any replay', async () => {
+test('runDifferential: out-of-scope target throws before any replay (never a denied cell)', async () => {
   const chatId = chat();
   let fetched = 0;
-  const out = await runDifferential(USER, chatId, {
+  const { errors } = await import('../src/lib/errors.js');
+  await assert.rejects(runDifferential(USER, chatId, {
     request: { method: 'GET', url: 'https://outside.example.net/users/2' },
     actors: [{ label: 'A' }, { label: 'B' }],
-    assertScope: async () => { throw new Error('not in scope'); },
+    assertScope: async () => { throw errors.forbidden('not in scope'); },
     transport: async () => { fetched += 1; return { status: 200, headers: {}, body: '{}' }; },
-  });
+  }), /not in scope/);
   assert.equal(fetched, 0);
-  assert.ok(out.results.every((r) => r.error?.includes('not in scope')));
-  assert.deepEqual(out.hints, []);
+  const graph = await loadGraph(USER, chatId);
+  const cells = Object.values(graph.authz?.cells ?? {});
+  assert.ok(cells.every((c) => c.state !== 'denied'), 'scope refusal is not recorded as denied');
 });

@@ -14,6 +14,8 @@ import { userData } from '../storage/userData.js';
 import { baseScore } from '../lib/cvss.js';
 import { toNode, SEVERITIES } from '../services/warroom.js';
 import { listFindings, countFindings } from '../services/verification.js';
+import { loadGraph } from '../services/huntGraph.js';
+import { authzSummary, publicAuthzView } from '../services/authzMatrix.js';
 
 const segment = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 
@@ -54,8 +56,28 @@ export function findingsRoutes() {
       confirmed: items.filter((n) => n.status === 'confirmed').length,
       suspected: items.filter((n) => n.status !== 'confirmed').length,
       ...(chatId ? { canonical: countFindings(await listFindings(req.userId, chatId).catch(() => [])) } : {}),
+      // Cycle 5: authz matrix counts for this hunt (leak/suspected are
+      // unverified signals, never finding counts).
+      ...(chatId ? { authz: await loadGraph(req.userId, chatId).then((g) => {
+        const { next, actors, ...counts } = authzSummary(g);
+        return { ...counts, next };
+      }).catch(() => null) } : {}),
     };
     res.json({ items: page.items.map(toNode), nextCursor: page.nextCursor, summary });
+  }));
+
+  // GET /authz-matrix?chatId=… — capped redacted matrix rows for one hunt.
+  // Per-user: reads only the caller's own hunt graph. No vaultRef, raw
+  // object id, headers or marker ever leave through here.
+  r.get('/authz-matrix', validate({
+    query: z.object({
+      chatId: segment,
+      limit: z.string().max(4).optional(),
+    }),
+  }), asyncHandler(async (req, res) => {
+    const graph = await loadGraph(req.userId, req.query.chatId);
+    const limit = Math.min(250, Math.max(1, Number(req.query.limit) || 100));
+    res.json({ chatId: req.query.chatId, ...publicAuthzView(graph, { limit }) });
   }));
 
   r.get('/findings/cvss', validate({

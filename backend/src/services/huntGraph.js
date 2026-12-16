@@ -46,6 +46,9 @@ import { id as newId } from '../lib/crypto.js';
 import {
   comparePriorityCandidates, interleaveByAsset, scoreFrontierCell,
 } from './huntPriority.js';
+import {
+  authzBrief, authzCompletionBlockers, discoverFromAssetsIn, emptyAuthz, ensureAuthz,
+} from './authzMatrix.js';
 
 export const GRAPH_VERSION = 1;
 
@@ -230,13 +233,15 @@ export function emptyGraph(chatId) {
     phases: {}, // phase -> frozen denominator record
     ingestedRounds: [], // roundIds, ring-capped (idempotent ingest)
     counters: { toolCalls: 0, tests: 0 },
+    // Cycle 5: additive authorization matrix (version stays 1).
+    authz: emptyAuthz(),
   };
 }
 
 function ensureShape(doc, chatId) {
   const base = emptyGraph(chatId);
   if (!doc || typeof doc !== 'object') return base;
-  return {
+  const shaped = {
     ...base,
     ...doc,
     assets: doc.assets && typeof doc.assets === 'object' ? doc.assets : {},
@@ -245,7 +250,11 @@ function ensureShape(doc, chatId) {
     phases: doc.phases && typeof doc.phases === 'object' ? doc.phases : {},
     ingestedRounds: Array.isArray(doc.ingestedRounds) ? doc.ingestedRounds : [],
     counters: { toolCalls: 0, tests: 0, ...(doc.counters ?? {}) },
+    // Legacy graphs have no authz: backfill an empty matrix in place.
+    authz: doc.authz && typeof doc.authz === 'object' ? doc.authz : emptyAuthz(),
   };
+  ensureAuthz(shaped); // normalise actors/resources/cells sub-shape
+  return shaped;
 }
 
 /**
@@ -822,6 +831,10 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
       if (addedNode?.created) summary.facts += 1;
     }
   }
+  // Cycle 5 discovery: endpoint assets with id/uuid/hex slots, id params or
+  // admin-ish segments become authz matrix candidates (known hosts, capped,
+  // deduped; sensitivity stays unknown until declared — never a finding).
+  try { summary.authzCandidates = discoverFromAssetsIn(graph, { at: ts }).added; } catch { summary.authzCandidates = 0; }
   if (roundId) boundedPush(graph.ingestedRounds, String(roundId), GRAPH_CAPS.ingestedRounds);
   graph.updatedAt = ts;
   return summary;
@@ -861,6 +874,11 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
       : '';
     lines.push(`Frontier next${priorityNote}: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`);
   }
+  try {
+    // Authz line rides right after the header so truncation never eats it.
+    const authzLine = authzBrief(graph);
+    if (authzLine) lines.splice(1, 0, authzLine);
+  } catch { /* matrix is advisory in the brief */ }
   const text = lines.join('\n');
   return text.length <= maxChars ? text : `${text.slice(0, Math.max(0, maxChars - 1))}…`;
 }
@@ -873,12 +891,15 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
 export function guardState(graph, { phase = null, priorityContext = null } = {}) {
   const frontier = frontierStatus(graph, { phase, priorityContext });
   const open = openHypotheses(graph);
+  let authz = null;
+  try { authz = authzCompletionBlockers(graph); } catch { authz = null; }
   return {
     frontier,
+    authz,
     openHypotheses: open.map((n) => ({ id: n.id, text: n.text, anchors: n.anchors, createdAt: n.createdAt })),
     openHypothesisCount: open.length,
-    complete: frontier.complete && open.length === 0,
-    hasWork: frontier.unresolved > 0 || open.length > 0,
+    complete: frontier.complete && open.length === 0 && !authz?.blocks,
+    hasWork: frontier.unresolved > 0 || open.length > 0 || Boolean(authz?.blocks),
   };
 }
 

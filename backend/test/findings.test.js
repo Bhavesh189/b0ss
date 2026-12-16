@@ -135,6 +135,39 @@ test('addNode: CVSS is scored and stored on findings; invalid vector rejected; i
   assert.equal(asset.node.cvssScore, null);
 });
 
+test('authz-matrix: per-user capped redacted rows + findings summary counts', async () => {
+  const { withHuntGraph } = await import('../src/services/huntGraph.js');
+  const { upsertResourceIn, recordObservationIn, registerActorIn } = await import('../src/services/authzMatrix.js');
+  await withHuntGraph(alice.user.id, chatId, (graph) => {
+    registerActorIn(graph, { label: 'A', vaultRef: 'vault:alice-secret-ref' });
+    const resource = upsertResourceIn(graph, {
+      url: 'https://api.example.com/users/987654/profile', method: 'GET',
+      ownerActor: 'A', sensitivity: 'private', source: 'test',
+    });
+    recordObservationIn(graph, resource.key, 'A', { status: 200, dataClass: 'owner', bodyLength: 30 });
+    recordObservationIn(graph, resource.key, 'B', { status: 200, dataClass: 'owner', dataSameAsOwner: true, bodyLength: 30 });
+    recordObservationIn(graph, resource.key, 'unauth', { status: 401, dataClass: 'error', bodyLength: 10 });
+  });
+  const res = await request.get(`/v1/authz-matrix?chatId=${chatId}`).set(auth(alice.token));
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.summary.leak, 1);
+  assert.equal(res.body.rows.length, 1);
+  assert.equal(res.body.rows[0].pathTemplate, '/users/{id}/profile');
+  const serialized = JSON.stringify(res.body);
+  assert.ok(!serialized.includes('987654'), 'raw object id never rendered');
+  assert.ok(!serialized.includes('vault:alice-secret-ref'), 'vaultRef never rendered');
+  // Per-user isolation: Bob sees an empty matrix for Alice's chatId.
+  const bobRes = await request.get(`/v1/authz-matrix?chatId=${chatId}`).set(auth(bob.token));
+  assert.equal(bobRes.status, 200);
+  assert.equal(bobRes.body.rows.length, 0);
+  assert.equal((await request.get(`/v1/authz-matrix?chatId=${chatId}`)).status, 401);
+  assert.equal((await request.get('/v1/authz-matrix').set(auth(alice.token))).status, 400);
+  // Findings summary carries authz counts for the hunt.
+  const list = await request.get(`/v1/findings?chatId=${chatId}`).set(auth(alice.token));
+  assert.equal(list.body.summary.authz.leak, 1);
+  assert.equal(list.body.summary.authz.resources, 1);
+});
+
 test('teardown', async () => {
   await teardown();
 });

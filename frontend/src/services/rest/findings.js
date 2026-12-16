@@ -5,5 +5,7 @@ export function createFindingsApi(http) {
     list: ({ severity, target, chatId, limit, cursor } = {}) => http.get('/findings', { query: { severity, target, chatId, limit, cursor } }),
     // -> { vector, score, severity }
     cvss: (vector) => http.get('/findings/cvss', { query: { vector } }),
+    // -> { chatId, summary, actors, rows } redacted authz matrix (read-only)
+    authzMatrix: (chatId) => http.get('/authz-matrix', { query: { chatId } }),
   };
 }

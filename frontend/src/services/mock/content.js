@@ -103,6 +103,10 @@ export const mockFindingsApi = {
     items.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
     return clone({ items, nextCursor: null });
   },
+  async authzMatrix() {
+    await delay();
+    return clone({ summary: { resources: 0, cells: 0, allowed: 0, denied: 0, leak: 0, suspected: 0, unknown: 0, stale: 0, closed: 0, next: [] }, actors: [], rows: [] });
+  },
   // No live backend in mock mode, so there is nothing to score with.
   async cvss() {
     await delay();

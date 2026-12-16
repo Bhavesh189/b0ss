@@ -31,6 +31,7 @@ import { readFile, writeFile } from '../storage/workspace.js';
 import { userData } from '../storage/userData.js';
 import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isBlindPassed, isEvidenceBoundVerified, isEvidenceCandidate, verificationClass } from './evidence.js';
 import { blindAttemptSummary, BLIND_ATTEMPT_SUMMARIES_CAP } from './blindCheck.js';
+import { authzReportAppendix } from './authzMatrix.js';
 
 // Canonical counting lives in evidence.js; re-exported so report/summary code
 // has one import site for "how many findings, of what strength".
@@ -284,7 +285,7 @@ export function findingReportSection(r) {
  * (never under plain Confirmed), suspected as unverified observations,
  * then what was tested and what it cost.
  */
-export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0 } = {}) {
+export function buildHuntReport({ title = 'Hunt report', target = null, scope = [], toolsUsed = [], findings = [], spend = null, phase = 0, authzGraph = null } = {}) {
   // Canonical unique records: findings deduped by fingerprint (strongest
   // class wins) + observations, so section counts match countFindings'
   // verificationClasses and a re-recorded bug never inflates the report.
@@ -333,6 +334,8 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
     toolsUsed.length ? `Tools run this hunt: ${[...new Set(toolsUsed)].join(', ')}.` : 'No tools ran this hunt.',
     `Hunt phases: ${phase + 1}.`,
     '',
+    ...(authzGraph ? ['', authzReportAppendix(authzGraph)] : []),
+    '',
     '_Report written by B0SS. Findings are drafts until the user approves submitting them._',
   ];
   return lines.filter((l) => l !== '').join('\n');
@@ -345,7 +348,9 @@ export function buildHuntReport({ title = 'Hunt report', target = null, scope = 
  */
 export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
   const records = await listFindings(userId, chatId);
-  const markdown = buildHuntReport({ title, findings: records, ...rest });
+  const { loadGraph } = await import('./huntGraph.js');
+  const authzGraph = rest.authzGraph ?? await loadGraph(userId, chatId).catch(() => null);
+  const markdown = buildHuntReport({ title, findings: records, ...rest, authzGraph });
   // The slug must be unique per hunt: two hunts with the same title (hunt 1
   // and hunt 2 in the infinity round were both "Hunt report —
   // api.hackwithai.xyz") otherwise share one workspace path, so the second

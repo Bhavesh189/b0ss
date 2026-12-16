@@ -35,6 +35,10 @@ import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUr
 import { runBlindCheck, blindGuidance, BLIND_CONTROLS } from './blindCheck.js';
 import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus, normalizeActor } from './huntGraph.js';
 import { runDifferential } from './differential.js';
+import {
+  applyBlindOutcomeIn, authzSummary, closeAuthzCellsIn, discoverFromAssetsIn,
+  publicAuthzView, registerActorIn, syncLeadsIn, upsertResourceIn,
+} from './authzMatrix.js';
 
 // ---------------------------------------------------------------------------
 // Activity + audit log (per-user JSONL, one file per month)
@@ -732,6 +736,18 @@ export function buildTools(ctx) {
             provenance: { findingId: record.id, verificationClass: verificationClass(record), evidenceBound: isEvidenceBoundVerified(record) },
           })).catch(() => null);
         }
+        // Cycle 5 blind feeder write-back: a blind pass keeps the matrix
+        // leak cell + fingerprint; a blind fail downgrades leak->suspected.
+        // No blind judgement/attempt/evidence-class semantics change here.
+        if (blindCheck && chatId) {
+          await withHuntGraph(userId, chatId, (graph) => applyBlindOutcomeIn(graph, {
+            target: request.url ?? args.target,
+            actor: blindCheck.claimActor ?? args.blind?.actor,
+            outcome: blindCheck.outcome,
+            fingerprint: record.fingerprint ?? findingFingerprint({ bugClass: args.bugClass ?? null, target: args.target ?? request.url, title: args.title }),
+            evidenceIds: validRefs.map((r) => r.id),
+          })).catch(() => null);
+        }
         const gateNote = record.gateMissing?.length
           ? ` Missing for evidence-verified: ${record.gateMissing.join(', ')}.`
           : '';
@@ -760,7 +776,7 @@ export function buildTools(ctx) {
 
     tool(
       'differential_test',
-      'A/B differential test: replay the SAME request as unauth / account A / account B and compare status + body in code (broken access control shows up when B or nobody gets what only A should get). Each actor response is captured as redacted evidence; hints are NOT findings — confirm with verify_finding (evidenceRefs + bound retest + blind treatment/control check). Pass per-actor headers or a vaultRef for A/B. In-scope targets only, every redirect hop scope-checked, noise-governed.',
+      'A/B differential test: replay the SAME request as unauth / account A / account B and compare status + body in code (broken access control shows up when B or nobody gets what only A should get). Each actor response is captured as redacted evidence; hints are NOT findings — confirm with verify_finding (evidenceRefs + bound retest + blind treatment/control check). Pass per-actor headers or a vaultRef for A/B, and declare ownerActor/sensitivity so the authz matrix can judge leak vs allowed (undeclared = suspected at most). Unauth always strips auth headers. PUT/PATCH/DELETE need confirmOwnObject + declared private owner. In-scope targets only, every redirect hop scope-checked, noise-governed.',
       obj(
         {
           url: str('Full in-scope URL to replay'),
@@ -783,26 +799,38 @@ export function buildTools(ctx) {
             },
           },
           ignoreJsonPaths: { type: 'array', items: { type: 'string' }, description: 'JSON paths to ignore in the diff (volatile fields)' },
+          ownerActor: { type: 'string', enum: ['A', 'B', 'shared', 'public', 'unknown'], description: 'Declare whose object this is (authz matrix expectation). A/B + sensitivity private = only the owner may reach it.' },
+          sensitivity: { type: 'string', enum: ['private', 'shared', 'public', 'unknown'], description: 'Declare data sensitivity for the authz matrix (private/shared/public/unknown)' },
+          functionKind: { type: 'string', enum: ['object-read', 'object-write', 'collection', 'function', 'admin-function', 'unknown'], description: 'Declare function kind (default inferred from method/path)' },
+          objectParam: str('Query/body parameter carrying the object id, if not a path segment (optional)'),
+          confirmOwnObject: { type: 'boolean', description: 'PUT/PATCH/DELETE only: confirm this is your OWN test object (requires declared private owner)' },
+          force: { type: 'boolean', description: 'Re-run even when fresh same-epoch matrix cells exist (default: cached, zero requests)' },
         },
         ['url'],
       ),
-      async ({ url, method = 'GET', headers = {}, body, riskFamily = 'access-control', actors, ignoreJsonPaths = [] }) => {
+      async ({ url, method = 'GET', headers = {}, body, riskFamily = 'access-control', actors, ignoreJsonPaths = [], ownerActor, sensitivity, functionKind, objectParam, confirmOwnObject, force }) => {
         const verb = String(method).toUpperCase();
         await assertInScope(userId, url, { chatId, method: verb });
-        const actorSpecs = actors?.length ? actors : [{ label: 'unauth' }, { label: 'A' }];
+        // No actors named: differential defaults to unauth+A+B when B has
+        // registered credentials, else unauth+A with a no-account-b hint.
+        const actorSpecs = actors?.length ? actors : null;
         const resolvedActors = [];
-        for (const actor of actorSpecs) {
+        for (const actor of actorSpecs ?? []) {
           const actorHeaders = { ...(actor.headers ?? {}) };
           if (actor.vaultRef) {
+            // Host-bound vault resolution (existing resolveVaultRef contract).
             const secret = await resolveVaultRef(userId, actor.vaultRef, hostOf(url));
             actorHeaders.Authorization = secret.startsWith('Basic ') || secret.startsWith('Bearer ') || secret.startsWith('Token ') ? secret : `Bearer ${secret}`;
           }
-          resolvedActors.push({ label: actor.label, headers: actorHeaders });
+          // vaultRef travels only into the internal actor registry; it is
+          // never rendered in the tool result.
+          resolvedActors.push({ label: actor.label, headers: actorHeaders, vaultRef: actor.vaultRef ?? null });
         }
         const runtime = huntRuntimeFor(userId, chatId, ctx);
         const out = await runDifferential(userId, chatId, {
           request: { method: verb, url, headers, body },
-          actors: resolvedActors,
+          actors: actorSpecs ? resolvedActors : null,
+          ownerActor, sensitivity, functionKind, objectParam, confirmOwnObject, force,
           riskFamily,
           assertScope: (target) => assertInScope(userId, target, { chatId, method: verb }),
           transport: singleHopTransport,
@@ -812,10 +840,106 @@ export function buildTools(ctx) {
         return {
           ok: true,
           ...out,
-          note: out.hints.length
-            ? 'Hints only — not findings. Confirm the data is private to A, then verify_finding with these evidenceRefs, the bound retest request and blind {actor, control, marker}.'
-            : 'No differential hint: actors did not receive the same data. Record the outcome on your hypothesis.',
+          note: out.cached
+            ? 'Cached authz matrix cells (fresh, same credential epoch) — zero requests made. Pass force=true to retest.'
+            : out.hints.length
+              ? 'Hints only — not findings; matrix leak/suspected cells are unverified until a blind pair passes. Confirm the data is private to the owner, then verify_finding with these evidenceRefs, the bound retest request and blind {actor, control, marker}.'
+              : 'No differential hint: actors did not receive the same data. Record the outcome on your hypothesis.',
         };
+      },
+      { action: true },
+    ),
+
+
+    tool(
+      'authz_matrix',
+      'Systematic authorization matrix (per-hunt memory of who may reach what). action=list: counts + next cells (leak > suspected > unknown-private > unknown) + capped redacted rows — leak/suspected are UNVERIFIED signals, not findings, until a blind pair passes. action=declare: declare a resource ownerActor/sensitivity/functionKind (or expectedOverrides) — stored observations reclassify in code with zero requests; also register actor credentials provenance (actorLabel + vaultRef, admin is registry-only). action=close: close cells with a MANDATORY reason. Work the next cells with differential_test declaring owner/sensitivity.',
+      obj(
+        {
+          action: { type: 'string', enum: ['list', 'declare', 'close', 'register'], description: 'list | declare | close | register' },
+          url: str('Resource URL (declare/close)'),
+          method: { type: 'string', enum: ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE', 'TRACE'], description: 'Default GET' },
+          resourceKey: str('Matrix resource key from list (close, optional alternative to url)'),
+          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Cell actor to close (optional; default all actors)' },
+          ownerActor: { type: 'string', enum: ['A', 'B', 'shared', 'public', 'unknown'], description: 'Declared owner (declare)' },
+          sensitivity: { type: 'string', enum: ['private', 'shared', 'public', 'unknown'], description: 'Declared sensitivity (declare)' },
+          functionKind: { type: 'string', enum: ['object-read', 'object-write', 'collection', 'function', 'admin-function', 'unknown'], description: 'Declared function kind (declare)' },
+          objectParam: str('Object id parameter name (declare, optional)'),
+          expectedOverrides: { type: 'object', description: 'Per-actor expectation override {unauth|A|B|admin: allow|deny|unknown} (declare)' },
+          actorLabel: { type: 'string', enum: ['unauth', 'A', 'B', 'admin'], description: 'Actor to register credential provenance for (register; admin is registry-only)' },
+          vaultRef: str('vault:<id> for actorLabel (register; stored internally only, never rendered)'),
+          reason: str('Why these cells are closed — MANDATORY for close, recorded on every closed cell'),
+          limit: { type: 'integer', description: 'Max rows for list (default 50, cap 250)' },
+        },
+        ['action'],
+      ),
+      async (args) => {
+        if (!chatId) return { ok: false, code: 'validation', error: 'authz_matrix needs a hunt chat.' };
+        try {
+          if (args.action === 'list') {
+            const { listLeads: listExtractedLeads } = await import('./huntLeads.js').catch(() => ({ listLeads: null }));
+            const leads = listExtractedLeads ? await listExtractedLeads(userId, chatId).catch(() => []) : [];
+            const view = await withHuntGraph(userId, chatId, (graph) => {
+              discoverFromAssetsIn(graph, { source: 'authz-matrix' });
+              syncLeadsIn(graph, leads);
+              return publicAuthzView(graph, { limit: Math.min(250, Math.max(1, Number(args.limit) || 50)) });
+            });
+            return {
+              ok: true, ...view,
+              note: 'Leak/suspected cells are unverified matrix signals — not findings until verify_finding blind pair passes. Declare owner/sensitivity, then work next cells with differential_test.',
+            };
+          }
+          if (args.action === 'register') {
+            if (!args.actorLabel) return { ok: false, code: 'validation', error: 'register needs actorLabel (unauth, A, B or admin).' };
+            const actor = await withHuntGraph(userId, chatId, (graph) => registerActorIn(graph, {
+              label: args.actorLabel, vaultRef: args.vaultRef ?? null,
+              authKind: args.vaultRef ? 'vault' : (args.actorLabel === 'unauth' ? 'none' : 'headers'),
+              host: args.url ? hostOf(args.url) : null,
+            }));
+            return { ok: true, actor, note: 'Credential provenance registered (vaultRef stored internally only). A changed vaultRef increments the credential epoch and stales that actor cells.' };
+          }
+          if (args.action === 'declare') {
+            if (!args.url) return { ok: false, code: 'validation', error: 'declare needs the resource url.' };
+            await assertInScope(userId, args.url, { chatId, method: String(args.method ?? 'GET').toUpperCase() });
+            const out = await withHuntGraph(userId, chatId, (graph) => {
+              if (args.actorLabel) {
+                registerActorIn(graph, {
+                  label: args.actorLabel, vaultRef: args.vaultRef ?? null,
+                  authKind: args.vaultRef ? 'vault' : 'headers', host: hostOf(args.url),
+                });
+              }
+              const resource = upsertResourceIn(graph, {
+                url: args.url, method: String(args.method ?? 'GET').toUpperCase(),
+                ownerActor: args.ownerActor, sensitivity: args.sensitivity,
+                functionKind: args.functionKind, objectParam: args.objectParam,
+                expectedOverrides: args.expectedOverrides, source: 'authz-matrix-declare',
+              });
+              if (!resource) return null;
+              const view = publicAuthzView(graph, { limit: 250 });
+              return {
+                row: view.rows.find((r) => r.resourceKey === resource.key) ?? null,
+                summary: authzSummary(graph),
+              };
+            });
+            if (!out) return { ok: false, code: 'cap', error: 'Authz matrix resource cap reached.' };
+            return { ok: true, ...out, requestsMade: 0, note: 'Declared — stored observations reclassified in code, zero requests made.' };
+          }
+          if (args.action === 'close') {
+            if (!String(args.reason ?? '').trim()) return { ok: false, code: 'validation', error: 'close needs a reason — it is recorded on every closed cell.' };
+            const out = await withHuntGraph(userId, chatId, (graph) => {
+              const closed = closeAuthzCellsIn(graph, {
+                resourceKey: args.resourceKey ?? null, url: args.url ?? null,
+                method: String(args.method ?? 'GET').toUpperCase(),
+                actor: args.actor ?? null, reason: args.reason,
+              });
+              return { ...closed, summary: authzSummary(graph) };
+            });
+            return { ok: true, ...out, note: `Closed ${out.closed} authz cell(s) with the recorded reason.` };
+          }
+          return { ok: false, code: 'validation', error: `Unknown authz_matrix action: ${args.action}` };
+        } catch (err) {
+          return { ok: false, code: err.code ?? 'validation', error: err.message ?? 'authz_matrix failed' };
+        }
       },
       { action: true },
     ),

@@ -50,6 +50,7 @@ import { checkCoverage, coverageNudgeText, deeperPassNudgeText, toolActivityFrom
 import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText } from './huntGraph.js';
 import { frameUntrusted, untrustedFramingRule } from './brakes.js';
 import { openHuntItems, leadsBlock, nextLead, markTestedLeads, listLeads, openHuntHypotheses, sortOpenLeads } from './huntLeads.js';
+import { authzNudgeText, discoverFromAssetsIn, syncLeadsIn } from './authzMatrix.js';
 import { buildPriorityContext } from './huntPriority.js';
 import { listLeads as listBoardLeads } from './huntBoard.js';
 import { listFindings } from './verification.js';
@@ -100,7 +101,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `RECON-TO-EXPLOIT (decide for yourself, no fixed order): start with recon on your own — subdomain_enum, http_probe, tls_check — then go deeper per target: analyze_js reads a page and its scripts for endpoints, leaked keys, source maps, hidden routes and telling comments; github_recon reads the target org's public code; wayback_urls finds archived URLs that may still live; discover_params finds parameters the app actually reads. Every artefact any of them extracts is saved as a lead for this hunt: follow it up later, or drop it with a reason. A leaked key or endpoint from JS is not trivia — use it: fetch that endpoint, verify that key read-only and non-destructively, per the program rules. Never misuse a leaked key, never use it to read another user's data.`,
     `LEADS: your open leads are read back to you every phase — follow each one up, or drop it with a reason (drop_lead). A lead is a promise: an endpoint to fetch, a key to verify, a parameter to mutate, a comment hint to check. The hunt does not end while leads are open, even when the coverage checklist is complete — when that happens, go deeper: form a NEW hypothesis for the most promising open lead and test it.`,
     `UNTRUSTED CONTENT: ${untrustedFramingRule()}`,
-    `EVIDENCE + GRAPH: http_fetch / browser_open / differential_test capture redacted evidence and return an evidenceRef — pass those refs to verify_finding with the bound retest request AND blind {actor, control, marker} to earn an evidence-verified finding (the only confirmed class: B0SS runs a code-judged treatment/control pair, marker present in treatment and absent from the code-built control); captured evidence + reproduced retest without a passed blind check is only evidence-candidate, and reproduced=true + steps alone is only legacy-verified — neither is confirmed, never call them confirmed; a write_report is a report, never a finding, and suspected War Room nodes do not count as confirmed bugs. Use differential_test (unauth / A / B replay) for access-control checks. Your hunt graph brief (assets, frontier, open hypotheses) is read back every phase: close every hypothesis with a reason (confirmed / refuted / drop_lead) or test it — open hypotheses block the hunt from ending. Frontier cells (asset x risk family x actor) also block the end: every frozen cell must be tested, or closed as a group with close_frontier_cells and a concrete recorded reason (e.g. no test account B was provided, the asset has no such surface) — never close cells just because they are hard. Identical read-only tool calls are cached inside the hunt, and a noise governor brakes per-host rate (429 backoff): when braked, work another asset instead of retrying.`,
+    `EVIDENCE + GRAPH: http_fetch / browser_open / differential_test capture redacted evidence and return an evidenceRef — pass those refs to verify_finding with the bound retest request AND blind {actor, control, marker} to earn an evidence-verified finding (the only confirmed class: B0SS runs a code-judged treatment/control pair, marker present in treatment and absent from the code-built control); captured evidence + reproduced retest without a passed blind check is only evidence-candidate, and reproduced=true + steps alone is only legacy-verified — neither is confirmed, never call them confirmed; a write_report is a report, never a finding, and suspected War Room nodes do not count as confirmed bugs. Use differential_test (unauth / A / B replay) for access-control checks. AUTHZ MATRIX: declare each object's ownerActor/sensitivity (differential_test or authz_matrix declare), work the matrix next cells from your graph brief (leak > suspected > unknown-private), and never call a matrix leak a finding until a blind treatment/control pair passes — leak/suspected are unverified signals. Your hunt graph brief (assets, frontier, open hypotheses) is read back every phase: close every hypothesis with a reason (confirmed / refuted / drop_lead) or test it — open hypotheses block the hunt from ending. Frontier cells (asset x risk family x actor) also block the end: every frozen cell must be tested, or closed as a group with close_frontier_cells and a concrete recorded reason (e.g. no test account B was provided, the asset has no such surface) — never close cells just because they are hard. Identical read-only tool calls are cached inside the hunt, and a noise governor brakes per-host rate (429 backoff): when braked, work another asset instead of retrying.`,
     `REQUEST / RESPONSE REASONING: for every request you make, read the FULL request you sent and the FULL response (status, every header, cookies, body). Before you mutate anything, say what you expect: "if I change this header to X, the server should …; if I change this parameter to Y, …". Then change ONE thing at a time — a header, the method, a parameter, the auth, the content-type, the encoding — and read the new response against your expectation. Record each hypothesis → test → outcome with record_hypothesis (confirmed / refuted) or drop_lead with a reason. Never guess from one probe: compare the baseline response with the mutated one.`,
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
@@ -481,7 +482,7 @@ export function kickInlineWorker() {
 // The loop
 // ---------------------------------------------------------------------------
 
-const ACTION_TOOLS = new Set(['dns_lookup', 'subdomain_enum', 'port_scan', 'http_probe', 'tls_check', 'http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'create_schedule', 'create_goal', 'submit_platform_report', 'verify_finding', 'record_observation', 'record_lesson', 'differential_test']);
+const ACTION_TOOLS = new Set(['dns_lookup', 'subdomain_enum', 'port_scan', 'http_probe', 'tls_check', 'http_fetch', 'browser_open', 'run_command', 'file_write', 'write_report', 'share_file', 'create_schedule', 'create_goal', 'submit_platform_report', 'verify_finding', 'record_observation', 'record_lesson', 'differential_test', 'authz_matrix']);
 
 /** "Look back before acting": what memory/activity says about this target/task. */
 async function checkBeforeAct(userId, chatId, toolName, args) {
@@ -618,7 +619,7 @@ export const UNTRUSTED_TOOLS = new Set([
   'web_search', 'http_fetch', 'http_probe', 'browser_open', 'analyze_js',
   'github_recon', 'wayback_urls', 'discover_params', 'dns_lookup',
   'subdomain_enum', 'port_scan', 'tls_check', 'run_command', 'run_script',
-  'differential_test', 'verify_program', 'get_program_scope',
+  'differential_test', 'authz_matrix', 'verify_program', 'get_program_scope',
 ]);
 
 /** Transcript content for one tool result (framed when target-derived). */
@@ -749,8 +750,16 @@ export async function freezeGraphPhase(userId, chatId, phase) {
 export async function graphBriefBlock(userId, chatId, phase, { priorityContext = null, coverageActivity = [] } = {}) {
   if (!chatId) return '';
   try {
-    const graph = await loadGraph(userId, chatId);
-    if (!Object.keys(graph.assets).length && !Object.keys(graph.nodes).length) return '';
+    // Cycle 5: open endpoint/param leads + endpoint assets sync into the
+    // authz matrix as candidates (known hosts only, idempotent).
+    const leads = await listLeads(userId, chatId).catch(() => []);
+    const graph = await withHuntGraph(userId, chatId, (g) => {
+      discoverFromAssetsIn(g, { source: 'graph-brief' });
+      syncLeadsIn(g, leads);
+      return g;
+    }).catch(() => loadGraph(userId, chatId));
+    if (!Object.keys(graph.assets).length && !Object.keys(graph.nodes).length
+      && !Object.keys(graph.authz?.resources ?? {}).length) return '';
     const ctx = priorityContext ?? await priorityContextFor(userId, chatId, { graph, coverageActivity });
     return framedBlock(graphBrief(graph, { phase, priorityContext: ctx }), 'hunt-graph');
   } catch {
@@ -1093,6 +1102,7 @@ export async function runTurn(job) {
     const open = await openHuntItems(userId, chatId);
     let graphHypotheses = [];
     let frontier = null;
+    let authzBlockers = null;
     let graph = null;
     try { graph = await loadGraph(userId, chatId); } catch { /* advisory */ }
     const priorityContext = await priorityContextFor(userId, chatId, { coverageActivity, graph });
@@ -1104,6 +1114,7 @@ export async function runTurn(job) {
           .filter((h) => !known.has(String(h.text).trim().toLowerCase()))
           .map((h) => ({ hypothesis: h.text, target: h.anchors?.[0] ?? null, graphNodeId: h.id }));
         frontier = guard.frontier;
+        authzBlockers = guard.authz ?? null;
       }
     } catch { /* graph is advisory state; never break the guard */ }
     const hypotheses = [...open.hypotheses, ...graphHypotheses];
@@ -1111,6 +1122,8 @@ export async function runTurn(job) {
       leads: sortOpenLeads(open.leads, priorityContext),
       hypotheses, graphHypotheses, frontier, priorityContext,
       frontierOpen: frontierBlocksCompletion(frontier) ? frontier.unresolved : 0,
+      authz: authzBlockers,
+      authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
       count: open.leads.length + hypotheses.length,
     };
   };
@@ -1118,7 +1131,8 @@ export async function runTurn(job) {
   // refusals, and hunt_complete: checklist complete, nothing open, and
   // every frozen frontier cell tested or closed with a recorded reason.
   const huntMayComplete = (coverage, open) =>
-    coverage.complete && open.count === 0 && !frontierBlocksCompletion(open.frontier);
+    coverage.complete && open.count === 0 && !frontierBlocksCompletion(open.frontier)
+    && !open.authz?.blocks;
   // An asset the hunt deliberately will not test (bot wall / out of scope)
   // closes its frontier cells with that same recorded reason, so the
   // frontier policy and the coverage skip never disagree. Never throws.
@@ -1144,17 +1158,21 @@ export async function runTurn(job) {
     const frontierLine = open.frontier?.total
       ? `\nHunt graph frontier (phase ${phase}, frozen): ${open.frontier.accounted}/${open.frontier.total} cells accounted for (tested or closed with a reason)${open.frontier.unresolved ? `, ${open.frontier.unresolved} unaccounted` : ''}${open.frontier.next?.length ? `; next cells: ${open.frontier.next.slice(0, 3).map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}${Number.isFinite(open.frontier.next[0].priorityScore) ? ` (priority score ${open.frontier.next[0].priorityScore.toFixed(1)}; reasons: ${(open.frontier.next[0].priorityReasons ?? []).slice(0, 3).join(', ')})` : ''}` : ''}.`
       : '';
+    const authzLine = open.authz?.blocks ? `\n${authzNudgeText(open.authz)}` : '';
     const priorityOf = (x) => (x && Number.isFinite(x.priorityScore)
       ? { priorityScore: x.priorityScore, priorityReasons: (x.priorityReasons ?? []).slice(0, 3) }
       : {});
     if (open.count > 0) {
       const lead = nextLead(open.leads, open.priorityContext);
-      return { text: deeperPassNudgeText(rotated, open, lead) + frontierLine, lead: lead ? { id: lead.id, kind: lead.kind, target: lead.target } : null, openCount: open.count, ...priorityOf(lead ?? chosen) };
+      return { text: deeperPassNudgeText(rotated, open, lead) + frontierLine + authzLine, lead: lead ? { id: lead.id, kind: lead.kind, target: lead.target } : null, openCount: open.count, ...priorityOf(lead ?? chosen) };
     }
     // Checklist done, nothing open — but frontier cells remain: the nudge
     // is about the frontier, with its two legitimate exits named. Rotate
     // assets like coverage nudges: never the same asset twice running when
     // another frontier asset is waiting.
+    if (coverage.complete && !frontierBlocksCompletion(open.frontier) && open.authz?.blocks) {
+      return { text: `${authzNudgeText(open.authz)}\nYour next message MUST contain at least one tool call.`, lead: null, openCount: 0 };
+    }
     if (coverage.complete && frontierBlocksCompletion(open.frontier)) {
       const cells = open.frontier.next ?? [];
       const cellAsset = (c) => String(c.assetKey ?? '').replace(/^(host|endpoint):/, '').split('/')[0];
@@ -1166,7 +1184,7 @@ export async function runTurn(job) {
       }
       return { text: frontierNudgeText(frontier, { phase, huntCompleteCalled, priorityContext: open.priorityContext }), lead: null, openCount: 0, ...priorityOf(first) };
     }
-    return { text: coverageNudgeText(rotated, { huntCompleteCalled }) + frontierLine, lead: null, openCount: 0, ...priorityOf(chosen) };
+    return { text: coverageNudgeText(rotated, { huntCompleteCalled }) + frontierLine + authzLine, lead: null, openCount: 0, ...priorityOf(chosen) };
   };
   // Records an asset the hunt is deliberately not testing, with the reason.
   // Returns true when it was newly added (a repeat refusal of the same asset

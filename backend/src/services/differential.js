@@ -23,7 +23,12 @@
 import { errors } from '../lib/errors.js';
 import { scopeCheckedFetch, NoiseGovernor } from './brakes.js';
 import { captureHttpEvidence, redactBody } from './evidence.js';
-import { addNodeIn, normalizeActor, normalizeRiskFamily, recordTestIn, withHuntGraph } from './huntGraph.js';
+import { addNodeIn, canonicalizeTarget, normalizeRiskFamily, recordTestIn, withHuntGraph } from './huntGraph.js';
+import {
+  analyzeBody, authzSummary, blindFeederFor, cellIsFresh, ensureAuthz, errorKindFor,
+  hasAuthHeaders, inferFunctionKind, normalizeAuthzActor, objectSlotFor,
+  recordObservationIn, registerActorIn, stripAuthHeaders, upsertResourceIn,
+} from './authzMatrix.js';
 
 const SENSITIVE_KEY_RE = /(password|secret|token|api[_-]?key|authorization|cookie|session|otp)/i;
 const VOLATILE_KEY_RE = /^(timestamp|time|date|request[_-]?id|trace[_-]?id|nonce|csrf.*|.*_at)$/i;
@@ -110,6 +115,7 @@ export function compareResponses(a, b, { ignoreJsonPaths = [] } = {}) {
   };
 }
 
+
 function hintsFor(comparisons, results) {
   const hints = [];
   const byLabel = Object.fromEntries(results.map((r) => [r.label, r]));
@@ -137,14 +143,28 @@ function hintsFor(comparisons, results) {
   return hints;
 }
 
+/** Matrix-safe evidence ref: no URL (it can carry the raw object id). */
+function matrixEvidenceRef(ref) {
+  if (!ref) return null;
+  const { url, ...rest } = ref;
+  return rest;
+}
+
+const STATE_CHANGING = new Set(['PUT', 'PATCH', 'DELETE']);
+
 /**
- * Replay `request` as each actor and compare against the reference actor
- * ('A' when present, else the first actor). Sequential on purpose: one hunt,
- * one target, no burst (governor also applies per hop).
+ * Replay `request` per actor and compare against the owner/reference actor
+ * (declared owner, else A, else first authenticated actor). Order is
+ * owner -> unauth -> B -> other. Unauth always strips auth headers (shared
+ * or per-actor). PUT/PATCH/DELETE are refused unless confirmOwnObject with
+ * a declared private owner. Fresh same-epoch matrix cells short-circuit
+ * with zero requests unless force. Scope refusals throw (never recorded
+ * as denied); 429/503/governor/transport record error observations, leave
+ * cell state unchanged and do not mark frontier cells tested.
  */
 export async function runDifferential(userId, chatId, {
   request = {},
-  actors = [{ label: 'unauth' }, { label: 'A' }, { label: 'B' }],
+  actors = null,
   riskFamily = 'access-control',
   assertScope = null,
   transport = null,
@@ -152,38 +172,155 @@ export async function runDifferential(userId, chatId, {
   captureEvidence = true,
   recordGraph = true,
   ignoreJsonPaths = [],
+  ownerActor = null,
+  sensitivity = null,
+  functionKind = null,
+  objectParam = null,
+  confirmOwnObject = false,
+  force = false,
 } = {}) {
   const url = String(request.url ?? '');
   if (!url) throw errors.validation('A differential test needs a request URL');
-  const actorList = (actors ?? []).map((actor) => {
-    const label = normalizeActor(actor?.label ?? actor?.actor);
+  const method = String(request.method ?? 'GET').toUpperCase();
+  const canon = canonicalizeTarget(url, { method });
+  const slot = canon ? objectSlotFor(canon.pathTemplate, canon.params, objectParam) : null;
+  const kind = inferFunctionKind({
+    method, pathTemplate: canon?.pathTemplate ?? '/', params: canon?.params ?? [],
+    objectSlot: slot, explicit: functionKind,
+  });
+  const warnings = [];
+  if (method === 'POST' && (kind === 'object-write' || kind === 'function' || kind === 'admin-function')) {
+    warnings.push(`state-changing-post:${kind} — replaying a POST ${kind} as multiple actors can mutate state; only do this on your own test objects`);
+  }
+  if (hasAuthHeaders(request.headers ?? {})) {
+    warnings.push('shared-auth-headers: shared headers carried auth — stripped for unauth so unauth is really unauthenticated');
+  }
+
+  // Default actors: unauth+A+B when B has registered credentials in the
+  // matrix, else unauth+A with a no-account-b hint (never invent B creds).
+  let actorSpecs = actors;
+  if (!actorSpecs?.length) {
+    actorSpecs = [{ label: 'unauth' }, { label: 'A' }];
+    if (recordGraph && chatId) {
+      const { loadGraph } = await import('./huntGraph.js');
+      const graph = await loadGraph(userId, chatId).catch(() => null);
+      const b = graph ? ensureAuthz(graph).actors.B : null;
+      if (b && (b.authKind === 'vault' || b.authKind === 'headers')) actorSpecs.push({ label: 'B' });
+      else warnings.push('no-account-b: no registered account B credentials — testing unauth+A only; register B (vaultRef) for full A/B coverage');
+    }
+  }
+  const seen = new Set();
+  const actorList = actorSpecs.map((actor) => {
+    const label = normalizeAuthzActor(actor?.label ?? actor?.actor);
     if (!label) throw errors.validation(`Unknown differential actor: ${actor?.label} (use unauth, A or B)`);
-    return { label, headers: actor.headers ?? {} };
+    if (label === 'admin') throw errors.validation('admin is a registry-only authz actor (expectations only) — it is never replayed as a differential/frontier/blind actor');
+    if (seen.has(label)) throw errors.validation(`Duplicate differential actor label: ${label} — each actor may appear once`);
+    seen.add(label);
+    return {
+      label,
+      headers: actor.headers ?? {},
+      vaultRef: actor.vaultRef ?? null,
+      authKind: actor.authKind ?? (actor.vaultRef ? 'vault' : (Object.keys(actor.headers ?? {}).length ? 'headers' : null)),
+    };
   });
   if (actorList.length < 2) throw errors.validation('A differential test needs at least two actors (e.g. A and B)');
+
+  const declaredOwner = ['A', 'B'].includes(ownerActor) ? ownerActor : null;
+  const referenceLabel = declaredOwner
+    ?? (seen.has('A') ? 'A' : actorList.find((a) => a.label !== 'unauth')?.label ?? actorList[0].label);
+  // Owner first (reference body), then unauth, then B, then the rest.
+  const order = [referenceLabel, 'unauth', 'B', 'A'].filter((l, i, all) => seen.has(l) && all.indexOf(l) === i);
+  const orderedActors = order.map((l) => actorList.find((a) => a.label === l));
+
+  // Preflight in one locked graph write: register credential provenance,
+  // upsert/declare the resource, enforce the state-changing guard against
+  // declared state, and check the fresh-cell cache.
+  let resourceKey = null;
+  let cached = null;
+  if (recordGraph && chatId) {
+    const pre = await withHuntGraph(userId, chatId, (graph) => {
+      for (const actor of actorList) {
+        registerActorIn(graph, {
+          label: actor.label, vaultRef: actor.vaultRef,
+          authKind: actor.label === 'unauth' ? 'none' : actor.authKind,
+          host: canon?.host ?? null,
+        });
+      }
+      const resource = upsertResourceIn(graph, {
+        url, method, ownerActor, sensitivity, functionKind, objectParam,
+        source: 'differential',
+      });
+      if (!resource) return { resourceKey: null, cached: null };
+      const guardOk = confirmOwnObject === true && resource.declared
+        && resource.sensitivity === 'private'
+        && (resource.ownerActor === 'A' || resource.ownerActor === 'B');
+      if (STATE_CHANGING.has(method) && !guardOk) {
+        throw errors.validation(
+          `${method} differential replay is refused: state-changing methods need confirmOwnObject=true plus a declared private owner (ownerActor A/B + sensitivity private) for your own test object. Declare it via differential_test ownerActor/sensitivity or authz_matrix declare first.`,
+        );
+      }
+      let hit = null;
+      if (!force) {
+        const authz = ensureAuthz(graph);
+        const cells = orderedActors.map((a) => authz.cells[`${resource.key}|${a.label}`]);
+        if (cells.every((c) => cellIsFresh(graph, c))) {
+          hit = {
+            resource: { key: resource.key, host: resource.host, pathTemplate: resource.pathTemplate, method: resource.method, functionKind: resource.functionKind, ownerActor: resource.ownerActor, sensitivity: resource.sensitivity, expected: resource.expected },
+            cells: cells.map((c) => {
+              const obs = c.observations[c.observations.length - 1];
+              return { actor: c.actor, state: c.state, status: obs?.status ?? null, bodyLength: obs?.bodyLength ?? 0, dataSameAsOwner: obs?.dataSameAsOwner ?? false, evidenceRef: obs?.evidenceRef ?? null, at: obs?.at ?? null };
+            }),
+            summary: authzSummary(graph),
+          };
+        }
+      }
+      return { resourceKey: resource.key, cached: hit };
+    });
+    resourceKey = pre.resourceKey;
+    cached = pre.cached;
+  } else if (STATE_CHANGING.has(method)) {
+    const guardOk = confirmOwnObject === true && sensitivity === 'private' && declaredOwner;
+    if (!guardOk) {
+      throw errors.validation(`${method} differential replay is refused without confirmOwnObject=true and a declared private owner (ownerActor + sensitivity private).`);
+    }
+  }
+
+  if (cached) {
+    const results = cached.cells.map((c) => ({
+      label: c.actor, status: c.status, finalUrl: null, bodyLength: c.bodyLength,
+      evidenceRef: c.evidenceRef, error: null, cached: true, authzState: c.state,
+    }));
+    const comparisons = cached.cells.filter((c) => c.actor !== referenceLabel)
+      .map((c) => ({ reference: referenceLabel, other: c.actor, dataSame: c.dataSameAsOwner, statusSame: c.status === cached.cells.find((x) => x.actor === referenceLabel)?.status, cached: true }));
+    return {
+      request: { method, url }, riskFamily: normalizeRiskFamily(riskFamily) ?? 'access-control',
+      reference: referenceLabel, results, comparisons,
+      hints: hintsFor(comparisons, results),
+      evidenceRefs: results.map((r) => r.evidenceRef).filter(Boolean),
+      warnings, cached: true, requestsMade: 0,
+      authz: { resourceKey, resource: cached.resource, cells: cached.cells, summary: cached.summary, unverified: true },
+    };
+  }
 
   let scopeCheck = assertScope;
   let send = transport;
   if (!scopeCheck || !send) {
     const scope = await import('./scope.js');
     scopeCheck ??= (target) => scope.assertInScope(userId, target, { chatId });
-    // No-redirect raw transport (TRACE-safe): scopeCheckedFetch owns hops +
-    // scope per hop; the SSRF guard applies inside rawHttpTransport.
     send ??= (target, opts) => scope.rawHttpTransport(target, opts);
   }
   const activeGovernor = governor ?? new NoiseGovernor();
   const family = normalizeRiskFamily(riskFamily) ?? 'access-control';
-  const method = String(request.method ?? 'GET').toUpperCase();
 
   const results = [];
-  for (const actor of actorList) {
-    const headers = { ...(request.headers ?? {}), ...actor.headers };
+  let scopeError = null;
+  for (const actor of orderedActors) {
+    let headers = { ...(request.headers ?? {}), ...actor.headers };
+    if (actor.label === 'unauth') headers = stripAuthHeaders(headers);
     try {
       const res = await scopeCheckedFetch(url, {
         method, headers, body: request.body,
         assertScope: scopeCheck, transport: send, governor: activeGovernor,
-        // A 403 for unauth/B is the expected authz answer here, not a WAF
-        // block — only rate-limit signals brake the remaining actors.
         backoffStatuses: [429, 503],
       });
       const body = bodyTextOf(res);
@@ -194,54 +331,107 @@ export async function runDifferential(userId, chatId, {
             tool: 'differential', actor: actor.label,
           })
         : null;
+      const errorKind = errorKindFor(null, res.status);
       results.push({
         label: actor.label, status: res.status, finalUrl: res.finalUrl,
         bodyLength: body.length, body, evidenceRef: ref, error: null,
+        errorKind,
       });
     } catch (err) {
+      const errorKind = errorKindFor(err);
       results.push({
         label: actor.label, status: null, finalUrl: null, bodyLength: 0, body: '',
-        evidenceRef: null, error: String(err?.message ?? err).slice(0, 300),
+        evidenceRef: null, error: String(err?.message ?? err).slice(0, 300), errorKind,
       });
+      if (errorKind === 'scope') { scopeError = err; break; }
     }
   }
 
-  const reference = results.find((r) => r.label === 'A') ?? results[0];
+  const reference = results.find((r) => r.label === referenceLabel) ?? results[0];
   const comparisons = results
     .filter((r) => r !== reference)
     .map((r) => ({ reference: reference.label, other: r.label, ...compareResponses(reference, r, { ignoreJsonPaths }) }));
   const hints = hintsFor(comparisons, results);
+  const cmpByActor = Object.fromEntries(comparisons.map((c) => [c.other, c]));
 
-  if (recordGraph) {
-    // One locked graph write for all actors + the hint fact (1 GB VM: batch).
-    await withHuntGraph(userId, chatId, (graph) => {
+  let authzOut = null;
+  if (recordGraph && chatId) {
+    authzOut = await withHuntGraph(userId, chatId, (graph) => {
+      const resource = resourceKey
+        ? ensureAuthz(graph).resources[resourceKey]
+        : upsertResourceIn(graph, { url, method, ownerActor, sensitivity, functionKind, objectParam, source: 'differential' });
+      const cells = [];
       for (const result of results) {
-        if (result.error) continue;
-        recordTestIn(graph, {
-          asset: url, method, riskFamily: family, actor: result.label,
-          outcome: `differential:${result.status}`, tool: 'differential',
-        });
+        // Frontier: access-control tested only on a real answer — error
+        // statuses (429/503/governor/transport/scope) never mark tested.
+        if (!result.error && !result.errorKind) {
+          recordTestIn(graph, {
+            asset: url, method, riskFamily: family, actor: result.label,
+            outcome: `differential:${result.status}`, tool: 'differential',
+          });
+        }
+        if (resource) {
+          const dataSame = result.label === reference.label
+            ? false : Boolean(cmpByActor[result.label]?.dataSame);
+          const analysis = analyzeBody({
+            body: result.body, status: result.status, finalUrl: result.finalUrl,
+            dataSameAsOwner: dataSame, sensitivity: resource.sensitivity,
+          });
+          const cell = recordObservationIn(graph, resource.key, result.label, {
+            status: result.status, finalPathTemplate: analysis.finalPathTemplate,
+            bodyLength: analysis.bodyLength, bodyHash: analysis.bodyHash,
+            dataClass: result.label === reference.label && result.status >= 200 && result.status < 300 && analysis.dataClass === 'own'
+              ? 'owner' : analysis.dataClass,
+            dataSameAsOwner: dataSame,
+            sensitiveFieldNames: analysis.sensitiveFieldNames,
+            fieldPaths: analysis.fieldPaths,
+            evidenceRef: matrixEvidenceRef(result.evidenceRef),
+            tool: 'differential', errorKind: result.errorKind,
+          });
+          if (cell) cells.push({ actor: result.label, state: cell.state, status: result.status, errorKind: result.errorKind });
+        }
       }
       if (hints.length) {
         addNodeIn(graph, {
           kind: 'fact',
-          text: `Differential ${method} ${url}: ${hints.map((h) => h.kind).join(', ')} (hint only — needs retest)`,
+          text: `Differential ${method} ${canon ? `${canon.host}${canon.pathTemplate}` : 'target'}: ${hints.map((h) => h.kind).join(', ')} (hint only — needs retest)`,
           anchors: [url],
           source: 'differential',
           provenance: { actors: actorList.map((a) => a.label), riskFamily: family },
         });
       }
+      const summary = authzSummary(graph);
+      const feeders = resource
+        ? cells.filter((c) => c.state === 'leak' || c.state === 'suspected')
+            .map((c) => blindFeederFor(graph, resource.key, c.actor))
+        : [];
+      return {
+        resourceKey: resource?.key ?? null,
+        resource: resource ? {
+          key: resource.key, host: resource.host, pathTemplate: resource.pathTemplate,
+          method: resource.method, functionKind: resource.functionKind,
+          ownerActor: resource.ownerActor, sensitivity: resource.sensitivity,
+          expected: resource.expected,
+        } : null,
+        cells, summary, blindFeeders: feeders, unverified: true,
+      };
     }).catch(() => null);
   }
+
+  // Scope refusal throws — it is not a denied cell and not a hint.
+  if (scopeError) throw scopeError;
 
   return {
     request: { method, url },
     riskFamily: family,
     reference: reference.label,
-    // Bodies are evidence, not return payload: lengths + refs only.
     results: results.map(({ body, ...rest }) => rest),
     comparisons,
     hints,
     evidenceRefs: results.map((r) => r.evidenceRef).filter(Boolean),
+    warnings,
+    cached: false,
+    requestsMade: results.length,
+    ...(authzOut ? { authz: authzOut } : {}),
   };
 }

@@ -48,6 +48,9 @@ import { scopeCheckedFetch } from './brakes.js';
 import { captureHttpEvidence, evidenceRef, redactUrl } from './evidence.js';
 import { compareResponses } from './differential.js';
 import { canonicalizeTarget, normalizeActor, normalizeRiskFamily } from './huntGraph.js';
+import { stripAuthHeaders } from './authzMatrix.js';
+
+export { stripAuthHeaders };
 
 export const BLIND_CHECK_VERSION = 1;
 export const BLIND_CONTROLS = Object.freeze(['strip-auth', 'mutate-id', 'drop-param', 'benign-value']);
@@ -56,7 +59,6 @@ export const BLIND_ATTEMPT_SUMMARIES_CAP = 5;
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE']);
 const POST_CONTROLS = new Set(['drop-param', 'benign-value', 'strip-auth']);
-const AUTH_HEADER_RE = /^(authorization|cookie|x-api-key|api-key|x-auth|proxy-authorization|x-csrf.*|x-xsrf.*|.*token.*|.*secret.*|.*session.*)$/i;
 const EXCLUDED_EVIDENCE_TOOLS = new Set(['retest', 'blind-treatment', 'blind-control']);
 
 // Generic markers prove nothing: they appear on public pages, error pages
@@ -132,13 +134,6 @@ function isDifferentialArtefact(artefact) {
 // Control construction (pure, code-built — the agent only names the kind)
 // ---------------------------------------------------------------------------
 
-function stripAuthHeaders(headers = {}) {
-  const out = {};
-  for (const [k, v] of Object.entries(headers ?? {})) {
-    if (!AUTH_HEADER_RE.test(k)) out[k] = v;
-  }
-  return out;
-}
 
 const ID_SEGMENT_RE = /^(\d{1,18}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[a-z0-9]*\d[a-z0-9_-]{5,})$/i;
 const ID_PARAM_RE = /(^id$|_id$|Id$|uuid|guid)/i;

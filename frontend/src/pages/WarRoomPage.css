@@ -770,3 +770,19 @@
   border-radius: var(--radius-md);
   background: var(--surface-muted);
 }
+
+
+/* ---------- Authz matrix tab ---------- */
+.authz-matrix { display: grid; gap: var(--space-3); align-content: start; }
+.authz-matrix__scroll { overflow-x: auto; }
+.authz-matrix__table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+.authz-matrix__table th, .authz-matrix__table td {
+  padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border);
+  text-align: left; vertical-align: top;
+}
+.authz-matrix__resource { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.authz-cell { display: inline-block; padding: 2px 8px; border-radius: var(--radius-pill); border: 1px solid var(--border); color: var(--text-muted); white-space: nowrap; }
+.authz-cell--allowed { color: var(--success, var(--text)); }
+.authz-cell--denied { color: var(--text-muted); }
+.authz-cell--leak { color: var(--danger, var(--text)); border-color: var(--danger, var(--border-strong)); font-weight: 700; }
+.authz-cell--suspected { color: var(--warning, var(--text)); border-color: var(--warning, var(--border-strong)); }

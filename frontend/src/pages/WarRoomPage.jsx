@@ -29,7 +29,7 @@ import './WarRoomPage.css';
   All of it is written by the agent's tools (add_graph_node, link_findings,
   propose_chain); nothing here is sample data.
 */
-const TABS = ['graph', 'chains', 'recon', 'timeline', 'findings'];
+const TABS = ['graph', 'chains', 'recon', 'timeline', 'findings', 'authz'];
 
 export default function WarRoomPage() {
   const [target, setTarget] = useState(null);
@@ -69,6 +69,8 @@ export default function WarRoomPage() {
 
       {tab === 'findings' ? (
         <FindingsTab />
+      ) : tab === 'authz' ? (
+        <AuthzTab nodes={data.nodes} />
       ) : (
         <AsyncContent
           isLoading={graph.isLoading && !graph.data}
@@ -398,6 +400,89 @@ function HuntTimeline({ nodes }) {
 // Findings tab: the finding nodes as a list (severity filter, detail panel
 // with CVSS + report preview) and a CVSS v3.1 calculator. Nothing here is
 // sample data: with no findings the list is empty.
+
+
+// ---------------------------------------------------------------------------
+// Authz matrix tab (Cycle 5): read-only who-may-reach-what per hunt.
+// Leak/suspected are unverified signals until a blind pair passes.
+
+function AuthzTab({ nodes }) {
+  const chats = useChats();
+  const huntIds = useMemo(() => {
+    const touched = [...new Set((nodes ?? []).map((n) => n.chatId).filter(Boolean))];
+    const rest = (chats.items ?? []).map((c) => c.id).filter((id) => !touched.includes(id));
+    return [...touched, ...rest];
+  }, [nodes, chats.items]);
+  const [chatId, setChatId] = useState(null);
+  const active = chatId ?? huntIds[0] ?? null;
+  const matrix = useAsync(
+    () => (active ? api.findings.authzMatrix(active) : Promise.resolve(null)),
+    [active],
+  );
+  const titleOf = (id) => (chats.items ?? []).find((c) => c.id === id)?.title || t('library.unknownHunt');
+  const rows = matrix.data?.rows ?? [];
+  const summary = matrix.data?.summary ?? null;
+
+  if (!huntIds.length) return <p className="warroom-muted">{t('warRoom.noHunts')}</p>;
+  return (
+    <div className="authz-matrix">
+      <label className="warroom-timeline__pick">
+        <span>{t('warRoom.pickHunt')}</span>
+        <select value={active ?? ''} onChange={(e) => setChatId(e.target.value)}>
+          {huntIds.map((id) => (
+            <option key={id} value={id}>{titleOf(id)}</option>
+          ))}
+        </select>
+      </label>
+      <p className="warroom-muted">{t('warRoom.authz.unverified')}</p>
+      {summary && (
+        <p className="findings-summary">
+          {t('warRoom.authz.state.allowed')}: <strong>{summary.allowed}</strong>
+          {' · '}{t('warRoom.authz.state.denied')}: <strong>{summary.denied}</strong>
+          {' · '}{t('warRoom.authz.state.leak')}: <strong>{summary.leak}</strong>
+          {' · '}{t('warRoom.authz.state.suspected')}: <strong>{summary.suspected}</strong>
+          {' · '}{t('warRoom.authz.state.unknown')}: <strong>{summary.unknown}</strong>
+        </p>
+      )}
+      {matrix.isLoading ? (
+        <Spinner />
+      ) : rows.length ? (
+        <div className="authz-matrix__scroll">
+          <table className="authz-matrix__table">
+            <thead>
+              <tr>
+                <th>{t('warRoom.authz.resource')}</th>
+                <th>{t('warRoom.authz.owner')}</th>
+                <th>{t('warRoom.authz.sensitivity')}</th>
+                <th>unauth</th><th>A</th><th>B</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.resourceKey}>
+                  <td className="authz-matrix__resource">{row.method} {row.host}{row.pathTemplate}</td>
+                  <td>{row.ownerActor}</td>
+                  <td>{row.sensitivity}</td>
+                  {row.cells.map((cell) => (
+                    <td key={cell.actor}>
+                      <span className={`authz-cell authz-cell--${cell.state}`}>
+                        {t(`warRoom.authz.state.${cell.state}`)}
+                        {cell.stale ? ` (${t('warRoom.authz.stale')})` : ''}
+                        {cell.closed ? ` (${t('warRoom.authz.closed')})` : ''}
+                      </span>
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="warroom-muted">{t('warRoom.authz.empty')}</p>
+      )}
+    </div>
+  );
+}
 
 const FINDING_SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 

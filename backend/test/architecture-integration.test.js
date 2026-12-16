@@ -100,6 +100,10 @@ test('tool surface: no duplicate definitions, TRACE + differential exposed', () 
   const fetchTool = tools.find((x) => x.name === 'http_fetch');
   assert.ok(fetchTool.parameters.properties.method.enum.includes('TRACE'));
   assert.ok(tools.some((x) => x.name === 'differential_test'));
+  assert.ok(tools.some((x) => x.name === 'authz_matrix'), 'authz_matrix tool exposed (Cycle 5)');
+  const diff = tools.find((x) => x.name === 'differential_test');
+  assert.ok(diff.parameters.properties.ownerActor, 'differential declares ownerActor');
+  assert.ok(diff.parameters.properties.confirmOwnObject, 'differential state-changing guard arg');
 });
 
 test('http_fetch TRACE works and captures redacted evidence', async () => {
