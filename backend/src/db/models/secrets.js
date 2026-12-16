@@ -62,6 +62,9 @@ const scopeSchema = new Schema(
     eligibleForBounty: Boolean,
     maxSeverity: String,
     instruction: String,
+    // Deny-rule narrowing (Cycle 13): method/path-scoped out-of-scope.
+    methods: { type: [String], default: undefined },
+    pathPrefix: String,
   },
   { _id: false },
 );

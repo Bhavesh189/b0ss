@@ -19,8 +19,8 @@ const PATTERNS = [
   /\bAIza[0-9A-Za-z_-]{30,}\b/g, // Google API keys
   /\b(ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}\b/g, // GitHub tokens
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, // JWTs
-  /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi,
-  /\b((?:api[_-]?key|access[_-]?token|secret|password|token|authorization)["']?\s*[:=]\s*["']?)[^\s"',;&]{8,}/gi,
+  /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{4,}/gi,
+  /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|passwd|token|authorization|cookie|session(?:id)?|x-api-key)["']?\s*[:=]\s*["']?)[^\s"',;&]{4,}/gi,
   /(mongodb(?:\+srv)?:\/\/[^:\s/]+:)[^@\s]+@/gi,
 ];
 
@@ -83,4 +83,110 @@ export function maskServerSecrets(value, depth = 0) {
     return out;
   };
   return walk(value, depth);
+}
+
+// ---------------------------------------------------------------------------
+// Log / echo redaction (Cycle 13): credentials must never reach the audit
+// log or a tool-result echo, wherever they hide — nested objects, header
+// maps at any depth, URL query strings, JSON/form bodies, cookie strings.
+// ---------------------------------------------------------------------------
+
+const SENSITIVE_KEY_RE = /(authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|passwd|credential|vaultref|session|private[_-]?key|otp|csrf|xsrf)/i;
+// Header names that carry credentials even when the key test above misses.
+const SENSITIVE_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth.*|.*token.*|.*secret.*|.*session.*|.*password.*)$/i;
+const SENSITIVE_QUERY_RE = /^(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|token|secret|password|passwd|session|sessionid|key|sig|signature|code|otp|credential|client[_-]?secret)$/i;
+
+/** URL string with userinfo and sensitive query values masked. */
+export function redactUrlString(raw) {
+  const text = String(raw ?? '');
+  try {
+    const url = new URL(text);
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return redactSecrets(text);
+    url.username = '';
+    url.password = '';
+    for (const key of [...url.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_RE.test(key)) url.searchParams.set(key, '[redacted]');
+    }
+    return redactSecrets(url.toString());
+  } catch {
+    // Not a URL: still mask `?token=...` / `&api_key=...` shapes in text.
+    return redactSecrets(text.replace(/([?&](?:api[_-]?key|access[_-]?token|auth|token|secret|password|session|key|sig|signature|code)=)[^&\s"']+/gi, '$1[redacted]'));
+  }
+}
+
+/** One header map with credential values masked (set-cookie keeps name+attrs). */
+export function redactHeadersForLog(headers = {}) {
+  const out = {};
+  const entries = headers instanceof Map
+    ? [...headers.entries()]
+    : Array.isArray(headers)
+      ? headers.map((h) => (Array.isArray(h) ? h : [h?.name, h?.value]))
+      : Object.entries(headers ?? {});
+  for (const [rawName, rawValue] of entries) {
+    const name = String(rawName ?? '');
+    if (!name) continue;
+    if (/^set-cookie$/i.test(name)) {
+      // Keep cookie name + flags (the agent reasons about Secure/HttpOnly),
+      // never the value.
+      out[name] = String(rawValue ?? '').split(/,(?=\s*[^;=,\s]+=)/).map((c) => {
+        const [pair, ...attrs] = c.split(';');
+        const eq = pair.indexOf('=');
+        const cookieName = (eq === -1 ? pair : pair.slice(0, eq)).trim();
+        return [cookieName ? `${cookieName}=[redacted]` : '[redacted]', ...attrs.map((a) => a.trim())].join('; ');
+      }).join(', ');
+    } else if (SENSITIVE_HEADER_RE.test(name)) {
+      out[name] = '[redacted]';
+    } else {
+      out[name] = redactSecrets(String(rawValue ?? ''));
+    }
+  }
+  return out;
+}
+
+function redactBodyString(text) {
+  const trimmed = text.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      return JSON.stringify(redactForLog(JSON.parse(trimmed)));
+    } catch { /* fall through to pattern redaction */ }
+  }
+  // Form-encoded / query-shaped bodies: mask sensitive field values.
+  let out = text.replace(
+    /((?:^|[&;\s"'])(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|session(?:id)?|otp|client[_-]?secret|credential)["']?\s*[:=]\s*["']?)[^&\s"',;}]+/gi,
+    '$1[redacted]',
+  );
+  out = redactUrlString(out);
+  return redactSecrets(out);
+}
+
+/**
+ * Deep copy safe for logs and tool-result echoes: sensitive keys masked at
+ * any depth, header maps masked, URL query secrets masked, JSON/form body
+ * secrets masked, secret shapes masked in every string. Non-secret content
+ * (the payload the agent sent, target data) is preserved.
+ */
+export function redactForLog(value, depth = 0) {
+  if (typeof value === 'string') {
+    if (/^https?:\/\//i.test(value.trim())) return redactUrlString(value.trim());
+    return redactBodyString(value);
+  }
+  if (!value || typeof value !== 'object' || depth > 8) return value;
+  if (value instanceof Error) return { name: value.name, message: redactBodyString(value.message), code: value.code };
+  if (value instanceof Date || Buffer.isBuffer(value)) return value;
+  if (Array.isArray(value)) return value.map((v) => redactForLog(v, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (/^headers$/i.test(k) && v && typeof v === 'object') {
+      out[k] = redactHeadersForLog(v);
+    } else if (SENSITIVE_KEY_RE.test(k) || SENSITIVE_HEADER_RE.test(k)) {
+      out[k] = '[redacted]';
+    } else if (typeof v === 'string' && /^(url|uri|target|href|location)$/i.test(k)) {
+      out[k] = redactUrlString(v);
+    } else if (typeof v === 'string' && /^(body|data|payload)$/i.test(k)) {
+      out[k] = redactBodyString(v);
+    } else {
+      out[k] = redactForLog(v, depth + 1);
+    }
+  }
+  return out;
 }

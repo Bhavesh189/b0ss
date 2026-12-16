@@ -138,6 +138,7 @@ export function userData(userId) {
     exports: c('exports'),
     ownedAssets: c('owned-assets'),
     huntScopes: c('hunt-scopes'), // verified public programs, one per hunt (publicPrograms.js)
+    huntBindings: c('hunt-bindings'), // one scope source per hunt: owned | armory (scope.js Cycle 13)
     pendingToolResults: c('hunts/pending-tool-results'), // tool results the agent never saw (budget-killed turn)
     huntLeads: (chatId) => new Collection(userId, `hunts/${safeSegment(chatId)}/leads`), // extracted artefacts per hunt (hunter-depth round)
     huntLessons: c('hunt-lessons'), // self-tooling: technique -> outcome per target type

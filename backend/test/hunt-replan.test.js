@@ -49,7 +49,8 @@ const {
 } = await import('../src/services/huntSupervisor.js');
 const { planPoolAssignments } = await import('../src/services/huntPool.js');
 
-const SCOPE = [{ identifier: 'example.com', assetType: 'url' }];
+// Asset-exact (Cycle 13): apex + wildcard are separate assets.
+const SCOPE = [{ identifier: 'example.com', assetType: 'url' }, { identifier: '*.example.com', assetType: 'wildcard' }];
 const EXCLUDED = [{ identifier: 'admin.example.com', assetType: 'url' }];
 
 function graphWithEndpoints() {

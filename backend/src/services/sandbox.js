@@ -114,12 +114,47 @@ export function sandboxLimits() {
 
 /** Arguments that look like a target (a URL or a bare host) and must be scope-checked. */
 export function extractTargetArgs(args) {
-  return (args ?? []).filter((a) => {
+  const targets = [];
+  for (const a of args ?? []) {
     const s = String(a);
-    if (s.startsWith('http://') || s.startsWith('https://')) return true;
-    if (s.startsWith('-') || s.includes('/') || s.includes(' ') || s.includes('=')) return false;
-    return s.includes('.');
-  });
+    // URLs anywhere in the argument: bare, --url=https://…, -uhttps://…
+    for (const m of s.matchAll(/https?:\/\/[^\s'"]+/gi)) targets.push(m[0]);
+    if (/https?:\/\//i.test(s)) continue;
+    // --flag=value / flag=value host forms
+    const eq = s.includes('=') ? s.split('=').slice(1).join('=') : s;
+    if (eq.startsWith('-') || eq.includes(' ')) continue;
+    if (/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/[^\s]*)?$/i.test(eq) && !/\.(txt|json|yaml|yml|md|sh|py|js|html|xml|csv)$/i.test(eq)) {
+      targets.push(eq);
+    } else if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(eq)) {
+      targets.push(eq);
+    }
+  }
+  return [...new Set(targets)];
+}
+
+/**
+ * HTTP method a sandboxed command will use, where it can be known:
+ * curl -X/--request, -d/--data* (POST), -I (HEAD); ffuf/nuclei/katana
+ * -X/-method; everything else GET. Deny-method rules are checked with
+ * this method — a POST-only deny cannot be bypassed via run_command.
+ */
+export function sandboxMethod(command, args = []) {
+  const list = (args ?? []).map(String);
+  for (let i = 0; i < list.length; i += 1) {
+    const a = list[i];
+    const inline = a.match(/^(?:-X|--request|-method|--method)=([A-Za-z]+)$/);
+    if (inline) return inline[1].toUpperCase();
+    if (['-X', '--request', '-method', '--method'].includes(a) && list[i + 1]) {
+      return String(list[i + 1]).toUpperCase();
+    }
+    if (/^-X[A-Za-z]+$/.test(a)) return a.slice(2).toUpperCase();
+  }
+  if (command === 'curl') {
+    if (list.some((a) => ['-I', '--head'].includes(a))) return 'HEAD';
+    if (list.some((a) => /^(-d|--data|--data-raw|--data-binary|--data-urlencode|--form|-F|--json)(=.*)?$/.test(a))) return 'POST';
+    if (list.some((a) => a === '-G' || a === '--get')) return 'GET';
+  }
+  return 'GET';
 }
 
 /**
@@ -158,9 +193,10 @@ function validateSandboxArgList(args = []) {
 }
 
 /** Scope + SSRF checks for every target-like argument. Throws 403 when refused. */
-export async function assertSandboxScope(userId, args, { chatId = null } = {}) {
+export async function assertSandboxScope(userId, args, { chatId = null, command = null } = {}) {
+  const method = sandboxMethod(command, args);
   for (const t of extractTargetArgs(args)) {
-    await assertInScope(userId, t, { chatId });
+    await assertInScope(userId, t, { chatId, method });
     // Tests/dev may point at 127.0.0.1 mock targets (same flag as safeFetch);
     // in production internal addresses are always refused.
     if (!config.ALLOW_PRIVATE_NETWORK_TARGETS) await assertPublicHost(hostOf(t));
@@ -352,7 +388,7 @@ export async function runSandboxed({ userId, chatId, command, args = [], workspa
   const valid = validateSandboxArgs(command, args, { scriptPath, installedToolPath });
   if (!valid.ok) return { ok: false, error: valid.error };
   try {
-    await assertSandboxScope(userId, args, { chatId });
+    await assertSandboxScope(userId, args, { chatId, command });
   } catch (err) {
     return { ok: false, error: String(err.message ?? err) };
   }

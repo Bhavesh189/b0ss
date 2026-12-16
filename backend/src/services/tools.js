@@ -12,10 +12,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from '../config/env.js';
-import { maskServerSecrets } from '../lib/redact.js';
+import { maskServerSecrets, redactForLog, redactHeadersForLog } from '../lib/redact.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
-import { assertInScope, assertPublicHost, isInScope, hostOf, safeFetch, resolveScope, rawHttpTransport } from './scope.js';
+import { assertInScope, assertPublicHost, bindHuntScope, isInScope, hostOf, safeFetch, resolveScope, rawHttpTransport } from './scope.js';
 import { searchMessages, setAgentReaction, allMessages, REACTION_EMOJI } from './chats.js';
 import { appendEvent } from '../storage/eventLog.js';
 import { searchMemories, listTasks, updateTask, createTask } from './memory.js';
@@ -51,9 +51,11 @@ export async function logActivity(userId, entry) {
 }
 
 export async function logToolCall(userId, { jobId, chatId, tool, args, ok, ms, error }) {
-  // Secrets never reach the log: vault refs are opaque ids, credentials are never args.
-  const safeArgs = JSON.parse(JSON.stringify(args ?? {}, (k, v) => (/token|password|secret|credential/i.test(k) ? '[redacted]' : v)));
-  await logActivity(userId, { kind: 'tool_call', jobId: jobId ? String(jobId) : null, chatId, tool, args: safeArgs, ok, ms, ...(error ? { error: String(error).slice(0, 300) } : {}) });
+  // Secrets never reach the log (Cycle 13): deep redaction of nested
+  // Authorization/Cookie/X-Api-Key headers, URL query secrets, JSON/form
+  // body secrets and vault refs, at any depth (lib/redact.js).
+  const safeArgs = redactForLog(args ?? {});
+  await logActivity(userId, { kind: 'tool_call', jobId: jobId ? String(jobId) : null, chatId, tool, args: safeArgs, ok, ms, ...(error ? { error: String(redactForLog(String(error))).slice(0, 300) } : {}) });
 }
 
 export async function listActivity(userId, { limit = 50 } = {}) {
@@ -248,7 +250,7 @@ export async function recordScopeCheck(userId, chatId, target) {
   if (!host) return { known: false, inScope: null };
   const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
   if (!scope.assets?.length) return { known: false, inScope: null };
-  return { known: true, inScope: await isInScope(userId, target, { chatId }) };
+  return { known: true, inScope: await isInScope(userId, target, { chatId, method: 'GET' }) };
 }
 
 /** Sync one hypothesis into the hunt graph (open / close / reopen with reason). */
@@ -318,7 +320,8 @@ export function buildTools(ctx) {
     code: 'manager_spawns_only',
     error: 'In a non-stop hunt the manager assigns queued intents to pool workers; spawning is not model-discretionary. Work your assigned intent, or finish and let the supervisor replan.',
   });
-  const scopeTarget = async (target) => assertInScope(userId, target, { chatId });
+  const scopeTarget = async (target, method = 'GET', opts = {}) => assertInScope(userId, target, { chatId, method, ...opts });
+  const hopScope = (fallbackMethod) => (target, hopMethod) => assertInScope(userId, target, { chatId, method: hopMethod ?? fallbackMethod });
   // Platform tools answer platform_not_connected (instead of failing) so the agent asks for a connect card.
   const missingPlatform = async (only) => {
     const wanted = only ? [only] : availablePlatformIds();
@@ -380,7 +383,7 @@ export function buildTools(ctx) {
           method: verb,
           headers: finalHeaders,
           body,
-          assertScope: (target) => assertInScope(userId, target, { chatId, method: verb }),
+          assertScope: hopScope(verb),
           transport: singleHopTransport,
           governor: runtime.governor,
           backoffStatuses: [429, 503],
@@ -407,24 +410,22 @@ export function buildTools(ctx) {
               actor: explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth'),
             }).catch(() => null)
           : null;
-        // Echo the full request next to the full response, so the agent can
-        // reason about exactly what it sent. Credential header VALUES are
-        // never echoed — the agent knows it used a vault ref or its own header.
-        const sentHeaders = { ...finalHeaders };
-        for (const k of Object.keys(sentHeaders)) {
-          if (/^(authorization|cookie)$/i.test(k)) sentHeaders[k] = '<redacted>';
-        }
+        // Echo the request next to the response, so the agent can reason
+        // about exactly what it sent — with every credential redacted
+        // (Cycle 13): Authorization/Cookie/X-Api-Key/token headers, URL
+        // query secrets and body secrets never echo back.
+        const sentHeaders = redactHeadersForLog(finalHeaders);
         return {
           ok: res.status < 400,
           status: res.status,
-          headers: res.headers,
+          headers: redactHeadersForLog(res.headers),
           body: text.slice(0, 20000),
           truncated: text.length > 20000,
           finalUrl: redactUrl(res.finalUrl ?? url),
           hops: (res.hops ?? []).map((h) => ({ url: redactUrl(h.url), status: h.status })),
           ...(evidence ? { evidenceRef: evidence } : {}),
           actor: explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth'),
-          request: { method: verb, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) },
+          request: redactForLog({ method: verb, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) }),
         };
       },
       { action: true },
@@ -439,6 +440,15 @@ export function buildTools(ctx) {
         const host = hostOf(domain);
         if (!host || !host.includes('.')) throw errors.validation('That does not look like a domain', { field: 'domain' });
         if (await isInScope(userId, host, { chatId })) return { ok: true, verified: true, alreadyInScope: true, domain: host };
+        // Already verified as owned earlier: selecting it binds THIS hunt
+        // to the owned site (one scope source per hunt, Cycle 13) without
+        // re-proving ownership.
+        const ownedRecords = await userData(userId).ownedAssets.all();
+        if (chatId && ownedRecords.some((o) => hostOf(o.identifier) === host)) {
+          const hosts = [...new Set(ownedRecords.map((o) => hostOf(o.identifier)))];
+          await bindHuntScope(userId, chatId, { kind: 'owned', hosts, includeSubdomains: true });
+          return { ok: true, verified: true, alreadyInScope: true, bound: true, domain: host, note: 'This hunt is now bound to your verified owned site(s) only.' };
+        }
         const token = recon.ownershipToken(userId, host);
         if (!check) {
           return {
@@ -453,7 +463,11 @@ export function buildTools(ctx) {
         if (!res.verified) return { ok: false, verified: false, domain: host, token, note: 'Token not found yet. DNS changes can take a few minutes; ask the user to check the value and try again.' };
         const { verifyOwnedAsset } = await import('./agentCore.js');
         await verifyOwnedAsset(userId, { identifier: host, method: res.method });
-        return { ok: true, verified: true, domain: host, method: res.method };
+        if (chatId) {
+          const hosts = [...new Set((await userData(userId).ownedAssets.all()).map((o) => hostOf(o.identifier)))];
+          await bindHuntScope(userId, chatId, { kind: 'owned', hosts, includeSubdomains: true });
+        }
+        return { ok: true, verified: true, bound: Boolean(chatId), domain: host, method: res.method, note: 'Verified. This hunt is bound to your owned site(s) only — the domain and its subdomains are in scope.' };
       },
     ),
 
@@ -462,7 +476,7 @@ export function buildTools(ctx) {
       'Look up DNS records (A, AAAA, CNAME, MX, NS, TXT) for an in-scope host.',
       obj({ host: str('Hostname, e.g. "api.example.com"') }, ['host']),
       async ({ host }) => {
-        await scopeTarget(host);
+        await scopeTarget(host, 'GET', { hostOnly: true });
         return recon.dnsRecords(hostOf(host));
       },
       { action: true },
@@ -473,8 +487,14 @@ export function buildTools(ctx) {
       'Find subdomains of an in-scope domain using certificate-transparency logs (crt.sh) plus a small DNS wordlist. Marks which names resolve. Use before probing.',
       obj({ domain: str('Root domain, e.g. "example.com"'), wordlist: { type: 'boolean', description: 'Also try common names like api/dev/staging (default true)' } }, ['domain']),
       async ({ domain, wordlist = true }) => {
-        await scopeTarget(domain);
-        const res = await recon.enumSubdomains(hostOf(domain), { wordlist });
+        const root = hostOf(domain);
+        // Enumerating under a wildcard asset is the point of the wildcard;
+        // the apex itself is not thereby in scope, and every reported
+        // name is still exact-filtered below.
+        const scope = await resolveScope(userId, { chatId });
+        const wildcardRoot = scope.assets.some((a) => hostOf(String(a.identifier).replace(/^https?:\/\//i, '').replace(/^\*\./, '')) === root && /^\*\.|^https?:\/\/\*\./i.test(String(a.identifier)));
+        if (!wildcardRoot) await scopeTarget(domain, 'GET', { hostOnly: true });
+        const res = await recon.enumSubdomains(root, { wordlist });
         // Only report names that are themselves in scope.
         const inScope = [];
         for (const s of res.subdomains) if (await isInScope(userId, s.name, { chatId })) inScope.push(s);
@@ -488,8 +508,16 @@ export function buildTools(ctx) {
       'TCP connect scan of an in-scope host (about 80 common ports by default, or the ports you list). Lightweight nmap stand-in: reports open ports with service guesses and banners.',
       obj({ host: str('Hostname or IP'), ports: { type: 'array', items: { type: 'integer' }, description: 'Ports to check (optional, max 1000)' } }, ['host']),
       async ({ host, ports }) => {
-        await scopeTarget(host);
-        return recon.portScan(hostOf(host), { ports });
+        const asset = await scopeTarget(host, 'GET', { hostOnly: true });
+        // Asset-exact ports: an asset naming a port (explicitly or via
+        // scheme default) authorises scanning that port only; a bare
+        // host / wildcard / CIDR asset authorises the requested set.
+        const { parseScopeRef } = await import('../lib/scopeMatch.js');
+        const assetPort = parseScopeRef(asset.identifier)?.port ?? null;
+        const requested = Array.isArray(ports) && ports.length ? ports.map(Number) : null;
+        const allowed = assetPort === null ? requested : [assetPort];
+        const out = await recon.portScan(hostOf(host), { ports: allowed ?? undefined });
+        return assetPort === null ? out : { ...out, scopeNote: `Scope asset ${asset.identifier} names port ${assetPort}; only that port was scanned.` };
       },
       { action: true },
     ),
@@ -499,8 +527,8 @@ export function buildTools(ctx) {
       'Probe an in-scope host or URL over https and http: status, page title, server/tech headers, redirect target, cookie flags and missing security headers.',
       obj({ target: str('Host or URL') }, ['target']),
       async ({ target }) => {
-        await scopeTarget(target);
-        return recon.httpProbe(target);
+        await scopeTarget(target, 'GET', { hostOnly: !String(target).includes('://') });
+        return recon.httpProbe(target, { assertScope: hopScope('GET') });
       },
       { action: true },
     ),
@@ -510,7 +538,7 @@ export function buildTools(ctx) {
       'Read the TLS certificate and connection details of an in-scope host: issuer, expiry, names covered, protocol and cipher.',
       obj({ host: str('Hostname'), port: { type: 'integer', description: 'Default 443' } }, ['host']),
       async ({ host, port = 443 }) => {
-        await scopeTarget(host);
+        await scopeTarget(host, 'GET', { hostOnly: true, port: Number(port) || 443 });
         return recon.tlsInfo(hostOf(host), port);
       },
       { action: true },
@@ -530,7 +558,7 @@ export function buildTools(ctx) {
         timeoutMs: { type: 'integer', description: 'Hard session deadline in ms (default 60000)' },
       }, ['url']),
       async ({ url, waitMs = 2000, steps, captureNetwork = true, captureCookies = true, includeBodies = false, maxBodyBytes = 4096, timeoutMs = 60000 }) => {
-        await scopeTarget(url);
+        await scopeTarget(url, 'GET');
         const { renderPage, interactWithPage } = await import('./browser.js');
         const result = steps?.length
           ? await interactWithPage({
@@ -538,7 +566,7 @@ export function buildTools(ctx) {
               steps,
               // Authorisation on EVERY hop, not just the first URL: scopeTarget
               // is assertInScope; assertPublicHost is the SSRF guard.
-              checkScope: async (u) => { await scopeTarget(u); await assertPublicHost(hostOf(u)); },
+              checkScope: async (u, method) => { await scopeTarget(u, method ?? 'GET'); await assertPublicHost(hostOf(u), { allowPrivate: false }); },
               waitMs,
               captureNetwork,
               captureCookies,
@@ -546,7 +574,7 @@ export function buildTools(ctx) {
               maxBodyBytes,
               timeoutMs,
             })
-          : await renderPage({ url, waitMs, checkScope: (u) => scopeTarget(u) });
+          : await renderPage({ url, waitMs, checkScope: (u, method) => scopeTarget(u, method ?? 'GET') });
         // Capture the rendered page as redacted evidence (text + status only;
         // cookies and filled values are never captured).
         if (result?.ok && chatId) {
@@ -731,11 +759,11 @@ export function buildTools(ctx) {
             request: { ...request, headers },
             expect: { status: spec.expectStatus ?? null, bodyContains: spec.expectBodyContains ?? null },
             actor: spec.actor ?? args.blind?.actor ?? null,
-            assertScope: async (uid, target) => assertInScope(uid, target, { chatId, method: request.method }),
+            assertScope: async (uid, target, opts) => assertInScope(uid, target, { chatId, method: opts?.method ?? request.method }),
             // Scope-check every redirect hop + raw transport (TRACE-safe).
             transport: (target, opts) => scopeCheckedFetch(target, {
               ...opts,
-              assertScope: (hop) => assertInScope(userId, hop, { chatId, method: request.method }),
+              assertScope: hopScope(request.method),
               transport: singleHopTransport,
               governor: runtime.governor,
               backoffStatuses: [429, 503],
@@ -765,7 +793,7 @@ export function buildTools(ctx) {
             artefacts,
             existingRecords,
             priorAttempts,
-            assertScope: (target) => assertInScope(userId, target, { chatId, method: request.method }),
+            assertScope: hopScope(request.method),
             transport: singleHopTransport,
             governor: runtime.governor,
             resolveSecret: (ref, host) => resolveVaultRef(userId, ref, host),
@@ -907,7 +935,7 @@ export function buildTools(ctx) {
           actors: actorSpecs ? resolvedActors : null,
           ownerActor, sensitivity, functionKind, objectParam, confirmOwnObject, force,
           riskFamily,
-          assertScope: (target) => assertInScope(userId, target, { chatId, method: verb }),
+          assertScope: hopScope(verb),
           transport: singleHopTransport,
           governor: runtime.governor,
           ignoreJsonPaths,
@@ -1157,8 +1185,8 @@ export function buildTools(ctx) {
       'Analyse the JavaScript of an in-scope page: fetches the page and its same-origin scripts, then extracts API endpoints, secret shapes (API keys, tokens), source-map references, hidden routes (/admin, /debug, …) and telling HTML/JS comments. Every same-host artefact is saved as a lead for this hunt — follow it up later (fetch the endpoint, verify a key read-only) or drop it with a reason. A leaked key is verified read-only and non-destructively, per the program rules, and reported — never misused, never used to read another user’s data.',
       obj({ url: str('In-scope page URL, e.g. "https://app.example.com/"'), maxScripts: { type: 'integer', description: 'Same-origin scripts to read (default 8, max 20)' } }, ['url']),
       async ({ url, maxScripts = 8 }) => {
-        await scopeTarget(url);
-        const out = await recon.analyzeJs(url, { maxScripts: Math.min(20, Math.max(1, Number(maxScripts) || 8)) });
+        await scopeTarget(url, 'GET');
+        const out = await recon.analyzeJs(url, { maxScripts: Math.min(20, Math.max(1, Number(maxScripts) || 8)), assertScope: hopScope('GET') });
         if (!out.ok) return out;
         const { addLead } = await import('./huntLeads.js');
         const pageHost = hostOf(url);
@@ -1224,7 +1252,7 @@ export function buildTools(ctx) {
         ['target', 'org'],
       ),
       async ({ target, org, keyword }) => {
-        await scopeTarget(target);
+        await scopeTarget(target, 'GET', { hostOnly: !String(target).includes('://') });
         const out = await recon.githubRecon(target, { org, keyword });
         if (!out.ok) return out;
         const { addLead } = await import('./huntLeads.js');
@@ -1265,8 +1293,12 @@ export function buildTools(ctx) {
       'Archived URLs for an in-scope host from the Wayback Machine’s public index: old pages, endpoints and files that may still be live. Each one is saved as a lead — fetch it to see if it still answers. Public index only; only URLs on the target host are ever returned.',
       obj({ target: str('In-scope host or URL, e.g. "https://example.com"'), limit: { type: 'integer', description: 'Max archived URLs (default 50, max 200)' } }, ['target']),
       async ({ target, limit = 50 }) => {
-        await scopeTarget(target);
-        const out = await recon.waybackUrls(target, { limit });
+        await scopeTarget(target, 'GET', { hostOnly: !String(target).includes('://') });
+        const rawOut = await recon.waybackUrls(target, { limit });
+        // Archived URLs are leads only when the exact URL is in scope.
+        const scopedUrls = [];
+        for (const u of rawOut.urls ?? []) if (await isInScope(userId, u.url, { chatId, method: 'GET' })) scopedUrls.push(u);
+        const out = { ...rawOut, urls: scopedUrls, count: scopedUrls.length };
         if (!out.ok) return out;
         const { addLead } = await import('./huntLeads.js');
         let stored = 0;
@@ -1288,8 +1320,8 @@ export function buildTools(ctx) {
       'Discover parameters an in-scope page actually reads: parses its forms, links and scripts for parameter names, then probes each one with a harmless marker value (read-only GETs) and reports which ones changed the response. A parameter that changed the response is saved as a lead — test it next: what happens if you change its value? Only the target host is ever probed.',
       obj({ target: str('In-scope URL, e.g. "https://example.com/search"'), probe: { type: 'boolean', description: 'Probe each parameter with a marker value (default true)' } }, ['target']),
       async ({ target, probe = true }) => {
-        await scopeTarget(target);
-        const out = await recon.discoverParams(target, { probe });
+        await scopeTarget(target, 'GET');
+        const out = await recon.discoverParams(target, { probe, assertScope: hopScope('GET') });
         if (!out.ok) return out;
         const { addLead } = await import('./huntLeads.js');
         let stored = 0;
@@ -1532,9 +1564,16 @@ export function buildTools(ctx) {
 
     tool(
       'get_program_scope',
-      'Full scope (in-scope and out-of-scope assets, rules, max severity) for one program. Read this before testing anything.',
-      obj({ programId: str('Program id from list_programs') }, ['programId']),
-      async ({ programId }) => ({ ok: true, program: await getProgram(userId, programId) }),
+      'Full scope (in-scope and out-of-scope assets, rules, max severity) for one linked Armory program. Read this before testing anything. Pass bind:true when the user asked to hunt THIS program — it binds the hunt to this one program only (one scope source per hunt; other programs and owned assets are then out of scope for this hunt).',
+      obj({ programId: str('Program id from list_programs'), bind: { type: 'boolean', description: 'true = bind this hunt to this program only' } }, ['programId']),
+      async ({ programId, bind = false }) => {
+        const program = await getProgram(userId, programId);
+        if (bind && chatId) {
+          await bindHuntScope(userId, chatId, { kind: 'armory', programId: String(programId) });
+          return { ok: true, program, bound: true, note: `This hunt is now bound to ${program.name} only.` };
+        }
+        return { ok: true, program };
+      },
     ),
 
     // ---- public programs: hunting without a connector ----
@@ -1679,7 +1718,7 @@ export function buildTools(ctx) {
       'request_vault_secret',
       'Ask the user for a login or secret the hunt needs (target account, API key). They enter it in a Secure Vault card; you only ever get a "vault:<id>" reference — never the value. Use the reference with http_fetch.',
       obj(
-        { label: str('What it is for, e.g. "Login for app.example.com"'), allowedHosts: { type: 'array', items: { type: 'string' }, description: 'Hosts the secret may be used for' }, fields: { type: 'array', items: { type: 'string' }, description: 'Field names, e.g. ["username","password"]' } },
+        { label: str('What it is for, e.g. "Login for app.example.com"'), allowedHosts: { type: 'array', items: { type: 'string' }, description: 'Exact hosts the secret may be used for (e.g. "app.example.com"); use "*.example.com" only when subdomains genuinely need it — it never covers the apex' }, fields: { type: 'array', items: { type: 'string' }, description: 'Field names, e.g. ["username","password"]' } },
         ['label'],
       ),
       async ({ label, allowedHosts = [], fields = ['username', 'password'] }) => {
@@ -2228,7 +2267,7 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
       if (hit) {
         if (SCOPE_CHECKED_TOOLS.has(name)) {
           const host = targetHostForCall(name, args);
-          if (host && !(await isInScope(ctx.userId, args.url ?? args.target ?? args.host ?? args.domain, { chatId: ctx.chatId }))) {
+          if (host && !(await isInScope(ctx.userId, args.url ?? args.target ?? args.host ?? args.domain, { chatId: ctx.chatId, method: String(args.method ?? 'GET').toUpperCase() }))) {
             return { ok: false, code: 'forbidden', error: 'That target is not in scope for this hunt (cached result not reused).' };
           }
         }

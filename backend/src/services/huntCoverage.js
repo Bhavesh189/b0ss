@@ -58,7 +58,18 @@ export function playbookTools(playbook) {
 export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_ASSETS, priorityContext = null } = {}) {
   const all = scope?.assets ?? [];
   const huntProgram = scope?.huntProgram ?? null;
-  const inProgram = huntProgram ? all.filter((a) => a.huntProgram) : all;
+  const binding = scope?.binding ?? null;
+  // Cycle 13: resolveScope already returns only the bound source; this
+  // filter is defence-in-depth for synthetic/legacy scope shapes so
+  // coverage can never list another program's or owned assets.
+  let inProgram = huntProgram ? all.filter((a) => a.huntProgram) : all;
+  if (!huntProgram && binding?.kind === 'owned' && all.some((a) => a.source)) {
+    inProgram = all.filter((a) => a.source === 'owned');
+  } else if (!huntProgram && binding?.kind === 'armory' && binding.programId) {
+    inProgram = all.filter((a) => String(a.programId ?? '') === String(binding.programId));
+  } else if (binding?.kind === 'unbound') {
+    inProgram = [];
+  }
   const assets = inProgram.filter((a) => COVERAGE_ASSET_TYPES.includes(a.assetType ?? 'url'));
   const skippedNonWeb = inProgram.length - assets.length;
   // Pre-freeze static asset selection (Cycle 4): membership under the cap is
@@ -143,7 +154,7 @@ export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_
     total: items.length,
     assets: listed.map((a) => a.identifier),
     assetMeta,
-    scopeSource: huntProgram ? 'hunt-program' : 'account',
+    scopeSource: huntProgram ? 'hunt-program' : (binding?.kind && binding.kind !== 'account' ? binding.kind : 'account'),
     huntProgram: huntProgram ? {
       name: huntProgram.name, url: huntProgram.url, platform: huntProgram.platform,
       handle: huntProgram.handle ?? null,
@@ -152,8 +163,8 @@ export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_
     skipped: {
       nonWeb: skippedNonWeb,
       overCap: assets.length - listed.length,
-      // Account assets left out because this hunt is scoped to its program.
-      accountAssets: huntProgram ? all.filter((a) => !a.huntProgram).map((a) => a.identifier) : [],
+      // Assets left out because this hunt is bound to one source.
+      accountAssets: all.filter((a) => !inProgram.includes(a)).map((a) => a.identifier),
     },
   };
 }
@@ -187,12 +198,51 @@ export function consultedPlaybooks(activity) {
 /** Whether a skipped (refused-out-of-scope / blocked) entry resolves an item's asset. */
 function skippedAssetMatches(entry, assetIdentifier) {
   if (!entry?.asset || !assetIdentifier) return false;
-  return assetMatches({ identifier: assetIdentifier }, hostOf(entry.asset)) || hostOf(entry.asset) === hostOf(assetIdentifier) || String(entry.asset).toLowerCase() === String(assetIdentifier).toLowerCase();
+  return assetMatches({ identifier: assetIdentifier }, entry.asset) || String(entry.asset).toLowerCase() === String(assetIdentifier).toLowerCase();
 }
 
 /** Whether a checklist item is resolved by a skip (its asset was refused as out-of-scope or marked bot-walled). */
 export function skipForItem(item, skipped = []) {
   return (skipped ?? []).find((s) => skippedAssetMatches(s, item.asset)) ?? null;
+}
+
+/** The full target of a tool call (URL when named), for asset-exact coverage. */
+function targetOf(name, args) {
+  switch (name) {
+    case 'http_fetch':
+    case 'browser_open':
+    case 'analyze_js':
+    case 'differential_test':
+      return args?.url ?? '';
+    case 'http_probe':
+    case 'github_recon':
+    case 'wayback_urls':
+    case 'discover_params':
+    case 'get_playbook':
+    case 'verify_finding':
+    case 'record_observation':
+    case 'record_hypothesis':
+    case 'drop_lead':
+      return args?.target ?? '';
+    case 'dns_lookup':
+    case 'port_scan':
+    case 'tls_check':
+      return args?.host ?? '';
+    case 'subdomain_enum':
+      return args?.domain ?? '';
+    case 'run_command': {
+      const target = (args?.args ?? []).find((a) => typeof a === 'string' && (a.includes('://') || a.includes('.')));
+      return target ?? '';
+    }
+    default:
+      return '';
+  }
+}
+
+function targetOfSafe(name, args) {
+  // Query/fragment never ride along (they can carry tokens); scheme,
+  // host, port and path are what asset-exact coverage needs.
+  return String(targetOf(name, args) ?? '').split(/[?#]/)[0];
 }
 
 /** The target host of a tool call, for the tools that test an asset. */
@@ -238,9 +288,9 @@ function targetHost(name, args) {
 export function toolActivityFromCall(name, args, result = null) {
   switch (name) {
     case 'get_playbook':
-      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args) };
+      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), target: targetOfSafe(name, args) };
     case 'verify_finding':
-      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), reproduced: args?.reproduced === true || result?.record?.status === 'verified' || result?.verificationClass === 'evidence-candidate' };
+      return { tool: name, playbookId: String(args?.bugClass ?? ''), host: targetHost(name, args), target: targetOfSafe(name, args), reproduced: args?.reproduced === true || result?.record?.status === 'verified' || result?.verificationClass === 'evidence-candidate' };
     case 'http_fetch':
     case 'http_probe':
     case 'analyze_js':
@@ -250,11 +300,11 @@ export function toolActivityFromCall(name, args, result = null) {
     case 'port_scan':
     case 'tls_check':
     case 'browser_open':
-      return { tool: name, host: targetHost(name, args) };
+      return { tool: name, host: targetHost(name, args), target: targetOfSafe(name, args) };
     case 'differential_test':
       // Hint presence only (bounded count, no hint text) for priority ordering.
       return {
-        tool: name, host: targetHost(name, args),
+        tool: name, host: targetHost(name, args), target: targetOfSafe(name, args),
         riskFamily: typeof args?.riskFamily === 'string' ? args.riskFamily.slice(0, 64) : null,
         hintCount: Array.isArray(result?.hints) ? Math.min(10, result.hints.length) : 0,
       };
@@ -262,9 +312,9 @@ export function toolActivityFromCall(name, args, result = null) {
     case 'wayback_urls':
       // Public-index recon about the target (no live target interaction):
       // recorded as activity, but it never counts as testing the asset.
-      return { tool: name, host: targetHost(name, args), reconOnly: true };
+      return { tool: name, host: targetHost(name, args), target: targetOfSafe(name, args), reconOnly: true };
     case 'run_command':
-      return { tool: name, command: String(args?.command ?? ''), host: targetHost(name, args) };
+      return { tool: name, command: String(args?.command ?? ''), host: targetHost(name, args), target: targetOfSafe(name, args) };
     default:
       return null;
   }
@@ -272,7 +322,8 @@ export function toolActivityFromCall(name, args, result = null) {
 
 /** Whether a recorded tool call tested a given asset (host match, scope rules). */
 function testedAsset(activity, assetIdentifier) {
-  return activity.host && assetMatches({ identifier: assetIdentifier }, activity.host);
+  const target = activity.target ?? activity.host;
+  return Boolean(target) && assetMatches({ identifier: assetIdentifier }, target);
 }
 
 /** Whether one checklist item is covered by the recorded activity. A test

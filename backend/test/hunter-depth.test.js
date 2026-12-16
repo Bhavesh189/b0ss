@@ -175,7 +175,7 @@ test('http_fetch echoes the full sent request (method, URL, headers) with secret
     tools,
     { id: 'call_echo2', name: 'http_fetch', arguments: JSON.stringify({ url: TARGET, headers: { Authorization: 'Bearer hunter-secret' } }) },
   );
-  assert.equal(secret.request.headers.Authorization, '<redacted>', `redaction: ${JSON.stringify(secret.request)}`);
+  assert.equal(secret.request.headers.Authorization, '[redacted]', `redaction: ${JSON.stringify(secret.request)}`);
 });
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@
 import crypto from 'node:crypto';
 import { errors } from '../lib/errors.js';
 import { canonicalHost, hashValue } from './huntGraph.js';
+import { matchesDenyRef } from '../lib/scopeMatch.js';
 
 // ---------------------------------------------------------------------------
 // 1. Untrusted-output framing
@@ -261,41 +262,14 @@ export class ToolCallCache {
 
 /**
  * One deny rule: { identifier|host, pathPrefix?, methods? }.
- * identifier may be a host, *.wildcard, or a URL (its host + path prefix).
- * Deny always wins over allow — that is the point of the list.
+ * Matching is deliberately broader than allow matching (fail closed):
+ * host deny covers subdomains, wildcard deny covers the apex, scheme/port
+ * do not narrow it, path prefix is deep-decoded with a segment boundary,
+ * and a method-scoped deny matches when the method is unknown.
+ * See lib/scopeMatch.js matchesDenyRef.
  */
-export function matchesDenyRule(rule, { url = null, host = null, method = null } = {}) {
-  if (!rule) return false;
-  const identifier = String(rule.identifier ?? rule.host ?? '').trim().toLowerCase();
-  if (!identifier) return false;
-  let targetHost = canonicalHost(host ?? url ?? '');
-  let targetPath = '/';
-  try {
-    if (url) targetPath = new URL(url.includes('://') ? url : `https://${url}`).pathname;
-  } catch { /* host-only check */ }
-  if (!targetHost && url) targetHost = canonicalHost(url);
-
-  let rulePath = rule.pathPrefix ?? null;
-  let hostMatches;
-  if (identifier.startsWith('*.')) {
-    const base = identifier.slice(2);
-    hostMatches = targetHost === base || targetHost.endsWith(`.${base}`);
-  } else {
-    const ruleHost = canonicalHost(identifier);
-    hostMatches = targetHost === ruleHost;
-    if (!rulePath && identifier.includes('://')) {
-      try {
-        const parsed = new URL(identifier);
-        if (parsed.pathname && parsed.pathname !== '/') rulePath = parsed.pathname;
-      } catch { /* ignore */ }
-    }
-  }
-  if (!hostMatches) return false;
-  if (rulePath && !targetPath.startsWith(rulePath)) return false;
-  if (Array.isArray(rule.methods) && rule.methods.length && method) {
-    if (!rule.methods.map((m) => String(m).toUpperCase()).includes(String(method).toUpperCase())) return false;
-  }
-  return true;
+export function matchesDenyRule(rule, target = {}) {
+  return matchesDenyRef(rule, target);
 }
 
 export function findDenyRule(denyRules = [], target = {}) {
@@ -312,8 +286,41 @@ export function evaluateScope({ url, method = 'GET', denyRules = [], isAllowed =
   if (!host) return { allowed: false, reason: 'invalid-target', host };
   const deniedBy = findDenyRule(denyRules, { url, host, method });
   if (deniedBy) return { allowed: false, reason: 'deny-rule', host, deniedBy };
-  if (isAllowed && !isAllowed(host, url)) return { allowed: false, reason: 'not-in-scope', host };
+  if (isAllowed && !isAllowed(host, url, method)) return { allowed: false, reason: 'not-in-scope', host };
   return { allowed: true, reason: null, host };
+}
+
+
+/** Header names that carry credentials and must not cross origins. */
+export const CREDENTIAL_HEADER_RE = /^(authorization|proxy-authorization|cookie|x-api-key|api-key|x-auth.*|.*token.*|.*secret.*|.*session.*|.*password.*|.*credential.*)$/i;
+
+export function stripCredentialHeaders(headers = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    if (!CREDENTIAL_HEADER_RE.test(k)) out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Headers for a redirect hop: credentials survive only a same-origin hop
+ * or an http->https upgrade on the same host+effective port. Any host
+ * change (including to a subdomain), port change, or https->http
+ * downgrade strips Authorization/Cookie/API-key/token/session headers —
+ * a vault secret bound to host A must never be forwarded to host B by a
+ * redirect the target controls.
+ */
+export function headersForRedirect(headers, fromUrl, toUrl) {
+  const from = new URL(fromUrl);
+  const to = new URL(toUrl);
+  const effPort = (u) => u.port || (u.protocol === 'https:' ? '443' : '80');
+  const sameHost = from.hostname.toLowerCase() === to.hostname.toLowerCase();
+  const downgrade = from.protocol === 'https:' && to.protocol === 'http:';
+  const upgrade = from.protocol === 'http:' && to.protocol === 'https:';
+  const samePort = effPort(from) === effPort(to)
+    || (upgrade && effPort(from) === '80' && effPort(to) === '443');
+  if (sameHost && samePort && !downgrade) return { ...headers };
+  return stripCredentialHeaders(headers);
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -329,7 +336,7 @@ function headerValue(headers, name) {
  * Fetch with a scope check before EVERY hop (initial + each redirect), an
  * optional noise governor, and deny rules. `transport(url, opts)` must NOT
  * follow redirects itself and returns { status, headers, body|text }.
- * `assertScope(url)` throws when out of scope (scope.js assertInScope bound
+ * `assertScope(url, method)` throws when out of scope (scope.js assertInScope bound
  * to user/chat, or evaluateScope-based). A redirect out of scope is refused
  * BEFORE the request is made — the target never sees it.
  */
@@ -348,6 +355,7 @@ export async function scopeCheckedFetch(rawUrl, {
   }
   let currentMethod = String(method).toUpperCase();
   let currentBody = body;
+  let currentHeaders = { ...(headers ?? {}) };
   const hops = [];
   for (let hop = 0; ; hop += 1) {
     if (!['http:', 'https:'].includes(url.protocol)) {
@@ -355,7 +363,9 @@ export async function scopeCheckedFetch(rawUrl, {
     }
     const deniedBy = findDenyRule(denyRules, { url: url.toString(), method: currentMethod });
     if (deniedBy) throw errors.forbidden(`That target is on the deny list for this hunt (${url.hostname})`);
-    await assertScope(url.toString());
+    // Method-aware: a 303/301 hop is checked as the GET it becomes,
+    // never as the original verb (deny-method bypass).
+    await assertScope(url.toString(), currentMethod);
     if (governor) {
       const gate = governor.acquire(url.hostname);
       if (!gate.allowed) {
@@ -365,7 +375,7 @@ export async function scopeCheckedFetch(rawUrl, {
         throw err;
       }
     }
-    const res = await transport(url.toString(), { method: currentMethod, headers, body: currentBody, redirect: 'manual' });
+    const res = await transport(url.toString(), { method: currentMethod, headers: currentHeaders, body: currentBody, redirect: 'manual' });
     const status = res?.status ?? 0;
     if (governor && backoffStatuses.includes(status)) {
       governor.recordResponse(url.hostname, status, {
@@ -381,9 +391,13 @@ export async function scopeCheckedFetch(rawUrl, {
     }
     if (hop >= maxRedirects) throw errors.validation('Too many redirects', { field: 'url' });
     const next = new URL(location, url);
+    currentHeaders = headersForRedirect(currentHeaders, url, next);
     if (status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST')) {
       currentMethod = 'GET';
       currentBody = undefined;
+      for (const k of Object.keys(currentHeaders)) {
+        if (/^content-(length|type)$/i.test(k)) delete currentHeaders[k];
+      }
     }
     url = next; // loop re-checks deny + scope before this hop is fetched
   }

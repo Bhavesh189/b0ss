@@ -118,11 +118,13 @@ export async function deleteChat(userId, chatId) {
   await getChatRecord(userId, chatId);
   await userData(userId).chats.remove(chatId);
   await getStore().remove(huntDir(userId, chatId));
-  // The hunt's verified public-program scope goes with it
-  await userData(userId).huntScopes.update((items) => {
-    const i = items.findIndex((x) => x.id === String(chatId));
-    if (i !== -1) items.splice(i, 1);
-  });
+  // The hunt's verified public-program scope + binding go with it
+  for (const collection of [userData(userId).huntScopes, userData(userId).huntBindings]) {
+    await collection.update((items) => {
+      const i = items.findIndex((x) => x.id === String(chatId));
+      if (i !== -1) items.splice(i, 1);
+    });
+  }
   await publishUserEvent(userId, 'chat_deleted', { chatId });
 }
 

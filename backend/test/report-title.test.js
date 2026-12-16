@@ -72,7 +72,10 @@ test('setup: user with an owned asset + a verified Shopify hunt scope', async ()
 
 test('end to end: resolveScope + reportTargetFor titles the real hunt report Shopify', async () => {
   const scope = await resolveScope(user.user.id, { chatId });
-  assert.equal(scope.assets[0].identifier, 'api.hackwithai.xyz', 'owned asset still sorts first in resolveScope');
+  // Cycle 13: resolveScope returns only the bound hunt program's assets;
+  // the owned asset is not in this hunt's scope at all.
+  assert.ok(!scope.assets.some((a) => a.identifier === 'api.hackwithai.xyz'));
+  assert.equal(scope.binding.kind, 'program');
   assert.equal(scope.huntProgram.name, 'Shopify');
   const out = reportTargetFor(scope);
   assert.equal(out.title, 'Hunt report — Shopify');

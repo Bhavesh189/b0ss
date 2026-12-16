@@ -244,9 +244,9 @@ test('refusal: only an out-of-scope reply naming the asset counts', () => {
 test('toolActivityFromCall: only testing tools map; the rest are null', () => {
   assert.equal(toolActivityFromCall('memory_search', { query: 'x' }), null);
   assert.equal(toolActivityFromCall('write_report', { title: 't' }), null);
-  assert.deepEqual(toolActivityFromCall('http_fetch', { url: 'https://example.com/a?b=c' }), { tool: 'http_fetch', host: 'example.com' });
-  assert.deepEqual(toolActivityFromCall('run_command', { command: 'nuclei', args: ['-u', 'https://example.com'] }), { tool: 'run_command', command: 'nuclei', host: 'example.com' });
-  assert.deepEqual(toolActivityFromCall('get_playbook', { bugClass: 'xss', target: 'https://example.com/search' }), { tool: 'get_playbook', playbookId: 'xss', host: 'example.com' });
+  assert.deepEqual(toolActivityFromCall('http_fetch', { url: 'https://example.com/a?b=c' }), { tool: 'http_fetch', host: 'example.com', target: 'https://example.com/a' });
+  assert.deepEqual(toolActivityFromCall('run_command', { command: 'nuclei', args: ['-u', 'https://example.com'] }), { tool: 'run_command', command: 'nuclei', host: 'example.com', target: 'https://example.com' });
+  assert.deepEqual(toolActivityFromCall('get_playbook', { bugClass: 'xss', target: 'https://example.com/search' }), { tool: 'get_playbook', playbookId: 'xss', host: 'example.com', target: 'https://example.com/search' });
 });
 
 // ---- integration: the guard in a real turn ----------------------------------

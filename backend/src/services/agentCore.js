@@ -156,8 +156,20 @@ export async function resolveVaultRef(userId, ref, host) {
   const doc = await VaultSecret.findOne({ _id: ref.slice(6), userId });
   if (!doc) throw errors.notFound('Vault secret');
   const allowed = doc.allowedHosts ?? [];
-  if (allowed.length && host && !allowed.some((h) => host === h || host.endsWith(`.${h}`))) {
-    throw errors.forbidden('That secret may not be used for this host');
+  if (allowed.length) {
+    // Host binding is exact (Cycle 13): `app.example.com` allows only
+    // that host; subdomains need an explicit `*.example.com` entry
+    // (which never covers the apex). No host named = no resolution.
+    const target = String(host ?? '').toLowerCase().replace(/\.$/, '');
+    const ok = Boolean(target) && allowed.some((entry) => {
+      const h = String(entry).trim().toLowerCase().replace(/\.$/, '');
+      if (h.startsWith('*.')) {
+        const base = h.slice(2);
+        return target !== base && target.endsWith(`.${base}`);
+      }
+      return target === h;
+    });
+    if (!ok) throw errors.forbidden('That secret may not be used for this host');
   }
   const values = decryptJson(doc);
   const keys = Object.keys(values);

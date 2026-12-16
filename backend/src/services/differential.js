@@ -306,7 +306,7 @@ export async function runDifferential(userId, chatId, {
   let send = transport;
   if (!scopeCheck || !send) {
     const scope = await import('./scope.js');
-    scopeCheck ??= (target) => scope.assertInScope(userId, target, { chatId });
+    scopeCheck ??= (target, hopMethod) => scope.assertInScope(userId, target, { chatId, method: hopMethod ?? method });
     send ??= (target, opts) => scope.rawHttpTransport(target, opts);
   }
   const activeGovernor = governor ?? new NoiseGovernor();

@@ -20,6 +20,7 @@ import { logger } from '../lib/logger.js';
 import { DisclosedFinding } from '../db/models/ops.js';
 import { PlatformSubmission } from '../db/models/billing.js';
 import { readEvents } from '../storage/eventLog.js';
+import { safeFetch } from './scope.js';
 
 export const AGENT_CREDIT = 'B0SS';
 const PRIORITY = { critical: 'P1', high: 'P2', medium: 'P3', low: 'P4', none: 'P5' };
@@ -146,9 +147,10 @@ export async function verifyBugcrowdDisclosure(userId, submissionId, url) {
   if (`${parsed.protocol}//${parsed.host}` !== origin || !/^\/disclosures\/[0-9a-f-]{36}(\/|$)/i.test(parsed.pathname)) {
     throw errors.validation('Use the public Bugcrowd disclosure link (bugcrowd.com/disclosures/…)', { field: 'url' });
   }
-  const res = await fetch(parsed.toString(), { redirect: 'error', signal: AbortSignal.timeout(15_000), headers: { Accept: 'text/html' } }).catch(() => null);
-  if (!res?.ok) throw errors.validation('That disclosure page did not load. Is it public yet?', { field: 'url' });
-  const html = (await res.text()).slice(0, 2_000_000);
+  // SSRF-pinned + streamed cap (Cycle 13); redirects are not followed.
+  const res = await safeFetch(parsed.toString(), { headers: { Accept: 'text/html' }, timeoutMs: 15_000, maxBytes: 2_000_000, returnRedirects: true }).catch(() => null);
+  if (!res || res.status < 200 || res.status >= 300) throw errors.validation('That disclosure page did not load. Is it public yet?', { field: 'url' });
+  const html = res.text();
   const text = norm(html.replace(/<[^>]+>/g, ' '));
   const named = (sub.title && text.includes(norm(sub.title))) || (sub.platformReportId && html.includes(sub.platformReportId));
   if (!named) throw errors.validation('That page does not mention this report, so it was not published', { field: 'url' });

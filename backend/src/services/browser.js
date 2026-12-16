@@ -173,8 +173,8 @@ export async function renderPage({ url, waitMs = 2000, checkScope = null } = {})
   const target = String(url ?? '');
   let browser = null;
   try {
-    await assertPublicHost(hostOf(target));
-    if (typeof checkScope === 'function') await checkScope(target);
+    await assertPublicHost(hostOf(target), { allowPrivate: false }); // browser cannot pin DNS: SSRF guard stays strict even in tests
+    if (typeof checkScope === 'function') await checkScope(target, 'GET');
     const launched = await launchChromium();
     if (launched.notInstalled) return { ok: false, note: 'The headless browser is not installed on this server. Use http_fetch instead.' };
     browser = launched.browser;
@@ -184,26 +184,33 @@ export async function renderPage({ url, waitMs = 2000, checkScope = null } = {})
     // 302 cannot walk the render out of scope. Subresources (the page's own
     // assets) are not testing targets and still load.
     const refusedNav = [];
-    if (typeof checkScope === 'function') {
-      await context.route('**/*', async (route) => {
-        const req = route.request();
-        if (!req.isNavigationRequest()) return route.continue().catch(() => {});
-        try {
-          await checkScope(req.url());
-          await route.continue();
-        } catch (err) {
-          refusedNav.push({ url: req.url(), error: String(err.message ?? err).slice(0, 200) });
-          await route.abort().catch(() => {});
+    await context.route('**/*', async (route) => {
+      const req = route.request();
+      if (/^(data|blob|about):/i.test(req.url())) return route.continue().catch(() => {});
+      try {
+        // Every request is SSRF-checked (a page must not make the browser
+        // hit metadata/internal addresses via subresources); navigation
+        // and data requests are additionally scope+method checked.
+        // Static subresources (CDN scripts/fonts/images) still load.
+        await assertPublicHost(hostOf(req.url()), { allowPrivate: false });
+        const dataRequest = req.isNavigationRequest()
+          || ['document', 'xhr', 'fetch', 'websocket', 'eventsource'].includes(req.resourceType());
+        if (dataRequest && typeof checkScope === 'function') {
+          await checkScope(req.url(), req.method());
         }
-      });
-    }
+        await route.continue();
+      } catch (err) {
+        refusedNav.push({ url: req.url(), error: String(err.message ?? err).slice(0, 200) });
+        await route.abort().catch(() => {});
+      }
+    });
     const page = await context.newPage();
     const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch((err) => {
       if (refusedNav.length) throw new Error(`Refused: navigation to ${refusedNav[0].url} is out of scope (${refusedNav[0].error})`);
       throw err;
     });
     if (refusedNav.length) throw new Error(`Refused: navigation to ${refusedNav[0].url} is out of scope (${refusedNav[0].error})`);
-    if (typeof checkScope === 'function') await checkScope(page.url());
+    if (typeof checkScope === 'function') await checkScope(page.url(), 'GET');
     await page.waitForTimeout(Math.min(Number(waitMs) || 0, 10000));
     const text = (await page.evaluate(() => document.body?.innerText ?? '')).slice(0, 20000);
     return { ok: true, url: page.url(), status: response?.status() ?? null, title: await page.title(), text };
@@ -223,7 +230,7 @@ export const BROWSER_ACTIONS = ['click', 'fill', 'type', 'press', 'goto', 'wait'
 
 /** Default scope check when the caller passes none: SSRF guard only. */
 async function defaultCheckScope(url) {
-  await assertPublicHost(hostOf(url));
+  await assertPublicHost(hostOf(url), { allowPrivate: false });
 }
 
 /** True when a cookie belongs to the page's host (its own origin only). */
@@ -291,7 +298,7 @@ export async function interactWithPage({
 
   try {
     // Scope before any launch, and before the first navigation.
-    await check(target);
+    await check(target, 'GET');
     const launched = await launchChromium();
     if (launched.notInstalled) return { ok: false, note: 'The headless browser is not installed on this server, so browser interaction is unavailable.' };
     browser = launched.browser;
@@ -329,8 +336,9 @@ export async function interactWithPage({
     // browser out of scope. Refusals are recorded for the caller.
     await context.route('**/*', async (route) => {
       const reqUrl = route.request().url();
+      if (/^(data|blob|about):/i.test(reqUrl)) return route.continue().catch(() => {});
       try {
-        await check(reqUrl);
+        await check(reqUrl, route.request().method());
         await route.continue();
       } catch (err) {
         refused.push({ url: reqUrl, error: String(err.message ?? err).slice(0, 200) });
@@ -368,7 +376,7 @@ export async function interactWithPage({
       }
       if (action === 'goto') {
         const dest = String(step.url ?? '');
-        await check(dest);
+        await check(dest, 'GET');
         const res = await page.goto(dest, { waitUntil: 'domcontentloaded', timeout });
         lastStatus = res?.status() ?? lastStatus;
         stepResults.push({ action, ok: true, url: page.url() });
@@ -386,7 +394,7 @@ export async function interactWithPage({
         // defence in depth).
         await page.waitForTimeout(300);
         throwIfRefused();
-        await check(page.url());
+        await check(page.url(), 'GET');
         stepResults.push({ action, selector, ok: true, url: page.url() });
       } else if (action === 'fill') {
         if (typeof step.value !== 'string') throw new Error('Browser step "fill" needs a string value');
@@ -401,7 +409,7 @@ export async function interactWithPage({
         await page.press(selector, step.key, { timeout });
         await page.waitForTimeout(300);
         throwIfRefused();
-        await check(page.url());
+        await check(page.url(), 'GET');
         stepResults.push({ action, selector, ok: true, url: page.url() });
       } else if (action === 'waitForSelector') {
         await page.waitForSelector(selector, { timeout });
@@ -412,7 +420,7 @@ export async function interactWithPage({
 
     // The final URL is re-checked: a same-document or scripted move must
     // not have carried the browser somewhere the scope does not allow.
-    await check(page.url());
+    await check(page.url(), 'GET');
     throwIfRefused();
     await page.waitForTimeout(Math.min(Number(waitMs) || 0, 10000));
 

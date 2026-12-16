@@ -21,7 +21,7 @@ import tls from 'node:tls';
 import { config } from '../config/env.js';
 import crypto from 'node:crypto';
 import { errors } from '../lib/errors.js';
-import { assertPublicHost, safeFetch, hostOf } from './scope.js';
+import { assertPublicHost, resolvePublicAddresses, safeFetch, hostOf } from './scope.js';
 
 const UA = 'B0SS-Hunter/1.0 (authorised security research)';
 
@@ -32,20 +32,11 @@ const lookupAll = (host) => withTimeout(dns.lookup(host, { all: true, verbatim: 
 
 /** Resolves a host to its public IPv4/IPv6 addresses (internal ones dropped). */
 export async function publicAddresses(host) {
-  if (!config.ALLOW_PRIVATE_NETWORK_TARGETS) await assertPublicHost(host);
-  if (net.isIP(host)) return [host];
-  const all = await lookupAll(host);
-  if (config.ALLOW_PRIVATE_NETWORK_TARGETS) return all.map((a) => a.address);
-  return all.map((a) => a.address).filter((ip) => !isInternal(ip));
-}
-
-function isInternal(ip) {
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    return a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
-  }
-  const low = ip.toLowerCase();
-  return low === '::1' || low.startsWith('fe80:') || low.startsWith('fc') || low.startsWith('fd') || low.startsWith('::ffff:');
+  // Resolve ONCE and validate every answer (any non-public refuses);
+  // callers connect to these exact addresses — no second lookup to
+  // rebind. Test flag allows local mock targets.
+  const addresses = await resolvePublicAddresses(host, { allowPrivate: config.ALLOW_PRIVATE_NETWORK_TARGETS });
+  return addresses.map((a) => a.address);
 }
 
 // ---------------------------------------------------------------------------
@@ -271,13 +262,16 @@ export async function portScan(host, { ports, timeoutMs = 1500, concurrency = 20
 
 const SECURITY_HEADERS = ['strict-transport-security', 'content-security-policy', 'x-frame-options', 'x-content-type-options', 'referrer-policy', 'permissions-policy'];
 
-export async function httpProbe(target) {
+export async function httpProbe(target, { assertScope = null } = {}) {
   const raw = String(target).trim();
   const urls = raw.includes('://') ? [raw] : [`https://${raw}`, `http://${raw}`];
   const out = [];
   for (const url of urls) {
     const started = Date.now();
     try {
+      // Asset-exact: a bare-host probe tries https+http, but each scheme
+      // is fetched only when the bound scope authorises that exact URL.
+      if (assertScope) await assertScope(url, 'GET');
       const res = await safeFetch(url, { headers: { 'User-Agent': UA }, timeoutMs: 12000, maxBytes: 512 * 1024, returnRedirects: true });
       const body = res.text();
       const h = res.headers ?? {};
@@ -464,7 +458,8 @@ function pageScripts(html, pageUrl) {
  * hidden routes and comment hints. Cross-origin (CDN) scripts are listed as
  * skipped, never fetched — the scope guard only covers the target's own host.
  */
-export async function analyzeJs(url, { maxScripts = 8 } = {}) {
+export async function analyzeJs(url, { maxScripts = 8, assertScope = null } = {}) {
+  if (assertScope) await assertScope(url, 'GET');
   const res = await safeFetch(url, { headers: { 'User-Agent': UA }, timeoutMs: 15000, maxBytes: 2 * 1024 * 1024 });
   if (res.status >= 400) return { ok: false, url, status: res.status, note: `The page answered ${res.status}.` };
   const html = res.text();
@@ -477,6 +472,7 @@ export async function analyzeJs(url, { maxScripts = 8 } = {}) {
   const fetched = [];
   for (const scriptUrl of scripts.slice(0, Math.max(0, maxScripts))) {
     try {
+      if (assertScope) await assertScope(scriptUrl, 'GET');
       const r = await safeFetch(scriptUrl, { headers: { 'User-Agent': UA }, timeoutMs: 15000, maxBytes: 512 * 1024 });
       if (r.status >= 400) {
         fetched.push({ url: scriptUrl, ok: false, status: r.status });
@@ -622,8 +618,9 @@ export function discoverParamsFromHtml(html, pageUrl) {
  * marker value and reports which ones changed the response. A changed
  * response is a lead — a parameter the application actually reads.
  */
-export async function discoverParams(target, { probe = true } = {}) {
+export async function discoverParams(target, { probe = true, assertScope = null } = {}) {
   const base = new URL(target.includes('://') ? target : `https://${target}`);
+  if (assertScope) await assertScope(base.toString(), 'GET');
   const res = await safeFetch(base.toString(), { headers: { 'User-Agent': UA }, timeoutMs: 15000, maxBytes: 2 * 1024 * 1024 });
   if (res.status >= 400) return { ok: false, target: base.toString(), status: res.status, note: `The page answered ${res.status}.` };
   const html = res.text();
@@ -638,6 +635,7 @@ export async function discoverParams(target, { probe = true } = {}) {
     const probeUrl = new URL(base.toString());
     probeUrl.searchParams.set(name, 'B0SSMARKER');
     try {
+      if (assertScope) await assertScope(probeUrl.toString(), 'GET');
       const r = await safeFetch(probeUrl.toString(), { headers: { 'User-Agent': UA }, timeoutMs: 12000, maxBytes: 512 * 1024 });
       const body = r.text();
       const changed = r.status !== baseline.status || Math.abs(body.length - baseline.length) > 50;

@@ -78,9 +78,12 @@ const asset = (identifier, assetType = 'url', extra = {}) => ({ identifier: Stri
 const tri = (v) => (typeof v === 'boolean' ? v : null);
 /** Only assets B0SS can reach over the network become testable hosts (no apps / hardware / "other"). */
 const NETWORK_TYPES = new Set(['url', 'wildcard', 'cidr', 'api', 'ip_address', 'website', 'web-application', 'web', 'domain', 'other']);
-const isHostLike = (id) => /^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(String(id).replace(/^https?:\/\//i, '')) || /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(id);
+const isHostLike = (id) => /^(https?:\/\/)?(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(String(id)) || /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(id) || /^[0-9a-f:]+\/\d{1,3}$/i.test(String(id));
 function networkOnly(list) {
-  return list.filter((a) => NETWORK_TYPES.has(a.assetType) && isHostLike(a.identifier)).map((a) => ({ ...a, identifier: a.identifier.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase() }));
+  // Cycle 13 asset-exact: preserve scheme/port/path exactly as the
+  // program named them — stripping them widened scope to the whole host.
+  return list.filter((a) => NETWORK_TYPES.has(a.assetType) && isHostLike(a.identifier))
+    .map((a) => ({ ...a, identifier: String(a.identifier).trim() }));
 }
 
 /* ---------------------------------------------------------------- readers */
@@ -296,6 +299,13 @@ export async function saveHuntScope(userId, chatId, program) {
     if (i === -1) items.push(record);
     else items[i] = record;
   });
+  // One scope source per hunt: this program is the binding.
+  await userData(userId).huntBindings.update((items) => {
+    const binding = { id: String(chatId), kind: 'program', platform: program.platform, handle: program.handle ?? null, name: program.name, boundAt: record.verifiedAt };
+    const i = items.findIndex((x) => x.id === binding.id);
+    if (i === -1) items.push(binding);
+    else items[i] = binding;
+  });
   return record;
 }
 
@@ -307,6 +317,10 @@ export async function getHuntScope(userId, chatId) {
 export async function deleteHuntScope(userId, chatId) {
   await store(userId).update((items) => {
     const i = items.findIndex((x) => x.id === String(chatId));
+    if (i !== -1) items.splice(i, 1);
+  });
+  await userData(userId).huntBindings.update((items) => {
+    const i = items.findIndex((x) => x.id === String(chatId) && x.kind === 'program');
     if (i !== -1) items.splice(i, 1);
   });
 }

@@ -1,8 +1,8 @@
 /**
  * GET /v1/chats/:chatId/scope — the hunt's live scope (resolveScope output):
- * the hunt's verified program, linked programs and owned assets, plus the
- * out-of-scope list. Another user's hunt is a 404; a hunt with no scope
- * returns empty lists, not an error.
+ * ONLY the hunt's bound source (Cycle 13: a program hunt never lists owned
+ * or other-program assets), plus the out-of-scope list. Another user's
+ * hunt is a 404; a hunt with no scope returns empty lists, not an error.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -62,12 +62,10 @@ test('owned chat returns resolveScope output', async () => {
   assert.equal(huntAssets[0].offersBounties, null);
   assert.equal(huntAssets[0].bountyRange, null);
   assert.equal(huntAssets[0].programHandle, 'acme');
-  const owned = res.body.assets.find((a) => a.identifier === 'owned.example.com');
-  assert.equal(owned.eligibleForBounty, null);
-  assert.equal(owned.programHandle, null);
   assert.deepEqual(res.body.excluded.map((a) => a.identifier), ['admin.acme.com']);
-  // The owned asset is in scope too, under its own program name.
-  assert.ok(res.body.assets.some((a) => a.identifier === 'owned.example.com' && a.programName === 'Your assets'));
+  // Cycle 13: the owned asset is NOT in this program hunt's scope.
+  assert.ok(!res.body.assets.some((a) => a.identifier.includes('owned.example.com')));
+  assert.equal(res.body.binding.kind, 'program');
   assert.deepEqual(res.body.programs, []);
 });
 
@@ -81,15 +79,21 @@ test('a chat with no scope returns empty lists, not an error', async () => {
   assert.equal(res.status, 200);
   assert.equal(res.body.huntProgram, null);
   assert.deepEqual(res.body.excluded, []);
-  // Only the owned asset from setup is in scope for this hunt.
-  assert.deepEqual(res.body.assets.map((a) => a.identifier), ['owned.example.com']);
+  // Legacy single-source default: owned-only account implicitly binds,
+  // identifier preserved asset-exact as registered.
+  assert.deepEqual(res.body.assets.map((a) => a.identifier), ['https://owned.example.com']);
+  assert.equal(res.body.binding.kind, 'owned');
   assert.deepEqual(res.body.programs, []);
 });
 
 test('a user with nothing linked gets a fully empty scope', async () => {
   const res = await request.get(`/v1/chats/${emptyChat}/scope`).set(auth(carol.token));
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body, { assets: [], excluded: [], huntProgram: null, programs: [] });
+  assert.deepEqual(res.body.assets, []);
+  assert.deepEqual(res.body.excluded, []);
+  assert.equal(res.body.huntProgram, null);
+  assert.deepEqual(res.body.programs, []);
+  assert.equal(res.body.binding.kind, 'unbound');
 });
 
 test('teardown', async () => {

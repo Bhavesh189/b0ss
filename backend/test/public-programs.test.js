@@ -77,7 +77,7 @@ test('HackerOne public program: verified, network assets in, apps listed apart, 
 test('Bugcrowd, YesWeHack, VDP page readers', async () => {
   const bc = await pp.verifyProgram('https://bugcrowd.com/engagements/acme-bc');
   assert.equal(bc.ok, true);
-  assert.deepEqual(bc.program.inScope.map((a) => a.identifier), ['api.acme-bc.com']);
+  assert.deepEqual(bc.program.inScope.map((a) => a.identifier), ['https://api.acme-bc.com'], 'asset-exact: scheme preserved');
   assert.deepEqual(bc.program.outOfScope.map((a) => a.identifier), ['blog.acme-bc.com']);
   const ywh = await pp.verifyProgram('https://yeswehack.com/programs/ywh-demo');
   assert.equal(ywh.ok, true);

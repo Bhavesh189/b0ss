@@ -359,7 +359,7 @@ export async function performRetest(userId, chatId, {
       const scope = await import('./scope.js');
       return scope.assertInScope(uid, target, opts);
     });
-    await scopeCheck(userId, url, { chatId });
+    await scopeCheck(userId, url, { chatId, method });
   }
   let response;
   try {
@@ -374,8 +374,8 @@ export async function performRetest(userId, chatId, {
         headers: request.headers ?? {},
         body: request.body,
         assertScope: assertScope
-          ? (target) => assertScope(userId, target, { chatId })
-          : (target) => scope.assertInScope(userId, target, { chatId }),
+          ? (target, hopMethod) => assertScope(userId, target, { chatId, method: hopMethod ?? method })
+          : (target, hopMethod) => scope.assertInScope(userId, target, { chatId, method: hopMethod ?? method }),
         // Raw transport: fetch() forbids TRACE, a legitimate retest method.
         transport: (target, opts) => scope.rawHttpTransport(target, opts),
       });

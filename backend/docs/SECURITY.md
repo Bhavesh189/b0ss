@@ -18,11 +18,45 @@ The agent may only touch a target that is:
    Bugcrowd structured scopes, synced from the platform), or
 2. **an asset the user verified they own** (DNS TXT / file verification).
 
-`src/services/scope.js` resolves the allowed set per user and the tools refuse
+`src/services/scope.js` resolves the allowed set per hunt and the tools refuse
 out-of-scope targets (`scope guard` — tested). Program rules and rate limits
 are respected: this protects the user's platform accounts from bans and the
 user from legal trouble. There are **no** predefined playbooks or forbidden
 techniques inside scope — the agent plans its own hunt.
+
+Cycle 13 made this asset-exact and per-hunt bound:
+
+- **Asset-exact matching** (`src/lib/scopeMatch.js`): an asset authorises
+  exactly what it names — scheme, host, effective port (scheme defaults
+  canonicalised) and path prefix with a segment boundary. `*.example.com`
+  is subdomains only, never the apex; `api.example.com` is that host only,
+  never its subdomains; `https://api.example.com/app` is https:443 under
+  `/app` only. Userinfo/backslash/encoded-host/encoded-separator tricks
+  never match. Deny rules match more broadly (subdomains, scheme/port
+  insensitive, deep-decoded path) and always win, method-aware with the
+  actual hop method on every fetch path (http_fetch, differential, blind,
+  retest, browser, sandbox `run_command`).
+- **One scope source per hunt**: a hunt is bound to the public program
+  verified for that chat, one Armory program (`get_program_scope`
+  `bind:true`), or the user's verified owned site(s) (`verify_ownership`).
+  Tools and coverage use only the bound source — never a merge of every
+  linked program + owned assets. Legacy default: an unbound chat whose
+  account has exactly one source implicitly binds to it; several sources
+  authorise nothing until bound; no chat is an inventory view and never
+  authorises a target.
+- **Credentials**: vault secrets are exact-host bound (`*.host` only when
+  explicitly listed, never the apex; no host = no resolution);
+  Authorization/Cookie/API-key/token headers are stripped on cross-origin
+  and https→http downgrade redirects (same-origin and upgrade keep them);
+  audit-log args and `http_fetch` request/response echoes are deep-redacted
+  (nested headers, URL query, JSON/form body secrets).
+- **SSRF**: a host is resolved once, refused if **any** answer is
+  non-public (complete IPv4/IPv6 special ranges incl. CGNAT, benchmarking,
+  documentation, multicast, ULA, link-local/metadata, v4-mapped/translated/
+  NAT64/6to4 embeddings), and the connection is pinned to the validated
+  addresses (custom lookup) so DNS rebinding cannot steer it internal.
+  Response bodies stream under a hard cap and abort oversized. The browser
+  cannot pin DNS, so its SSRF guard stays strict for every request.
 
 ## What the platform protects (OWASP ASVS L2)
 
@@ -37,7 +71,7 @@ techniques inside scope — the agent plans its own hunt.
 | Validation | zod on every request body/query; unknown fields rejected where it matters; 400 carries the field name |
 | Rate limiting | Login + signup, general API, and per-tool limits; Bugcrowd client honours 429 + `Retry-After` |
 | Secrets | Only via env vars or the Secure Vault. Armory credentials and vault secrets are AES-256-GCM encrypted (key versioned, `ENCRYPTION_KEY`); the agent only ever sees a `vault:<id>` reference, never the value; secrets never appear in prompts, logs or API responses |
-| SSRF | `http_fetch` / `browser_open` block private, loopback, link-local and metadata addresses (incl. IPv6 bracket forms), and **re-check the resolved host after every redirect** |
+| SSRF | See Cycle 13 notes above: any-private DNS refusal, connection pinning to validated addresses, per-hop re-check, streamed body cap; browser requests SSRF-checked individually |
 | Path traversal | The FS store rejects `..` and absolute paths; all per-user paths are built under `data/users/<userId>/` |
 | Sandbox | `run_command` only runs through the Docker driver, disabled unless `SANDBOX_DRIVER=docker`; egress only to in-scope targets; no access to the internal network, metadata service, DB or secrets; CPU/memory/time limits |
 | Uploads | 25 MB max, 10 attachments/message, type-checked, stored per-user, served only via short-lived HMAC-signed URLs |

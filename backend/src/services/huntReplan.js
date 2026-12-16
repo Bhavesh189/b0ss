@@ -63,6 +63,7 @@ import {
   frontierStatus, graphBrief,
 } from './huntGraph.js';
 import { frameUntrusted, evaluateScope } from './brakes.js';
+import { assetMatchesTarget } from '../lib/scopeMatch.js';
 import { PLAYBOOKS } from './playbooks.js';
 import { actorRegistered } from './authzMatrix.js';
 import { redactSecrets } from '../lib/redact.js';
@@ -283,32 +284,9 @@ export function replanKey({ trigger, epoch, progressTotal = 0, queued = 0 } = {}
 // Scope matching for anchors (pure mirror of scope.assetMatches + deny)
 // ---------------------------------------------------------------------------
 
-function scopeHostOf(identifier) {
-  return canonicalHost(String(identifier ?? '').replace(/^\*\./, ''));
-}
-
-/** One scope asset vs a host: wildcard, URL host + subdomains, CIDR. */
+/** One scope asset vs a target (host or URL): asset-exact (Cycle 13). */
 export function scopeAssetMatchesHost(asset, host) {
-  const id = clean(asset?.identifier ?? asset, 300).toLowerCase();
-  const h = clean(host, 200).toLowerCase().replace(/\.$/, '');
-  if (!id || !h) return false;
-  if (id.startsWith('*.')) {
-    const base = id.slice(2).replace(/\.$/, '');
-    return h === base || h.endsWith(`.${base}`);
-  }
-  if (id.includes('/') && !id.includes('://')) {
-    // CIDR scope: only an IP anchor inside the range matches.
-    const [base, bitsRaw] = id.split('/');
-    const bits = Number(bitsRaw);
-    const toInt = (ip) => ip.split('.').reduce((n, part) => (n << 8) + Number(part), 0) >>> 0;
-    const ipv4 = (ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)
-      && ip.split('.').every((o) => Number(o) <= 255);
-    if (!ipv4(base) || !ipv4(h) || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
-    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-    return (toInt(base) & mask) === (toInt(h) & mask);
-  }
-  const scopeHost = scopeHostOf(id);
-  return Boolean(scopeHost) && (h === scopeHost || h.endsWith(`.${scopeHost}`));
+  return assetMatchesTarget(asset, host);
 }
 
 function isPrivateOrLocalHost(host) {
@@ -362,13 +340,13 @@ export function validateAnchor(anchor, { scopeAssets = [], excluded = [], knownA
   }
   if (isPrivateOrLocalHost(host)) return { ok: false, reason: 'anchor-out-of-scope' };
 
-  const canon = canonicalizeTarget(`https://${host}${url.pathname}${url.search}`);
+  const canon = canonicalizeTarget(url.toString());
   if (!canon) return { ok: false, reason: 'anchor-invalid' };
   const decision = evaluateScope({
-    url: `https://${host}${url.pathname}`,
+    url: url.toString(),
     method: 'GET',
     denyRules: asArray(excluded),
-    isAllowed: (h) => asArray(scopeAssets).some((a) => scopeAssetMatchesHost(a, h)),
+    isAllowed: (h, fullUrl) => asArray(scopeAssets).some((a) => scopeAssetMatchesHost(a, fullUrl ?? h)),
   });
   if (!decision.allowed) {
     return { ok: false, reason: decision.reason === 'deny-rule' ? 'anchor-denied' : 'anchor-out-of-scope' };

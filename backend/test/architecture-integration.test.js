@@ -113,7 +113,7 @@ test('http_fetch TRACE works and captures redacted evidence', async () => {
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(res.status, 200);
   assert.ok(res.evidenceRef?.id, 'evidence ref returned');
-  assert.equal(res.request.headers.Authorization, '<redacted>');
+  assert.equal(res.request.headers.Authorization, '[redacted]');
   const read = await readEvidence(alice.user.id, chatId, res.evidenceRef.id);
   assert.equal(read.ok, true);
   assert.equal(read.hashOk, true);
