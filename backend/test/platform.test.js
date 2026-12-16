@@ -176,6 +176,41 @@ test('approval card shows blind verification class; candidate warns but does not
   assert.match(unlinked, /Not blind-verified: no verify_finding record is linked/);
 });
 
+test('Cycle 4: submission signals bounded/stripped; armory severity missing is null; scope preserves economics', async () => {
+  const signals = await platform.recentSubmissionSignals(alice.user.id, { limit: 500 });
+  assert.ok(signals.length <= 50);
+  assert.ok(signals.every((x) => Object.keys(x).sort().join(',') === 'asset,platformState,programId,updatedAt'));
+  const { ArmoryProgram } = await import('../src/db/models/secrets.js');
+  const { getProgram } = await import('../src/services/armory.js');
+  const { resolveScope } = await import('../src/services/scope.js');
+  const prog = await ArmoryProgram.create({
+    userId: alice.user.id, platform: 'hackerone', platformProgramId: 'cycle4-prog',
+    handle: 'cycle4', name: 'Cycle4', offersBounties: true,
+    bountyRange: { min: 100, max: 5000, currency: 'USD' },
+    scopes: [
+      { id: 's1', assetType: 'api', identifier: 'api.cycle4.example.com', inScope: true, eligibleForBounty: true, instruction: '' },
+      { id: 's2', assetType: 'url', identifier: 'legacy.cycle4.example.com', inScope: true, eligibleForBounty: false, maxSeverity: 'none', instruction: '' },
+      { id: 's3', assetType: 'url', identifier: 'explicit.cycle4.example.com', inScope: true, eligibleForBounty: true, maxSeverity: 'HIGH', instruction: '' },
+    ],
+  });
+  const view = await getProgram(alice.user.id, String(prog._id));
+  assert.equal(view.scopes[0].maxSeverity, null, 'missing scope severity is unknown, not none');
+  assert.equal(view.scopes[1].maxSeverity, 'none', 'explicit/legacy none preserved at rest');
+  assert.equal(view.scopes[2].maxSeverity, 'high', 'explicit severity normalised');
+  const scope = await resolveScope(alice.user.id, {});
+  const a = scope.assets.find((x) => x.identifier === 'api.cycle4.example.com');
+  assert.equal(a.eligibleForBounty, true);
+  assert.equal(a.offersBounties, true);
+  assert.deepEqual(a.bountyRange, { min: 100, max: 5000, currency: 'USD' });
+  assert.equal(a.programHandle, 'cycle4');
+  assert.equal(a.maxSeverity, null);
+  const unknown = await ArmoryProgram.create({
+    userId: alice.user.id, platform: 'bugcrowd', platformProgramId: 'cycle4-unknown',
+    handle: 'cycle4-unknown', name: 'Unknown', offersBounties: null, scopes: [],
+  });
+  assert.equal((await ArmoryProgram.findById(unknown._id).lean()).offersBounties, null, 'unknown offers survives storage');
+});
+
 test('teardown', async () => {
   await t.teardown();
 });

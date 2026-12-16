@@ -331,6 +331,26 @@ export async function listSubmissions(userId, { limit = 20 } = {}) {
   return items.map(toSubmission);
 }
 
+/**
+ * Bounded submission signals for hunt priority ordering (Cycle 4): the most
+ * recent 50 submissions reduced to asset / programId / platformState /
+ * updatedAt only — no titles, bodies or amounts ever leave this reader.
+ */
+export async function recentSubmissionSignals(userId, { limit = 50 } = {}) {
+  const cap = Math.max(0, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 50));
+  if (!cap) return [];
+  const items = await PlatformSubmission.find(
+    { userId },
+    { asset: 1, programId: 1, platformState: 1, updatedAt: 1 },
+  ).sort({ updatedAt: -1 }).limit(cap).lean();
+  return items.map((s) => ({
+    asset: s.asset || null,
+    programId: s.programId ? String(s.programId) : null,
+    platformState: s.platformState ?? null,
+    updatedAt: s.updatedAt ? new Date(s.updatedAt).toISOString() : null,
+  }));
+}
+
 /** Finds a submission by id, platform report id or title words (for "what's the status of my XSS report?"). */
 export async function findSubmission(userId, ref) {
   const r = String(ref ?? '').trim();

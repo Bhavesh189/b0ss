@@ -142,6 +142,20 @@ function normSeverity(s) {
   return SEVERITY.includes(v) ? v : 'none';
 }
 
+/**
+ * Scope severity (Cycle 4): a missing/invalid platform value is unknown
+ * (null), an explicit value is normalised. Legacy rows already stored as
+ * 'none' stay 'none' here — the priority layer treats legacy none as
+ * unknown unless the asset is explicitly ineligible.
+ */
+function normScopeSeverity(s) {
+  if (s === null || s === undefined || String(s).trim() === '') return null;
+  const v = String(s).trim().toLowerCase();
+  return SEVERITY.includes(v) || v === 'info' ? v : null;
+}
+
+const triState = (v) => (typeof v === 'boolean' ? v : null);
+
 async function syncHackerOne(userId) {
   let page = 1;
   let synced = 0;
@@ -161,9 +175,9 @@ async function syncHackerOne(userId) {
             url: a.url,
             state: a.state ?? 'public',
             submissionState: a.submission_state ?? 'open',
-            offersBounties: Boolean(a.offers_bounties),
-            bountyRange: a.bounty_range
-              ? { min: a.bounty_range.minimum_amount ?? null, max: a.bounty_range.maximum_amount ?? null, currency: a.bounty_range.currency ?? 'USD' }
+            offersBounties: triState(a.offers_bounties),
+            bountyRange: a.bounty_range && /^[A-Za-z]{3}$/.test(String(a.bounty_range.currency ?? ''))
+              ? { min: Number.isFinite(a.bounty_range.minimum_amount) ? a.bounty_range.minimum_amount : null, max: Number.isFinite(a.bounty_range.maximum_amount) ? a.bounty_range.maximum_amount : null, currency: String(a.bounty_range.currency).toUpperCase() }
               : null,
           },
         },
@@ -182,8 +196,8 @@ async function syncHackerOne(userId) {
             assetType: ['url', 'wildcard', 'cidr', 'api', 'android', 'ios', 'source_code', 'hardware'].includes(sa.asset_type) ? sa.asset_type : 'other',
             identifier: sa.asset_identifier,
             inScope: sa.in_scope !== false,
-            eligibleForBounty: Boolean(sa.eligible_for_bounty),
-            maxSeverity: normSeverity(sa.max_severity),
+            eligibleForBounty: triState(sa.eligible_for_bounty),
+            maxSeverity: normScopeSeverity(sa.max_severity),
             instruction: sa.instruction ?? '',
           };
         });
@@ -250,7 +264,7 @@ async function syncBugcrowd(userId) {
             url: a.brief_url ?? null,
             state: 'public',
             submissionState: a.submission_state ?? 'open',
-            offersBounties: Boolean(a.bounty),
+            offersBounties: triState(a.bounty),
           },
         },
         { upsert: true, new: true },
@@ -264,8 +278,8 @@ async function syncBugcrowd(userId) {
             assetType: 'other',
             identifier: sa.target ?? '',
             inScope: sa.in_scope !== false,
-            eligibleForBounty: Boolean(sa.eligible_for_bounty),
-            maxSeverity: normSeverity(sa.max_severity),
+            eligibleForBounty: triState(sa.eligible_for_bounty),
+            maxSeverity: normScopeSeverity(sa.max_severity),
             instruction: sa.instruction ?? '',
           };
         });
@@ -469,7 +483,7 @@ function toProgram(p) {
     url: p.url,
     state: p.state,
     submissionState: p.submissionState,
-    offersBounties: p.offersBounties,
+    offersBounties: typeof p.offersBounties === 'boolean' ? p.offersBounties : null,
     bountyRange: p.bountyRange ?? null,
     scopeCounts: { inScope: scopes.filter((s) => s.inScope).length, outOfScope: scopes.filter((s) => !s.inScope).length },
     updatedAt: p.updatedAt?.toISOString() ?? null,
@@ -489,7 +503,7 @@ export async function getProgram(userId, programId) {
   if (!p) throw errors.notFound('Program');
   return {
     ...toProgram(p),
-    scopes: (p.scopes ?? []).map((s) => ({ id: s.id, assetType: s.assetType, identifier: s.identifier, inScope: s.inScope, eligibleForBounty: s.eligibleForBounty, maxSeverity: s.maxSeverity, instruction: s.instruction ?? '' })),
+    scopes: (p.scopes ?? []).map((s) => ({ id: s.id, assetType: s.assetType, identifier: s.identifier, inScope: s.inScope, eligibleForBounty: typeof s.eligibleForBounty === 'boolean' ? s.eligibleForBounty : null, maxSeverity: normScopeSeverity(s.maxSeverity), instruction: s.instruction ?? '' })),
     policy: p.policy ?? '',
   };
 }

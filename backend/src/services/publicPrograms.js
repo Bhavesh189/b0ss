@@ -21,6 +21,7 @@
  */
 import { safeFetch, hostOf } from './scope.js';
 import { userData } from '../storage/userData.js';
+import { normalizeBountyRange, normalizeMaxSeverity } from './huntPriority.js';
 
 const RULES_MAX = 6000;
 const UA = { 'User-Agent': 'B0SS-program-check (+https://hackwithai.xyz)', Accept: 'application/json, text/html;q=0.9' };
@@ -72,6 +73,9 @@ export function parseProgramUrl(raw) {
 
 const clip = (s, n = RULES_MAX) => String(s ?? '').replace(/\r/g, '').trim().slice(0, n);
 const asset = (identifier, assetType = 'url', extra = {}) => ({ identifier: String(identifier).trim(), assetType: String(assetType || 'url').toLowerCase(), ...extra });
+// Economics are tri-state: an explicit platform boolean is preserved, a
+// missing field is unknown (null) — never inferred from policy text.
+const tri = (v) => (typeof v === 'boolean' ? v : null);
 /** Only assets B0SS can reach over the network become testable hosts (no apps / hardware / "other"). */
 const NETWORK_TYPES = new Set(['url', 'wildcard', 'cidr', 'api', 'ip_address', 'website', 'web-application', 'web', 'domain', 'other']);
 const isHostLike = (id) => /^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(String(id).replace(/^https?:\/\//i, '')) || /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(id);
@@ -87,7 +91,7 @@ async function readHackerOne({ handle, url }) {
   const team = data?.data?.team;
   if (!team) return { ok: false, code: status >= 400 && status !== 404 ? 'unreachable' : 'not_found', reason: status >= 400 && status !== 404 ? `HackerOne did not answer (HTTP ${status}).` : `No public HackerOne program called "${handle}".` };
   const scopes = (team.structured_scopes?.edges ?? []).map((e) => e.node);
-  const toAsset = (s) => asset(s.asset_identifier, s.asset_type, { maxSeverity: s.max_severity ?? null, instruction: clip(s.instruction, 400), eligibleForBounty: Boolean(s.eligible_for_bounty) });
+  const toAsset = (s) => asset(s.asset_identifier, s.asset_type, { maxSeverity: normalizeMaxSeverity(s.max_severity), instruction: clip(s.instruction, 400), eligibleForBounty: tri(s.eligible_for_bounty) });
   return {
     ok: true,
     platform: 'hackerone',
@@ -96,7 +100,7 @@ async function readHackerOne({ handle, url }) {
     url: team.url || url,
     isPublic: team.state === 'public_mode',
     accepting: team.submission_state === 'open',
-    offersBounties: Boolean(team.offers_bounties),
+    offersBounties: tri(team.offers_bounties),
     state: `${team.state}/${team.submission_state}`,
     inScope: scopes.filter((s) => s.eligible_for_submission).map(toAsset),
     outOfScope: scopes.filter((s) => !s.eligible_for_submission).map(toAsset),
@@ -126,7 +130,7 @@ async function readBugcrowd({ handle, url }) {
     url,
     isPublic: participation ? participation === 'open' : true,
     accepting: state ? ['in_progress', 'live', 'active'].includes(state) : true,
-    offersBounties: groups.some((g) => g.rewardRange && Object.keys(g.rewardRange).length),
+    offersBounties: groups.some((g) => g.rewardRange && Object.keys(g.rewardRange).length) ? true : null,
     state: `${state ?? '?'}/${participation ?? '?'}`,
     inScope: pick(true),
     outOfScope: pick(false),
@@ -146,9 +150,9 @@ async function readYesWeHack({ handle, url }) {
     url,
     isPublic: data.public !== false,
     accepting: !data.disabled && !data.archived,
-    offersBounties: Boolean(data.bounty),
+    offersBounties: tri(data.bounty),
     state: `${data.status ?? '?'}${data.disabled ? '/disabled' : ''}${data.archived ? '/archived' : ''}`,
-    inScope: (data.scopes ?? []).map((s) => asset(s.scope, typeOf(s.scope_type), { maxSeverity: s.asset_value ? String(s.asset_value).toLowerCase() : null })),
+    inScope: (data.scopes ?? []).map((s) => asset(s.scope, typeOf(s.scope_type), { maxSeverity: normalizeMaxSeverity(s.asset_value) })),
     outOfScope: (data.out_of_scope ?? []).map((s) => asset(typeof s === 'string' ? s : s.scope ?? '', 'url')),
     rules: clip(data.rules),
   };
@@ -167,7 +171,7 @@ async function readIntigriti({ company, handle, url }) {
     url,
     isPublic: true, // it is in Intigriti's public list
     accepting: p.status === 3,
-    offersBounties: Boolean(p.maxBounty?.value),
+    offersBounties: p.maxBounty?.value ? true : null,
     state: `status ${p.status}`,
     inScope: [],
     outOfScope: [],
@@ -212,7 +216,7 @@ async function readVdp({ url }) {
     url,
     isPublic: true,
     accepting: true,
-    offersBounties: /\bbount(y|ies)\b.*\b(reward|paid|pay|\$|€|₹)/i.test(text),
+    offersBounties: null, // policy text is never parsed for economics
     state: 'policy page',
     inScope: inScope.map((h) => asset(h, h.startsWith('*.') ? 'wildcard' : 'url')),
     outOfScope: out.map((h) => asset(h, h.startsWith('*.') ? 'wildcard' : 'url')),
@@ -273,7 +277,16 @@ export async function saveHuntScope(userId, chatId, program) {
     handle: program.handle,
     name: program.name,
     url: program.url,
-    inScope: program.inScope,
+    // Economics (Cycle 4): offersBounties tri-state preserved; bountyRange
+    // only when it arrived as a verified, normalised range (normally null
+    // for public readers) — never parsed out of the rules/policy text.
+    offersBounties: tri(program.offersBounties),
+    bountyRange: normalizeBountyRange(program.bountyRange),
+    inScope: (program.inScope ?? []).map((a) => ({
+      ...a,
+      maxSeverity: normalizeMaxSeverity(a.maxSeverity),
+      eligibleForBounty: tri(a.eligibleForBounty),
+    })),
     outOfScope: program.outOfScope,
     rules: program.rules,
     verifiedAt: new Date().toISOString(),

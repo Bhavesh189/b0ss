@@ -22,6 +22,7 @@ import crypto from 'node:crypto';
 import { userData } from '../storage/userData.js';
 import { readHuntLog } from './huntLog.js';
 import { hostOf } from './scope.js';
+import { scoreExtractedLead } from './huntPriority.js';
 
 export const LEAD_KINDS = ['endpoint', 'api-key', 'param', 'comment', 'url', 'hypothesis'];
 export const LEAD_STATUSES = ['open', 'followed', 'dropped'];
@@ -74,20 +75,48 @@ export async function listLeads(userId, chatId) {
   return leadsStore(userId, chatId).all();
 }
 
-/** Open leads, most promising first (priority, then OLDEST first — verify the oldest open lead before opening new work, hunt-4 fix). */
-export function sortOpenLeads(leads) {
-  return (leads ?? [])
-    .filter((l) => l?.status === 'open')
-    .sort((a, b) => (a.priority ?? 3) - (b.priority ?? 3) || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+/**
+ * Open leads, most promising first. Without a priority context this is the
+ * legacy order (priority, then OLDEST first — verify the oldest open lead
+ * before opening new work, hunt-4 fix), unchanged. With a context (Cycle 4)
+ * leads order by orderingScore: kind + explicit priority signal, bounded
+ * program economics, ageing bonus (1/day, cap 12) and failure penalties —
+ * returned as copies carrying priorityScore/reasons, never mutated in place.
+ */
+export function sortOpenLeads(leads, priorityContext = null) {
+  const open = (leads ?? []).filter((l) => l?.status === 'open');
+  if (!priorityContext) {
+    return open.sort((a, b) => (a.priority ?? 3) - (b.priority ?? 3) || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  }
+  return open
+    .map((lead, index) => {
+      const priority = scoreExtractedLead(lead, priorityContext);
+      return {
+        lead: {
+          ...lead,
+          priorityScore: priority.score,
+          priorityReasons: priority.reasons,
+          orderingScore: priority.orderingScore,
+          ageBonus: priority.ageBonus,
+        },
+        index,
+      };
+    })
+    .sort((a, b) => b.lead.orderingScore - a.lead.orderingScore
+      || (KIND_PRIORITY[a.lead.kind] ?? 3) - (KIND_PRIORITY[b.lead.kind] ?? 3)
+      || (a.lead.priority ?? 3) - (b.lead.priority ?? 3)
+      || (a.lead.at < b.lead.at ? -1 : a.lead.at > b.lead.at ? 1 : 0)
+      || a.index - b.index)
+    .map(({ lead }) => lead);
 }
 
-export async function openLeads(userId, chatId) {
-  return sortOpenLeads(await listLeads(userId, chatId));
+export async function openLeads(userId, chatId, priorityContext = null) {
+  return sortOpenLeads(await listLeads(userId, chatId), priorityContext);
 }
 
 /** The single most promising open lead, or null. Pure over a list, for tests. */
-export function nextLead(leads) {
-  return sortOpenLeads(leads)[0] ?? null;
+export function nextLead(leads, priorityContext = null) {
+  return sortOpenLeads(leads, priorityContext)[0] ?? null;
 }
 
 /**
@@ -239,8 +268,8 @@ export const LEADS_BLOCK_MAX_CHARS = 2000;
  * drop one with a reason) and its open hypotheses from this hunt. '' when
  * there is nothing open.
  */
-export function leadsBlock(leads, hypotheses, { maxChars = LEADS_BLOCK_MAX_CHARS } = {}) {
-  const open = sortOpenLeads(leads ?? []);
+export function leadsBlock(leads, hypotheses, { maxChars = LEADS_BLOCK_MAX_CHARS, priorityContext = null } = {}) {
+  const open = sortOpenLeads(leads ?? [], priorityContext);
   const hyps = (hypotheses ?? []).filter((h) => h?.hypothesis);
   if (!open.length && !hyps.length) return '';
   const short = (s) => (s.length > 200 ? `${s.slice(0, 197)}…` : s);

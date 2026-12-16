@@ -28,7 +28,7 @@ const { buildCoverageChecklist, coverageStatus } = await import('../src/services
 const { reflectPrompt } = await import('../src/services/reasoningLoop.js');
 const {
   toolResultContent, subagentResultMessage, findingFromToolCall, buildHuntSummary,
-  chooseNudgeNext, freezeGraphPhase, ingestSettledRound, graphBriefBlock, runSubagent,
+  chooseNudgeNext, freezeGraphPhase, ingestSettledRound, graphBriefBlock, runSubagent, priorityContextFor,
 } = await import('../src/services/agent.js');
 const { Job } = await import('../src/db/models/ops.js');
 
@@ -347,6 +347,20 @@ test('guard rotation: least-covered asset next, never same asset twice running',
   assert.equal(status.next.asset, 'b.example.com', 'least-covered asset is nudged next');
   const chosen = chooseNudgeNext(status, 'b.example.com');
   assert.equal(chosen.asset, 'a.example.com', 'rotation avoids repeating the last nudged asset');
+});
+
+test('priority context: bounded, stripped, failure-isolated (Cycle 4)', async () => {
+  const ctx = await priorityContextFor(alice.user.id, chatId, {
+    coverageActivity: Array.from({ length: 300 }, () => ({ tool: 'http_fetch', host: 'example.com' })),
+  });
+  assert.equal(ctx.__priorityContext, true);
+  assert.ok(ctx.coverageActivity.length <= 200, 'activity capped');
+  assert.ok(ctx.submissions.length <= 50, 'submissions capped');
+  assert.ok(ctx.assets.every((a) => !('instruction' in a)), 'instructions stripped');
+  assert.ok(ctx.boardLeads.every((l) => !('title' in l) && !('hypothesis' in l)), 'lead text stripped');
+  assert.ok(ctx.findings.every((f) => !('title' in f) && !('evidence' in f)), 'finding text stripped');
+  const junk = await priorityContextFor('not-a-user', null, { coverageActivity: null });
+  assert.equal(junk.__priorityContext, true, 'bad inputs degrade to neutral, never throw');
 });
 
 test('graph freeze + ingest + brief: frozen denominator, idempotent rounds', async () => {

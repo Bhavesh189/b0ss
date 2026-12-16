@@ -49,7 +49,11 @@ import { SPECIALISTS, specialistById, buildSpecialistBrief } from './huntTeam.js
 import { checkCoverage, coverageNudgeText, deeperPassNudgeText, toolActivityFromCall, isOutOfScopeRefusal, buildCoverageChecklist } from './huntCoverage.js';
 import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText } from './huntGraph.js';
 import { frameUntrusted, untrustedFramingRule } from './brakes.js';
-import { openHuntItems, leadsBlock, nextLead, markTestedLeads } from './huntLeads.js';
+import { openHuntItems, leadsBlock, nextLead, markTestedLeads, listLeads, openHuntHypotheses, sortOpenLeads } from './huntLeads.js';
+import { buildPriorityContext } from './huntPriority.js';
+import { listLeads as listBoardLeads } from './huntBoard.js';
+import { listFindings } from './verification.js';
+import { recentSubmissionSignals } from './platform.js';
 import { costUsd } from '../config/pricing.js';
 import { verificationClass } from './evidence.js';
 
@@ -656,6 +660,65 @@ const TESTING_TOOLS = new Set([
 ]);
 
 /**
+ * Bounded, failure-isolated priority context for Cycle 4 ordering: scope
+ * economics, extracted leads (open + dropped), open hypotheses (hunt log +
+ * graph ledger), board leads, findings by verificationClass, governor
+ * snapshot, recent submission signals (50, states only) and coverage
+ * activity. Every source is capped and stripped of text/amounts before it
+ * reaches the pure scorer; any source failing degrades to neutral, never
+ * to a broken guard. Ordering only — this never changes scope, accounting
+ * or completion.
+ */
+export async function priorityContextFor(userId, chatId, { coverageActivity = [], scope = null, graph = null, now = Date.now() } = {}) {
+  const safe = (promise, fallback) => Promise.resolve(promise).catch(() => fallback);
+  try {
+    const [scopeDoc, extractedLeads, huntHypotheses, boardLeads, findings, submissions, graphDoc] = await Promise.all([
+      scope ? Promise.resolve(scope) : safe(resolveScope(userId, { chatId }), { assets: [] }),
+      chatId ? safe(listLeads(userId, chatId), []) : [],
+      chatId ? safe(openHuntHypotheses(userId, chatId), []) : [],
+      chatId ? safe(listBoardLeads(userId, chatId), []) : [],
+      chatId ? safe(listFindings(userId, chatId), []) : [],
+      safe(recentSubmissionSignals(userId, { limit: 50 }), []),
+      graph ? Promise.resolve(graph) : (chatId ? safe(loadGraph(userId, chatId), null) : null),
+    ]);
+    const graphNodes = graphDoc ? Object.values(graphDoc.nodes ?? {}) : [];
+    const hypotheses = [
+      ...(huntHypotheses ?? []).slice(0, 200).map((h) => ({ target: h.target, status: h.status ?? 'open' })),
+      ...graphNodes.filter((n) => n.kind === 'hypothesis').slice(0, 200)
+        .map((n) => ({ id: n.id, anchors: n.anchors, status: n.status, severity: n.severity, createdAt: n.createdAt, updatedAt: n.updatedAt })),
+    ].slice(0, 200);
+    return buildPriorityContext({
+      now,
+      scope: scopeDoc ?? { assets: [] },
+      extractedLeads: (extractedLeads ?? []).slice(-200),
+      hypotheses,
+      boardLeads: (boardLeads ?? []).slice(-200).map((l) => ({
+        id: l.id, target: l.target, status: l.status, family: l.family,
+        playbookId: l.playbookId, severityGuess: l.severityGuess,
+        hasEvidence: Boolean(String(l.evidence ?? '').trim()),
+        createdAt: l.createdAt, updatedAt: l.updatedAt,
+      })),
+      findings: (findings ?? []).slice(-200).map((f) => ({
+        target: f.target, bugClass: f.bugClass, severity: f.severity,
+        verificationClass: f.verificationClass ?? verificationClass(f),
+        retestOutcome: f.retest?.outcome ?? null,
+        blindOutcome: f.blindCheck?.outcome ?? null,
+        createdAt: f.createdAt, updatedAt: f.updatedAt,
+      })),
+      governor: snapshotHuntRuntime(userId, chatId)?.governor ?? null,
+      submissions: (submissions ?? []).slice(0, 50),
+      coverageActivity: (coverageActivity ?? []).slice(-200),
+      endpoints: graphDoc
+        ? Object.values(graphDoc.assets ?? {}).filter((a) => a.kind === 'endpoint').slice(0, 200)
+        : [],
+    });
+  } catch (err) {
+    logger.debug({ err: err.message }, 'priority context failed; neutral ordering');
+    return buildPriorityContext({ now, coverageActivity: (coverageActivity ?? []).slice(-200) });
+  }
+}
+
+/**
  * Freeze one phase's graph frontier, seeded from the coverage checklist
  * assets (hunt-program filtered, capped). First freeze wins per phase, so
  * resumes/paused checkpoints never move a denominator. Never throws.
@@ -664,7 +727,8 @@ export async function freezeGraphPhase(userId, chatId, phase) {
   if (!chatId) return null;
   try {
     const scope = await resolveScope(userId, { chatId });
-    const checklist = buildCoverageChecklist(scope);
+    // Static selection only: dynamic signals must not alter frozen membership.
+    const checklist = buildCoverageChecklist(scope, { priorityContext: buildPriorityContext({ scope }) });
     const assetKeys = await withHuntGraph(userId, chatId, (graph) => {
       const keys = [];
       for (const identifier of checklist.assets) {
@@ -682,12 +746,13 @@ export async function freezeGraphPhase(userId, chatId, phase) {
 }
 
 /** Framed graph brief for prompt injection, or '' when the graph is empty. */
-export async function graphBriefBlock(userId, chatId, phase) {
+export async function graphBriefBlock(userId, chatId, phase, { priorityContext = null, coverageActivity = [] } = {}) {
   if (!chatId) return '';
   try {
     const graph = await loadGraph(userId, chatId);
     if (!Object.keys(graph.assets).length && !Object.keys(graph.nodes).length) return '';
-    return framedBlock(graphBrief(graph, { phase }), 'hunt-graph');
+    const ctx = priorityContext ?? await priorityContextFor(userId, chatId, { graph, coverageActivity });
+    return framedBlock(graphBrief(graph, { phase, priorityContext: ctx }), 'hunt-graph');
   } catch {
     return '';
   }
@@ -1011,7 +1076,10 @@ export async function runTurn(job) {
   const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, coverageSkipped, emptyReplies, totalSteps, totalLlmCalls, subagentTokensAtPhaseStart, pausedForBalance, lastNudgeAsset, huntRuntime: snapshotHuntRuntime(userId, chatId) });
   // Guard decision with this hunt's skips applied: fresh scope + checklist,
   // minus refused-out-of-scope / bot-walled assets.
-  const guardCoverage = () => checkCoverage(userId, chatId, coverageActivity, coverageSkipped);
+  const guardCoverage = async () => {
+    const priorityContext = await priorityContextFor(userId, chatId, { coverageActivity });
+    return checkCoverage(userId, chatId, coverageActivity, coverageSkipped, { priorityContext });
+  };
   // What is still open in this hunt: leads from the store + hypotheses from
   // the hunt log. The guard reads this before it lets a hunt end.
   // Open work = extracted leads + hunt-log hypotheses + GRAPH open
@@ -1025,17 +1093,23 @@ export async function runTurn(job) {
     const open = await openHuntItems(userId, chatId);
     let graphHypotheses = [];
     let frontier = null;
+    let graph = null;
+    try { graph = await loadGraph(userId, chatId); } catch { /* advisory */ }
+    const priorityContext = await priorityContextFor(userId, chatId, { coverageActivity, graph });
     try {
-      const graph = await loadGraph(userId, chatId);
-      const known = new Set(open.hypotheses.map((h) => String(h.hypothesis).trim().toLowerCase()));
-      graphHypotheses = guardState(graph, { phase }).openHypotheses
-        .filter((h) => !known.has(String(h.text).trim().toLowerCase()))
-        .map((h) => ({ hypothesis: h.text, target: h.anchors?.[0] ?? null, graphNodeId: h.id }));
-      frontier = guardState(graph, { phase }).frontier;
+      if (graph) {
+        const known = new Set(open.hypotheses.map((h) => String(h.hypothesis).trim().toLowerCase()));
+        const guard = guardState(graph, { phase, priorityContext });
+        graphHypotheses = guard.openHypotheses
+          .filter((h) => !known.has(String(h.text).trim().toLowerCase()))
+          .map((h) => ({ hypothesis: h.text, target: h.anchors?.[0] ?? null, graphNodeId: h.id }));
+        frontier = guard.frontier;
+      }
     } catch { /* graph is advisory state; never break the guard */ }
     const hypotheses = [...open.hypotheses, ...graphHypotheses];
     return {
-      leads: open.leads, hypotheses, graphHypotheses, frontier,
+      leads: sortOpenLeads(open.leads, priorityContext),
+      hypotheses, graphHypotheses, frontier, priorityContext,
       frontierOpen: frontierBlocksCompletion(frontier) ? frontier.unresolved : 0,
       count: open.leads.length + hypotheses.length,
     };
@@ -1068,18 +1142,31 @@ export async function runTurn(job) {
     if (chosen) lastNudgeAsset = chosen.asset;
     const rotated = chosen && chosen !== coverage.next ? { ...coverage, next: chosen } : coverage;
     const frontierLine = open.frontier?.total
-      ? `\nHunt graph frontier (phase ${phase}, frozen): ${open.frontier.accounted}/${open.frontier.total} cells accounted for (tested or closed with a reason)${open.frontier.unresolved ? `, ${open.frontier.unresolved} unaccounted` : ''}${open.frontier.next?.length ? `; next cells: ${open.frontier.next.slice(0, 3).map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}` : ''}.`
+      ? `\nHunt graph frontier (phase ${phase}, frozen): ${open.frontier.accounted}/${open.frontier.total} cells accounted for (tested or closed with a reason)${open.frontier.unresolved ? `, ${open.frontier.unresolved} unaccounted` : ''}${open.frontier.next?.length ? `; next cells: ${open.frontier.next.slice(0, 3).map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}${Number.isFinite(open.frontier.next[0].priorityScore) ? ` (priority score ${open.frontier.next[0].priorityScore.toFixed(1)}; reasons: ${(open.frontier.next[0].priorityReasons ?? []).slice(0, 3).join(', ')})` : ''}` : ''}.`
       : '';
+    const priorityOf = (x) => (x && Number.isFinite(x.priorityScore)
+      ? { priorityScore: x.priorityScore, priorityReasons: (x.priorityReasons ?? []).slice(0, 3) }
+      : {});
     if (open.count > 0) {
-      const lead = nextLead(open.leads);
-      return { text: deeperPassNudgeText(rotated, open, lead) + frontierLine, lead: lead ? { id: lead.id, kind: lead.kind, target: lead.target } : null, openCount: open.count };
+      const lead = nextLead(open.leads, open.priorityContext);
+      return { text: deeperPassNudgeText(rotated, open, lead) + frontierLine, lead: lead ? { id: lead.id, kind: lead.kind, target: lead.target } : null, openCount: open.count, ...priorityOf(lead ?? chosen) };
     }
     // Checklist done, nothing open — but frontier cells remain: the nudge
-    // is about the frontier, with its two legitimate exits named.
+    // is about the frontier, with its two legitimate exits named. Rotate
+    // assets like coverage nudges: never the same asset twice running when
+    // another frontier asset is waiting.
     if (coverage.complete && frontierBlocksCompletion(open.frontier)) {
-      return { text: frontierNudgeText(open.frontier, { phase, huntCompleteCalled }), lead: null, openCount: 0 };
+      const cells = open.frontier.next ?? [];
+      const cellAsset = (c) => String(c.assetKey ?? '').replace(/^(host|endpoint):/, '').split('/')[0];
+      const first = cells.find((c) => cellAsset(c) !== lastNudgeAsset) ?? cells[0] ?? null;
+      let frontier = open.frontier;
+      if (first) {
+        lastNudgeAsset = cellAsset(first);
+        if (first !== cells[0]) frontier = { ...open.frontier, next: [first, ...cells.filter((c) => c !== first)] };
+      }
+      return { text: frontierNudgeText(frontier, { phase, huntCompleteCalled, priorityContext: open.priorityContext }), lead: null, openCount: 0, ...priorityOf(first) };
     }
-    return { text: coverageNudgeText(rotated, { huntCompleteCalled }) + frontierLine, lead: null, openCount: 0 };
+    return { text: coverageNudgeText(rotated, { huntCompleteCalled }) + frontierLine, lead: null, openCount: 0, ...priorityOf(chosen) };
   };
   // Records an asset the hunt is deliberately not testing, with the reason.
   // Returns true when it was newly added (a repeat refusal of the same asset
@@ -1230,9 +1317,9 @@ export async function runTurn(job) {
     if (pausedForBalance) {
       const open = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
       transcript.push({ role: 'system', content: `[system] This hunt paused because the balance ran out and has now resumed after a recharge/grant. Continue from where you left off — your phase, coverage and leads are unchanged. Keep hunting.` });
-      const block = leadsBlock(open.leads, open.hypotheses);
+      const block = leadsBlock(open.leads, open.hypotheses, { priorityContext: open.priorityContext ?? null });
       if (block) transcript.push({ role: 'system', content: framedBlock(block, 'hunt-leads') });
-      const brief = await graphBriefBlock(userId, chatId, phase);
+      const brief = await graphBriefBlock(userId, chatId, phase, { priorityContext: open.priorityContext ?? null, coverageActivity });
       if (brief) transcript.push({ role: 'system', content: brief });
       // The pause summary was already saved as a partial message when the
       // hunt paused — start a fresh reply, or the final message would repeat it.
@@ -1241,9 +1328,9 @@ export async function runTurn(job) {
       await save();
     } else if (!checkpoint.messages) {
       const open = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
-      const block = leadsBlock(open.leads, open.hypotheses);
+      const block = leadsBlock(open.leads, open.hypotheses, { priorityContext: open.priorityContext ?? null });
       if (block) transcript.push({ role: 'system', content: framedBlock(block, 'hunt-leads') });
-      const brief = await graphBriefBlock(userId, chatId, phase);
+      const brief = await graphBriefBlock(userId, chatId, phase, { priorityContext: open.priorityContext ?? null, coverageActivity });
       if (brief) transcript.push({ role: 'system', content: brief });
       if (block || brief) await save();
     }
@@ -1300,9 +1387,9 @@ export async function runTurn(job) {
         // Hunter-depth round: the agent reads its open leads every phase —
         // a lead found in phase 1 is still on the table in phase 5.
         const phaseOpen = await guardOpenItems().catch(() => ({ leads: [], hypotheses: [], count: 0 }));
-        const lb = leadsBlock(phaseOpen.leads, phaseOpen.hypotheses);
+        const lb = leadsBlock(phaseOpen.leads, phaseOpen.hypotheses, { priorityContext: phaseOpen.priorityContext ?? null });
         if (lb) transcript.push({ role: 'system', content: framedBlock(lb, 'hunt-leads') });
-        const brief = await graphBriefBlock(userId, chatId, phase);
+        const brief = await graphBriefBlock(userId, chatId, phase, { priorityContext: phaseOpen.priorityContext ?? null, coverageActivity });
         if (brief) transcript.push({ role: 'system', content: brief });
         await appendHuntLog(userId, chatId, { kind: 'phase', jobId: String(job._id), phase, steps, tokensUsed, ...machineSnapshot() });
         await save();
@@ -1443,7 +1530,7 @@ export async function runTurn(job) {
         totalNudges += 1;
         const nudge = await guardNudge(coverage);
         transcript.push({ role: 'system', content: nudge.text });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), ...(Number.isFinite(nudge.priorityScore) ? { priorityScore: nudge.priorityScore, priorityReasons: nudge.priorityReasons } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
         await save();
         continue;
       }
@@ -1619,7 +1706,7 @@ export async function runTurn(job) {
         totalNudges += 1;
         const nudge = await guardNudge(coverage, { huntCompleteCalled: true });
         transcript.push({ role: 'system', content: nudge.text });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), huntCompleteRejected: true, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
+        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), huntCompleteRejected: true, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), ...(Number.isFinite(nudge.priorityScore) ? { priorityScore: nudge.priorityScore, priorityReasons: nudge.priorityReasons } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
         await save();
         continue;
       }

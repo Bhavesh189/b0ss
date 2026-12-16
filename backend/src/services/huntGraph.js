@@ -43,6 +43,9 @@ import crypto from 'node:crypto';
 import { getStore, safeSegment } from '../storage/userData.js';
 import { errors } from '../lib/errors.js';
 import { id as newId } from '../lib/crypto.js';
+import {
+  comparePriorityCandidates, interleaveByAsset, scoreFrontierCell,
+} from './huntPriority.js';
 
 export const GRAPH_VERSION = 1;
 
@@ -551,7 +554,7 @@ export function cellAccountedFor(cell) {
  * else (untested + legacy reason-less closes). `complete` follows the
  * policy, so a frontier of reason-less skips is NOT complete.
  */
-export function frontierStatus(graph, { phase = null, nextLimit = 8 } = {}) {
+export function frontierStatus(graph, { phase = null, nextLimit = 8, priorityContext = null } = {}) {
   const frozen = phase == null ? null : graph?.phases?.[String(phase)] ?? null;
   const keys = frozen ? frozen.cellKeys : Object.keys(graph?.cells ?? {});
   const cells = keys.map((k) => graph.cells[k]).filter(Boolean);
@@ -567,13 +570,48 @@ export function frontierStatus(graph, { phase = null, nextLimit = 8 } = {}) {
   // record why they were closed (or test them) instead of inheriting them.
   const coveredByAsset = new Map();
   for (const c of cells) if (c.status !== 'untested') coveredByAsset.set(c.assetKey, (coveredByAsset.get(c.assetKey) ?? 0) + 1);
-  const next = [...unresolvedCells]
-    .sort((a, b) =>
-      (a.status === 'untested' ? 0 : 1) - (b.status === 'untested' ? 0 : 1) ||
-      (coveredByAsset.get(a.assetKey) ?? 0) - (coveredByAsset.get(b.assetKey) ?? 0) ||
-      a.key.localeCompare(b.key))
-    .slice(0, nextLimit)
-    .map((c) => ({ key: c.key, assetKey: c.assetKey, riskFamily: c.riskFamily, actor: c.actor, status: c.status }));
+  let next;
+  if (priorityContext) {
+    // Cycle 4 ordering: fairness tuple (status tier, accounted-per-asset
+    // ascending) before priority score, interleaved by asset before the
+    // slice. Counts/denominator/completion above are untouched.
+    const accountedByAsset = new Map();
+    const totalByAsset = new Map();
+    for (const c of cells) {
+      totalByAsset.set(c.assetKey, (totalByAsset.get(c.assetKey) ?? 0) + 1);
+      if (cellAccountedFor(c)) accountedByAsset.set(c.assetKey, (accountedByAsset.get(c.assetKey) ?? 0) + 1);
+    }
+    const scored = unresolvedCells.map((c) => {
+      const accountedCount = accountedByAsset.get(c.assetKey) ?? 0;
+      const totalForAsset = totalByAsset.get(c.assetKey) ?? 0;
+      const priority = scoreFrontierCell({
+        ...c,
+        unresolvedForAsset: totalForAsset - accountedCount,
+        totalForAsset,
+      }, priorityContext);
+      return {
+        key: c.key, assetKey: c.assetKey, riskFamily: c.riskFamily,
+        actor: c.actor, status: c.status,
+        statusTier: c.status === 'untested' ? 0 : 1,
+        accountedCount,
+        priority,
+        priorityScore: priority.score,
+        priorityReasons: priority.reasons,
+      };
+    });
+    next = interleaveByAsset(
+      scored.sort(comparePriorityCandidates),
+      (c) => c.assetKey,
+    ).slice(0, nextLimit);
+  } else {
+    next = [...unresolvedCells]
+      .sort((a, b) =>
+        (a.status === 'untested' ? 0 : 1) - (b.status === 'untested' ? 0 : 1) ||
+        (coveredByAsset.get(a.assetKey) ?? 0) - (coveredByAsset.get(b.assetKey) ?? 0) ||
+        a.key.localeCompare(b.key))
+      .slice(0, nextLimit)
+      .map((c) => ({ key: c.key, assetKey: c.assetKey, riskFamily: c.riskFamily, actor: c.actor, status: c.status }));
+  }
   const total = frozen ? frozen.denominator : cells.length;
   return {
     phase: frozen ? frozen.phase : null,
@@ -684,12 +722,13 @@ export function closeFrontierCellsIn(graph, {
  * cells are still unaccounted for. Names concrete next cells and the two
  * legitimate exits: test them, or close the group with a recorded reason.
  */
-export function frontierNudgeText(frontier, { phase = null, huntCompleteCalled = false } = {}) {
+export function frontierNudgeText(frontier, { phase = null, huntCompleteCalled = false, priorityContext = null } = {}) {
+  void priorityContext; // scores/reasons are computed into frontier.next upstream
   const head = huntCompleteCalled
     ? `You called hunt_complete, but the hunt graph frontier is not accounted for yet — ${frontier.unresolved} of ${frontier.total} frozen cells (phase ${phase ?? frontier.phase ?? '?'}) were neither tested nor closed with a recorded reason. Do not end the hunt here.`
     : `Keep hunting — the coverage checklist is done, but the hunt graph frontier is not accounted for yet: ${frontier.unresolved} of ${frontier.total} frozen cells (phase ${phase ?? frontier.phase ?? '?'}) were neither tested nor closed with a recorded reason.`;
   const nextCells = (frontier.next ?? []).slice(0, 5)
-    .map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}${c.status && c.status !== 'untested' ? `, ${c.status} without a recorded reason` : ''}]`)
+    .map((c, i) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}${c.status && c.status !== 'untested' ? `, ${c.status} without a recorded reason` : ''}]${i === 0 && Number.isFinite(c.priorityScore) ? ` (priority score ${c.priorityScore.toFixed(1)}; reasons: ${(c.priorityReasons ?? []).slice(0, 3).join(', ')})` : ''}`)
     .join(' · ');
   return [
     `[system] ${head}`,
@@ -793,11 +832,11 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
 // ---------------------------------------------------------------------------
 
 /** Compact graph brief for prompt injection. Bounded by maxChars. */
-export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefChars } = {}) {
+export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefChars, priorityContext = null } = {}) {
   if (!graph) return '';
   const assets = Object.values(graph.assets ?? {});
   const nodes = Object.values(graph.nodes ?? {});
-  const frontier = frontierStatus(graph, { phase, nextLimit: 5 });
+  const frontier = frontierStatus(graph, { phase, nextLimit: 5, priorityContext });
   const open = openHypotheses(graph);
   const findings = nodes.filter((n) => n.kind === 'finding');
   const intents = nodes.filter((n) => n.kind === 'intent' && n.status === 'open');
@@ -816,7 +855,11 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
   }
   if (facts.length) lines.push(`Recent facts: ${facts.map((f) => cleanText(f.text, 120)).join(' | ')}`);
   if (frontier.next.length) {
-    lines.push(`Frontier next: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`);
+    const first = frontier.next[0];
+    const priorityNote = Number.isFinite(first.priorityScore)
+      ? ` (priority score ${first.priorityScore.toFixed(1)}; reasons: ${(first.priorityReasons ?? []).slice(0, 3).join(', ')})`
+      : '';
+    lines.push(`Frontier next${priorityNote}: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`);
   }
   const text = lines.join('\n');
   return text.length <= maxChars ? text : `${text.slice(0, Math.max(0, maxChars - 1))}…`;
@@ -827,8 +870,8 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
  * frozen frontier is accounted for (tested or closed with a reason) AND
  * no hypothesis is still open.
  */
-export function guardState(graph, { phase = null } = {}) {
-  const frontier = frontierStatus(graph, { phase });
+export function guardState(graph, { phase = null, priorityContext = null } = {}) {
+  const frontier = frontierStatus(graph, { phase, priorityContext });
   const open = openHypotheses(graph);
   return {
     frontier,

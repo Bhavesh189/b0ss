@@ -29,6 +29,10 @@
 import { config } from '../config/env.js';
 import { PLAYBOOKS } from './playbooks.js';
 import { assetMatches, hostOf, resolveScope } from './scope.js';
+import {
+  buildPriorityContext, comparePriorityCandidates, interleaveByAsset,
+  scoreCoverageItem, staticAssetPriority,
+} from './huntPriority.js';
 
 /** Asset types the playbooks can test (web targets). Others never enter the list. */
 export const COVERAGE_ASSET_TYPES = ['url', 'wildcard', 'api'];
@@ -51,15 +55,76 @@ export function playbookTools(playbook) {
  * refusal burned a nudge until the hunt died at the cap. Owned assets are
  * the checklist only for own-site hunts (no verified program).
  */
-export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_ASSETS } = {}) {
+export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_ASSETS, priorityContext = null } = {}) {
   const all = scope?.assets ?? [];
   const huntProgram = scope?.huntProgram ?? null;
   const inProgram = huntProgram ? all.filter((a) => a.huntProgram) : all;
   const assets = inProgram.filter((a) => COVERAGE_ASSET_TYPES.includes(a.assetType ?? 'url'));
   const skippedNonWeb = inProgram.length - assets.length;
-  const listed = assets.slice(0, maxAssets);
+  // Pre-freeze static asset selection (Cycle 4): membership under the cap is
+  // decided by program economics + severity cap + asset type only
+  // (staticAssetPriority) — dynamic signals never alter which assets enter
+  // the checklist, so the frozen denominator cannot drift with hunt state.
+  // Hunt-program scope ranks within the one program; account scope ranks
+  // within each program/owned group, then round-robins the groups so one
+  // large program cannot monopolise the cap.
+  const ctx = priorityContext ?? buildPriorityContext({ scope });
+  const ranked = assets.map((asset, index) => ({
+    asset,
+    index,
+    staticPriority: staticAssetPriority(asset, ctx),
+  }));
+  const byStatic = (a, b) => b.staticPriority.score - a.staticPriority.score
+    || String(a.asset.identifier).localeCompare(String(b.asset.identifier))
+    || a.index - b.index;
+  let ordered;
+  if (huntProgram) {
+    ordered = [...ranked].sort(byStatic);
+  } else {
+    const groups = new Map();
+    for (const entry of ranked) {
+      const a = entry.asset;
+      const key = a.programId
+        ? `program:${a.programId}`
+        : a.platform || a.programHandle
+          ? `program:${a.platform ?? ''}:${a.programHandle ?? ''}`
+          : `owned:${a.programName ?? 'Your assets'}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(entry);
+    }
+    const queues = [...groups.entries()]
+      .map(([key, entries]) => ({ key, entries: entries.sort(byStatic) }))
+      .sort((a, b) => b.entries[0].staticPriority.score - a.entries[0].staticPriority.score
+        || a.key.localeCompare(b.key))
+      .map((g) => g.entries);
+    ordered = [];
+    let remaining = ranked.length;
+    while (remaining > 0) {
+      for (const queue of queues) {
+        if (!queue.length) continue;
+        ordered.push(queue.shift());
+        remaining -= 1;
+      }
+    }
+  }
+  const listedEntries = ordered.slice(0, Math.max(0, maxAssets));
+  const listed = listedEntries.map((e) => e.asset);
+  // Bounded per-asset economics for ordering; no amounts, no instructions.
+  const assetMeta = listedEntries.map(({ asset, staticPriority }) => ({
+    identifier: asset.identifier,
+    assetType: asset.assetType ?? 'url',
+    programId: asset.programId ?? null,
+    platform: asset.platform ?? null,
+    programHandle: asset.programHandle ?? null,
+    maxSeverity: asset.maxSeverity ?? null,
+    eligibleForBounty: typeof asset.eligibleForBounty === 'boolean' ? asset.eligibleForBounty : null,
+    offersBounties: typeof asset.offersBounties === 'boolean' ? asset.offersBounties : null,
+    huntProgram: asset.huntProgram === true,
+    staticScore: staticPriority.score,
+    staticReasons: staticPriority.reasons,
+  }));
   const items = [];
-  for (const asset of listed) {
+  listedEntries.forEach(({ asset }, i) => {
     for (const playbook of PLAYBOOKS) {
       items.push({
         id: `${playbook.id}@${asset.identifier}`,
@@ -68,15 +133,22 @@ export function buildCoverageChecklist(scope, { maxAssets = config.COVERAGE_MAX_
         asset: asset.identifier,
         checks: playbook.checks.length,
         checkTitles: playbook.checks.slice(0, 3).map((c) => c.title),
+        tools: playbookTools(playbook),
+        assetMeta: assetMeta[i],
       });
     }
-  }
+  });
   return {
     items,
     total: items.length,
     assets: listed.map((a) => a.identifier),
+    assetMeta,
     scopeSource: huntProgram ? 'hunt-program' : 'account',
-    huntProgram: huntProgram ? { name: huntProgram.name, url: huntProgram.url, platform: huntProgram.platform } : null,
+    huntProgram: huntProgram ? {
+      name: huntProgram.name, url: huntProgram.url, platform: huntProgram.platform,
+      handle: huntProgram.handle ?? null,
+      offersBounties: typeof huntProgram.offersBounties === 'boolean' ? huntProgram.offersBounties : null,
+    } : null,
     skipped: {
       nonWeb: skippedNonWeb,
       overCap: assets.length - listed.length,
@@ -178,8 +250,14 @@ export function toolActivityFromCall(name, args, result = null) {
     case 'port_scan':
     case 'tls_check':
     case 'browser_open':
-    case 'differential_test':
       return { tool: name, host: targetHost(name, args) };
+    case 'differential_test':
+      // Hint presence only (bounded count, no hint text) for priority ordering.
+      return {
+        tool: name, host: targetHost(name, args),
+        riskFamily: typeof args?.riskFamily === 'string' ? args.riskFamily.slice(0, 64) : null,
+        hintCount: Array.isArray(result?.hints) ? Math.min(10, result.hints.length) : 0,
+      };
     case 'github_recon':
     case 'wayback_urls':
       // Public-index recon about the target (no live target interaction):
@@ -231,7 +309,7 @@ export function isItemCovered(item, activity) {
  * the next asset instead of nudging the same dead check forever. `complete`
  * means nothing is left to test: covered + blocked + refused == total.
  */
-export function coverageStatus(checklist, activity, skipped = []) {
+export function coverageStatus(checklist, activity, skipped = [], { priorityContext = null } = {}) {
   const items = (checklist?.items ?? []).map((item) => {
     const skip = skipForItem(item, skipped);
     return { ...item, covered: !skip && isItemCovered(item, activity ?? []), blocked: skip?.reason === 'blocked' ? true : false, refused: skip?.reason === 'out-of-scope' ? true : false, skipReason: skip?.reason ?? null };
@@ -245,21 +323,50 @@ export function coverageStatus(checklist, activity, skipped = []) {
   // marching one asset through all 42 playbooks. Ties keep checklist order,
   // so a fresh hunt still starts at the first item.
   const resolvedByAsset = new Map();
+  const totalByAsset = new Map();
   for (const i of items) {
+    totalByAsset.set(i.asset, (totalByAsset.get(i.asset) ?? 0) + 1);
     if (i.covered || i.blocked || i.refused) resolvedByAsset.set(i.asset, (resolvedByAsset.get(i.asset) ?? 0) + 1);
   }
-  const rotation = items
-    .map((item, index) => ({ item, index }))
-    .filter(({ item }) => !item.covered && !item.blocked && !item.refused)
-    .sort((a, b) => (resolvedByAsset.get(a.item.asset) ?? 0) - (resolvedByAsset.get(b.item.asset) ?? 0) || a.index - b.index)
-    .map(({ item }) => item);
-  // Candidates lead with one item per asset (rotation order) so nudge
-  // rotation can actually pick a different asset, then the rest.
-  const seenAssets = new Set();
-  const candidates = [
-    ...rotation.filter((i) => (seenAssets.has(i.asset) ? false : (seenAssets.add(i.asset), true))),
-    ...rotation.filter((i) => !seenAssets.has(i.asset) || rotation.find((r) => r.asset === i.asset) !== i),
-  ];
+  const unresolvedItems = items.filter((i) => !i.covered && !i.blocked && !i.refused);
+  let rotation;
+  if (priorityContext) {
+    // Cycle 4 ordering: fairness tuple first (resolved-per-asset ascending,
+    // so least-covered still leads and no asset monopolises), then priority
+    // score. Denominator/accounting/completion are untouched — this only
+    // orders the unresolved remainder. Candidates are interleaved by asset
+    // before slicing so rotation can pick a different asset.
+    for (const item of unresolvedItems) {
+      const resolvedCount = resolvedByAsset.get(item.asset) ?? 0;
+      const priority = scoreCoverageItem({
+        ...item,
+        unresolvedForAsset: (totalByAsset.get(item.asset) ?? 0) - resolvedCount,
+        totalForAsset: totalByAsset.get(item.asset) ?? 0,
+      }, priorityContext);
+      item.priority = priority;
+      item.priorityScore = priority.score;
+      item.priorityReasons = priority.reasons;
+      item.resolvedCount = resolvedCount;
+    }
+    rotation = interleaveByAsset(
+      [...unresolvedItems].sort(comparePriorityCandidates),
+      (i) => i.asset,
+    );
+  } else {
+    const legacy = items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => !item.covered && !item.blocked && !item.refused)
+      .sort((a, b) => (resolvedByAsset.get(a.item.asset) ?? 0) - (resolvedByAsset.get(b.item.asset) ?? 0) || a.index - b.index)
+      .map(({ item }) => item);
+    // Candidates lead with one item per asset (rotation order) so nudge
+    // rotation can actually pick a different asset, then the rest.
+    const seenAssets = new Set();
+    rotation = [
+      ...legacy.filter((i) => (seenAssets.has(i.asset) ? false : (seenAssets.add(i.asset), true))),
+      ...legacy.filter((i) => !seenAssets.has(i.asset) || legacy.find((r) => r.asset === i.asset) !== i),
+    ];
+  }
+  const candidates = rotation;
   return {
     total: items.length,
     covered,
@@ -271,6 +378,7 @@ export function coverageStatus(checklist, activity, skipped = []) {
     next: candidates[0] ?? null,
     candidates: candidates.slice(0, 8),
     assets: checklist?.assets ?? [],
+    assetMeta: checklist?.assetMeta ?? [],
     scopeSource: checklist?.scopeSource ?? 'account',
     huntProgram: checklist?.huntProgram ?? null,
     skipped: checklist?.skipped ?? { nonWeb: 0, overCap: 0, accountAssets: [] },
@@ -279,9 +387,12 @@ export function coverageStatus(checklist, activity, skipped = []) {
 }
 
 /** Fresh scope + checklist + status, for a guard decision mid-turn. */
-export async function checkCoverage(userId, chatId, activity, skipped = []) {
+export async function checkCoverage(userId, chatId, activity, skipped = [], { priorityContext = null } = {}) {
   const scope = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
-  return coverageStatus(buildCoverageChecklist(scope), activity ?? [], skipped ?? []);
+  return coverageStatus(
+    buildCoverageChecklist(scope, { priorityContext }),
+    activity ?? [], skipped ?? [], { priorityContext },
+  );
 }
 
 /**
@@ -312,7 +423,7 @@ export function coverageNudgeText(status, { huntCompleteCalled = false } = {}) {
   if (!next) return `${head} No uncovered check remains; call hunt_complete with the report written.`;
   return [
     `[system] ${head}`,
-    `Next uncovered check: ${next.playbookId} on ${next.asset} — ${next.playbookName} (${next.checks} checks: ${next.checkTitles.join('; ')}).`,
+    `Next uncovered check: ${next.playbookId} on ${next.asset} — ${next.playbookName} (${next.checks} checks: ${next.checkTitles.join('; ')})${Number.isFinite(next.priorityScore) ? ` (priority score ${next.priorityScore.toFixed(1)}; reasons: ${(next.priorityReasons ?? []).slice(0, 3).join(', ')})` : ''}.`,
     `Your next message MUST contain at least one tool call — a text-only reflection does not count as hunting. Call get_playbook for that class and target, then run its checks against that asset with your tools (http_fetch / differential_test / browser_open). Do not call hunt_complete and do not end your reply here until the coverage list is empty or you have tested the remaining items. If a check genuinely cannot apply to this asset, say why in one line and move to the next uncovered check. If an asset answers 403 / bot-wall (DataDome, Cloudflare) on every probe, call mark_asset_blocked for it instead of re-testing it. If an asset is outside this hunt's program scope, say so plainly with its name — the guard will drop it from the list instead of counting a nudge.`,
   ].join('\n');
 }

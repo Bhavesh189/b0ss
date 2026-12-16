@@ -20,6 +20,7 @@ import { errors } from '../lib/errors.js';
 import { ArmoryProgram } from '../db/models/secrets.js';
 import { userData } from '../storage/userData.js';
 import { evaluateScope } from './brakes.js';
+import { normalizeBountyRange, normalizeMaxSeverity } from './huntPriority.js';
 
 // ---------------------------------------------------------------------------
 // Scope: what the user is allowed to test
@@ -51,7 +52,12 @@ export async function resolveScope(userId, { chatId = null } = {}) {
           programId: String(p._id),
           platform: p.platform,
           programName: p.name,
-          maxSeverity: s.maxSeverity ?? null,
+          maxSeverity: normalizeMaxSeverity(s.maxSeverity),
+          // Program economics (Cycle 4 ordering): tri-state, unknown = null.
+          eligibleForBounty: typeof s.eligibleForBounty === 'boolean' ? s.eligibleForBounty : null,
+          offersBounties: typeof p.offersBounties === 'boolean' ? p.offersBounties : null,
+          bountyRange: normalizeBountyRange(p.bountyRange),
+          programHandle: p.handle ?? null,
           instruction: s.instruction ?? '',
         });
       } else {
@@ -60,16 +66,38 @@ export async function resolveScope(userId, { chatId = null } = {}) {
     }
   }
   for (const o of owned) {
-    assets.push({ identifier: o.identifier, assetType: o.assetType ?? 'url', programId: null, platform: null, programName: 'Your assets', maxSeverity: null, instruction: o.instruction ?? '' });
+    assets.push({ identifier: o.identifier, assetType: o.assetType ?? 'url', programId: null, platform: null, programName: 'Your assets', maxSeverity: null, eligibleForBounty: null, offersBounties: null, bountyRange: null, programHandle: null, instruction: o.instruction ?? '' });
   }
   // The hunt's verified public program: its in-scope assets, minus its out-of-scope ones
   if (hunt) {
     for (const a of hunt.inScope ?? []) {
-      assets.push({ identifier: a.identifier, assetType: a.assetType ?? 'url', programId: null, platform: hunt.platform, programName: `${hunt.name} (public program)`, maxSeverity: a.maxSeverity ?? null, instruction: a.instruction ?? '', huntProgram: true });
+      assets.push({
+        identifier: a.identifier, assetType: a.assetType ?? 'url', programId: null,
+        platform: hunt.platform, programName: `${hunt.name} (public program)`,
+        maxSeverity: normalizeMaxSeverity(a.maxSeverity),
+        eligibleForBounty: typeof a.eligibleForBounty === 'boolean' ? a.eligibleForBounty : null,
+        offersBounties: typeof hunt.offersBounties === 'boolean' ? hunt.offersBounties : null,
+        bountyRange: normalizeBountyRange(hunt.bountyRange),
+        programHandle: hunt.handle ?? null,
+        instruction: a.instruction ?? '', huntProgram: true,
+      });
     }
     for (const a of hunt.outOfScope ?? []) excluded.push({ identifier: a.identifier, assetType: a.assetType ?? 'url', programName: hunt.name, source: 'hunt-program' });
   }
-  return { assets, excluded, huntProgram: hunt ? { name: hunt.name, url: hunt.url, platform: hunt.platform } : null, programs: programs.map((p) => ({ id: String(p._id), platform: p.platform, handle: p.handle, name: p.name })) };
+  return {
+    assets,
+    excluded,
+    huntProgram: hunt ? {
+      name: hunt.name, url: hunt.url, platform: hunt.platform, handle: hunt.handle ?? null,
+      offersBounties: typeof hunt.offersBounties === 'boolean' ? hunt.offersBounties : null,
+      bountyRange: normalizeBountyRange(hunt.bountyRange),
+    } : null,
+    programs: programs.map((p) => ({
+      id: String(p._id), platform: p.platform, handle: p.handle, name: p.name,
+      offersBounties: typeof p.offersBounties === 'boolean' ? p.offersBounties : null,
+      bountyRange: normalizeBountyRange(p.bountyRange),
+    })),
+  };
 }
 
 /** Pulls a hostname out of a URL, a bare domain or "host:port". */

@@ -120,6 +120,13 @@ test('public link in a hunt: Start hunt / Not now buttons, no connect card, scop
   assert.equal(await isInScope(alice.user.id, 'api.example-program.com', { chatId: otherChat }), false, 'another hunt does not get it');
   const scope = await resolveScope(alice.user.id, { chatId: chatA });
   assert.equal(scope.huntProgram.name, 'Example Program');
+  assert.equal(scope.huntProgram.offersBounties, true);
+  assert.equal(scope.huntProgram.handle, 'example-program');
+  const huntAsset = scope.assets.find((a) => a.huntProgram);
+  assert.equal(huntAsset.eligibleForBounty, true);
+  assert.equal(huntAsset.offersBounties, true);
+  assert.equal(huntAsset.programHandle, 'example-program');
+  assert.equal(huntAsset.maxSeverity, 'critical');
 
   // Start hunt (the button's reply): the out-of-scope host is still refused by the tool
   await readStream(`/v1/chats/${chatA}/messages`, alice.token, { body: { content: 'Start the hunt' }, timeoutMs: 30000 });

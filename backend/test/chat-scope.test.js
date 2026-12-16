@@ -48,12 +48,23 @@ test('setup', async () => {
 test('owned chat returns resolveScope output', async () => {
   const res = await request.get(`/v1/chats/${scopedChat}/scope`).set(auth(alice.token));
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body.huntProgram, { name: 'Acme', url: 'https://hackerone.com/acme', platform: 'hackerone' });
+  assert.deepEqual(res.body.huntProgram, {
+    name: 'Acme', url: 'https://hackerone.com/acme', platform: 'hackerone',
+    handle: 'acme', offersBounties: null, bountyRange: null,
+  });
   const huntAssets = res.body.assets.filter((a) => a.huntProgram);
   assert.deepEqual(huntAssets.map((a) => a.identifier), ['acme.com', '*.api.acme.com']);
   assert.equal(huntAssets[0].maxSeverity, 'critical');
   assert.equal(huntAssets[0].instruction, 'Web app only');
   assert.equal(huntAssets[1].assetType, 'wildcard');
+  // Cycle 4 economics plumbing: unknown stays null, handle preserved.
+  assert.equal(huntAssets[0].eligibleForBounty, null);
+  assert.equal(huntAssets[0].offersBounties, null);
+  assert.equal(huntAssets[0].bountyRange, null);
+  assert.equal(huntAssets[0].programHandle, 'acme');
+  const owned = res.body.assets.find((a) => a.identifier === 'owned.example.com');
+  assert.equal(owned.eligibleForBounty, null);
+  assert.equal(owned.programHandle, null);
   assert.deepEqual(res.body.excluded.map((a) => a.identifier), ['admin.acme.com']);
   // The owned asset is in scope too, under its own program name.
   assert.ok(res.body.assets.some((a) => a.identifier === 'owned.example.com' && a.programName === 'Your assets'));

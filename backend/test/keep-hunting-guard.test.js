@@ -184,7 +184,7 @@ test('checklist: a verified hunt program scopes the list; owned assets only for 
     ],
   });
   assert.equal(list.scopeSource, 'hunt-program');
-  assert.deepEqual(list.assets, ['*.paypal.com', 'paypal.me']);
+  assert.deepEqual(list.assets, ['paypal.me', '*.paypal.com'], 'static selection ranks url above wildcard (Cycle 4)');
   assert.equal(list.total, 2 * PLAYBOOKS.length);
   assert.ok(list.items.every((i) => i.asset !== 'api.hackwithai.xyz'), 'no owned asset in the list');
   assert.deepEqual(list.skipped.accountAssets, ['api.hackwithai.xyz']);
