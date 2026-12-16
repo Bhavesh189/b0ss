@@ -33,6 +33,10 @@ export const GROQ_TTS_MAX_CHARS = 200;
 export const GROQ_TTS_DAILY_CAP = 100;
 const GROQ_TTS_REST_MS_429 = 10 * 60_000;
 const GROQ_TTS_REST_MS_5XX = 60_000;
+/** A 400 (e.g. model_terms_required) rests Groq like a 429: retrying it
+ * burns the 100/day cap one request at a time for a failure that will not
+ * clear on its own. */
+const GROQ_TTS_REST_MS_400 = 10 * 60_000;
 
 /** Configured when the same Groq key/base as STT is present. */
 export const groqTtsConfigured = () =>
@@ -182,6 +186,7 @@ export async function groqSpeech(text, { timeoutMs = 15000 } = {}) {
   if (!res.ok) {
     logger.debug({ status: res.status, voice: GROQ_TTS_VOICE }, 'groq tts unavailable');
     if (res.status === 429) restUntil = Date.now() + GROQ_TTS_REST_MS_429;
+    else if (res.status === 400) restUntil = Date.now() + GROQ_TTS_REST_MS_400;
     else if (res.status >= 500) restUntil = Date.now() + GROQ_TTS_REST_MS_5XX;
     return null;
   }

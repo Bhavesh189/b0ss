@@ -10,14 +10,14 @@
  * 200 chars, response_format wav (the only supported format).
  *
  * Rules under test (each fails on the old code, which has no Groq TTS):
- *  - an English reply calls Groq TTS with Troy, audio/wav frames arrive;
+ *  - (callfix-v2) calls NEVER call Groq TTS: Troy is disabled on calls,
+ *    English replies speak via Edge Andrew like every other turn;
  *  - a Hindi reply never calls Groq (Edge Andrew/Brian speaks instead);
  *  - a reply over 200 chars is chunked at sentence boundaries, <=200 each,
- *    spoken in order, exactly once;
+ *    spoken in order, exactly once (groqTts module unit tests);
  *  - when the 100-request daily cap is used up, English falls back to Edge;
- *  - a voice the user picked is never swapped for Troy;
- *  - a Groq failure mid-reply never leaves half a line: Edge speaks the
- *    whole line instead.
+ *  - a voice the user picked is never swapped for another voice;
+ *  - a Groq failure is irrelevant on calls: Edge speaks the whole line.
  * Mock STT + mock LLM + stubbed Groq/Edge fetch; no real keys, no Meta credit.
  */
 import test from 'node:test';
@@ -182,6 +182,20 @@ test('groqSpeech: 429 rests Groq for a while, then the caller falls back', async
   assert.equal(G.groqTtsAvailable(), true);
 });
 
+test('groqSpeech: a 400 (e.g. model_terms_required) rests Groq like a 429 — no cap burn on a failure that will not clear', async () => {
+  G.resetGroqTtsUsage();
+  groqRequests.length = 0;
+  groqBehaviour = { ok: false, status: 400 };
+  assert.equal(await G.groqSpeech('Hello.'), null);
+  assert.equal(G.groqTtsUsageToday().used, 1, 'the failed request still counts once');
+  assert.equal(G.groqTtsAvailable(), false, 'a 400 rests Groq: the next reply must use Edge, not retry into the 100/day cap');
+  groqBehaviour = { ok: true, status: 200 };
+  assert.equal(await G.groqSpeech('Hello.'), null, 'still resting right after the 400');
+  assert.equal(groqRequests.length, 1, 'no second request was sent while resting');
+  G.resetGroqTtsUsage();
+  assert.equal(G.groqTtsAvailable(), true);
+});
+
 test('groqSpeech: a 500 is a null (caller falls back), unconfigured is a null', async () => {
   G.resetGroqTtsUsage();
   groqBehaviour = { ok: false, status: 500 };
@@ -247,7 +261,7 @@ async function sendTurn(ws, fill, uid) {
   ws.send(JSON.stringify({ type: 'eot', uid }));
 }
 
-test('call: an English reply speaks via Groq Troy (wav), never the browser voice', async () => {
+test('call: an English reply speaks via Edge Andrew — Groq Troy is disabled on calls (callfix-v2)', async () => {
   G.resetGroqTtsUsage();
   groqRequests.length = 0;
   edgeRequests.length = 0;
@@ -262,17 +276,16 @@ test('call: an English reply speaks via Groq Troy (wav), never the browser voice
     );
     assert.ok(reply);
     assert.notEqual(reply.speak, true, 'server audio was sent: the client must not speak the caption itself');
-    assert.equal(groqRequests.length, 1, `the English reply must call Groq once, got ${groqRequests.length}`);
-    assert.equal(groqRequests[0].voice, 'troy');
-    assert.equal(groqRequests[0].model, 'canopylabs/orpheus-v1-english');
-    assert.equal(groqRequests[0].input, 'Sure, I am on it.');
+    // Troy is disabled on calls: Bhavesh's fixed voice is Andrew, and Troy
+    // only fired on English turns, flipping the voice mid-conversation.
+    assert.equal(groqRequests.length, 0, `Groq TTS must never be called on a call, got ${groqRequests.length}`);
     const audioFrames = frames.filter((f) => f.type === 'audio');
     assert.ok(audioFrames.length >= 1, 'audio frames must arrive');
-    assert.equal(audioFrames[0].mimeType, 'audio/wav', 'Groq returns wav');
+    assert.equal(audioFrames[0].mimeType, 'audio/mpeg', 'the English reply is Edge mp3, not Groq wav');
     assert.equal(audioFrames.at(-1).last, true, 'the last frame closes the line');
-    // Edge warms up with a 'Hi.' while the model thinks: only reply
-    // requests count here.
-    assert.equal(edgeRequests.filter((r) => r.text !== 'Hi.').length, 0, 'Edge must not be asked for an English reply when Groq answers');
+    const replyEdge = edgeRequests.filter((r) => r.text !== 'Hi.');
+    assert.ok(replyEdge.some((r) => r.text === 'Sure, I am on it.'), 'Edge speaks the English reply');
+    assert.ok(replyEdge.every((r) => r.voice === 'en-US-AndrewMultilingualNeural'), 'one voice: Andrew');
     await waitFor(() => frames.slice(frames.indexOf(reply)).some((f) => f.type === 'state' && f.state === 'listening'), 'back to listening');
   } finally {
     close();
@@ -304,7 +317,7 @@ test('call: a Hindi reply never calls Groq — Edge speaks it', async () => {
   }
 });
 
-test('call: a long English reply is chunked (<=200 each), in order, exactly once', async () => {
+test('call: a long English reply is spoken by Edge in order, exactly once — Groq never called', async () => {
   G.resetGroqTtsUsage();
   groqRequests.length = 0;
   edgeRequests.length = 0;
@@ -319,20 +332,20 @@ test('call: a long English reply is chunked (<=200 each), in order, exactly once
     assert.ok(captions.length >= 1);
     // The caption is the full reply, once (first sentence + rest, one lineId).
     assert.equal(new Set(captions.map((f) => f.lineId)).size, 1, 'one line, one lineId');
-    assert.ok(groqRequests.length >= 2, `a ${LONG_REPLY.length}-char reply needs several Groq requests, got ${groqRequests.length}`);
-    for (const r of groqRequests) assert.ok(r.input.length <= 200, `Groq input over 200 chars: ${r.input.length}`);
-    assert.equal(groqRequests.map((r) => r.input).join(' '), LONG_REPLY, 'the chunks, in order, are the whole reply — nothing lost, nothing repeated');
+    assert.equal(groqRequests.length, 0, `Groq TTS is disabled on calls, got ${groqRequests.length} requests`);
     const audioFrames = frames.filter((f) => f.type === 'audio');
-    assert.equal(audioFrames.length, groqRequests.length, 'one audio frame per Groq chunk, in order');
-    assert.ok(audioFrames.every((f) => f.mimeType === 'audio/wav'));
-    // part/last restart per speak() call: the streamed first sentence is one
-    // chunk (part 0, last), the rest is two chunks (part 0, part 1 last).
+    assert.ok(audioFrames.length >= 2, 'audio must arrive for the line');
+    assert.ok(audioFrames.every((f) => f.mimeType === 'audio/mpeg'), 'all Edge mp3');
+    // part/last per speak() call: the streamed first sentence is one piece
+    // (part 0, last), the rest is two pieces (part 0, part 1 last).
     assert.deepEqual(
       audioFrames.map((f) => [f.part, f.last]),
       [[0, true], [0, false], [1, true]],
       'frames in order, each speak() call closed by its own last frame',
     );
-    assert.equal(edgeRequests.filter((r) => r.text !== 'Hi.').length, 0, 'no Edge fallback while Groq answers');
+    const replyEdge = edgeRequests.filter((r) => r.text !== 'Hi.');
+    assert.ok(replyEdge.length >= 1, 'Edge speaks the long reply');
+    assert.ok(replyEdge.every((r) => r.voice === 'en-US-AndrewMultilingualNeural'), 'one voice for the whole reply: Andrew');
   } finally {
     close();
   }
@@ -365,7 +378,7 @@ test('call: at the daily cap, an English reply falls back to Edge (never hard-fa
   }
 });
 
-test('call: a voice the user picked is never swapped for Troy', async () => {
+test('call: a voice the user picked is never swapped', async () => {
   G.resetGroqTtsUsage();
   groqRequests.length = 0;
   edgeRequests.length = 0;
@@ -385,20 +398,15 @@ test('call: a voice the user picked is never swapped for Troy', async () => {
   }
 });
 
-test('call: Groq failing mid-reply never leaves half a line — Edge speaks the whole line', async () => {
+test('call: Groq failing is irrelevant on calls — English replies never call Groq, Edge speaks the whole line', async () => {
   G.resetGroqTtsUsage();
   groqRequests.length = 0;
   edgeRequests.length = 0;
-  // The first sentence answers, the rest's first chunk answers, the
-  // rest's second chunk fails: the partial Groq audio for the rest must be
-  // dropped, not played, and Edge must speak the whole rest instead.
-  let calls = 0;
+  // Groq down entirely: the call must not notice — it never asks Groq.
   G.setGroqTtsFetch(async (url, opts) => {
     const body = JSON.parse(String(opts?.body ?? '{}'));
     groqRequests.push({ url, ...body });
-    calls += 1;
-    if (calls >= 3) return { ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) };
-    return { ok: true, status: 200, headers: { get: () => 'audio/wav' }, arrayBuffer: async () => Buffer.alloc(4000, 7) };
+    return { ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) };
   });
   const { ws, frames, close } = await openCall();
   try {
@@ -406,14 +414,14 @@ test('call: Groq failing mid-reply never leaves half a line — Edge speaks the 
     const captions = await waitFor(() => {
       const got = frames.filter((f) => f.type === 'caption' && f.role === 'assistant');
       return got.map((f) => f.text).join(' ') === LONG_REPLY ? got : null;
-    }, 'full long reply captioned after the Groq failure');
+    }, 'full long reply captioned despite the Groq failure');
     assert.ok(captions.length >= 1);
+    assert.equal(groqRequests.length, 0, 'Groq is never called on a call, even when it would fail');
     const audioFrames = frames.filter((f) => f.type === 'audio');
     assert.ok(audioFrames.length >= 2, 'audio must arrive for the line');
-    assert.equal(audioFrames[0].mimeType, 'audio/wav', 'the first sentence already spoke fully via Groq');
-    assert.ok(audioFrames.slice(1).every((f) => f.mimeType === 'audio/mpeg'), 'the rest is Edge mp3: the partial Groq audio for the rest was dropped, never played');
+    assert.ok(audioFrames.every((f) => f.mimeType === 'audio/mpeg'), 'the whole line is Edge mp3');
     const replyEdge = edgeRequests.filter((r) => r.text !== 'Hi.');
-    assert.ok(replyEdge.length >= 1, 'Edge speaks the rest after the Groq failure');
+    assert.ok(replyEdge.length >= 1, 'Edge speaks the whole line');
   } finally {
     close();
     G.setGroqTtsFetch(async (url, opts) => {

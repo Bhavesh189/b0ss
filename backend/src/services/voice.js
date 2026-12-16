@@ -12,7 +12,6 @@
 import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
 import { edgeConfigured, edgeSpeech, edgeSpeechHedged, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
-import { groqTtsAvailable, groqSpeech, chunkForGroqTts, GROQ_TTS_VOICE } from './groqTts.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -597,6 +596,10 @@ export function attachVoiceServer(httpServer) {
     let eotCap = false; // client sends {type:'eot'} when the user finished a turn (server STT)
     let speaking = null; // { done: () => void } while B0SS is talking
     let turnSeq = 0; // newest user turn; older in-flight replies are dropped
+    // One voice for the whole call: the first Edge voice that speaks locks
+    // in (Andrew normally; Brian if Andrew hard-failed — see edgeVoice.js).
+    // Without this, every speak() re-decided and the voice flipped per turn.
+    const callEdgeState = { voice: null };
     const spokenLines = []; // recent B0SS lines, for echo detection
     const history = [];
 
@@ -614,7 +617,7 @@ export function attachVoiceServer(httpServer) {
      * a superseded reply is never saved (the ~1 ms window between the
      * caller's staleness check and the write is closed here, at the write).
      */
-    async function saveToChat(role, content, { isStale = null } = {}) {
+    async function saveToChat(role, content, { isStale = null, lineId = null } = {}) {
       if (!content || !authed) return null;
       try {
         const { addMessage, touchChat, createChat } = await import('./chats.js');
@@ -631,7 +634,9 @@ export function attachVoiceServer(httpServer) {
         // the imports above were loading. (A turn that arrives during the
         // write itself is caught by the caller's post-save check + rollback.)
         if (isStale?.()) return null;
-        const message = await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId } });
+        // lineId: the spoken line this saved copy is, so the client matches
+        // it to the line it already typed live (by id, not by text prefix).
+        const message = await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId, ...(lineId ? { lineId } : {}) } });
         if (role === 'assistant') await touchChat(authed.userId, chatId, { preview: content.replace(/\s+/g, ' ').trim().slice(0, 120) });
         return message;
       } catch (err) {
@@ -752,8 +757,13 @@ export function attachVoiceServer(httpServer) {
             await userData(authed.userId).calls.patch(callId, { openingSpoken: true }).catch(() => {});
             busy = true;
             history.push({ role: 'assistant', text: call.opening, at: new Date().toISOString() });
-            await saveToChat('assistant', call.opening);
-            await speak(call.opening);
+            // Caption first, save second (same as respond()): the live line
+            // exists before the saved copy arrives. A fresh lineId per
+            // spoken line — a shared constant made the client merge/suppress
+            // distinct lines that happened to reuse it.
+            const openingLineId = id('line');
+            await speak(call.opening, { lineId: openingLineId });
+            await saveToChat('assistant', call.opening, { lineId: openingLineId });
             busy = false;
           }
           send({ type: 'state', state: 'listening' });
@@ -767,7 +777,13 @@ export function attachVoiceServer(httpServer) {
       // Voice picked on the call screen: from the next spoken reply on
       if (msg.type === 'voice') {
         const next = msg.voiceId == null ? null : String(msg.voiceId).slice(0, 200);
-        if (next === null || /^(device|kokoro|piper|edge):/.test(next)) voiceId = next;
+        if (next === null || /^(device|kokoro|piper|edge):/.test(next)) {
+          voiceId = next;
+          // The user picked a voice: drop the per-call Edge lock so the
+          // pick speaks next — a Brian lock from an earlier Andrew failure
+          // must never swap away a voice the user just chose.
+          callEdgeState.voice = null;
+        }
         return;
       }
       if (msg.type === 'mute') {
@@ -800,7 +816,7 @@ export function attachVoiceServer(httpServer) {
         warmEdgeVoice({ minGapMs: 0 });
         const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
         const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
-        const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang }).catch(() => null);
+        const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang, mimeType: typeof msg.mimeType === 'string' ? msg.mimeType.slice(0, 80) : null }).catch(() => null);
         // Whisper's text in another language than the live bubble showed: keep the live words
         const heardText = heard?.text || null;
         const text = heardText || live ? pickFinalText({ final: heardText, live }) : null;
@@ -841,7 +857,7 @@ export function attachVoiceServer(httpServer) {
     });
 
     /** Whole-utterance STT: exactly what was said, in the language and script spoken. */
-    async function transcribe(chunk, { language = null, live = '', liveLang = null } = {}) {
+    async function transcribe(chunk, { language = null, live = '', liveLang = null, mimeType = null } = {}) {
       // The style prompt follows the language actually being spoken on THIS
       // turn (the live bubble's words), not the previous turn's language and
       // not only the account language: once the user switches to English,
@@ -852,7 +868,10 @@ export function attachVoiceServer(httpServer) {
       // transcript whose script contradicts Whisper's own detection.
       const hint = promptLanguageFromLive(live, liveLang);
       const promptLanguage = hint ?? ((lang.code && lang.code !== 'en') ? lang.code : (userLanguage ?? lang.code));
-      const out = await transcribeAudio(chunk, { mimeType: 'audio/webm', userLanguage: promptLanguage, userName, language, turnHint: hint });
+      // The recorder's real format rides the eot frame (Safari: audio/mp4);
+      // transcribeAudio also sniffs the container bytes, so an mp4 is never
+      // handed to Whisper as webm.
+      const out = await transcribeAudio(chunk, { mimeType: mimeType || 'audio/webm', userLanguage: promptLanguage, userName, language, turnHint: hint });
       if (out?.error) {
         // Groq down or both free models used up: after two misses in a row the
         // client listens with the browser's recogniser for the rest of the call.
@@ -892,7 +911,7 @@ export function attachVoiceServer(httpServer) {
      * client types one reply as one line (the first sentence and the rest
      * arrive as two captions for the same turn) and never re-types it.
      */
-    async function speak(text, { langCode = lang.code, isStale = null, lineId = null } = {}) {
+    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null } = {}) {
       const stale = () => isStale?.() ?? false;
       if (stale()) return { interrupted: true, sent: false };
       const lineUid = lineId ?? id('line');
@@ -908,39 +927,19 @@ export function attachVoiceServer(httpServer) {
       let sent = false; // any caption or audio frame went out for this line
       let ttsPath = null; // { provider, voice } of the voice that spoke this line (logged below, no text)
       try {
-        const v = voiceForLanguage(voiceId, langCode);
+        // The turn's voice, decided ONCE by the caller (respond() pins it
+        // after the turn's language is fixed): both the first sentence and
+        // the rest use it, never a fresh pick per speak() call.
+        const effVoiceId = turnVoiceId ?? voiceId;
+        const v = voiceForLanguage(effVoiceId, langCode);
         // Only the spoken version drops links, code and symbols; the caption keeps all.
         const say = speakable(text, langCode).slice(0, LIMITS.ttsChars);
-        const edge = edgeVoiceFor(voiceId);
-        // Groq Troy speaks English replies when the user picked no voice
-        // (Bhavesh, 2026-12-07 19:32 IST): Groq TTS is English + Arabic
-        // only, so Hindi/Hinglish stay on Edge Andrew/Brian, and a voice
-        // the user picked in Settings is never swapped. Replies over 200
-        // chars are chunked at sentence boundaries and spoken in order.
-        // A chunk that fails drops the partial Groq audio and Edge speaks
-        // the whole line instead — a line is never half Troy, half Andrew.
+        const edge = edgeVoiceFor(effVoiceId);
+        // Groq Troy is DISABLED on calls (callfix-v2): Bhavesh's fixed voice
+        // is Andrew, and Troy only fired on English turns via per-turn
+        // language detection, flipping the voice mid-conversation. The
+        // groqTts module itself stays intact for any future use.
         let groqSpoke = false;
-        if (langCode === 'en' && !voiceId && say && groqTtsAvailable()) {
-          const chunks = chunkForGroqTts(say);
-          const audios = [];
-          for (const chunk of chunks) {
-            if (stale()) return { interrupted: true, sent };
-            const audio = await groqSpeech(chunk, { timeoutMs: 15000 });
-            if (!audio) break;
-            audios.push(audio);
-          }
-          if (audios.length === chunks.length && audios.length > 0) {
-            groqSpoke = true;
-            sent = true;
-            for (const audio of audios) audioBytesSent += audio.buffer.length;
-            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
-            audios.forEach((audio, i) => send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: i, last: i === audios.length - 1, lineId: lineUid }));
-            sentAudio = true;
-            ttsPath = { provider: 'groq-tts', voice: GROQ_TTS_VOICE };
-          } else if (audios.length > 0) {
-            logger.debug({ provider: 'groq-tts', chunks: audios.length, of: chunks.length }, 'groq tts partial, falling back to edge');
-          }
-        }
         if (!groqSpoke && edge && say) {
           // B0SS's default voice (Andrew Multilingual). The first sentence is made
           // on its own so B0SS starts talking sooner; the rest follows while it
@@ -954,7 +953,10 @@ export function attachVoiceServer(httpServer) {
           // fell back to the browser voice (live call, 2026-12-07).
           // Hedged: if the default voice is slow on Microsoft's side, the backup
           // voice (Brian) answers instead (Bhavesh, 2026-12-07 16:03 IST).
-          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+          // An explicitly picked Edge voice (even Andrew himself) is never
+          // swapped for Brian; only the platform default may fall back.
+          const userPickedEdge = String(effVoiceId ?? '').startsWith(EDGE_VOICE_PREFIX);
+          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000), callState: callEdgeState, allowFallback: !userPickedEdge });
           if (!audio && !stale() && Date.now() - startedAt < 12000) {
             // The Edge service sometimes closes the connection before any
             // audio (close 1006, live 2026-12-07): a fresh connection
@@ -963,7 +965,7 @@ export function attachVoiceServer(httpServer) {
             // the gate is 12 s, not 5 s - but after a slow timeout the
             // service is slow, not flaky, and the user should not wait
             // twice, so a failure past 12 s is not retried.
-            audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) });
+            audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), callState: callEdgeState, allowFallback: !userPickedEdge });
           }
           if (stale()) return { interrupted: true, sent };
           if (audio) {
@@ -1104,16 +1106,21 @@ export function attachVoiceServer(httpServer) {
      */
     async function runVoiceCommand(command, turnLang, isStale = null) {
       const code = turnLang.code;
+      const turnVoiceId = voiceForLanguage(voiceId, code);
       const speakAndSave = async (line) => {
+        // Caption first, save second: the live line exists before the saved
+        // copy can arrive, so the saved copy never animates (see respond()).
+        const lineId = id('line');
         history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
-        const saved = await saveToChat('assistant', line);
-        await speak(line, { langCode: code, isStale });
+        await speak(line, { langCode: code, isStale, lineId, voiceId: turnVoiceId });
+        const saved = await saveToChat('assistant', line, { lineId });
         return saved;
       };
       if (command.kind === 'hangup') {
         const line = callLine('bye', code);
-        await saveToChat('assistant', line);
-        await hangUp('user_asked', line, code);
+        const lineId = id('line');
+        await hangUp('user_asked', line, code, { lineId });
+        await saveToChat('assistant', line, { lineId });
         return true;
       }
       if (command.kind === 'mute') {
@@ -1172,14 +1179,18 @@ export function attachVoiceServer(httpServer) {
     // (passed in), not the shared `lang`: a newer turn may have flipped that
     // while this call was hanging up. Idle hang-ups pass nothing and use the
     // current language, which is the user's latest one.
-    async function hangUp(reason, line, langCode = lang.code, { speakLine = line } = {}) {
+    async function hangUp(reason, line, langCode = lang.code, { speakLine = line, lineId = null } = {}) {
       idle?.stop();
       busy = true;
       if (line) {
         history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
         // The goodbye may already have been spoken (streamed first sentence):
         // speakLine is only the part not yet heard, or null when it all was.
-        if (speakLine) await speak(speakLine, { langCode });
+        // lineId keeps the goodbye on the same live line as the reply (no
+        // remount at 0). Idle lines get a fresh id each (see idleCheckIn /
+        // idleHangup): sharing one id merged the check-in and the goodbye
+        // into a single client line and suppressed the second as a repeat.
+        if (speakLine) await speak(speakLine, { langCode, lineId });
       }
       await saveCallSummary().catch(() => {});
       await userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
@@ -1194,7 +1205,7 @@ export function attachVoiceServer(httpServer) {
       busy = true;
       const line = callLine('checkIn', lang.code);
       history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
-      await speak(line);
+      await speak(line, { lineId: id('line') });
       busy = false;
       send({ type: 'state', state: 'listening' });
       if (!muted && !held) idle?.start(); // now counting down to the hang-up
@@ -1202,14 +1213,17 @@ export function attachVoiceServer(httpServer) {
 
     async function idleHangup() {
       if (busy || muted || held || speaking || ws.readyState !== 1) return;
-      await hangUp('idle', callLine('idleBye', lang.code));
+      await hangUp('idle', callLine('idleBye', lang.code), lang.code, { lineId: id('line') });
     }
 
     async function respond(text, { sttLang = null } = {}) {
       const myTurn = ++turnSeq;
       // One spoken reply, one line on the screen: the streamed first sentence
       // and the rest share this id, so the client types one line, never two.
-      const lineId = `turn-${myTurn}`;
+      // Globally unique, not turn-N: turn numbers restart every call, so a
+      // later call's turn-1 collided with an earlier call's saved turn-1 in
+      // the same hunt and the client hid/matched the wrong reply.
+      const lineId = id('line');
       // A newer turn arrived: this one answers nothing (the newer turn answers both).
       const isStale = () => myTurn !== turnSeq;
       idle?.userSpoke();
@@ -1296,6 +1310,9 @@ export function attachVoiceServer(httpServer) {
       // model time instead of after the whole reply.
       let firstSentence = '';
       let preSpeak = null;
+      // The turn's voice, decided ONCE here: both the first sentence and
+      // the rest speak with it — no re-decision per speak() call.
+      const turnVoiceId = voiceForLanguage(voiceId, turnLang.code);
       const { reply, action, card } = await voiceReply({
         history: [...chatContext, ...history],
         text,
@@ -1308,7 +1325,7 @@ export function attachVoiceServer(httpServer) {
         onSentence: (sentence) => {
           if (!preSpeak && !isStale()) {
             firstSentence = sentence;
-            preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId });
+            preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId });
           }
         },
       });
@@ -1317,43 +1334,53 @@ export function attachVoiceServer(httpServer) {
       // Let the pre-spoken first sentence finish before anything else
       // speaks, so the goodbye (or the rest of the reply) never overlaps it.
       const pre = preSpeak ? await preSpeak : null;
-      if (isStale()) return;
+      if (isStale()) {
+        // Barge-in after the first sentence went out: the user heard part
+        // of this reply, so it is saved (whole, as generated) and kept in
+        // history — never silently dropped as if it was never said. Only
+        // a reply with no frame sent is dropped for the newer turn.
+        if (pre?.sent) {
+          history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });
+          await saveToChat('assistant', reply, { lineId });
+        }
+        return;
+      }
       // Card tools: put the secure card on screen (call view + approvals).
       if (card) send({ type: 'card', card });
       if (action === 'end_call') {
-        await saveToChat('assistant', reply);
-        // The goodbye's first sentence may already have been spoken while
-        // streaming: hang up speaking only the part not yet heard, never
-        // the whole goodbye a second time.
+        // Speak before saving (same as the normal path): the live line
+        // exists before the saved copy arrives, so a short goodbye never
+        // types once in the bubble and again as the live line.
         const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
-        await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply });
+        await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply, lineId });
+        await saveToChat('assistant', reply, { lineId });
         return;
       }
-      // A newer turn may have arrived while the reply was being made or
-      // saved: it answers both, so this one is never pushed, saved or spoken.
-      // The save and the speak are both guarded, and a reply that went stale
-      // in between — saved, but never spoken — is rolled back here, so the
-      // hunt never keeps a reply the user never heard.
-      if (isStale()) return;
+      // Speak BEFORE saving: the caption (live line) exists before the saved
+      // copy can arrive, so the saved copy never animates a second pass
+      // (the no-caption-1 path: short / single-sentence replies used to be
+      // saved first and typed, then the caption typed them again). A reply
+      // that went stale before a single frame went out is never saved; one
+      // the user heard (even partly) is saved, so the hunt keeps it.
       const entry = { role: 'assistant', text: reply, at: new Date().toISOString() };
       history.push(entry);
-      const saved = await saveToChat('assistant', reply, { isStale });
-      if (isStale()) {
-        await rollbackUnspoken(entry, saved);
-        return;
-      }
       // The first sentence already went out: speak only the rest of the reply.
       const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
-      const said = rest ? await speak(rest, { langCode: turnLang.code, isStale, lineId }) : pre;
+      const said = rest ? await speak(rest, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId }) : pre;
       const anySent = Boolean(pre?.sent) || Boolean(said?.sent);
       if (isStale() && !anySent) {
-        // Superseded while speaking, before a single caption or audio frame
-        // went out: same rollback. A reply the user heard (even partly,
-        // before barging in) stays in the hunt.
+        history.splice(history.indexOf(entry), 1);
+        return;
+      }
+      // A reply any frame of which was sent is heard (at least partly):
+      // save it even if a newer turn arrived meanwhile. rollbackUnspoken
+      // is only for a reply that never went out at all.
+      const saved = await saveToChat('assistant', reply, { isStale: anySent ? null : isStale, lineId });
+      if (isStale() && !anySent) {
         await rollbackUnspoken(entry, saved);
         return;
       }
-      if (isStale()) return; // cut off and already answering something newer
+      if (isStale()) return; // heard + saved; the newer turn owns the screen now
       // Persist the transcript on the call record, with the audio proof for
       // this call (bytes sent, fallbacks, client playback failures).
       await userData(authed.userId).calls.patch(callId, { transcript: history, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});

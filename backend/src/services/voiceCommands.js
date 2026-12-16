@@ -28,7 +28,10 @@ export function normalizeCommand(text) {
   return String(text ?? '')
     .toLowerCase()
     .replace(/[०-९]/g, (d) => DEVANAGARI_DIGITS[d])
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    // \p{M} (combining marks) must stay: without it Devanagari vowel signs
+    // and the virama are stripped ("कॉल" -> "कल", "बाय" -> "बय") and no
+    // Devanagari phrase can ever match.
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -193,22 +196,51 @@ export function parseVoiceCommand(text, { now = new Date() } = {}) {
   // Hang up: "call kaat de", "rakh de", "bye", "hang up" — the whole turn,
   // or a short turn built around one of those phrases. A turn that merely
   // mentions the words ("bye ke baad kya hota hai") is talk, not a hang-up.
+  // Devanagari variants included (कॉल काट दो, रख दो, बाय, अलविदा).
+  //
+  // Object guard: "hunt band karo" / "scan khatam karo" stop the HUNT, not
+  // the call — a stop-verb with a non-call object is never a hang-up (the
+  // LLM handles it). Question guard: "bye ka matlab kya hai" asks ABOUT
+  // bye; it does not say it. Both guards only spare the loose patterns —
+  // an explicit "call kaat de" still hangs up.
+  const callObject = /\b(call|phone)\b/.test(norm) || /(कॉल|फोन)/.test(norm);
+  const otherObject =
+    /\b(hunt|scan|scanning|recon|report|task|job|kaam|work|music|gaana|video|recording|timer|alarm|mic|speaker|camera|screen|app|program|target|test|testing|search|download|upload)\b/.test(norm) ||
+    /(हंट|स्कैन|रिपोर्ट|काम|माइक|वीडियो|रिकॉर्डिंग)/.test(norm);
+  const aboutWords =
+    /\b(matlab|meaning|means|mean|kyun|kyu|kaise|kya hota|what|why|how|baad|ke baare|bare mein)\b/.test(norm) ||
+    /(मतलब|क्यों|कैसे|क्या होता|बारे)/.test(norm);
+  const looseStop = !otherObject || callObject;
   if (
     short &&
     (/\b(call|phone)\s+(kaat|cut|end|band|khatam)\b/.test(norm) ||
-      /\b(kaat de|cut kar do|cut karo|end kar do|end karo|khatam kar do|band kar do)\b/.test(norm) ||
-      /\b(phone\s+)?rakh\s+de\b/.test(norm) ||
-      /\bhang\s*up\b/.test(norm) ||
+      (looseStop && /\b(kaat de|kaat do|cut kar do|cut karo|end kar do|end karo|khatam kar do|band kar do|disconnect kar do|disconnect karo)\b/.test(norm)) ||
+      // "band karo" / "khatam karo" hang up — unless it is the mic ("mera mic
+      // band karo" is mute, not a hang-up) or another object ("hunt band karo").
+      (looseStop && /\b(khatam|band)\s+karo\b/.test(norm) && !/\bmic\b/.test(norm)) ||
+      // "rakh do" hangs up — unless it is a hold ("hold pe rakh do").
+      (/\b(phone\s+)?rakh\s+(de|do)\b/.test(norm) && !/\bhold\b/.test(norm) && !/होल्ड/.test(norm) && looseStop) ||
+      (looseStop && /\bhang\s*up\b/.test(norm)) ||
       /\bend\s+(the\s+)?call\b/.test(norm) ||
-      /^(ok|okay|theek hai|accha|chalo|alright)?\s*(bye+|goodbye)(\s+(thanks|thank you|shukriya|yaar|bhai))?[.! ]*$/.test(norm))
+      // Unanchored "bye" in a short turn ("bye yaar", "chalo bye") — but a
+      // turn talking about bye ("bye ka matlab", "bye ke baad kya hota
+      // hai") is talk, however short.
+      (words.length <= 4 && !aboutWords && /\bbye+\b/.test(norm)) ||
+      /^(ok|okay|theek hai|accha|chalo|alright)?\s*(bye+|goodbye|बाय|अलविदा)(\s+(thanks|thank you|shukriya|yaar|bhai))?[.! ]*$/.test(norm) ||
+      /(कॉल|फोन)\s*(काट|काटो|बंद|खत्म|खतम|डिस्कनेक्ट)/.test(norm) ||
+      (looseStop && /रख\s*(दो|दे)/.test(norm) && !/होल्ड/.test(norm)) ||
+      // Devanagari stop-verbs with no call object: "बंद करो" hangs up,
+      // "हंट बंद करो" does not (object guard above).
+      (looseStop && /(बंद|खत्म|खतम)\s*(करो|कर दो|कर दे)/.test(norm)) ||
+      (!aboutWords && /^(बाय|अलविदा)(\s|$)/.test(norm)))
   ) {
     return { kind: 'hangup' };
   }
   // Mute / unmute.
-  if (short && (/\bmute\b/.test(norm) || /\bmic\s+(band|off|mute)\b/.test(norm))) return { kind: 'mute' };
+  if (short && (/\bmute\b/.test(norm) || /\bmic\s+(band|off|mute)\b/.test(norm) || /माइक\s*(बंद|ऑफ)/.test(norm))) return { kind: 'mute' };
   if (short && (/\bunmute\b/.test(norm) || /\bmic\s+(on|chalu|start|wapas)\b/.test(norm))) return { kind: 'unmute' };
   // Hold / resume.
-  if (short && (/\bhold\b/.test(norm) || /\bruk\s+(jao|ja)\b/.test(norm) || /\bek\s+minute\s+ruk\b/.test(norm))) return { kind: 'hold' };
+  if (short && (/\bhold\b/.test(norm) || /होल्ड/.test(norm) || /\bruk\s+(jao|ja)\b/.test(norm) || /\bek\s+minute\s+ruk\b/.test(norm))) return { kind: 'hold' };
   if (short && (/\bresume\b/.test(norm) || /\bwapas\s+(aao|aa jao|aao)\b/.test(norm) || /\bcontinue\b/.test(norm) || /\bhold\s+hata/.test(norm))) {
     return { kind: 'resume' };
   }

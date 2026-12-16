@@ -36,6 +36,12 @@ test('the same utterance twice is one turn; a real follow-up is not', () => {
   // A real next turn in another language (after B0SS answered) is never dropped
   assert.equal(isDuplicateTurn({ text: 'मेरे टारगेट का स्कैन शुरू करो', at }, { text: 'accha theek hai, aur kya mila', at: at + 2500 }), false);
   assert.equal(isDuplicateTurn({ text: 'मेरे टारगेट का स्कैन शुरू करो', at, answered: true }, { text: 'accha theek hai, aur kya mila', at: at + 800 }), false);
+  // callfix-v2: an identical repeat is only a duplicate while the previous
+  // turn is still unanswered — once B0SS answered it, saying the same words
+  // again is a new turn, not a resend.
+  assert.equal(isDuplicateTurn({ text: 'haan', at, answered: true }, { text: 'haan', at: at + 900 }), false, 'answered: the same "haan" again goes through');
+  assert.equal(isDuplicateTurn({ text: 'haan', at, answered: false }, { text: 'haan', at: at + 900 }), true, 'unanswered: the same "haan" twice is one turn');
+  assert.equal(isDuplicateTurn({ text: 'scan example.com', at, answered: true }, { text: 'scan example.com', at: at + 900 }), false, 'answered: a repeated question goes through');
 });
 
 test('Whisper hint: his first name and the B0SS words', () => {

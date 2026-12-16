@@ -72,72 +72,53 @@ export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = '
 }
 
 /**
- * Speak with the default voice, but never leave a call silent because
- * Microsoft's side is slow for that one voice (live, 2026-12-07: Andrew
- * returned 502 after ~12 s / took 15 s, while Brian and Madhur answered in
- * ~3 s from the same server). Bhavesh's call (2026-12-07 16:03 IST): Andrew
- * stays the default; when it is slow, Brian speaks instead.
+ * Speak with the default voice, one voice per call (Bhavesh, 2026-12-07:
+ * his fixed voice is Andrew Multilingual; the voice kept changing every
+ * turn). The old parallel hedge race is gone: Andrew is tried ALONE with
+ * the full timeout; only on a hard failure (null / 502 / timeout / empty)
+ * is Brian tried ONCE, sequentially. The fallback is sticky PER CALL via
+ * `callState` ({ voice: null } held by the caller for one call): once a
+ * voice has spoken for a call, that call stays on it; Andrew is retried
+ * only on the next call. There is no global hold window any more — the
+ * old 10-minute fallbackUntil flipped the order back and forth and made
+ * the voice oscillate. EDGE_TTS_HEDGE_MS is deprecated and ignored.
  *
- * How: the default voice starts first. If it has no audio after
- * EDGE_TTS_HEDGE_MS (or fails sooner), the backup voice is asked in parallel
- * and whichever audio arrives first is used. When the backup wins, the next
- * EDGE_FALLBACK_HOLD_MS (10 min) start with the backup first (the default
- * still races as the hedge), so a struggling voice does not add a delay to
- * every reply; a default-voice win closes that window again.
- *
- * Only the platform default voice is hedged; a voice the user picked
+ * Only the platform default voice falls back; a voice the user picked
  * themselves is never swapped. Returns { buffer, mimeType, voice } or null.
  */
-export const EDGE_FALLBACK_HOLD_MS = 10 * 60 * 1000;
-let fallbackUntil = 0;
-export function resetEdgeFallback() {
-  fallbackUntil = 0;
-}
-export const edgeFallbackActive = () => Date.now() < fallbackUntil;
+export const EDGE_FALLBACK_HOLD_MS = 10 * 60 * 1000; // kept for compat; no longer used
+/** @deprecated The global fallback hold is gone (per-call stickiness replaced it). Always false. */
+export function resetEdgeFallback() {}
+/** @deprecated The global fallback hold is gone. Always false. */
+export const edgeFallbackActive = () => false;
 
-export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS } = {}) {
+export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true } = {}) {
   const primary = config.EDGE_TTS_VOICE;
   const backup = config.EDGE_TTS_FALLBACK_VOICE;
-  if (voice !== primary || !backup || backup === primary) {
+  // A voice the user picked is never swapped (allowFallback:false — even
+  // when the pick IS Andrew), and a call already locked to one voice stays
+  // on it: a later failure of the locked voice returns null (the client
+  // device caption speaks that line), never a cross-fallback to the other
+  // server voice mid-call.
+  if (!allowFallback || voice !== primary || !backup || backup === primary) {
     const audio = await edgeSpeech(text, { voice, lang, timeoutMs });
     return audio ? { ...audio, voice } : null;
   }
-  const order = edgeFallbackActive() ? [backup, primary] : [primary, backup];
-  const hedgeMs = Math.max(0, Number(config.EDGE_TTS_HEDGE_MS) || 0);
-
-  return new Promise((resolve) => {
-    let done = false;
-    let pending = 0;
-    let second = false;
-    const finish = (audio, used) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      if (audio && used === backup) {
-        fallbackUntil = Date.now() + EDGE_FALLBACK_HOLD_MS;
-        logger.info({ primary, backup }, 'edge tts: default voice slow, backup voice spoke');
-      } else if (audio && used === primary) {
-        fallbackUntil = 0;
-      }
-      resolve(audio ? { ...audio, voice: used } : null);
-    };
-    const run = (v) => {
-      pending += 1;
-      edgeSpeech(text, { voice: v, lang, timeoutMs })
-        .catch(() => null)
-        .then((audio) => {
-          pending -= 1;
-          if (audio) return finish(audio, v);
-          if (!second) startSecond(); // the first voice failed early: ask the other now
-          else if (pending === 0) finish(null);
-        });
-    };
-    const startSecond = () => {
-      if (second || done) return;
-      second = true;
-      run(order[1]);
-    };
-    const timer = setTimeout(startSecond, hedgeMs);
-    run(order[0]);
-  });
+  if (callState?.voice) {
+    const audio = await edgeSpeech(text, { voice: callState.voice, lang, timeoutMs });
+    return audio ? { ...audio, voice: callState.voice } : null;
+  }
+  // Andrew alone, full timeout. Only a hard failure tries Brian once.
+  const first = await edgeSpeech(text, { voice: primary, lang, timeoutMs });
+  if (first) {
+    if (callState) callState.voice = primary;
+    return { ...first, voice: primary };
+  }
+  const second = await edgeSpeech(text, { voice: backup, lang, timeoutMs });
+  if (second) {
+    if (callState) callState.voice = backup;
+    logger.info({ primary, backup }, 'edge tts: default voice failed, backup voice spoke (locked for this call)');
+    return { ...second, voice: backup };
+  }
+  return null;
 }

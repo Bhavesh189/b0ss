@@ -86,7 +86,10 @@ export function isDuplicateTurn(previous, next) {
   const a = normalizeSpeech(previous.text);
   const b = normalizeSpeech(next.text);
   if (!a || !b) return false;
-  if (a === b) return true;
+  // A legit repeat ("haan" again, the same question restated) is only a
+  // duplicate while the previous turn is still unanswered; once B0SS has
+  // answered it, saying the same words again is a new turn.
+  if (a === b) return !previous.answered;
   if (!previous.answered && a.length >= 6 && b.length >= 6 && (a.includes(b) || b.includes(a))) return true;
   const sa = scriptOf(previous.text);
   const sb = scriptOf(next.text);

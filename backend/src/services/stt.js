@@ -287,9 +287,28 @@ export function pickFinalText({ final, live }) {
   return f;
 }
 
+/**
+ * The audio container a recording really is, from its magic bytes — Safari's
+ * MediaRecorder writes MP4 (ftyp box), Chrome WebM (EBML), Firefox Ogg.
+ * The bytes win over any declared mime: handing Whisper an mp4 named
+ * turn.webm (the old hardcoded 'audio/webm') made Safari turns fail or
+ * transcribe as garbage. Falls back to a sane declared audio mime, else webm.
+ */
+export function sniffAudioMimeType(buffer, declared = null) {
+  const b = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? []);
+  if (b.length >= 12 && b.toString('latin1', 4, 8) === 'ftyp') return 'audio/mp4';
+  if (b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'audio/webm';
+  if (b.length >= 4 && b.toString('latin1', 0, 4) === 'OggS') return 'audio/ogg';
+  if (b.length >= 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WAVE') return 'audio/wav';
+  const d = String(declared ?? '').toLowerCase().split(';')[0].trim();
+  if (/^audio\/(mp4|m4a|x-m4a|webm|ogg|wav|x-wav|mpeg|mp3)$/.test(d)) return d === 'audio/mpeg' || d === 'audio/mp3' ? 'audio/mpeg' : d;
+  return 'audio/webm';
+}
+
 export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '', language = null, turnHint = null } = {}) {
   const provider = sttProvider();
   if (!provider || !buffer?.length) return null;
+  mimeType = sniffAudioMimeType(buffer, mimeType);
   if (provider === 'legacy') {
     const res = await fetch(`${config.STT_URL.replace(/\/$/, '')}/transcribe`, {
       method: 'POST',

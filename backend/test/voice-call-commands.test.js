@@ -79,7 +79,23 @@ test('parseVoiceCommand: hang-up phrasings, loose but not chat about bye', () =>
   for (const phrase of ['call kaat de', 'call kaat de yaar', 'Call cut karo yaar', 'okay bye', 'bye, thanks', 'phone rakh de', 'rakh de', 'please hang up', 'call end karo', 'goodbye']) {
     assert.equal(parseVoiceCommand(phrase)?.kind, 'hangup', phrase);
   }
+  // callfix-v2: Devanagari variants, "rakh do" / "khatam karo" / "band karo"
+  // / "disconnect karo", and unanchored bye in a short turn.
+  for (const phrase of ['rakh do', 'phone rakh do', 'khatam karo', 'band karo', 'disconnect karo', 'call khatam karo', 'bye yaar', 'chalo bye', 'कॉल काट दो', 'फोन रख दो', 'रख दो', 'बाय', 'अलविदा', 'कॉल बंद करो']) {
+    assert.equal(parseVoiceCommand(phrase)?.kind, 'hangup', phrase);
+  }
+  // …but the mic and hold phrasings still win over the loose hang-up words.
+  assert.equal(parseVoiceCommand('mera mic band karo')?.kind, 'mute', 'mic band karo is mute, not hang-up');
+  assert.equal(parseVoiceCommand('hold pe rakh do')?.kind, 'hold', 'hold pe rakh do is hold, not hang-up');
   assert.equal(parseVoiceCommand('bye ke baad kya hota hai'), null, 'talking about bye is not hanging up');
+  // Cycle 6 object/question guards: stopping the hunt is not hanging up,
+  // asking what bye means is not saying bye (Roman + Devanagari).
+  for (const phrase of ['hunt band karo', 'scan khatam karo', 'report band kar do', 'bye ka matlab kya hai', 'bye ka matlab', 'हंट बंद करो', 'बाय का मतलब क्या है']) {
+    assert.equal(parseVoiceCommand(phrase), null, phrase);
+  }
+  assert.equal(parseVoiceCommand('बंद करो')?.kind, 'hangup', 'bare band karo still hangs up');
+  assert.equal(parseVoiceCommand('होल्ड पे रख दो')?.kind, 'hold');
+  assert.equal(parseVoiceCommand('माइक बंद करो')?.kind, 'mute');
   assert.equal(parseVoiceCommand('bhai tu kya kar sakta hai'), null);
   assert.equal(parseVoiceCommand('what is recon?'), null);
 });
