@@ -1,9 +1,9 @@
 /**
- * Non-stop hunts, phase cap (Bhavesh, 2026-12-03):
- *  - with NONSTOP_MAX_PHASES=1 and a tiny per-phase token budget, the hunt
- *    runs out of phases before the agent calls hunt_complete: it ends with
- *    a summary that says the phase limit was hit, not a crash and not a
- *    silent stop.
+ * Non-stop hunts, phase epoch (Cycle 9 supervisor):
+ *  - with NONSTOP_MAX_PHASES=1 (epoch size) and a tiny per-phase token
+ *    budget, crossing the phase boundary is an epoch checkpoint, NOT a
+ *    termination: the hunt continues, and with nothing in scope it ends
+ *    honestly as scope-exhausted — never phase_cap, never completed.
  * Mock LLM only, no real AI calls, no real hunts.
  */
 import test from 'node:test';
@@ -41,7 +41,7 @@ test('setup: burn the free message', async () => {
   await readStream(`/v1/chats/${huntChat}/messages`, hunter.token, { body: { content: 'hello there' } });
 });
 
-test('phase cap: the hunt ends with a phase-limit summary', async () => {
+test('phase epoch: boundary checkpoints and continues; vacuous scope ends scope-exhausted', async () => {
   const events = await readStream(`/v1/chats/${huntChat}/messages`, hunter.token, {
     body: { content: 'non-stop hunt test on the demo target', nonStop: true },
   });
@@ -49,15 +49,17 @@ test('phase cap: the hunt ends with a phase-limit summary', async () => {
   await waitFor(async () => (await request.get(`/v1/chats/${huntChat}`).set(auth(hunter.token))).body.status === 'idle', { label: 'idle after the hunt' });
   await waitFor(async () => {
     const r = await lastAssistant(hunter.token, huntChat);
-    return r && /## Hunt paused at the phase limit/.test(r.content) ? r : null;
-  }, { label: 'phase-limit summary saved' });
+    return r && /## Hunt ended — scope exhausted/.test(r.content) ? r : null;
+  }, { label: 'scope-exhausted summary saved' });
   const reply = await lastAssistant(hunter.token, huntChat);
-  assert.match(reply.content, /## Hunt paused at the phase limit/, 'final summary posted');
-  assert.match(reply.content, /phase limit/i, 'summary says the phase limit was hit');
+  assert.match(reply.content, /## Hunt ended — scope exhausted/, 'final summary posted');
+  assert.doesNotMatch(reply.content, /phase limit/i, 'no phase-cap termination');
   assert.doesNotMatch(reply.content, /Tested everything in scope/, 'hunt_complete never ran');
   const log = await request.get(`/v1/admin/hunt-logs/${hunter.user.id}/${huntChat}`).set(auth(admin.token));
   assert.equal(log.status, 200);
-  assert.ok(log.body.entries.some((e) => e.kind === 'end' && e.outcome === 'phase_cap'), 'end logged as phase_cap');
+  assert.ok(log.body.entries.some((e) => e.kind === 'phase'), 'epoch checkpoint logged');
+  assert.ok(log.body.entries.some((e) => e.kind === 'supervisor-tick' && e.stallKind === 'phase'), 'supervisor replanned at the epoch checkpoint');
+  assert.ok(log.body.entries.some((e) => e.kind === 'end' && e.outcome === 'scope-exhausted'), 'end logged as scope-exhausted, not phase_cap/completed');
 });
 
 test('teardown', async () => {

@@ -2056,7 +2056,9 @@ export function buildTools(ctx) {
     // Non-stop hunts only (see services/agent.js): the agent's own signal
     // that the scope is truly exhausted and the hunt may end with a summary.
     // Offered only when the turn runs in non-stop mode.
-    ...(job?.payload?.nonStop
+    // Supervisor workers (intentId) also close frontier cells with a
+    // recorded reason; hunt_complete stays parent-only advisory.
+    ...(job?.payload?.nonStop || job?.payload?.intentId
       ? [
           tool(
             'close_frontier_cells',
@@ -2089,9 +2091,9 @@ export function buildTools(ctx) {
               }
             },
           ),
-          tool(
+          ...(job?.payload?.nonStop ? [tool(
             'hunt_complete',
-            'End a non-stop hunt: call this ONLY when you have tested everything in scope and there is nothing left worth trying, every hunt-graph frontier cell is tested or closed with a recorded reason (close_frontier_cells), and you have written the hunt report with write_report first (confirmed findings with proof, plus unverified observations labelled as such — or "no confirmed bugs" when there are none). The guard rejects hunt_complete while coverage, leads, hypotheses, or frontier cells are still open. The hunt then ends with a final summary of all findings.',
+            'Signal that you believe a non-stop hunt is done (ADVISORY only): call this when you have tested everything in scope, every frontier cell is tested or closed with a recorded reason, and the report is written. A deterministic supervisor checks the strict completion predicate (coverage, frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan, report); with blockers open it assigns the remaining intents to workers and the hunt continues — hunt_complete alone never ends it.',
             obj({ reason: str('Why the hunt is done: what was tested, what is left (nothing), and how many findings were confirmed') }, ['reason']),
             async ({ reason }) => ({
               ok: true,
@@ -2099,7 +2101,7 @@ export function buildTools(ctx) {
               reason: String(reason ?? '').slice(0, 500),
               ...(ctx.reportWritten ? {} : { reportPending: true, note: 'No report was written yet — one is auto-written at hunt end. Write it yourself with write_report next time, before hunt_complete.' }),
             }),
-          ),
+          )] : []),
         ]
       : []),
   ];

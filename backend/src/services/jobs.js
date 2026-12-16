@@ -256,6 +256,25 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
     if (stopped || filling) return;
     filling = true;
     try {
+      // Wake parents whose awaited sub-agents all finished (delivery
+      // race: result delivered before waitingFor was recorded).
+      const waitingParents = await Job.find(
+        { status: 'waiting', 'waitingFor.subagents.0': { $exists: true } },
+        { waitingFor: 1 },
+      ).limit(50).lean().catch(() => []);
+      for (const parent of waitingParents) {
+        const ids = parent.waitingFor?.subagents ?? [];
+        if (!ids.length) continue;
+        const pending = await Job.countDocuments({
+          _id: { $in: ids }, status: { $in: ['queued', 'running', 'waiting'] },
+        }).catch(() => 1);
+        if (!pending) {
+          await Job.updateOne(
+            { _id: parent._id, status: 'waiting' },
+            { $set: { status: 'queued', waitingFor: null, runAfter: new Date(), leaseOwner: null, leaseUntil: null } },
+          ).catch(() => null);
+        }
+      }
       while (active.size < concurrency) {
         const job = await claimNext(ownerId);
         if (!job) break;
@@ -324,9 +343,9 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       if (fresh?.status === 'waiting') return; // handler paused for a user decision; leave it
       // Hunter-depth round: a hunt that paused for balance is left `paused`
       // (resumable from its checkpoint), never retried and never failed.
-      if (err?.code === 'hunt_paused_balance' || fresh?.status === 'paused') {
+      if (err?.code === 'hunt_paused_balance' || err?.code === 'hunt_paused_gate' || fresh?.status === 'paused') {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'paused', leaseOwner: null, leaseUntil: null } });
-        logger.info({ jobId: String(job._id) }, 'hunt paused for balance');
+        logger.info({ jobId: String(job._id) }, err?.code === 'hunt_paused_gate' ? 'hunt paused on gate' : 'hunt paused for balance');
         return;
       }
       if (fresh?.cancelRequested) {

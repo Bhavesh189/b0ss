@@ -104,17 +104,17 @@ const schema = z.object({
   HUNT_SPECIALISTS_MAX: int(3),
   // Hard cap for one hunt turn (prompt + completion tokens across all steps).
   AGENT_TOKEN_BUDGET_PER_HUNT: int(400_000),
-  // Non-stop hunts (Bhavesh, 2026-12-03): a hunt keeps going in phases until
-  // the user stops it, the balance runs out, or the scope is exhausted. Each
+  // Non-stop hunts + supervisor (Cycle 9): a hunt keeps going in phases
+  // until the strict completion predicate passes, a pause outcome
+  // (paused-budget / paused-gate), scope exhaustion, or user stop. Each
   // phase is at most AGENT_MAX_STEPS steps / AGENT_TOKEN_BUDGET_PER_HUNT
-  // tokens (the cap becomes a compaction point, not a stop). This is the
-  // runaway guard: after this many phases the hunt ends with a summary.
+  // tokens (a compaction point, not a stop). NONSTOP_MAX_PHASES is now
+  // the supervisor epoch size (phases per epoch checkpoint) — it no
+  // longer terminates the hunt.
   NONSTOP_MAX_PHASES: int(20),
-  // Keep-hunting guard (Bhavesh, 2026-12-06): a non-stop hunt ends early only
-  // when its coverage checklist is complete. Otherwise the model is nudged
-  // back with the next uncovered playbook/asset; after this many consecutive
-  // nudges with no tool work the hunt ends anyway (logged), so a model that
-  // refuses to test can never loop forever.
+  // Legacy keep-hunting nudge bound: retained for config compatibility.
+  // Cycle 9 replaced it with supervisor stall events + recovery ladder;
+  // no nudge count terminates a hunt or converts refusal into completed.
   KEEP_HUNTING_MAX_NUDGES: int(5),
   // In-scope assets in the coverage checklist (first N, in scope order).
   COVERAGE_MAX_ASSETS: int(10),

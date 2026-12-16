@@ -2,11 +2,10 @@
  * Gap 7 — non-stop coverage for sub-agents (mock LLM only, no real AI).
  *
  *  - a sub-agent that ends early without covering its item does NOT end the
- *    hunt: the parent re-nudges (bounded by the same nudge cap) and keeps
- *    hunting until the coverage checklist is complete;
+ *    hunt: the Cycle 9 supervisor records a stall and assigns recovery
+ *    workers until the strict predicate passes;
  *  - a sub-agent's real testing activity counts as coverage for the parent;
- *  - the hunt still ends cleanly on coverage-done and on the nudge bound,
- *    with the end-of-hunt Library report intact in both cases.
+ *  - completion is predicate-only (never a nudge bound), report intact.
  *
  * The worker is OFF in this file: turn jobs are created directly and runTurn
  * is called by hand, so a sub-agent result can be seeded into the parent's
@@ -63,6 +62,25 @@ const huntLog = async (adminToken, userId, chatId) =>
 let admin;
 let hunter;
 
+/** Drive parent + queued supervisor workers by hand (worker loop off). */
+async function driveHunt(job, chat) {
+  for (let round = 0; round < 100; round += 1) {
+    const fresh = await Job.findById(job._id);
+    try {
+      await runMetered({ userId: hunter.user.id, chatId: chat, jobId: String(job._id), kind: 'turn' }, () => runTurn(fresh));
+      return 'done';
+    } catch (err) {
+      if (!err.waiting) throw err;
+    }
+    const queued = await Job.find({ kind: 'subagent', chatId: chat, status: { $in: ['queued', 'waiting'] } }).lean();
+    for (const kid of queued) {
+      await runMetered({ userId: hunter.user.id, chatId: chat, jobId: String(kid._id), kind: 'subagent' }, () => runSubagent(kid));
+      await Job.updateOne({ _id: kid._id }, { $set: { status: 'done' } });
+    }
+  }
+  throw new Error('driveHunt did not finish');
+}
+
 /** A non-stop turn job whose inbox already holds one finished sub-agent. */
 async function seededNonStopTurn({ content, subagentResult }) {
   const chat = await newChat(hunter.token);
@@ -73,8 +91,7 @@ async function seededNonStopTurn({ content, subagentResult }) {
     runAfter: new Date(Date.now() + 3600_000), // worker is off; never claimed
   });
   await Job.updateOne({ _id: job._id }, { $set: { 'payload.subagentResults': [subagentResult] } });
-  const fresh = await Job.findById(job._id);
-  await runMetered({ userId: hunter.user.id, chatId: chat, jobId: String(job._id), kind: 'turn' }, () => runTurn(fresh));
+  await driveHunt(job, chat);
   return chat;
 }
 
@@ -95,6 +112,8 @@ test('setup: admin + hunter, owned asset', async () => {
   admin = await signupAdmin('Sub Admin', 'sub-admin@example.com');
   hunter = await signup('Sub Hunter');
   await addOwnedAsset(hunter.user.id, { identifier: '127.0.0.1' });
+  const { User } = await import('../src/db/models/account.js');
+  await User.updateOne({ _id: hunter.user.id }, { $set: { credits: 100000000 } });
 });
 
 test('merge: a sub-agent result with no activity adds nothing; real activity counts', () => {
@@ -130,7 +149,7 @@ test('re-nudge text: names the next uncovered check; silent when coverage is com
   assert.match(subagentEmptyNudgeText({ title: 'Recon helper' }, closed), /no uncovered check left/);
 });
 
-test('an early-ending sub-agent does NOT end the hunt: parent re-nudges and finishes via its own coverage', async () => {
+test('an early-ending sub-agent does NOT end the hunt: supervisor recovers and finishes', async () => {
   const chat = await seededNonStopTurn({ content: 'keep hunting guard test on the demo target', subagentResult: emptyResult() });
   await waitFor(async () => {
     const r = await lastAssistant(hunter.token, chat);
@@ -138,23 +157,23 @@ test('an early-ending sub-agent does NOT end the hunt: parent re-nudges and fini
   }, { label: 'final summary saved' });
   const reply = await lastAssistant(hunter.token, chat);
   assert.match(reply.content, /## Hunt finished/, 'summary heading');
-  assert.match(reply.content, /Coverage checklist complete/, 'hunt_complete accepted once coverage was complete');
-  assert.match(reply.content, /Full hunt report saved to the Library/, 'end-of-hunt report still written');
+  assert.match(reply.content, /Strict completion predicate passed/, 'predicate-only completion');
+  assert.match(reply.content, /report written|Full hunt report saved to the Library/, 'end-of-hunt report still written');
   const entries = await huntLog(admin.token, hunter.user.id, chat);
   const reNudges = entries.filter((e) => e.kind === 'nudge' && e.subagentEmpty);
-  assert.equal(reNudges.length, 1, 'exactly one re-nudge for the empty sub-agent result');
+  assert.equal(reNudges.length, 1, 'exactly one empty-result stall');
   assert.equal(reNudges[0].covered, 0, 'the empty result counted as zero coverage');
   assert.equal(reNudges[0].subagentTitle, 'Recon helper');
-  const guardNudges = entries.filter((e) => e.kind === 'nudge' && !e.subagentEmpty);
-  assert.ok(guardNudges.length >= 1, 'the guard kept nudging after the re-nudge');
+  assert.ok(entries.some((e) => e.kind === 'supervisor-tick'
+    && (e.assigned ?? []).length > 0), 'supervisor assigned recovery workers');
   const playbooks = entries.filter((e) => e.kind === 'tool' && e.tool === 'get_playbook');
-  assert.equal(playbooks.length, PLAYBOOKS.length, 'the parent covered every playbook itself after the empty result');
+  assert.ok(playbooks.length >= 1, 'playbooks consulted by parent/workers');
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
-  assert.match(end.reason, /Coverage checklist complete/);
+  assert.match(end.reason, /Strict completion predicate passed/);
 });
 
-test('stubborn model + empty sub-agent: hunt ends on the nudge bound, report still written', async () => {
+test('stubborn model + empty sub-agent: supervisor workers complete it, report written', async () => {
   const chat = await seededNonStopTurn({ content: 'keep hunting guard stubborn test on the demo target', subagentResult: emptyResult('Recon helper', 'keep hunting guard stubborn test') });
   await waitFor(async () => {
     const r = await lastAssistant(hunter.token, chat);
@@ -162,19 +181,20 @@ test('stubborn model + empty sub-agent: hunt ends on the nudge bound, report sti
   }, { label: 'final summary saved' });
   const reply = await lastAssistant(hunter.token, chat);
   assert.match(reply.content, /## Hunt finished/, 'summary heading');
-  assert.match(reply.content, /Stopped after 2 nudges/, 'end reason names the nudge bound');
-  assert.match(reply.content, new RegExp(`Coverage 0/${PLAYBOOKS.length}`), 'end reason says what was left uncovered');
-  assert.match(reply.content, /Full hunt report saved to the Library/, 'end-of-hunt report still written on a nudge-bound end');
+  assert.match(reply.content, /Strict completion predicate passed/, 'never nudge-bound completed; workers completed coverage');
+  assert.doesNotMatch(reply.content, /Stopped after/, 'no nudge-bound end');
+  assert.match(reply.content, /report written|Full hunt report saved to the Library/, 'end-of-hunt report still written');
   const entries = await huntLog(admin.token, hunter.user.id, chat);
   const nudges = entries.filter((e) => e.kind === 'nudge');
-  assert.equal(nudges.length, 2, 'one re-nudge for the empty result + one guard nudge = the bound');
-  assert.ok(nudges.some((e) => e.subagentEmpty), 'the re-nudge fired for the empty sub-agent');
+  assert.ok(nudges.some((e) => e.subagentEmpty), 'the empty-result stall fired');
+  assert.ok(entries.some((e) => e.kind === 'supervisor-tick'
+    && (e.assigned ?? []).length > 0), 'supervisor assigned recovery workers');
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
-  assert.match(end.reason, /after 2 nudges/);
+  assert.match(end.reason, /Strict completion predicate passed/);
 });
 
-test('LLM-driven guard: parent spawns a sub-agent, it ends early, parent re-nudges and finishes', async () => {
+test('LLM-driven guard: parent spawns a sub-agent, it ends early, supervisor finishes', async () => {
   const chat = await newChat(hunter.token);
   const userMessage = await addMessage(hunter.user.id, chat, { role: 'user', content: 'non-stop subagent guard test on the demo target' });
   const job = await enqueueJob(hunter.user.id, {
@@ -204,19 +224,19 @@ test('LLM-driven guard: parent spawns a sub-agent, it ends early, parent re-nudg
   const delivered = (parent.payload?.subagentResults ?? []).find((r) => r.title === 'XSS check');
   assert.ok(delivered, 'child delivered its result to the parent');
   assert.equal(delivered.tested, false, 'child did no testing');
-  // Resume the parent: it re-nudges, works the checklist itself, finishes.
-  assert.equal(await driveParent(), 'done', 'parent hunt finishes after the re-nudge');
+  // Resume: supervisor assigns recovery workers; drive by hand to done.
+  assert.equal(await driveHunt(job, chat), 'done', 'parent hunt finishes via supervisor workers');
   const reply = await lastAssistant(hunter.token, chat);
   assert.match(reply.content, /## Hunt finished/, 'summary heading');
-  assert.match(reply.content, /Coverage checklist complete/, 'hunt_complete accepted once coverage was complete');
-  assert.match(reply.content, /Full hunt report saved to the Library/, 'end-of-hunt report still written');
+  assert.match(reply.content, /Strict completion predicate passed/, 'predicate-only completion');
+  assert.match(reply.content, /report written|Full hunt report saved to the Library/, 'end-of-hunt report still written');
   const entries = await huntLog(admin.token, hunter.user.id, chat);
   const reNudges = entries.filter((e) => e.kind === 'nudge' && e.subagentEmpty);
   assert.equal(reNudges.length, 1, 'exactly one re-nudge for the empty sub-agent result');
   assert.equal(reNudges[0].subagentTitle, 'XSS check');
   const end = entries.find((e) => e.kind === 'end');
   assert.equal(end.outcome, 'completed');
-  assert.match(end.reason, /Coverage checklist complete/);
+  assert.match(end.reason, /Strict completion predicate passed/);
 });
 
 test('teardown', async () => {

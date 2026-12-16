@@ -91,7 +91,7 @@ export function adminRoutes() {
     }),
     query: z.object({ limit: z.string().max(4).optional() }),
   }), asyncHandler(async (req, res) => {
-    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+    const limit = Math.min(9999, Math.max(1, Number(req.query.limit) || 200));
     const [entries, spend] = await Promise.all([
       readHuntLog(req.params.userId, req.params.chatId, { limit }),
       chatSpend(req.params.userId, req.params.chatId),

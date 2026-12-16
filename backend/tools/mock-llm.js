@@ -115,6 +115,72 @@ function decide(messages) {
     return { content: 'Sure, I am on it.', toolCalls: [] };
   }
   if (system.includes('You are a sub-agent')) {
+    // Cycle 9 supervisor worker: brief carries SUPERVISOR_INTENT with the
+    // intent kind/playbook/asset/actor/family. The mock worker does the
+    // real tool work for that intent (playbook + fetch, frontier close
+    // with reason where it cannot test, report write), then summarises
+    // without claiming a verification class.
+    const sup = system.match(/SUPERVISOR_INTENT intentId=(\S+) kind=(\S+) playbook=(\S+) asset=(\S+) actor=(\S+) family=(\S+)(?: cell=(\S+))?/);
+    if (sup) {
+      const [, intentId, kind, playbook, asset, actor, family, cell] = sup;
+      const target = /localhost/.test(asset)
+        ? `http://localhost:${H1_PORT}/target-page`
+        : /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/\S*)?$/.test(asset)
+          ? `http://127.0.0.1:${H1_PORT}${(asset.match(/^https?:\/\/[^/]+(\/\S*)?$/) ?? [])[1] ?? '/target-page'}`
+          : TARGET;
+      const familyPlaybook = {
+        'auth-session': 'auth-session', 'access-control': 'idor-access-control',
+        injection: 'injection', xss: 'xss', 'ssrf-redirect': 'ssrf',
+        'business-logic': 'business-logic', 'headers-config': 'headers-cors-cookies',
+        'api-exposure': 'api-exposure', 'info-disclosure': 'info-disclosure',
+      }[family];
+      const done = (tool) => hasToolCall(messages, tool);
+      if (kind === 'report') {
+        if (!done('write_report')) {
+          return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_r`, name: 'write_report', arguments: JSON.stringify({ title: 'Supervisor hunt report', markdown: '# Supervisor hunt report\n\nEvidence-verified / evidence-candidate / legacy-verified / suspected separated honestly. No submission made.' }) }] };
+        }
+        return { content: `Supervisor worker wrote the hunt report for intent ${intentId}. Outcome: done, report only, no submission.`, toolCalls: [] };
+      }
+      if (kind === 'authz-cell') {
+        if (!done('authz_matrix')) {
+          return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_z`, name: 'authz_matrix', arguments: JSON.stringify({ action: 'close', ...(cell && cell !== '-' ? { resourceKey: cell.split('|')[0] } : { url: target }), actor: actor === '-' ? 'unauth' : actor, reason: `No test account ${actor} credentials were provided, so this authz cell cannot be differentially tested.` }) }] };
+        }
+        return { content: `Supervisor worker closed the authz cell for intent ${intentId} with a recorded reason. Outcome: blocked, no testing claimed.`, toolCalls: [] };
+      }
+      if (kind === 'frontier-cell' && (actor === 'A' || actor === 'B' || family === 'file-handling')) {
+        if (!done('close_frontier_cells')) {
+          const args = family === 'file-handling'
+            ? { riskFamily: 'file-handling', reason: 'The target exposes no upload or file-download surface to test.' }
+            : { actor, reason: `No test account ${actor} was provided for this hunt, so authenticated cells could not be tested.` };
+          return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_c`, name: 'close_frontier_cells', arguments: JSON.stringify(args) }] };
+        }
+        return { content: `Supervisor worker closed the ${family}/${actor} frontier cells with a recorded reason for intent ${intentId}. Outcome: blocked, no testing claimed.`, toolCalls: [] };
+      }
+      const playbookId = playbook !== '-' ? playbook : familyPlaybook;
+      if (playbookId && !done('get_playbook')) {
+        kgCalls += 1;
+        // A specialist worker consults its family's sibling playbooks in
+        // the same pass (coverage counts consult+test per playbook).
+        const TOP = ['headers-cors-cookies','missing-headers','cors','cookies','server-info','cache-headers','auth-session','login-bruteforce','reset-token','session-fixation','oauth','jwt','mfa','idor-access-control','idor-ids','idor-verbs','admin-functions','file-access','xss','reflected-params','stored','dom','context','ssrf','url-fetch','redirect-ssrf','allowlist-bypass','open-redirect','redirect-param','oauth-redirect','injection','error-based','time-based','nosql','command','template','info-disclosure','exposed-files','verbose-errors','api-exposure','robots-sitemap','subdomain-takeover','dangling-dns','takeover-templates','business-logic','price-quantity','race-condition','workflow-skip','rate-abuse','sqli'];
+        const idx = TOP.indexOf(playbookId);
+        const siblings = kind === 'coverage' && idx >= 0
+          ? TOP.slice(Math.floor(idx / 14) * 14, Math.floor(idx / 14) * 14 + 14)
+          : [playbookId];
+        return { content: '', toolCalls: [
+          ...siblings.map((id, i) => ({ id: `call_sup_${kgCalls}_${i}`, name: 'get_playbook', arguments: JSON.stringify({ bugClass: id, target }) })),
+          { id: `call_sup_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: target }) },
+        ] };
+      }
+      if (!done('http_fetch')) {
+        kgCalls += 1;
+        return { content: '', toolCalls: [{ id: `call_sup_${kgCalls}b`, name: 'http_fetch', arguments: JSON.stringify({ url: target }) }] };
+      }
+      if ((kind === 'lead' || kind === 'hypothesis') && !done('record_hypothesis')) {
+        const hyp = (system.match(/Hypothesis: (.+)/) ?? [])[1] ?? `Supervisor ${kind} intent ${intentId}`;
+        return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_h`, name: 'record_hypothesis', arguments: JSON.stringify({ target, hypothesis: hyp, status: 'refuted', reason: 'Tested with http_fetch; response matched the baseline and the hypothesised behaviour did not occur.' }) }] };
+      }
+      return { content: `Supervisor worker tested ${kind} intent ${intentId} on ${target} as ${actor} with http_fetch${playbookId ? ` after get_playbook ${playbookId}` : ''}. Outcome: negative — response matched the baseline, no finding claimed, evidence captured by the fetch.`, toolCalls: [] };
+    }
     // Nested delegation: a child whose brief says "nested" delegates to a grandchild.
     if (/Your brief: nested/.test(system) && system.includes('You may delegate')) {
       if (!hasToolCall(messages, 'spawn_subagent')) {

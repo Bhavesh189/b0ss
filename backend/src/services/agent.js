@@ -59,6 +59,12 @@ import { recentSubmissionSignals } from './platform.js';
 import { costUsd } from '../config/pricing.js';
 import { verificationClass, readEvidence } from './evidence.js';
 import { buildWorkerResult, normalizeWorkerResult, reviewResult, planManagerAction, verifiedCoverageDelta } from './huntManager.js';
+import {
+  ensureSupervisor, supervisorSummary, recordProgress, recordStall, classifyStall,
+  budgetEnvelope, providerDefer, chooseAssignments, recordAssignment,
+  reconcilePlan, workerBriefForIntent, supervisorBriefText, specialistForIntent,
+  progressVector,
+} from './huntSupervisor.js';
 
 /** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
 export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
@@ -107,6 +113,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `REQUEST / RESPONSE REASONING: for every request you make, read the FULL request you sent and the FULL response (status, every header, cookies, body). Before you mutate anything, say what you expect: "if I change this header to X, the server should …; if I change this parameter to Y, …". Then change ONE thing at a time — a header, the method, a parameter, the auth, the content-type, the encoding — and read the new response against your expectation. Record each hypothesis → test → outcome with record_hypothesis (confirmed / refuted) or drop_lead with a reason. Never guess from one probe: compare the baseline response with the mutated one.`,
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
+    nonStop ? `SUPERVISOR: a deterministic supervisor plans intents, assigns queued work to workers/specialists, manager-reviews their results and replans. hunt_complete is advisory only — the hunt completes when the strict completion predicate passes (coverage, frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan, report), never on a nudge/phase/empty counter. Stall recoveries rotate intent/asset/host, use fresh workers with sharper briefs, switch family/playbook, replan epochs, widen frontier, defer governor-braked hosts and work other hosts, and escalate to verify/blind/chain. Never retry identically.` : '',
     nonStop ? `SPECIALIST TEAM: spawn up to ${config.HUNT_SPECIALISTS_MAX} specialists early with spawn_specialist (one per family, pick the families that fit this target: ${SPECIALISTS.map((s) => s.id).join(', ')}); each specialist posts "what if I change this?" hypotheses to the shared board with post_lead. After specialists report, call list_leads, rank the board, escalate the strongest leads with escalate_lead, and chain small leads into bigger impact with chain_leads (recorded in the War Room). Specialist spend counts against this hunt's budget and caps; scope and program rules bind every specialist.` : '',
     ``,
     `SECRETS (strict): never ask anyone to type or paste a password, API key, token or cookie in chat, and never repeat one back. If a secret was pasted anyway, do not use it; tell the user to revoke it and use the card instead.`,
@@ -426,6 +433,14 @@ export async function reviewAndApplySubagentResult(userId, chatId, rawResult) {
       if (intent.kind === 'hypothesis' || intent.hypothesis) {
         const status = review.verdict === 'drop' || outcome === 'dropped' ? 'dropped'
           : outcome === 'confirmed' ? 'confirmed' : 'refuted';
+        // Close the hunt-log hypothesis too (openHuntHypotheses reads it):
+        // manager-accepted work must not leave the log copy open forever.
+        if (intent.hypothesis) {
+          await appendHuntLog(userId, chatId, {
+            kind: 'hypothesis', hypothesis: intent.hypothesis, status,
+            reason: reason.slice(0, 300), intentId: intent.id, by: 'manager',
+          }).catch(() => {});
+        }
         await withHuntGraph(userId, chatId, (graph) => {
           const node = Object.values(graph.nodes ?? {}).find((n) => n.kind === 'hypothesis'
             && n.status === 'open'
@@ -869,14 +884,14 @@ export async function priorityContextFor(userId, chatId, { coverageActivity = []
 }
 
 /**
- * Cycle 7 planner SHADOW: generate deterministic intents from current hunt
- * state into graph.plan (under withHuntGraph's lock only) and log what the
- * planner would assign, plus how the future completionPredicate reads.
- * Shadow means exactly that: nothing is assigned, executed, prompted or
- * blocked from this — huntMayComplete, nudges, scope/governor/spend/
- * evidence/submission brakes are all unchanged. The ledger is the evidence
- * base for the supervisor cycle that will assign/check/replan for real.
- * Never throws; a shadow failure must never break a hunt.
+ * Planner generation for the supervisor (Cycle 7 ledger, Cycle 9 live):
+ * generate deterministic intents from current hunt state into graph.plan
+ * (under withHuntGraph's lock only) and read the strict
+ * completionPredicate. Generation alone assigns nothing — the supervisor
+ * tick in runTurn assigns queued intents to workers, absorbs manager
+ * review and replans. Scope/governor/spend/evidence/submission brakes
+ * are unchanged. Never throws; a planning failure must never break a hunt.
+ * (Export name kept from the shadow cycle for callers/tests.)
  */
 export async function shadowPlanIntents(userId, chatId, sources = {}, { epoch = null, completion = {} } = {}) {
   if (!chatId) return null;
@@ -902,19 +917,19 @@ export async function shadowPlanIntents(userId, chatId, sources = {}, { epoch = 
     // and dedup already keeps the ledger stable between them.
     if (out.generated > 0) {
       await appendHuntLog(userId, chatId, {
-        kind: 'plan-shadow', shadow: true, epoch,
+        kind: 'plan-shadow', shadow: false, supervisor: true, epoch,
         newIntents: out.generated, candidates: out.candidates, skipped: out.skipped,
         byKind: out.byKind, intents: out.intents,
         activeIntents: out.summary.active,
         boardOpenShadowCount: completion.boardOpen ?? null,
         completionComplete: out.completion.complete,
         completionBlockers: out.completion.blockers.map((b) => b.code),
-        note: 'shadow only: intents generated/logged, execution and completion unchanged',
+        note: 'supervisor planner: intents generated for assignment; completion only via strict predicate',
       }).catch(() => {});
     }
     return out;
   } catch (err) {
-    logger.debug({ err: err.message }, 'planner shadow failed; hunt unaffected');
+    logger.debug({ err: err.message }, 'supervisor planner failed; hunt unaffected');
     return { generated: 0, candidates: 0, skipped: 0, byKind: {}, intents: [], summary: null, completion: null, error: err.message };
   }
 }
@@ -1139,6 +1154,9 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
   const outcomeText =
     {
       completed: 'Hunt finished',
+      'paused-budget': 'Hunt paused — balance ran out',
+      'paused-gate': 'Hunt paused — waiting on a gate',
+      'scope-exhausted': 'Hunt ended — scope exhausted',
       phase_cap: 'Hunt paused at the phase limit',
       budget: 'Hunt stopped — balance ran out',
       paused: 'Hunt paused — balance ran out',
@@ -1243,10 +1261,11 @@ export async function runTurn(job) {
   let huntDoneReason = checkpoint.huntDoneReason ?? null;
   let reportWritten = checkpoint.reportWritten ?? false; // a write_report already landed this hunt
   let toolsUsed = checkpoint.toolsUsed ?? []; // tool names, for the end-of-hunt report
-  // Keep-hunting guard (Bhavesh, 2026-12-06): what this hunt actually tested,
-  // and how many consecutive "continue" nudges the model ignored. A non-stop
-  // hunt ends early only when its coverage checklist is complete (or the
-  // nudge bound is hit); both live in the checkpoint so a resumed turn keeps them.
+  // Keep-hunting guard + supervisor (Cycle 9): what this hunt actually
+  // tested, and how many recovery briefs the supervisor has issued. The
+  // old nudge bound no longer terminates anything — a stall is a recovery
+  // ladder step, and completion is the strict predicate only. Counters
+  // live in the checkpoint so a resumed turn keeps them.
   let coverageActivity = checkpoint.coverageActivity ?? []; // { tool, host, playbookId?, command? } per settled tool call
   let nudges = checkpoint.nudges ?? 0; // consecutive nudges with no tool work
   let totalNudges = checkpoint.totalNudges ?? 0;
@@ -1260,15 +1279,14 @@ export async function runTurn(job) {
   // because the balance ran out. { reason, at, phase, coverage, openLeads }.
   // Set in the catch below, cleared when the hunt resumes after a recharge.
   let pausedForBalance = checkpoint.pausedForBalance ?? null;
-  // Provider empty replies (hunt 1: 6 LLM calls, no text, no tools, never
-  // surfaced): consecutive count; 2 in a row end the hunt with an explicit
-  // reason instead of burning nudges on empty turns.
+  // Provider empty replies: consecutive count for the log. Empty is a
+  // supervisor stall (fresh worker / rotation), never a hunt end.
   let emptyReplies = checkpoint.emptyReplies ?? 0;
   // Cumulative counters for an honest end-of-hunt summary: `steps` resets
   // at every phase boundary, so only these survive to the summary.
   let totalSteps = checkpoint.totalSteps ?? 0;
   let totalLlmCalls = checkpoint.totalLlmCalls ?? 0;
-  let huntOutcome = null; // completed | phase_cap | budget | stopped — for the final summary
+  let huntOutcome = null; // completed | paused-budget | paused-gate | stopped | scope-exhausted
   // Gap 6: tokens the hunt's sub-agents spent, rolled up onto this job's
   // payload by deliverToParent. Refreshed from the job doc each loop
   // iteration (it changes while this turn waits on a child); the budget
@@ -1280,9 +1298,16 @@ export async function runTurn(job) {
   // Architecture upgrade, additive checkpoint fields (old paused checkpoints
   // simply lack them): nudge rotation memory + governor/cache snapshot.
   let lastNudgeAsset = checkpoint.lastNudgeAsset ?? null;
+  // Supervisor checkpoint state (Cycle 9, additive): absorb/pause/resume
+  // bookkeeping that must survive waiting, budget pauses and crashes.
+  let supervisorState = checkpoint.supervisor ?? {
+    awaitingAbsorb: false, pausedIntentId: null, pendingStall: null,
+    vacuousStalls: 0, plannerEmptyStalls: 0, providerFailures: 0,
+    providerFirstFailureAt: null, lastToolSignature: null, outcome: null,
+  };
   restoreHuntRuntime(userId, chatId, checkpoint.huntRuntime ?? null);
 
-  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, coverageSkipped, emptyReplies, totalSteps, totalLlmCalls, subagentTokensAtPhaseStart, pausedForBalance, lastNudgeAsset, huntRuntime: snapshotHuntRuntime(userId, chatId) });
+  const save = () => saveCheckpoint(job, { messages: transcript, steps, tokensUsed, promptTokens, completionTokens, phase, phaseTokens, findings, huntDoneReason, replyText, turnFiles, reportWritten, toolsUsed, coverageActivity, nudges, totalNudges, coverageSkipped, emptyReplies, totalSteps, totalLlmCalls, subagentTokensAtPhaseStart, pausedForBalance, lastNudgeAsset, supervisor: supervisorState, huntRuntime: snapshotHuntRuntime(userId, chatId) });
   // Guard decision with this hunt's skips applied: fresh scope + checklist,
   // minus refused-out-of-scope / bot-walled assets.
   const guardCoverage = async () => {
@@ -1318,18 +1343,16 @@ export async function runTurn(job) {
       }
     } catch { /* graph is advisory state; never break the guard */ }
     const hypotheses = [...open.hypotheses, ...graphHypotheses];
-    // Cycle 7 planner shadow, beside the guard: board leads are learned
-    // and SHADOW-counted here first, and deterministic intents are
-    // generated/logged from frontier next (priorityContext-ordered),
-    // authzNext (leak cells carry their blind feeder), extracted + board
-    // leads, open hypotheses, coverage candidates and findings. This is
-    // observation only — count and huntMayComplete below are UNCHANGED,
-    // so board leads / active intents do not block today's hunt. They do
-    // block huntPlan.completionPredicate, the future supervisor gate;
-    // flipping the live gate before a supervisor assigns/checks/replans
-    // would trap hunts on work nobody runs.
-    const boardLeads = (chatId ? await listBoardLeads(userId, chatId).catch(() => []) : [])
+    // Supervisor planner sources (Cycle 9, live): board leads BLOCK
+    // completion now and are assigned by the supervisor tick, exactly
+    // like extracted leads. Intents are generated from frontier next
+    // (priorityContext-ordered), authzNext (leak cells carry their blind
+    // feeder), extracted + board leads, open hypotheses, coverage
+    // candidates and findings.
+    const allBoardLeads = chatId ? await listBoardLeads(userId, chatId).catch(() => []) : [];
+    const boardLeads = allBoardLeads
       .filter((l) => ['open', 'assigned', 'escalated'].includes(l.status));
+    const allExtractedLeads = chatId ? await listLeads(userId, chatId).catch(() => []) : [];
     const findings = chatId ? await listFindings(userId, chatId).catch(() => []) : [];
     let authzNextList = [];
     try {
@@ -1339,31 +1362,77 @@ export async function runTurn(job) {
           feeder: cell.state === 'leak' ? blindFeederFor(graph, cell.resourceKey, cell.actor) : null,
         }));
       }
-    } catch { /* shadow source only; never break the guard */ }
+    } catch { /* planner source only; never break the guard */ }
     const nearComplete = Boolean(coverage?.complete)
       && open.leads.length === 0 && hypotheses.length === 0 && boardLeads.length === 0
       && !frontierBlocksCompletion(frontier) && !authzBlockers?.blocks;
-    const planShadow = await shadowPlanIntents(userId, chatId, {
+    const planSources = {
       phase, frontier, authzNext: authzNextList,
       extractedLeads: sortOpenLeads(open.leads, priorityContext),
       boardLeads, hypotheses, coverage, findings,
       scopeAssets: coverage?.assets ?? [],
-      // Widen before declaring done, and report once coverage is complete:
-      // both are shadow intents this cycle, not instructions to the model.
+      // Widen before declaring done, and report once coverage is complete.
       reconWiden: nearComplete
         ? { anchors: coverage.assets ?? [], reason: 'coverage, frontier, leads and hypotheses exhausted — widen recon before completion' }
         : null,
       reportNeeded: Boolean(coverage?.complete && !reportWritten),
-    }, {
-      epoch: phase,
-      completion: {
-        coverage, frontier,
-        authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
-        extractedOpen: open.leads.length,
-        boardOpen: boardLeads.length,
-        hypothesesOpen: hypotheses.length,
-        findings, reportWritten,
-      },
+    };
+    const completionInputs = {
+      coverage, graph,
+      authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
+      extractedOpen: open.leads.length,
+      boardOpen: boardLeads.length,
+      hypothesesOpen: hypotheses.length,
+      findings, reportWritten,
+      scopeAssets: coverage?.assets ?? [],
+    };
+    const planShadow = await shadowPlanIntents(userId, chatId, planSources, {
+      epoch: phase, completion: completionInputs,
+    });
+    // Supervisor reconciliation + progress state, assembled from the same
+    // system-recorded facts the manager checks (never model claims).
+    const cells = graph?.cells ?? {};
+    const accountedCellKeys = Object.entries(cells)
+      .filter(([, c]) => c.status === 'tested'
+        || ((c.status === 'blocked' || c.status === 'skipped') && String(c.closeReason ?? '').length >= 3))
+      .map(([k]) => k);
+    const authzCells = Object.values(graph?.authz?.cells ?? {});
+    const authzBlockingKeys = [
+      ...(authzBlockers?.leakSuspected ?? []),
+      ...(authzBlockers?.unknownPrivate ?? []),
+    ].map((b) => `${b.resourceKey}|${b.actor}`);
+    const graphHypothesisNodes = Object.values(graph?.nodes ?? {})
+      .filter((n) => n.kind === 'hypothesis');
+    const resolvedState = {
+      resolvedLeadRefs: [
+        ...allExtractedLeads.filter((l) => l.status !== 'open').map((l) => `extracted:${l.id}`),
+        ...allBoardLeads.filter((l) => !['open', 'assigned', 'escalated'].includes(l.status)).map((l) => `board:${l.id}`),
+      ],
+      resolvedCellKeys: accountedCellKeys,
+      resolvedCoverageKeys: (coverage?.items ?? [])
+        .filter((i) => i.covered || i.blocked || i.refused)
+        .map((i) => `${i.playbookId}@${i.asset}`),
+      resolvedHypotheses: graphHypothesisNodes
+        .filter((n) => n.status && n.status !== 'open')
+        .map((n) => n.text),
+      resolvedSourceRefs: [],
+      authzBlockingKeys,
+      unresolvedCandidateKeys: findings
+        .filter((f) => verificationClass({ kind: 'finding', ...f }) === 'evidence-candidate'
+          && !['passed', 'failed'].includes(f.blindCheck?.outcome ?? ''))
+        .map((f) => `finding:${f.fingerprint ?? f.id}`),
+      reportWritten,
+    };
+    const vector = progressVector({
+      cells: accountedCellKeys.length,
+      authz: authzCells.filter((c) => c.closeReason || (c.state && c.state !== 'unknown')).length,
+      leads: allExtractedLeads.filter((l) => l.status !== 'open').length
+        + allBoardLeads.filter((l) => !['open', 'assigned', 'escalated'].includes(l.status)).length,
+      hypotheses: graphHypothesisNodes.filter((n) => n.status && n.status !== 'open').length,
+      evidence: findings.reduce((sum, f) => sum + (f.evidenceRefs?.length ?? 0), 0),
+      findings: findings.filter((f) => f.kind !== 'observation').length,
+      assets: Object.keys(graph?.assets ?? {}).length,
+      coverage: coverage ? coverage.covered + coverage.blocked + coverage.refused : 0,
     });
     return {
       leads: sortOpenLeads(open.leads, priorityContext),
@@ -1371,24 +1440,15 @@ export async function runTurn(job) {
       frontierOpen: frontierBlocksCompletion(frontier) ? frontier.unresolved : 0,
       authz: authzBlockers,
       authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
-      // Shadow only (Cycle 7): counted/logged, never added to count and
-      // never read by huntMayComplete this cycle.
+      // Board leads block completion and are supervisor-assigned (Cycle 9).
       boardLeads, boardOpenCount: boardLeads.length,
       shadowBoardLeadCount: boardLeads.length,
       planShadow, planCompletion: planShadow?.completion ?? null,
-      count: open.leads.length + hypotheses.length,
+      planSources, completionInputs, resolvedState, vector, findings, graph,
+      nearComplete,
+      count: open.leads.length + hypotheses.length + boardLeads.length,
     };
   };
-  // The one completion predicate, shared by final answers, out-of-scope
-  // refusals, and hunt_complete: checklist complete, nothing open, and
-  // every frozen frontier cell tested or closed with a recorded reason.
-  // Cycle 7: deliberately UNCHANGED — board leads and planner intents are
-  // shadow-counted/logged only until the supervisor cycle can assign,
-  // check and replan them (huntPlan.completionPredicate already includes
-  // both, plus vacuous-scope and widen/replan guards).
-  const huntMayComplete = (coverage, open) =>
-    coverage.complete && open.count === 0 && !frontierBlocksCompletion(open.frontier)
-    && !open.authz?.blocks;
   // An asset the hunt deliberately will not test (bot wall / out of scope)
   // closes its frontier cells with that same recorded reason, so the
   // frontier policy and the coverage skip never disagree. Never throws.
@@ -1441,6 +1501,383 @@ export async function runTurn(job) {
       return { text: frontierNudgeText(frontier, { phase, huntCompleteCalled, priorityContext: open.priorityContext }), lead: null, openCount: 0, ...priorityOf(first) };
     }
     return { text: coverageNudgeText(rotated, { huntCompleteCalled }) + frontierLine + authzLine, lead: null, openCount: 0, ...priorityOf(chosen) };
+  };
+  // ---------------------------------------------------------------------
+  // Supervisor tick (Cycle 9): plan -> assign -> await/absorb -> replan.
+  // Replaces every termination counter in the non-stop branch. Returns a
+  // decision the caller acts on:
+  //   complete | scope-exhausted | paused-budget | paused-gate |
+  //   wait (workers in flight) | defer (provider/governor backoff) |
+  //   continue (parent briefed with its next work)
+  // ---------------------------------------------------------------------
+  const supervisorTick = async ({
+    stallKind = null, detail = '', coverage = null, wait = false,
+  } = {}) => {
+    const cov = coverage ?? await guardCoverage();
+    const open = await guardOpenItems(cov);
+    const childJobs = await Job.find(
+      { parentJobId: job._id, kind: 'subagent' },
+      { status: 1, title: 1, 'payload.intentId': 1, 'payload.resultDelivered': 1, leaseUntil: 1 },
+    ).lean().catch(() => []);
+    const jobsByIntent = {};
+    const inFlightJobIds = [];
+    for (const child of childJobs) {
+      // ObjectIds, not strings: waitingFor.subagents is Mixed and the
+      // delivery $pull matches by ObjectId (string ids never wake).
+      if (['queued', 'running', 'waiting'].includes(child.status)
+        && !child.payload?.resultDelivered) inFlightJobIds.push(child._id);
+      const intentId = child.payload?.intentId;
+      if (intentId) {
+        jobsByIntent[intentId] = {
+          jobId: String(child._id), status: child.status,
+          leaseUntil: child.leaseUntil ?? null,
+        };
+      }
+    }
+    const governorSnapshot = snapshotHuntRuntime(userId, chatId)?.governor ?? null;
+    const brakedHosts = {};
+    for (const [host, state] of Object.entries(governorSnapshot?.hosts ?? {})) {
+      if (state?.blockedUntil > Date.now()) brakedHosts[host] = new Date(state.blockedUntil).toISOString();
+    }
+    const freshOwner = await User.findById(userId, { isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1 }).lean().catch(() => owner);
+    const admin = isAdminUser(freshOwner);
+    const remainingTokens = admin ? Infinity : Math.max(0, freshOwner?.credits ?? 0);
+    const envelope = budgetEnvelope({
+      remainingTokens,
+      phaseBudget: budget,
+      phaseSpent: phaseTokens + Math.max(0, subagentTokens - subagentTokensAtPhaseStart),
+    });
+    const epochSize = Math.max(1, config.NONSTOP_MAX_PHASES || 20);
+    const decision = await withHuntGraph(userId, chatId, (graph) => {
+      const plan = graph.plan;
+      const sup = ensureSupervisor(plan);
+      sup.tick += 1;
+      sup.epoch = Math.floor(phase / epochSize);
+      const progress = recordProgress(plan, open.vector, { tokens: tokensUsed + subagentTokens });
+      // Widen attempt finished: exhausted only if it mapped no new
+      // assets/leads/hypotheses; new surface resets the widen signal.
+      if (sup.widen.attemptIntentId) {
+        const widenIntent = plan.intents[sup.widen.attemptIntentId];
+        if (!widenIntent || ['done', 'dropped'].includes(widenIntent.status)) {
+          const before = sup.widen.vectorBefore ?? {};
+          const grew = (open.vector.assets > (before.assets ?? 0))
+            || (open.vector.leads < (before.leads ?? 0))
+            || open.leads.length + open.boardLeads.length > (before.openLeads ?? 0);
+          sup.widen.exhaustedEpoch = grew ? null : phase;
+          sup.widen.attemptIntentId = null;
+          sup.widen.vectorBefore = null;
+        }
+      }
+      const widenExhausted = sup.widen.exhaustedEpoch === phase;
+      const reconcileState = { ...open.resolvedState, widenExhausted, jobsByIntent };
+      const firstPass = reconcilePlan(plan, reconcileState);
+      // Replan: generate from current sources (dedup makes this the
+      // no-new-work stamp when everything is resolved), then reconcile
+      // regenerated intents (attempted non-blocking drops, source closes).
+      const sources = { ...open.planSources };
+      if (widenExhausted) sources.reconWiden = null;
+      const generated = generateIntents(sources, { plan, epoch: phase });
+      if (widenExhausted) {
+        plan.lastWiden = { at: new Date().toISOString(), epoch: phase, newIntents: 0, exhausted: true };
+      }
+      const secondPass = reconcilePlan(plan, reconcileState);
+      const findingsForPredicate = open.findings.map((f) => {
+        const carried = sup.carriedCandidates[f.fingerprint ?? f.id];
+        return carried ? { ...f, carriedReason: carried } : f;
+      });
+      const predicate = completionPredicate({
+        ...open.completionInputs, plan, findings: findingsForPredicate, graph,
+      });
+      let stall = null;
+      if (stallKind) {
+        stall = recordStall(plan, {
+          kind: stallKind, detail,
+          host: Object.keys(brakedHosts)[0] ?? null,
+          tokens: tokensUsed + subagentTokens,
+        });
+      }
+      const queued = Object.values(plan.intents).filter((i) => i.status === 'queued');
+      const active = Object.values(plan.intents)
+        .filter((i) => !['done', 'dropped'].includes(i.status));
+      const base = {
+        tick: sup.tick, epoch: sup.epoch, predicate, progress,
+        recovery: stall?.recovery ?? null, stall: stall?.event ?? null,
+        reconcileActions: [...firstPass.actions, ...secondPass.actions],
+        reviewQueue: [...firstPass.reviewQueue, ...secondPass.reviewQueue],
+        exhausted: [...firstPass.exhausted, ...secondPass.exhausted],
+        generated: generated.intents.length,
+        queued: queued.map((i) => ({ ...i })),
+        activeCount: active.length,
+        gateIntentIds: [...sup.gateIntentIds],
+        summary: supervisorSummary(plan),
+      };
+      if (predicate.complete) {
+        sup.outcome = 'completed';
+        return { ...base, action: 'complete', assign: [] };
+      }
+      if (cov.total === 0) {
+        // Vacuous scope never completes. One recovery round lets the
+        // parent establish scope (verify_program / ownership); a second
+        // vacuous stall ends honestly as scope-exhausted.
+        supervisorState.vacuousStalls = (supervisorState.vacuousStalls ?? 0) + 1;
+        if (supervisorState.vacuousStalls >= 2) {
+          sup.outcome = 'scope-exhausted';
+          return { ...base, action: 'scope-exhausted', assign: [], reason: 'Nothing in scope to test: the coverage denominator is empty and no scope was established after a supervisor recovery round. This is scope-exhausted, not completed.' };
+        }
+        return { ...base, action: 'continue', assign: [], vacuous: true };
+      }
+      supervisorState.vacuousStalls = 0;
+      if (envelope.low) {
+        const pausedIntent = queued[0] ?? active[0] ?? null;
+        sup.budget.pausedIntentId = pausedIntent?.id ?? null;
+        supervisorState.pausedIntentId = pausedIntent?.id ?? null;
+        if (inFlightJobIds.length) {
+          // Finish in-flight work first, then pause on the same intent.
+          return { ...base, action: 'wait', assign: [], pendingBudget: true };
+        }
+        sup.outcome = 'paused-budget';
+        return { ...base, action: 'paused-budget', assign: [], pausedIntentId: pausedIntent?.id ?? null };
+      }
+      // Bounded by existing caps: per-user concurrent subagents (spawn
+      // enforces generic-per-parent and specialist caps; a cap refusal
+      // leaves that intent queued for the next tick).
+      const slots = Math.max(0, config.AGENT_MAX_CONCURRENT_JOBS_PER_USER - inFlightJobIds.length);
+      const choice = chooseAssignments(plan, {
+        maxWorkers: slots, brakedHosts, reservations: envelope.reservations,
+        pausedIntentId: supervisorState.pausedIntentId ?? sup.budget.pausedIntentId,
+      });
+      // Defer governor-braked intents in the ledger; other hosts proceed.
+      for (const deferred of choice.deferred) {
+        try {
+          transitionIntent(plan, deferred.intentId, 'deferred', {
+            by: 'supervisor', reason: `noise governor braked ${deferred.host}; work other hosts meanwhile`,
+            deferUntil: deferred.deferUntil,
+          });
+        } catch { /* already moved */ }
+      }
+      const assign = choice.assign.map((i) => ({ ...i }));
+      const nextIntent = queued.find((i) => !assign.some((a) => a.id === i.id)
+        && !choice.deferred.some((d) => d.intentId === i.id)) ?? null;
+      if (!assign.length && !inFlightJobIds.length) {
+        const blockers = predicate.blockers;
+        const onlyGate = sup.gateIntentIds.length > 0
+          && blockers.every((b) => ['authz-open', 'active-intents', 'report-not-written', 'widen-replan-new-work', 'widen-replan-not-run'].includes(b.code));
+        if (onlyGate && !queued.some((i) => !sup.gateIntentIds.includes(i.id))) {
+          sup.outcome = 'paused-gate';
+          return { ...base, action: 'paused-gate', assign, nextIntent, reason: 'Authorization work is exhausted and needs a test account / Secure Vault gate before it can proceed.' };
+        }
+        const deferredOnly = choice.deferred.length > 0 && queued.length === choice.deferred.length;
+        if (deferredOnly) {
+          const deferUntil = choice.deferred.map((d) => d.deferUntil).sort()[0];
+          return { ...base, action: 'defer', assign, nextIntent, deferUntil, deferred: choice.deferred };
+        }
+        if (!queued.length) {
+          // Nothing assignable and the predicate still blocks: planner
+          // produced no work for the remaining blockers (attempts
+          // exhausted / sources closed). One replan epoch, then an
+          // honest scope-exhausted end — never completed, never a loop.
+          supervisorState.plannerEmptyStalls = (supervisorState.plannerEmptyStalls ?? 0) + 1;
+          if (supervisorState.plannerEmptyStalls >= 2 || base.exhausted.length > 0) {
+            sup.outcome = 'scope-exhausted';
+            return {
+              ...base, action: 'scope-exhausted', assign, nextIntent,
+              reason: `Assignable scope exhausted with completion blockers still open (${blockers.map((b) => b.code).join(', ')}); recovery ladder and intent attempts are exhausted. This is scope-exhausted, not completed. Coverage ${cov.covered}/${cov.total}.`,
+            };
+          }
+          return { ...base, action: 'continue', assign, nextIntent, plannerEmpty: true };
+        }
+      }
+      supervisorState.plannerEmptyStalls = 0;
+      return {
+        ...base, action: wait && (assign.length || inFlightJobIds.length) ? 'wait' : 'continue',
+        assign, nextIntent, deferred: choice.deferred,
+      };
+    });
+    decision.coverage = cov;
+    decision.open = open;
+    decision.envelope = envelope;
+    decision.inFlightJobIds = inFlightJobIds;
+    // Spawn assigned workers (existing subagent/specialist caps apply).
+    const assignedJobs = [];
+    if (decision.assign?.length) {
+      const scopeNow = await resolveScope(userId, { chatId }).catch(() => ({ assets: [] }));
+      const scopeText = scopeNow.assets?.length
+        ? `In-scope assets: ${scopeNow.assets.map((a) => a.identifier).join(', ')}`
+        : 'No in-scope assets yet.';
+      for (const intent of decision.assign) {
+        const brief = workerBriefForIntent(intent, { recovery: decision.recovery, scopeText });
+        try {
+          const specialist = specialistForIntent(intent);
+          const child = specialist
+            ? await spawnSpecialist(userId, {
+              chatId, parentJobId: job._id, family: specialist,
+              scopeText, programRules: '', target: intent.anchors?.[0] ?? '',
+              intentId: intent.id, extraBrief: brief,
+            })
+            : await spawnSubagent(userId, {
+              chatId, parentJobId: job._id,
+              title: `Supervisor: ${intent.kind}`,
+              brief, depth: (job.depth ?? 0) + 1, intentId: intent.id,
+            });
+          assignedJobs.push({ intent, jobId: child._id });
+        } catch (err) {
+          // Cap / rate limit: the intent stays queued for the next tick;
+          // the parent is briefed to work other surface meanwhile.
+          await appendHuntLog(userId, chatId, {
+            kind: 'supervisor-assign-failed', jobId: String(job._id), phase,
+            intentId: intent.id, error: String(err.message ?? err).slice(0, 200),
+            ...machineSnapshot(),
+          }).catch(() => {});
+        }
+      }
+      if (assignedJobs.length) {
+        await withHuntGraph(userId, chatId, (graph) => {
+          const sup = ensureSupervisor(graph.plan);
+          for (const { intent, jobId: childJobId } of assignedJobs) {
+            recordAssignment(graph.plan, intent, {
+              jobId: childJobId, assignee: intent.assignee ?? `Supervisor: ${intent.kind}`,
+              leaseUntil: new Date(Date.now() + 30 * 60_000).toISOString(),
+            });
+            if (intent.kind === 'recon-widen') {
+              sup.widen.attemptIntentId = intent.id;
+              sup.widen.vectorBefore = {
+                ...open.vector,
+                openLeads: open.leads.length + open.boardLeads.length,
+              };
+            }
+          }
+          sup.awaitingAbsorb = true;
+          return null;
+        }).catch(() => null);
+        supervisorState.awaitingAbsorb = true;
+        decision.assignedJobs = assignedJobs;
+        if (wait) decision.action = 'wait';
+      } else if (decision.action === 'wait' && !inFlightJobIds.length) {
+        decision.action = 'continue';
+      }
+    }
+    // Brief the parent (recovery briefs replace nudges; the guard text
+    // still names the next uncovered check / frontier cells concretely).
+    if (decision.action === 'continue' || decision.action === 'wait') {
+      nudges += 1;
+      totalNudges += 1;
+      const brief = supervisorBriefText({
+        recovery: decision.recovery,
+        assigned: assignedJobs.map((a) => a.intent),
+        blockers: decision.predicate.blockers,
+        nextIntent: decision.nextIntent ?? decision.assign?.[0] ?? null,
+      });
+      if (decision.action === 'continue') transcript.push({ role: 'system', content: brief });
+      if (decision.vacuous) {
+        transcript.push({ role: 'system', content: '[system] Nothing is in scope yet. Establish scope now with verify_program (program link) or verify_ownership (owned site), then hunt. If no scope can be established, say so plainly — the supervisor will end this as scope-exhausted, not completed.' });
+      } else if (decision.action === 'continue') {
+        const nudge = await guardNudge(cov, { huntCompleteCalled: stallKind === 'hunt-complete-claim' }).catch(() => null);
+        if (nudge?.text) transcript.push({ role: 'system', content: nudge.text });
+      }
+    }
+    await appendHuntLog(userId, chatId, {
+      kind: 'supervisor-tick', jobId: String(job._id), phase,
+      tick: decision.tick, epoch: decision.epoch, action: decision.action,
+      stallKind, recovery: decision.recovery,
+      assigned: assignedJobs.map((a) => ({ intentId: a.intent.id, kind: a.intent.kind, asset: a.intent.asset ?? null, jobId: String(a.jobId) })),
+      deferred: decision.deferred ?? [],
+      blockers: decision.predicate.blockers.map((b) => ({ code: b.code, count: b.count })),
+      predicateComplete: decision.predicate.complete,
+      progress: open.vector, progressPerK: decision.progress?.perK ?? null,
+      envelope: {
+        remainingTokens: envelope.remainingTokens === Infinity ? 'unlimited' : envelope.remainingTokens,
+        reservations: Object.fromEntries(Object.entries(envelope.reservations)
+          .map(([k, v]) => [k, v === Infinity ? 'unlimited' : v])),
+        low: envelope.low,
+      },
+      reconcileActions: decision.reconcileActions,
+      reviewQueue: decision.reviewQueue,
+      ...machineSnapshot(),
+    }).catch(() => {});
+    if (stallKind) {
+      await appendHuntLog(userId, chatId, {
+        kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges,
+        supervisorStall: stallKind, stallKind, huntCompleteRejected: stallKind === 'hunt-complete-claim', recovery: decision.recovery,
+        covered: cov.covered, total: cov.total,
+        next: cov.next ? `${cov.next.playbookId} on ${cov.next.asset}` : null,
+        openLeads: open.count, boardOpen: open.boardOpenCount,
+        frontierOpen: open.frontierOpen ?? 0,
+        ...(open.leads[0] ? { deeperPass: true, lead: { id: open.leads[0].id, kind: open.leads[0].kind, target: open.leads[0].target } } : {}),
+        ...machineSnapshot(),
+      }).catch(() => {});
+    }
+    await save();
+    return decision;
+  };
+  // Act on a supervisor decision that ends / pauses / waits the turn.
+  // Returns true when the caller should break the loop (terminal outcome
+  // recorded in huntOutcome/huntDoneReason).
+  const applySupervisorDecision = async (decision) => {
+    if (decision.action === 'complete') {
+      huntOutcome = 'completed';
+      huntDoneReason = huntDoneReason
+        ?? `Strict completion predicate passed: coverage ${decision.coverage.covered}/${decision.coverage.total}, frontier epochs accounted, authz/leads/hypotheses closed, no active intents, widen/replan produced no new work, report written.`;
+      await save();
+      return true;
+    }
+    if (decision.action === 'scope-exhausted') {
+      huntOutcome = 'scope-exhausted';
+      huntDoneReason = decision.reason ?? 'Scope exhausted.';
+      await save();
+      return true;
+    }
+    if (decision.action === 'paused-budget') {
+      supervisorState.pausedIntentId = decision.pausedIntentId ?? supervisorState.pausedIntentId;
+      await save();
+      throw new AppError(402, 'recharge_required', 'The hunt paused — the balance envelope is low. It resumes the same intent after a recharge/grant.', { reason: 'supervisor_envelope_low' });
+    }
+    if (decision.action === 'paused-gate') {
+      supervisorState.outcome = 'paused-gate';
+      await save();
+      throw Object.assign(
+        new AppError(409, 'hunt_paused_gate', decision.reason ?? 'The hunt paused on a gate (vault / approval / submission / provider).'),
+        { noRetry: true, gateReason: decision.reason ?? null },
+      );
+    }
+    if (decision.action === 'defer') {
+      const deferUntil = decision.deferUntil ? new Date(decision.deferUntil) : new Date(Date.now() + 30_000);
+      await Job.updateOne(
+        { _id: job._id },
+        { $set: { status: 'queued', waitingFor: null, runAfter: deferUntil, leaseOwner: null, leaseUntil: null } },
+      ).catch(() => null);
+      await emitStatus(userId, chatId, 'thinking', 'Supervisor deferred braked work — resuming after backoff', 'think').catch(() => {});
+      await save();
+      throw new WaitingError();
+    }
+    if (decision.action === 'wait') {
+      const candidateIds = [
+        ...(decision.assignedJobs ?? []).map((a) => a.jobId),
+        ...(decision.inFlightJobIds ?? []),
+      ];
+      // Race guard: a fast worker can deliver before the parent records
+      // waitingFor (its $pull then misses). Only wait on jobs still
+      // undelivered; if all already delivered, continue and absorb.
+      const live = candidateIds.length
+        ? await Job.find(
+          { _id: { $in: candidateIds } },
+          { status: 1, 'payload.resultDelivered': 1 },
+        ).lean().catch(() => [])
+        : [];
+      const waitIds = live
+        .filter((j) => ['queued', 'running', 'waiting'].includes(j.status)
+          && !j.payload?.resultDelivered)
+        .map((j) => j._id);
+      if (waitIds.length) {
+        await Job.updateOne(
+          { _id: job._id },
+          { $set: { status: 'waiting', waitingFor: { subagents: waitIds }, leaseOwner: null, leaseUntil: null } },
+        ).catch(() => null);
+        supervisorState.awaitingAbsorb = true;
+        await save();
+        throw new WaitingError();
+      }
+    }
+    return false;
   };
   // Records an asset the hunt is deliberately not testing, with the reason.
   // Returns true when it was newly added (a repeat refusal of the same asset
@@ -1517,35 +1954,54 @@ export async function runTurn(job) {
   };
 
   /**
-   * Folds finished sub-agents into this turn (gap 7 + Cycle 8 manager):
-   * each summary reaches the next LLM call framed as untrusted, the manager
-   * reviews the structured result BEFORE anything merges, and only the
-   * verified coverage delta counts toward this hunt's coverage — claimed
-   * coverage/class beyond the recorded proof never does. With an intent,
-   * accept closes it (and its lead/hypothesis) in the plan, reject requeues
-   * it with a sharper brief, escalate queues a verify/blind/larger intent,
-   * drop records the reason. Without an intent review is advisory and a
-   * child that finished without testing is re-nudged exactly as before,
-   * bounded by the same nudge cap.
+   * Folds finished sub-agents into this turn (gap 7 + Cycle 8 manager +
+   * Cycle 9 supervisor): each summary reaches the next LLM call framed as
+   * untrusted, the manager reviews the structured result BEFORE anything
+   * merges, and only the verified coverage delta counts. Accept closes
+   * the intent (and its lead/hypothesis), reject requeues with a sharper
+   * brief, escalate queues a verify/blind/larger intent, a crashed worker
+   * requeues its intent. The supervisor tick after absorb assigns the
+   * requeued/escalated/next work to fresh workers — an empty or rejected
+   * worker is a stall recovery, never a nudge-bound hunt end.
    */
   const absorbSubagentResults = async (results) => {
     for (const raw of results ?? []) {
       const { result, review } = await reviewAndApplySubagentResult(userId, chatId, raw);
       transcript.push({ role: 'user', content: subagentResultMessage(result.title, result.summary) });
       coverageActivity = mergeSubagentCoverage(coverageActivity, { ...result, coverageDelta: review.mergeCoverage });
+      // Worker testing that hit an extracted lead's target follows it,
+      // same system-recorded rule as the parent's own tool rounds.
+      const workerFollowed = await markTestedLeads(
+        userId, chatId,
+        (result.toolLog ?? []).map((t) => ({ args: { url: t.target ?? '' }, ok: t.ok !== false })),
+      ).catch(() => []);
+      for (const l of workerFollowed) {
+        await appendHuntLog(userId, chatId, { kind: 'lead-followed', jobId: String(job._id), phase, leadId: l.id, leadKind: l.kind, target: l.target, by: 'worker', ...machineSnapshot() }).catch(() => {});
+      }
+      if ((result.toolLog ?? []).some((t) => t.tool === 'write_report' && t.ok !== false)) {
+        reportWritten = true;
+        ctx.reportWritten = true;
+      }
       const verdictText = managerVerdictText(review, result);
       if (verdictText) transcript.push({ role: 'system', content: verdictText });
-      const rejected = !review.advisory && (review.verdict === 'reject-requeue' || review.verdict === 'escalate');
-      if (nonStop && (result.tested === false || rejected)) {
-        const coverage = await guardCoverage();
-        if (!coverage.complete) {
-          transcript.push({ role: 'system', content: result.tested === false
-            ? subagentEmptyNudgeText(result, coverage)
-            : `[system] Manager rejected sub-agent "${result.title}" (${review.codes.join(', ')}); its intent is requeued with the sharper brief above. Next uncovered check: ${coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : 'none left on the checklist'} — cover the requeued intent yourself or re-delegate it with that brief. Do not call hunt_complete on the rejected claim.` });
-          nudges += 1;
-          totalNudges += 1;
-          await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, subagentEmpty: result.tested === false, managerVerdict: review.verdict, managerCodes: review.codes, intentId: result.intentId, subagentTitle: result.title, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...machineSnapshot() });
+      if (nonStop) {
+        const rejected = !review.advisory && (review.verdict === 'reject-requeue' || review.verdict === 'escalate');
+        if (result.failed) {
+          supervisorState.pendingStall = { kind: 'worker-crash', detail: `worker "${result.title}" failed terminally; intent requeued for a fresh worker` };
+        } else if (rejected) {
+          supervisorState.pendingStall = { kind: 'reject-loop', detail: `manager ${review.verdict} worker "${result.title}" (${review.codes.join(', ')}); sharper brief / escalation assigned` };
+        } else if (result.tested === false && !result.intentId) {
+          // Intent-less empty worker: advisory review, supervisor assigns
+          // real intent work instead of re-nudging the parent forever.
+          const coverage = await guardCoverage().catch(() => null);
+          if (coverage && !coverage.complete) {
+            transcript.push({ role: 'system', content: subagentEmptyNudgeText(result, coverage) });
+            await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, subagentEmpty: true, managerVerdict: review.verdict, managerCodes: review.codes, intentId: result.intentId, subagentTitle: result.title, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...machineSnapshot() }).catch(() => {});
+          }
+          supervisorState.pendingStall = supervisorState.pendingStall
+            ?? { kind: 'worker-crash', detail: `worker "${result.title}" finished without testing; supervisor assigns intent work` };
         }
+        supervisorState.awaitingAbsorb = true;
       }
     }
   };
@@ -1608,6 +2064,9 @@ export async function runTurn(job) {
       // The pause summary was already saved as a partial message when the
       // hunt paused — start a fresh reply, or the final message would repeat it.
       replyText = '';
+      supervisorState.pausedIntentId = pausedForBalance.pausedIntentId ?? supervisorState.pausedIntentId;
+      supervisorState.awaitingAbsorb = true;
+      supervisorState.pendingStall = { kind: 'budget', detail: 'resumed after recharge/grant; supervisor resumes the same intent first' };
       pausedForBalance = null;
       await save();
     } else if (!checkpoint.messages) {
@@ -1643,21 +2102,36 @@ export async function runTurn(job) {
       // roll it up onto this job while it waits on them).
       subagentTokens = freshJob?.payload?.subagentTokens ?? 0;
       await takeNewInputs();
+      if (nonStop && (supervisorState.awaitingAbsorb || supervisorState.pendingStall || supervisorState.pausedIntentId)) {
+        // Absorb/replan tick: manager-reviewed worker results are in,
+        // assign the next queued intents and replan before the parent
+        // LLM speaks again. Wait again only when the parent was already
+        // waiting on workers (a stall), never hijack a working parent.
+        const pending = supervisorState.pendingStall;
+        supervisorState.pendingStall = null;
+        supervisorState.awaitingAbsorb = false;
+        const decision = await supervisorTick({
+          stallKind: pending?.kind ?? null,
+          detail: pending?.detail ?? 'absorb manager review and replan',
+          wait: Boolean(supervisorState.waitForWorkers),
+        });
+        if (await applySupervisorDecision(decision)) break;
+        if (decision.action === 'continue') supervisorState.waitForWorkers = false;
+      }
       if (!nonStop) {
         if (steps >= config.AGENT_MAX_STEPS) break;
         if (tokensUsed + subagentTokens > budget) throw new AppError(402, 'budget_exceeded', 'This hunt reached its token limit for one turn. Send a follow-up to continue.', { reason: 'hunt_budget' });
       } else if (steps >= config.AGENT_MAX_STEPS || phaseTokens + (subagentTokens - subagentTokensAtPhaseStart) > budget) {
-        // Phase boundary, NOT a stop: compact the history, start a fresh
-        // phase and keep hunting. The 400K cap is a compaction point here.
-        if (phase + 1 >= config.NONSTOP_MAX_PHASES) {
-          huntOutcome = 'phase_cap';
-          break;
-        }
+        // Phase boundary = epoch checkpoint, NOT a stop (Cycle 9): the
+        // old NONSTOP_MAX_PHASES cap no longer terminates the hunt; it is
+        // the epoch size. Compact, freeze the next phase, supervisor
+        // replans/assigns, and hunting continues until the strict
+        // predicate, a pause outcome, scope exhaustion, or user stop.
         phase += 1;
         steps = 0;
         phaseTokens = 0;
         subagentTokensAtPhaseStart = subagentTokens; // this phase starts clean
-        nudges = 0; // a new phase is a fresh start, not a stall
+        nudges = 0; // recovery-brief counter only; never a termination bound
         transcript = await compactHistory(transcript);
         transcript.push({ role: 'system', content: NONSTOP_CONTINUE });
         // Human-hunter round: reflect on the phase just ended and restate the
@@ -1675,8 +2149,17 @@ export async function runTurn(job) {
         if (lb) transcript.push({ role: 'system', content: framedBlock(lb, 'hunt-leads') });
         const brief = await graphBriefBlock(userId, chatId, phase, { priorityContext: phaseOpen.priorityContext ?? null, coverageActivity });
         if (brief) transcript.push({ role: 'system', content: brief });
-        await appendHuntLog(userId, chatId, { kind: 'phase', jobId: String(job._id), phase, steps, tokensUsed, ...machineSnapshot() });
+        await appendHuntLog(userId, chatId, { kind: 'phase', jobId: String(job._id), phase, epoch: Math.floor(phase / Math.max(1, config.NONSTOP_MAX_PHASES || 20)), steps, tokensUsed, ...machineSnapshot() });
         await save();
+        // Reflect text is a stall event with recovery, not a nudge burn:
+        // the supervisor replans and assigns workers for the new epoch
+        // while the parent works its briefed next intent.
+        const decision = await supervisorTick({
+          stallKind: 'phase',
+          detail: `epoch checkpoint at phase ${phase}; replan and assign queued intents`,
+          wait: false,
+        });
+        if (await applySupervisorDecision(decision)) break;
         continue;
       }
       // The one free message: once 60% of its small budget (or 6 steps) is used,
@@ -1687,7 +2170,9 @@ export async function runTurn(job) {
       // Text from an earlier step (said before a tool call) and this step's text
       // are separate paragraphs, never glued together ("…now.HTTPS 404").
       let stepStarted = false;
-      const res = await chatCompletions({
+      let res;
+      try {
+        res = await chatCompletions({
         messages: transcript,
         tools: wrapUp ? null : toolSchemas(tools),
         stream: true,
@@ -1704,7 +2189,60 @@ export async function runTurn(job) {
             await flushDelta();
           }
         },
-      });
+        });
+      } catch (err) {
+        // Provider transient failure in a non-stop hunt: defer with
+        // backoff (checkpoint + job requeue), never fail the hunt. Only
+        // past the long ceiling does it become a visible paused-gate.
+        // Budget/gate/cancel errors keep their existing semantics.
+        if (nonStop && isProviderSideFailure(err)
+          && !['budget_exceeded', 'recharge_required', 'cancelled'].includes(err.code)) {
+          supervisorState.providerFailures = (supervisorState.providerFailures ?? 0) + 1;
+          supervisorState.providerFirstFailureAt = supervisorState.providerFirstFailureAt ?? new Date().toISOString();
+          const defer = providerDefer({
+            failures: supervisorState.providerFailures,
+            firstFailureAt: supervisorState.providerFirstFailureAt,
+          });
+          await withHuntGraph(userId, chatId, (graph) => {
+            const sup = ensureSupervisor(graph.plan);
+            sup.provider = {
+              failures: supervisorState.providerFailures,
+              firstFailureAt: supervisorState.providerFirstFailureAt,
+              deferUntil: defer.deferUntil,
+            };
+            recordStall(graph.plan, {
+              kind: 'provider',
+              detail: `provider failure ${supervisorState.providerFailures}: ${String(err.message ?? err).slice(0, 200)}; ${defer.action === 'defer' ? `deferred ${defer.backoffMs}ms` : 'ceiling reached, paused-gate'}`,
+              tokens: tokensUsed + subagentTokens,
+            });
+            return null;
+          }).catch(() => null);
+          await appendHuntLog(userId, chatId, {
+            kind: 'supervisor-provider-defer', jobId: String(job._id), phase,
+            failures: supervisorState.providerFailures, action: defer.action,
+            backoffMs: defer.backoffMs, deferUntil: defer.deferUntil,
+            error: String(err.message ?? err).slice(0, 200), ...machineSnapshot(),
+          }).catch(() => {});
+          if (defer.action === 'paused-gate') {
+            supervisorState.outcome = 'paused-gate';
+            await save();
+            throw Object.assign(
+              new AppError(409, 'hunt_paused_gate', 'The AI provider stayed unavailable past the supervisor ceiling — the hunt is paused (not failed) and resumes when you continue it.'),
+              { noRetry: true, gateReason: 'provider-ceiling' },
+            );
+          }
+          await Job.updateOne(
+            { _id: job._id },
+            { $set: { status: 'queued', waitingFor: null, runAfter: new Date(defer.deferUntil), leaseOwner: null, leaseUntil: null } },
+          ).catch(() => null);
+          await emitStatus(userId, chatId, 'thinking', 'AI provider busy — supervisor deferred, hunt resumes automatically', 'think').catch(() => {});
+          await save();
+          throw new WaitingError();
+        }
+        throw err;
+      }
+      supervisorState.providerFailures = 0;
+      supervisorState.providerFirstFailureAt = null;
       tokensUsed += (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0);
       promptTokens += res.usage?.prompt_tokens ?? 0;
       completionTokens += res.usage?.completion_tokens ?? 0;
@@ -1733,20 +2271,22 @@ export async function runTurn(job) {
       await clearPendingToolResults(userId, chatId).catch(() => {});
 
       if (emptyReply) {
-        // An empty reply is not a finish attempt and not a stall: it burned
-        // no nudge. One retry (the provider may answer on the next call);
-        // a second consecutive empty reply ends the hunt with an explicit
-        // reason, so the hunt never dies as "5 nudges" on empty air.
+        // Empty reply = supervisor stall, never a hunt end (Cycle 9):
+        // assign queued intents to fresh workers and wait for manager
+        // review; the parent's empty generation cannot kill the hunt.
         emptyReplies += 1;
-        if (emptyReplies >= 2) {
-          const coverage = await guardCoverage();
-          huntOutcome = 'completed';
-          huntDoneReason = `The AI provider returned ${emptyReplies} empty replies in a row (finish reason: ${res.finishReason ?? 'unknown'}) — no text and no tool calls, so the hunt could not continue. Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}.`;
+        if (!nonStop) {
+          transcript.push({ role: 'system', content: '[system] Your last reply came back empty — no text and no tool calls. Reply again now: either continue the hunt with a tool call, or write the next progress update as text.' });
           await save();
-          break;
+          continue;
         }
-        transcript.push({ role: 'system', content: '[system] Your last reply came back empty — no text and no tool calls. Reply again now: either continue the hunt with a tool call, or write the next progress update as text.' });
-        await save();
+        const decision = await supervisorTick({
+          stallKind: 'empty',
+          detail: `provider returned empty reply ${emptyReplies} in a row (finish reason: ${res.finishReason ?? 'unknown'}); fresh-worker recovery`,
+          wait: true,
+        });
+        supervisorState.waitForWorkers = decision.action === 'wait';
+        if (await applySupervisorDecision(decision)) break;
         continue;
       }
       emptyReplies = 0;
@@ -1758,64 +2298,40 @@ export async function runTurn(job) {
         if (await takeNewInputs()) continue;
         transcript.pop();
         if (!nonStop) break;
-        // Keep-hunting guard (Bhavesh, 2026-12-06): a final answer is a
-        // progress update, not the end. The hunt ends here only when the
-        // coverage checklist is complete (every playbook ran against every
-        // in-scope asset) — otherwise the model is nudged back with the next
-        // uncovered check. The nudge bound stops a model that refuses to
-        // test from looping forever; the end reason says so, in the summary
-        // and in the hunt log.
+        // Text-only / refusal in a non-stop hunt is a supervisor stall:
+        // the parent LLM is not the judge, hunt_complete/text never ends
+        // the hunt, and no nudge bound converts refusal into "completed".
+        // The supervisor assigns queued intents to workers, waits for
+        // manager review, replans, and only the strict predicate ends it.
         let coverage = await guardCoverage();
-        // Out-of-scope refusal (PayPal hunt 2, 2026-12-07): the model refused
-        // the nudged asset as outside this hunt's program scope. Drop that
-        // asset from the list and move on — the refusal must NOT consume a
-        // nudge, or the hunt dies at the cap on correct refusals.
+        // Out-of-scope refusal (PayPal hunt 2): the model refused the
+        // nudged asset as outside this hunt's program scope. Drop that
+        // asset and its frontier cells with the recorded reason, then
+        // supervisor-tick the remaining work.
         if (coverage.next && isOutOfScopeRefusal(res.content, coverage.next.asset)) {
           const refusedAsset = coverage.next.asset;
           if (addCoverageSkip(refusedAsset, 'out-of-scope', res.content)) {
             await appendHuntLog(userId, chatId, { kind: 'coverage-skip', jobId: String(job._id), phase, asset: refusedAsset, reason: 'out-of-scope', covered: coverage.covered, total: coverage.total, ...machineSnapshot() });
-            // The refused asset's frontier cells close with the same
-            // recorded reason — out of scope is a decision, not an omission.
             await closeFrontierForAsset(refusedAsset, 'skipped', `Out of scope for this hunt's program: ${String(res.content ?? '').slice(0, 300)}`);
             coverage = await guardCoverage();
-            // Hunter-depth round: the refusal may have completed the
-            // checklist, but open leads / frontier cells still block the end.
-            const openAfterRefusal = await guardOpenItems(coverage);
-            if (huntMayComplete(coverage, openAfterRefusal)) {
-              huntOutcome = 'completed';
-              huntDoneReason = coverageCompleteReason(coverage);
-              break;
-            }
-            const nudgeAfterRefusal = await guardNudge(coverage);
-            transcript.push({ role: 'system', content: `[system] Noted: ${refusedAsset} is outside this hunt's program scope — dropped from the coverage list (this did not use a nudge).\n${nudgeAfterRefusal.text}` });
-            await save();
+            transcript.push({ role: 'system', content: `[system] Noted: ${refusedAsset} is outside this hunt's program scope — dropped from the coverage list with that recorded reason. The supervisor assigns the remaining in-scope work.` });
+            const decision = await supervisorTick({
+              stallKind: 'refusal',
+              detail: `parent refused ${refusedAsset} as out of scope; asset resolved, remaining work assigned`,
+              coverage, wait: true,
+            });
+            supervisorState.waitForWorkers = decision.action === 'wait';
+            if (await applySupervisorDecision(decision)) break;
             continue;
           }
         }
-        // Hunter-depth round: coverage "complete" does NOT end the hunt
-        // while leads / hypotheses are still open — the agent goes deeper
-        // (a new hypothesis for the most promising open lead) instead of
-        // stopping on a finished checklist. Frontier policy: unaccounted
-        // frozen cells block the end the same way.
-        const open = await guardOpenItems(coverage);
-        if (huntMayComplete(coverage, open)) {
-          huntOutcome = 'completed';
-          huntDoneReason = coverageCompleteReason(coverage);
-          break;
-        }
-        if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
-          huntOutcome = 'completed';
-          huntDoneReason = coverage.complete
-            ? `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with the coverage checklist complete but ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open${open.frontierOpen ? ` and ${open.frontierOpen} frontier cells unaccounted for (neither tested nor closed with a reason)` : ''} (most promising: ${open.leads[0] ? `${open.leads[0].kind} ${open.leads[0].target}` : open.hypotheses[0]?.hypothesis ?? 'unknown'}). Coverage ${coverage.covered}/${coverage.total}.`
-            : `Stopped after ${config.KEEP_HUNTING_MAX_NUDGES} nudges with no further testing: ${coverage.remaining} coverage checks still open (next was ${coverage.next.playbookName} on ${coverage.next.asset}). Coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}${open.frontierOpen ? `, ${open.frontierOpen} frontier cells unaccounted for` : ''}.`;
-          break;
-        }
-        nudges += 1;
-        totalNudges += 1;
-        const nudge = await guardNudge(coverage);
-        transcript.push({ role: 'system', content: nudge.text });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), ...(Number.isFinite(nudge.priorityScore) ? { priorityScore: nudge.priorityScore, priorityReasons: nudge.priorityReasons } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
-        await save();
+        const decision = await supervisorTick({
+          stallKind: classifyStall({ text: res.content }),
+          detail: `parent text-only reply with work open: ${String(res.content ?? '').slice(0, 200)}`,
+          coverage, wait: true,
+        });
+        supervisorState.waitForWorkers = decision.action === 'wait';
+        if (await applySupervisorDecision(decision)) break;
         continue;
       }
       // Tool calls run ONE AT A TIME (the server has 1 GB RAM): each starts as soon as the
@@ -1943,55 +2459,71 @@ export async function runTurn(job) {
         await appendHuntLog(userId, chatId, { kind: 'lead-followed', jobId: String(job._id), phase, leadId: l.id, leadKind: l.kind, target: l.target, ...machineSnapshot() }).catch(() => {});
       }
 
-      // A testing tool ran this round, so the hunt is still moving: the
-      // consecutive-nudge count resets. hunt_complete and write_report do NOT
-      // reset it — they are finish attempts, not testing, so a model that
-      // keeps calling hunt_complete reaches the nudge bound instead of
-      // looping forever.
+      // Progress is judged by the supervisor progress vector (cells /
+      // authz / leads / hypotheses / evidence / findings / assets /
+      // coverage), never by mere activity: a shallow or cached round
+      // does not reset the recovery ladder. hunt_complete/write_report
+      // are finish attempts, not testing.
       if (roundDidCoverageWork) nudges = 0;
+      const roundSignature = settled.map(({ tc }) => `${tc.name}:${tc.arguments}`).join('|');
+      const repeatRound = nonStop && roundSignature
+        && roundSignature === supervisorState.lastToolSignature
+        && !settled.some(({ tc }) => tc.name === 'hunt_complete');
+      const cachedRound = nonStop && settled.length > 0
+        && settled.every(({ result }) => result?.cached === true || result?.ok === false)
+        && settled.some(({ result }) => result?.cached === true);
+      const governorRound = nonStop && settled.some(({ result }) =>
+        result?.code === 'noise_governor' || result?.governorReason);
+      supervisorState.lastToolSignature = roundSignature;
 
       const waiting = results.find((r) => r.result?.waiting);
       if (waiting) {
-        // The job was already set to `waiting` by createApproval; stop here.
-        // The worker loop leaves waiting jobs alone until the user decides.
-        // The reply so far is saved as its own message and the stream ends
-        // (`waiting`), so the composer is free while the card waits in the chat.
-        // A sub-agent wait is not the user's turn: that stream stays open.
+        // Approval / Secure Vault / submission gate (or a parent-spawned
+        // sub-agent): the job is already `waiting`; stop here. A gate
+        // wait is the enumerated paused-gate outcome while it lasts —
+        // the hunt resumes when the user decides, never fails.
+        if (nonStop && !waiting.result.subagentJobId) {
+          supervisorState.outcome = 'paused-gate';
+          await appendHuntLog(userId, chatId, {
+            kind: 'supervisor-gate', jobId: String(job._id), phase,
+            outcome: 'paused-gate', ...machineSnapshot(),
+          }).catch(() => {});
+        }
         if (!waiting.result.subagentJobId) await closeSegment('waiting');
         await save();
         throw new WaitingError();
       }
-      // Non-stop only: the agent itself says the scope is exhausted. The
-      // keep-hunting guard checks the claim against the coverage checklist
-      // first — hunt_complete with open checks is a nudge, not an end.
+      // hunt_complete is ADVISORY (Cycle 9): the supervisor tick checks
+      // the strict completion predicate; with blockers open it assigns
+      // the remaining intents to workers and the hunt continues. No
+      // nudge bound ever accepts the claim.
       const done = results.find((r) => r.result?.huntComplete);
-      if (done) {
-        const coverage = await guardCoverage();
-        // Hunter-depth round: hunt_complete is accepted only when the
-        // checklist is complete AND nothing is still open (same rule as a
-        // final answer above) — otherwise the agent goes deeper. Frontier
-        // policy: unaccounted frozen cells reject hunt_complete too.
-        const open = await guardOpenItems(coverage);
-        if (huntMayComplete(coverage, open)) {
-          huntOutcome = 'completed';
-          huntDoneReason = done.result.reason ?? coverageCompleteReason(coverage);
-          await save();
-          break;
-        }
-        if (nudges >= config.KEEP_HUNTING_MAX_NUDGES) {
-          huntOutcome = 'completed';
-          huntDoneReason = coverage.complete
-            ? `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${open.count} lead${open.count === 1 ? '' : 's'} / hypotheses still open${open.frontierOpen ? `, ${open.frontierOpen} frontier cells unaccounted for (neither tested nor closed with a reason)` : ''}, coverage ${coverage.covered}/${coverage.total}.)`
-            : `${done.result.reason ?? 'Scope exhausted.'} (accepted after ${config.KEEP_HUNTING_MAX_NUDGES} nudges; ${coverage.remaining} coverage checks still open, coverage ${coverage.covered}/${coverage.total}${coverage.blocked ? `, ${coverage.blocked} blocked` : ''}${coverage.refused ? `, ${coverage.refused} refused as out-of-scope` : ''}${open.frontierOpen ? `, ${open.frontierOpen} frontier cells unaccounted for` : ''}.)`;
-          await save();
-          break;
-        }
-        nudges += 1;
-        totalNudges += 1;
-        const nudge = await guardNudge(coverage, { huntCompleteCalled: true });
-        transcript.push({ role: 'system', content: nudge.text });
-        await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : (open.frontier?.next?.[0] ? `frontier ${open.frontier.next[0].assetKey.replace(/^(host|endpoint):/, '')} [${open.frontier.next[0].riskFamily}/${open.frontier.next[0].actor}]` : null), huntCompleteRejected: true, ...(nudge.lead ? { deeperPass: true, lead: nudge.lead } : {}), ...(Number.isFinite(nudge.priorityScore) ? { priorityScore: nudge.priorityScore, priorityReasons: nudge.priorityReasons } : {}), openLeads: open.count, frontierOpen: open.frontierOpen ?? 0, ...machineSnapshot() });
-        await save();
+      if (done && nonStop) {
+        huntDoneReason = done.result.reason ?? huntDoneReason;
+        const decision = await supervisorTick({
+          stallKind: 'hunt-complete-claim',
+          detail: `parent called hunt_complete (advisory): ${String(done.result.reason ?? '').slice(0, 200)}`,
+          wait: true,
+        });
+        supervisorState.waitForWorkers = decision.action === 'wait';
+        if (decision.action !== 'complete') huntDoneReason = null;
+        if (await applySupervisorDecision(decision)) break;
+        continue;
+      }
+      if (nonStop && (governorRound || cachedRound || repeatRound)) {
+        // Governor / cache / repeat stall: defer braked-host work and
+        // work other hosts, rotate intent/asset/family — never an
+        // identical retry, never a hunt end.
+        const decision = await supervisorTick({
+          stallKind: governorRound ? 'governor' : cachedRound ? 'cache' : 'repeat',
+          detail: governorRound
+            ? 'noise governor braked a host this round; defer that host and work others'
+            : cachedRound
+              ? 'round served entirely from the duplicate-call cache; change one variable'
+              : 'identical tool round repeated; rotate intent/asset/family',
+          wait: false,
+        });
+        if (await applySupervisorDecision(decision)) break;
         continue;
       }
       if (!res.toolCalls.every((tc) => isQuietTool(tc.name))) {
@@ -2110,6 +2642,49 @@ export async function runTurn(job) {
     // job `paused` — no retry, no fail. The chat gets a clear message in
     // the user's words, plus the usual summary and Library report.
     const budgetEnded = ['budget_exceeded', 'recharge_required'].includes(code);
+    // Paused-gate (Cycle 9): vault/approval/submission gate exhausted, or
+    // the provider stayed down past the supervisor ceiling. Visible
+    // pause with summary + report, job left `paused`, never failed.
+    if (nonStop && code === 'hunt_paused_gate') {
+      huntOutcome = 'paused-gate';
+      const gateReason = err.gateReason ?? err.message ?? 'Waiting on a gate.';
+      const summary = await buildHuntSummary(userId, chatId, job, {
+        outcome: huntOutcome, reason: gateReason,
+        findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase,
+      }).catch(() => '');
+      if (summary) replyText += `\n\n${summary}`;
+      if (!reportWritten) {
+        const scopeNow = await resolveScope(userId, { chatId }).catch(() => null);
+        const { writeHuntReport, reportTargetFor } = await import('./verification.js').catch(() => ({}));
+        if (writeHuntReport) {
+          const target = reportTargetFor(scopeNow);
+          const report = await writeHuntReport(userId, chatId, {
+            title: target.title, target: target.target, scope: target.scope,
+            toolsUsed, spend: `${formatTokens(tokensUsed)} tokens`, phase,
+          }).catch(() => null);
+          if (report?.markdownPath) replyText += `\n\nFull hunt report saved to the Library: ${report.markdownPath}`;
+        }
+      }
+      await appendHuntLog(userId, chatId, { kind: 'paused', jobId: String(job._id), phase, outcome: 'paused-gate', reason: String(gateReason).slice(0, 300), findings: findings.length, tokensUsed, ...machineSnapshot() }).catch(() => {});
+      supervisorState.outcome = 'paused-gate';
+      await save().catch(() => {});
+      await Job.updateOne({ _id: job._id }, { $set: { 'payload.pausedForGate': { reason: String(gateReason).slice(0, 300), at: new Date().toISOString(), phase } } }).catch(() => {});
+      const pauseMessage = await addMessage(userId, chatId, {
+        role: 'assistant',
+        content: `Hunt paused — waiting on a gate. ${gateReason} Answer the card / continue the hunt and it resumes from here; this is paused, not finished and not failed.`,
+        meta: { paused: true, gate: true },
+      }).catch(() => null);
+      if (replyText) {
+        await addMessage(userId, chatId, { role: 'assistant', content: replyText, meta: { partial: true } }).catch(() => {});
+      }
+      await emitStatus(userId, chatId, 'idle');
+      const seq = await lastSeq(userId, chatId).catch(() => 0);
+      const updatedChat = await touchChat(userId, chatId, { preview: 'Hunt paused — waiting on a gate' }).catch(() => chat);
+      if (pauseMessage) await emit(userId, chatId, 'done', { message: pauseMessage, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
+      await publishUserEvent(userId, 'chat_status', { chatId, running: false });
+      await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'paused-gate' } });
+      throw err;
+    }
     if (nonStop && budgetEnded) {
       const coverage = await guardCoverage().catch(() => null);
       const open = await guardOpenItems(coverage).catch(() => ({ leads: [], hypotheses: [], count: 0 }));
@@ -2119,11 +2694,14 @@ export async function runTurn(job) {
         phase,
         coverage: coverage ? `${coverage.covered}/${coverage.total}` : null,
         openLeads: open.count,
+        // Supervisor paused-budget: resume the SAME intent first.
+        pausedIntentId: supervisorState.pausedIntentId ?? null,
+        outcome: 'paused-budget',
       };
-      huntOutcome = 'paused';
+      huntOutcome = 'paused-budget';
       const summary = await buildHuntSummary(userId, chatId, job, {
         outcome: huntOutcome,
-        reason: 'The balance ran out. The hunt is paused — it resumes from here when you recharge or grant tokens.',
+        reason: 'The balance ran out. The hunt is paused-budget — it resumes the same intent from here when you recharge or grant tokens.',
         findings, tokensUsed, promptTokens, completionTokens, steps: totalSteps, calls: totalLlmCalls, phase,
       }).catch(() => '');
       if (summary) replyText += `\n\n${summary}`;
@@ -2143,7 +2721,7 @@ export async function runTurn(job) {
           if (report?.markdownPath) replyText += `\n\nFull hunt report saved to the Library: ${report.markdownPath}`;
         }
       }
-      await appendHuntLog(userId, chatId, { kind: 'paused', jobId: String(job._id), phase, outcome: 'paused', reason: code, findings: findings.length, tokensUsed, coverage: pausedForBalance.coverage, openLeads: open.count, ...machineSnapshot() }).catch(() => {});
+      await appendHuntLog(userId, chatId, { kind: 'paused', jobId: String(job._id), phase, outcome: 'paused-budget', reason: code, pausedIntentId: pausedForBalance.pausedIntentId, findings: findings.length, tokensUsed, coverage: pausedForBalance.coverage, openLeads: open.count, ...machineSnapshot() }).catch(() => {});
       postHuntPersist(userId, {
         target: chat.title ?? null,
         outcome: huntOutcome,
@@ -2169,7 +2747,7 @@ export async function runTurn(job) {
       const updatedChat = await touchChat(userId, chatId, { preview: pauseDetail }).catch(() => chat);
       if (pauseMessage) await emit(userId, chatId, 'done', { message: pauseMessage, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
       await publishUserEvent(userId, 'chat_status', { chatId, running: false });
-      await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'paused' } });
+      await recordActivity(userId, 'hunt_finished', { meta: { chatId, outcome: 'paused-budget' } });
       await logActivity(userId, { kind: 'turn_paused', chatId, error: code });
       throw Object.assign(new AppError(402, 'hunt_paused_balance', 'The hunt paused — the balance ran out.'), { noRetry: true });
     }
@@ -2331,10 +2909,10 @@ export async function spawnSubagent(userId, { chatId, parentJobId, title, brief,
  * spawn_subagent). The specialist cap (HUNT_SPECIALISTS_MAX) applies
  * instead of the generic per-parent cap.
  */
-export async function spawnSpecialist(userId, { chatId, parentJobId, family, scopeText, programRules, target, intentId = null }) {
+export async function spawnSpecialist(userId, { chatId, parentJobId, family, scopeText, programRules, target, intentId = null, extraBrief = null }) {
   const spec = specialistById(family);
   if (!spec) throw errors.validation('Unknown specialist family', { field: 'family' });
-  const brief = buildSpecialistBrief(spec, { scopeText, programRules, target });
+  const brief = [buildSpecialistBrief(spec, { scopeText, programRules, target }), extraBrief].filter(Boolean).join('\n\n');
   const parent = parentJobId ? await Job.findById(parentJobId, { depth: 1 }).lean() : null;
   return spawnSubagent(userId, { chatId, parentJobId, title: `Specialist: ${spec.name}`, brief, depth: (parent?.depth ?? 0) + 1, intentId }, { specialist: true });
 }
@@ -2486,13 +3064,19 @@ export async function runSubagent(job) {
           outcome = 'dropped';
           closeReason = String(args.reason ?? '').slice(0, 300) || closeReason;
         }
+        if (tc.name === 'authz_matrix' && args.action === 'close') {
+          outcome = 'blocked';
+          closeReason = String(args.reason ?? '').slice(0, 300) || closeReason;
+        }
         if (tc.name === 'post_lead') {
           newLead = String(result?.lead?.id ?? args.title ?? 'board lead').slice(0, 300);
           outcome = outcome ?? 'lead';
         }
         if (tc.name === 'close_frontier_cells' && (result?.closed > 0 || result?.backfilled > 0)) {
-          outcome = outcome ?? 'done';
-          closeReason = closeReason ?? String(args.reason ?? '').slice(0, 300);
+          // Honest block: cells closed with a recorded reason, no
+          // testing claimed — manager accepts this as accounted.
+          outcome = 'blocked';
+          closeReason = String(args.reason ?? '').slice(0, 300) || closeReason;
         }
       }
       // Only a call that reached its target counts — a refused/failed call

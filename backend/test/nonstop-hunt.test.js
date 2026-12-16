@@ -56,11 +56,11 @@ test('non-stop: keeps going, announces the finding, ends with a summary', async 
   // The summary is appended to the final reply; wait for it to be saved.
   await waitFor(async () => {
     const r = await lastAssistant(hunter.token, huntChat);
-    return r && /## Hunt finished/.test(r.content) ? r : null;
+    return r && /## Hunt ended — scope exhausted/.test(r.content) ? r : null;
   }, { label: 'final summary saved' });
   const reply = await lastAssistant(hunter.token, huntChat);
   assert.match(reply.content, /Found a P1 XSS/, 'the finding is in the reply');
-  assert.match(reply.content, /## Hunt finished/, 'final summary heading');
+  assert.match(reply.content, /## Hunt ended — scope exhausted/, 'vacuous scope ends scope-exhausted, never completed (Cycle 9)');
   assert.match(reply.content, /Findings \(1\):/, 'summary lists the one finding');
   assert.match(reply.content, /XSS on search/, 'summary names the finding');
   assert.match(reply.content, /Spent: .* tokens/, 'summary shows spend');
@@ -95,7 +95,7 @@ test('hunt log: structured lines for the hunt, admin-only', async () => {
   assert.equal(typeof tool.ms, 'number', 'duration logged');
   assert.ok('ramFreeMb' in tool && 'load1' in tool, 'machine snapshot logged');
   assert.ok(entries.some((e) => e.kind === 'llm' && e.tokens > 0), 'LLM call logged with tokens');
-  assert.ok(entries.some((e) => e.kind === 'end' && e.outcome === 'completed'), 'hunt end logged');
+  assert.ok(entries.some((e) => e.kind === 'end' && e.outcome === 'scope-exhausted'), 'hunt end logged as scope-exhausted');
   assert.ok(res.body.spend.current.tokens > 0, 'spend rides along with the log');
 });
 

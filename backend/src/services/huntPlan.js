@@ -1,5 +1,6 @@
 /**
- * Planner intent ledger + deterministic planner (Cycle 7, SHADOW only).
+ * Planner intent ledger + deterministic planner (Cycle 7; live since
+ * the Cycle 9 supervisor assigns intents and enforces the predicate).
  *
  * Bhavesh's architecture: the planner thinks and creates workers, a manager
  * assigns and checks their work, the planner replans from what came back,
@@ -9,8 +10,7 @@
  * graph intent nodes have no lifecycle, and an empty scope can complete
  * vacuously.
  *
- * This cycle is deliberately shadow-safe and additive — NO execution
- * behaviour flips:
+ * The ledger is additive:
  *  - This module is pure (no I/O, no LLM, no tool calls). It turns hunt state
  *    that already exists (frontier next cells, authz matrix next cells,
  *    extracted + board leads, open hypotheses, coverage candidates,
@@ -19,11 +19,9 @@
  *  - The ledger lives additively as graph.plan in the per-hunt graph.json
  *    (graph version stays 1), written only under huntGraph.withHuntGraph's
  *    lock. Legacy graphs backfill an empty plan.
- *  - agent.js generates + logs intents beside the keep-hunting guard and
- *    shadow-counts board leads; huntMayComplete is UNCHANGED this cycle.
- *    Board leads and active intents block only completionPredicate (the
- *    future gate), never today's hunt — flipping that before a supervisor
- *    exists to assign/check/replan would trap hunts on work nobody runs.
+ *  - agent.js's supervisor generates intents, assigns queued work to
+ *    workers, manager-reviews results and replans; board leads and
+ *    active intents block completionPredicate, the live completion gate.
  *  - Brakes are untouched: scope, governor, spend, evidence and submission
  *    approval rules neither move nor weaken. An intent is a plan record,
  *    never permission to test anything.
@@ -169,6 +167,8 @@ export function emptyPlan() {
     ledger: [], // terminal tombstones for dedup after pruning
     lastReplan: null, // { at, epoch, candidates, newIntents, skipped, byKind }
     lastWiden: null, // { at, epoch, newIntents }
+    stall: [], // Cycle 9 supervisor stall events (ring-capped, huntSupervisor.js)
+    supervisor: null, // Cycle 9 supervisor state (huntSupervisor.ensureSupervisor)
   };
 }
 
@@ -187,6 +187,8 @@ export function ensurePlan(plan) {
   if (!Array.isArray(p.ledger)) p.ledger = [];
   if (!p.lastReplan || typeof p.lastReplan !== 'object') p.lastReplan = null;
   if (!p.lastWiden || typeof p.lastWiden !== 'object') p.lastWiden = null;
+  if (!Array.isArray(p.stall)) p.stall = [];
+  if (p.supervisor != null && typeof p.supervisor !== 'object') p.supervisor = null;
   if (p.reviews.length > PLAN_CAPS.reviews) p.reviews.splice(0, p.reviews.length - PLAN_CAPS.reviews);
   if (p.ledger.length > PLAN_CAPS.ledger) p.ledger.splice(0, p.ledger.length - PLAN_CAPS.ledger);
   return p;

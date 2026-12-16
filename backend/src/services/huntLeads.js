@@ -62,7 +62,9 @@ export async function addLead(userId, chatId, { kind, target, detail, value = nu
     at: new Date().toISOString(),
   };
   const existing = await leadsStore(userId, chatId).update((items) => {
-    const hit = items.find((x) => x.kind === kind && x.target === t && x.detail === d && x.status === 'open');
+    // Supervisor widen loop guard: a followed/dropped lead is not
+    // re-opened by a second sighting of the same artefact.
+    const hit = items.find((x) => x.kind === kind && x.target === t && x.detail === d);
     if (hit) return hit;
     items.push(lead);
     return null;

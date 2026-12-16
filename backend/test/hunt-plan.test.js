@@ -467,7 +467,7 @@ test('graph.plan: additive backfill (version stays 1) and locked persistence', a
   assert.equal(reloaded.version, 1);
 });
 
-test('shadow wiring: generates + logs intents, dedups on repeat, board shadow-counted', async () => {
+test('supervisor planner wiring: generates + logs intents, dedups on repeat, board blocks predicate', async () => {
   const chatId = chat();
   const sources = {
     phase: 0,
@@ -487,10 +487,11 @@ test('shadow wiring: generates + logs intents, dedups on repeat, board shadow-co
   assert.ok(first.completion.blockers.some((b) => b.code === 'active-intents'));
   const log = await readHuntLog(USER, chatId);
   const shadowLines = log.filter((l) => l.kind === 'plan-shadow');
-  assert.equal(shadowLines.length, 1, 'one shadow log line');
-  assert.equal(shadowLines[0].shadow, true);
+  assert.equal(shadowLines.length, 1, 'one planner log line');
+  assert.equal(shadowLines[0].shadow, false);
+  assert.equal(shadowLines[0].supervisor, true);
   assert.equal(shadowLines[0].boardOpenShadowCount, 1);
-  assert.ok(shadowLines[0].note.includes('execution and completion unchanged'));
+  assert.ok(shadowLines[0].note.includes('strict predicate'));
 
   const second = await shadowPlanIntents(USER, chatId, sources, { epoch: 0, completion });
   assert.equal(second.generated, 0, 'dedup: repeat guard reads add nothing');
@@ -500,12 +501,10 @@ test('shadow wiring: generates + logs intents, dedups on repeat, board shadow-co
   assert.equal(Object.keys(graph.plan.intents).length, 2, 'ledger persisted in graph.plan');
 });
 
-test('shadow wiring: huntMayComplete unchanged — board/plan never block live completion', () => {
+test('supervisor wiring: strict predicate is the live gate — board/plan block completion', () => {
   const agentSource = fs.readFileSync(new URL('../src/services/agent.js', import.meta.url), 'utf8');
-  const match = agentSource.match(/const huntMayComplete = \(coverage, open\) =>\n([\s\S]*?);/);
-  assert.ok(match, 'huntMayComplete found');
-  assert.ok(!/board|planShadow|planCompletion|shadow/.test(match[1]),
-    `live gate must not read shadow state: ${match[1]}`);
-  assert.ok(agentSource.includes('shadow-counted'), 'shadow counting documented at the guard');
-  assert.ok(agentSource.includes('guardOpenItems(coverage)'), 'coverage candidates feed the shadow planner');
+  assert.ok(!agentSource.includes('const huntMayComplete'), 'old completion gate removed');
+  assert.ok(agentSource.includes('completionPredicate({'), 'supervisor tick evaluates the strict predicate');
+  assert.ok(agentSource.includes('supervisorTick'), 'supervisor loop wired in runTurn');
+  assert.ok(!agentSource.includes('KEEP_HUNTING_MAX_NUDGES'), 'nudge bound no longer terminates hunts');
 });
