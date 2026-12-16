@@ -13,8 +13,8 @@ import { parseLimit, pageArray, newestFirst } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { baseScore } from '../lib/cvss.js';
 import { toNode, SEVERITIES } from '../services/warroom.js';
-import { listFindings, countFindings } from '../services/verification.js';
-import { loadGraph } from '../services/huntGraph.js';
+import { listFindings, countFindings, findingsStorageStatus } from '../services/verification.js';
+import { loadGraph, graphStorageStatus } from '../services/huntGraph.js';
 import { authzSummary, publicAuthzView } from '../services/authzMatrix.js';
 
 const segment = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
@@ -51,11 +51,23 @@ export function findingsRoutes() {
     // legacy = self-attested, no captured proof).
     // The cross-hunt War Room list has no single canonical record set, so
     // the class split is exposed per hunt rather than undercounted here.
+    // Corrupt hunt storage is user-visible, never zero-counted: a
+    // quarantined graph/findings file surfaces in summary.storage with
+    // its preserved-copy name and recovery action (Cycle 17).
+    const storage = chatId ? {
+      graph: await graphStorageStatus(req.userId, chatId).catch(() => null),
+      findings: await findingsStorageStatus(req.userId, chatId).catch(() => null),
+    } : null;
+    const canonical = chatId
+      ? await listFindings(req.userId, chatId).then(countFindings).catch((err) => (
+        err?.code === 'storage_corrupt' ? null : countFindings([])
+      ))
+      : null;
     const summary = {
       warRoomFindings: items.length,
       confirmed: items.filter((n) => n.status === 'confirmed').length,
       suspected: items.filter((n) => n.status !== 'confirmed').length,
-      ...(chatId ? { canonical: countFindings(await listFindings(req.userId, chatId).catch(() => [])) } : {}),
+      ...(chatId ? { canonical, storage } : {}),
       // Cycle 5: authz matrix counts for this hunt (leak/suspected are
       // unverified signals, never finding counts).
       ...(chatId ? { authz: await loadGraph(req.userId, chatId).then((g) => {

@@ -13,20 +13,51 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { getStore, huntDir } from './userData.js';
 
+/** Bounded retention (Cycle 17): a long hunt's delta events cannot
+ * grow events.jsonl without limit on the 1 GB VM. Past the byte cap
+ * the log is rewritten keeping the newest events (seq preserved, so
+ * live tail/reconnect after a recent seq is unaffected). */
+export const EVENT_LOG_MAX_BYTES = 16 * 1024 * 1024;
+export const EVENT_LOG_KEEP_EVENTS = 20000;
+
 function files(userId, chatId) {
   const dir = huntDir(userId, chatId);
   return { dir, log: path.join(dir, 'events.jsonl'), seq: path.join(dir, 'events.seq') };
 }
 
 /** Appends one event and returns it with its `seq` and timestamp. */
-export async function appendEvent(userId, chatId, type, data, meta = {}) {
+async function lastSeqLocked(s, f) {
+  const raw = await fsp.readFile(f.seq, 'utf8').catch(() => '');
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  // Seq file missing/torn (crash mid-write used to reset seq to 1 and
+  // duplicate every sequence number): recover from the log tail.
+  const tail = await s.readLines(f.log, { maxBytes: 1_000_000 });
+  return tail.reduce((max, e) => Math.max(max, Number(e?.seq) || 0), 0);
+}
+
+export async function appendEvent(userId, chatId, type, data, meta = {}, {
+  maxBytes = EVENT_LOG_MAX_BYTES, keepEvents = EVENT_LOG_KEEP_EVENTS,
+} = {}) {
   const s = getStore();
   const f = files(userId, chatId);
   return s.withLock(f.log, async () => {
-    const last = Number(await fsp.readFile(f.seq, 'utf8').catch(() => '0')) || 0;
+    const last = await lastSeqLocked(s, f);
     const event = { seq: last + 1, type, data, at: new Date().toISOString(), ...meta };
     await s.appendLine(f.log, event);
-    await fsp.writeFile(f.seq, String(event.seq));
+    // Atomic seq write (tmp+fsync+rename): a crash leaves old or new.
+    await s.writeBuffer(f.seq, Buffer.from(String(event.seq), 'utf8'));
+    const size = await fsp.stat(f.log).then((st) => st.size).catch(() => 0);
+    if (size > maxBytes) {
+      const events = await s.readLines(f.log, { maxBytes: maxBytes * 2 });
+      const kept = events.slice(-Math.max(1, keepEvents));
+      if (kept.length < events.length) {
+        await s.writeBuffer(
+          f.log,
+          Buffer.from(kept.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8'),
+        );
+      }
+    }
     return event;
   });
 }
@@ -37,7 +68,11 @@ export async function readEvents(userId, chatId, afterSeq = 0) {
 }
 
 export async function lastSeq(userId, chatId) {
-  return Number(await fsp.readFile(files(userId, chatId).seq, 'utf8').catch(() => '0')) || 0;
+  const f = files(userId, chatId);
+  const parsed = Number(await fsp.readFile(f.seq, 'utf8').catch(() => ''));
+  if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  const tail = await getStore().readLines(f.log, { maxBytes: 1_000_000 }).catch(() => []);
+  return tail.reduce((max, e) => Math.max(max, Number(e?.seq) || 0), 0);
 }
 
 /**

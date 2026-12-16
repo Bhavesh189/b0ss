@@ -26,20 +26,36 @@
  * them). Bodies are excerpt-capped; the hash covers the redacted artefact.
  */
 import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { getStore, safeSegment } from '../storage/userData.js';
 import { errors } from '../lib/errors.js';
 import { id as newId } from '../lib/crypto.js';
-import { redactSecrets } from '../lib/redact.js';
+import { redactSecrets, redactUrlPathSecrets } from '../lib/redact.js';
 import { canonicalizeTarget, hashValue, normalizeRiskFamily, stableStringify } from './huntGraph.js';
 import { scopeCheckedFetch } from './brakes.js';
-import { assertQuota } from '../storage/workspace.js';
+import { assertQuota, noteQuotaDelta } from '../storage/workspace.js';
 
 export const EVIDENCE_CAPS = Object.freeze({
-  bodyChars: 32768, // per request/response excerpt stored
+  // Cycle 17: 32k request + 32k response per fetch was ~64k+ of disk
+  // for EVERY http_fetch/browser_open on a 1 GB VM. 8k head+tail
+  // excerpt keeps the proof shape; the hash still covers the full
+  // redacted body, and identical captures dedupe (below).
+  bodyChars: 8192, // per request/response excerpt stored (head+tail)
   headerValueChars: 512,
   headers: 64,
   urlChars: 1024,
 });
+
+/** Per-hunt evidence retention bound. Oldest unbound fetch/browser
+ * artefacts evict first; retest/blind artefacts and artefacts bound to
+ * a finding are never evicted — if everything left is protected the
+ * capture fails visibly instead of growing without bound. */
+export const EVIDENCE_RETENTION = Object.freeze({
+  maxFiles: 400,
+  maxBytes: 24 * 1024 * 1024,
+});
+const PROTECTED_EVIDENCE_TOOLS = new Set(['retest', 'blind-treatment', 'blind-control']);
 
 const SENSITIVE_HEADER_RE = /^(authorization|cookie|set-cookie|x-api-key|api-key|x-auth|proxy-authorization|x-csrf|x-xsrf|.*token.*|.*secret.*|.*password.*|.*session.*)$/i;
 const SENSITIVE_FIELD_RE = /(password|passwd|secret|token|api[_-]?key|authorization|cookie|session|otp|pin|cvv|card)/i;
@@ -75,7 +91,9 @@ export function redactUrl(rawUrl) {
     for (const key of [...url.searchParams.keys()]) {
       if (SENSITIVE_FIELD_RE.test(key)) url.searchParams.set(key, '[redacted]');
     }
-    return redactSecrets(url.toString()).slice(0, EVIDENCE_CAPS.urlChars);
+    // Path credentials too: /reset/<token> -> /reset/{secret} (Cycle 17).
+    // Object ids (/users/2) stay — they are the proof, not a secret.
+    return redactSecrets(redactUrlPathSecrets(url.toString())).slice(0, EVIDENCE_CAPS.urlChars);
   } catch {
     return redactSecrets(raw).slice(0, EVIDENCE_CAPS.urlChars);
   }
@@ -96,11 +114,21 @@ export function redactBody(body) {
 function excerpt(body) {
   const redacted = redactBody(body);
   const bytes = Buffer.byteLength(typeof body === 'string' || Buffer.isBuffer(body) ? body : stableStringify(body ?? ''), 'utf8');
+  const cap = EVIDENCE_CAPS.bodyChars;
+  let text = redacted;
+  if (redacted.length > cap) {
+    // Head+tail sample: beginnings carry structure/keys, endings carry
+    // errors/totals; the middle of a huge body is the least probative.
+    const head = Math.floor(cap * 0.75);
+    const tail = cap - head;
+    text = `${redacted.slice(0, head)}\n…[excerpt: ${redacted.length - cap} chars omitted]…\n${redacted.slice(-tail)}`;
+  }
   return {
-    text: redacted.slice(0, EVIDENCE_CAPS.bodyChars),
+    text,
     bytes,
-    truncated: redacted.length > EVIDENCE_CAPS.bodyChars,
-    // Hash of the REDACTED text: verifiable later without storing secrets.
+    truncated: redacted.length > cap,
+    // Hash of the FULL redacted text: verifiable later without storing
+    // secrets or the whole body.
     sha256: crypto.createHash('sha256').update(redacted).digest('hex'),
   };
 }
@@ -117,23 +145,75 @@ function evidenceFile(userId, chatId, evidenceId) {
   return getStore().userPath(userId, `${evidenceDirRel(chatId)}/${safeSegment(evidenceId)}.json`);
 }
 
+function evidenceIndexFile(userId, chatId) {
+  return getStore().userPath(userId, `${evidenceDirRel(chatId)}/index.json`);
+}
+
+/**
+ * The per-hunt evidence index (derived data: id/hash/bytes/tool/bound
+ * per artefact) drives dedup + retention without walking the user's
+ * tree or reading every artefact. A corrupt index is quarantined and
+ * rebuilt from the directory listing — artefacts are the truth, the
+ * index is not. Legacy hunts (artefacts, no index) build it the same
+ * way; their entries have no hash, so they simply never dedupe.
+ */
+async function loadEvidenceIndex(userId, chatId) {
+  const store = getStore();
+  const file = evidenceIndexFile(userId, chatId);
+  try {
+    const doc = await store.readJsonGuarded(file, null, {
+      validate: (d) => Boolean(d) && typeof d === 'object' && Array.isArray(d.entries),
+    });
+    if (doc) return doc.entries.filter((e) => e?.id);
+  } catch (err) {
+    if (err?.code !== 'storage_corrupt') throw err;
+    // Derived data: keep the quarantined bytes, clear the marker, rebuild.
+    await store.recoverQuarantine(file, { action: 'discard' }).catch(() => {});
+  }
+  const dir = store.userPath(userId, evidenceDirRel(chatId));
+  const entries = [];
+  for (const entry of await store.list(dir)) {
+    if (!entry.isFile() || !/^ev_[A-Za-z0-9_-]+\.json$/.test(entry.name)) continue;
+    const stat = await fsp.stat(path.join(dir, entry.name)).catch(() => null);
+    entries.push({
+      id: entry.name.slice(0, -5), hash: null, bytes: stat?.size ?? 0,
+      at: stat ? new Date(stat.mtimeMs).toISOString() : null, tool: null, bound: false,
+    });
+  }
+  entries.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  return entries;
+}
+
+async function saveEvidenceIndex(userId, chatId, entries) {
+  await getStore().writeJsonFile(evidenceIndexFile(userId, chatId), {
+    version: 1, entries: entries.slice(-EVIDENCE_RETENTION.maxFiles * 2),
+  });
+}
+
 /**
  * Persist one redacted request/response pair and return its reference.
  * The ref is what a finding stores; the artefact is what a triager reads.
+ *
+ * Cycle 17 bounds: identical captures (same redacted request+response
+ * hash) dedupe to the existing artefact instead of writing again —
+ * the supervisor re-fetching the same endpoint no longer mints a file
+ * per fetch. Retention caps files/bytes per hunt, evicting oldest
+ * unbound fetch artefacts; bound/retest/blind artefacts are protected.
+ * Captures serialise on the index lock, so parallel workers cannot
+ * race dedup or retention. Quota uses the cached counter (no walk).
  */
 export async function captureHttpEvidence(userId, chatId, {
   request = {}, response = {}, tool = null, actor = null, at = null, note = null,
 } = {}) {
-  const evidenceId = newId('ev');
   const capturedAt = at ? new Date(at).toISOString() : new Date().toISOString();
   const artefact = {
-    id: evidenceId,
+    id: newId('ev'),
     kind: 'http',
     chatId: String(chatId),
     capturedAt,
     tool: tool ? String(tool).slice(0, 64) : null,
     actor: actor ? String(actor).slice(0, 16) : null,
-    note: note ? String(note).slice(0, 500) : null,
+    note: note ? redactSecrets(String(note)).slice(0, 500) : null,
     request: {
       method: String(request.method ?? 'GET').toUpperCase().slice(0, 10),
       url: redactUrl(request.url ?? ''),
@@ -147,10 +227,81 @@ export async function captureHttpEvidence(userId, chatId, {
     },
   };
   artefact.hash = hashValue({ request: artefact.request, response: artefact.response });
-  await assertQuota(userId, Buffer.byteLength(JSON.stringify(artefact), 'utf8'));
-  const file = evidenceFile(userId, chatId, evidenceId);
-  await getStore().withLock(file, () => getStore().writeJsonFile(file, artefact));
-  return evidenceRef(artefact);
+  const artefactBytes = Buffer.byteLength(JSON.stringify(artefact), 'utf8');
+  const store = getStore();
+  return store.withLock(evidenceIndexFile(userId, chatId), async () => {
+    const entries = await loadEvidenceIndex(userId, chatId);
+    // Dedup identity includes tool + actor: a retest/blind-control
+    // capture with identical bytes is NOT the same artefact as the
+    // original fetch (the verified gate treats them differently), and
+    // actor A vs B vs unauth captures are distinct proof.
+    const dupe = entries.find((e) => e.hash && e.hash === artefact.hash
+      && e.tool === artefact.tool && e.actor === artefact.actor);
+    if (dupe) {
+      const existing = await store.readJsonFile(evidenceFile(userId, chatId, dupe.id), null)
+        .catch(() => null);
+      if (existing) return { ...evidenceRef(existing), deduped: true };
+      // Index pointed at a vanished artefact: drop the stale entry.
+      entries.splice(entries.indexOf(dupe), 1);
+    }
+    // Retention: evict oldest unprotected until the new artefact fits.
+    let totalBytes = entries.reduce((sum, e) => sum + (e.bytes ?? 0), 0);
+    let evictedBytes = 0;
+    while (entries.length + 1 > EVIDENCE_RETENTION.maxFiles
+      || totalBytes + artefactBytes > EVIDENCE_RETENTION.maxBytes) {
+      const victimIdx = entries.findIndex(
+        (e) => !e.bound && !PROTECTED_EVIDENCE_TOOLS.has(e.tool),
+      );
+      if (victimIdx === -1) {
+        throw errors.fileTooLarge(
+          'Evidence storage for this hunt is full of protected artefacts (bound/retest/blind); '
+          + 'refusing to evict proof or grow without bound',
+        );
+      }
+      const [victim] = entries.splice(victimIdx, 1);
+      totalBytes -= victim.bytes ?? 0;
+      evictedBytes += victim.bytes ?? 0;
+      await store.remove(evidenceFile(userId, chatId, victim.id)).catch(() => {});
+    }
+    await assertQuota(userId, Math.max(0, artefactBytes - evictedBytes));
+    const file = evidenceFile(userId, chatId, artefact.id);
+    await store.writeJsonFile(file, artefact);
+    entries.push({
+      id: artefact.id, hash: artefact.hash, bytes: artefactBytes,
+      at: capturedAt, tool: artefact.tool, actor: artefact.actor, bound: false,
+    });
+    await saveEvidenceIndex(userId, chatId, entries);
+    noteQuotaDelta(userId, artefactBytes - evictedBytes);
+    return evidenceRef(artefact);
+  });
+}
+
+/** Mark artefacts as bound to a finding: retention never evicts them. */
+export async function markEvidenceBound(userId, chatId, evidenceIds = []) {
+  const ids = new Set((evidenceIds ?? []).filter(Boolean).map(String));
+  if (!ids.size) return 0;
+  const store = getStore();
+  return store.withLock(evidenceIndexFile(userId, chatId), async () => {
+    const entries = await loadEvidenceIndex(userId, chatId);
+    let marked = 0;
+    for (const entry of entries) {
+      if (ids.has(entry.id) && !entry.bound) { entry.bound = true; marked += 1; }
+    }
+    if (marked) await saveEvidenceIndex(userId, chatId, entries);
+    return marked;
+  }).catch(() => 0); // binding protection is best-effort, never fatal
+}
+
+/** Retention state for one hunt's evidence (user-visible bound). */
+export async function evidenceStorageStatus(userId, chatId) {
+  const entries = await loadEvidenceIndex(userId, chatId).catch(() => []);
+  return {
+    files: entries.length,
+    bytes: entries.reduce((sum, e) => sum + (e.bytes ?? 0), 0),
+    bound: entries.filter((e) => e.bound).length,
+    maxFiles: EVIDENCE_RETENTION.maxFiles,
+    maxBytes: EVIDENCE_RETENTION.maxBytes,
+  };
 }
 
 /** The small reference stored on a finding (no bodies). */
@@ -169,11 +320,28 @@ export function evidenceRef(artefact) {
   };
 }
 
-/** Read an artefact back and verify its content hash. */
+/**
+ * Read an artefact back and verify its content hash. A corrupt
+ * artefact is quarantined (bytes preserved) and reported as
+ * { ok:false, corrupt:true, quarantine } — visible, never silently
+ * treated as "no evidence" and never overwritten.
+ */
 export async function readEvidence(userId, chatId, refOrId) {
   const evidenceId = typeof refOrId === 'string' ? refOrId : refOrId?.id;
   if (!evidenceId) throw errors.validation('An evidence id or reference is required');
-  const artefact = await getStore().readJsonFile(evidenceFile(userId, chatId, evidenceId), null).catch(() => null);
+  const store = getStore();
+  const file = evidenceFile(userId, chatId, evidenceId);
+  let artefact = null;
+  try {
+    artefact = await store.readJsonGuarded(file, null, {
+      validate: (d) => Boolean(d) && typeof d === 'object' && !Array.isArray(d),
+    });
+  } catch (err) {
+    if (err?.code === 'storage_corrupt') {
+      return { ok: false, evidence: null, hashOk: false, corrupt: true, quarantine: err.details ?? null };
+    }
+    throw err;
+  }
   if (!artefact) return { ok: false, evidence: null, hashOk: false };
   const recomputed = hashValue({ request: artefact.request, response: artefact.response });
   return { ok: true, evidence: artefact, hashOk: recomputed === artefact.hash };

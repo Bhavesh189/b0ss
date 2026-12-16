@@ -4,7 +4,8 @@
  */
 import { Job } from '../db/models/ops.js';
 import { config } from '../config/env.js';
-import { userData, getStore } from '../storage/userData.js';
+import { userData } from '../storage/userData.js';
+import { usedBytes as quotaUsedBytes } from '../storage/workspace.js';
 import { WalletTransaction } from '../db/models/ops.js';
 import { getTokenUsage } from './metering.js';
 
@@ -25,7 +26,9 @@ export async function getUsage(user) {
     { $group: { _id: null, total: { $sum: '$credits' } } },
   ]);
 
-  const usedBytes = await getStore().sizeOf(getStore().userRoot(userId));
+  // Explicit usage screen: force a fresh walk (also refreshes the
+  // quota cache that hot write paths use without walking).
+  const usedBytes = await quotaUsedBytes(userId, { force: true });
   // Real AI token usage (metered per call from the provider's own counts).
   const tokens = await getTokenUsage(userId);
   const titles = new Map(chats.map((c) => [c.id, c.title]));

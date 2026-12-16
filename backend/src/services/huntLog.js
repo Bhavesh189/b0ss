@@ -32,7 +32,7 @@
  */
 import os from 'node:os';
 import { getStore, safeSegment } from '../storage/userData.js';
-import { redactSecrets } from '../lib/redact.js';
+import { redactSecrets, redactUrlString } from '../lib/redact.js';
 
 export const HUNT_LOG_MAX_BYTES = 2_000_000;
 export const HUNT_LOG_MAX_LINES = 500;
@@ -74,7 +74,10 @@ export function machineSnapshot() {
   };
 }
 
-const flatten = (s, max) => redactSecrets(String(s))
+const flatten = (s, max) => redactSecrets(String(s)
+  // URLs inside free text: query secrets AND path secrets
+  // (/reset/<token>) are masked before the line reaches disk.
+  .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => redactUrlString(url)))
   // eslint-disable-next-line no-control-regex
   .replace(/[\u0000-\u001f\u007f]+/g, ' ')
   .replace(/\s+/g, ' ')
@@ -176,7 +179,19 @@ export function huntLogForViewer(entries, viewer = 'user') {
   });
 }
 
-async function rotateIfNeeded(file, incomingBytes = 0) {
+/**
+ * Rotate + append are serialised under the log file's lock (Cycle 17):
+ * parallel workers used to race rotation — one renamed the live file
+ * while another appended into the renamed generation (lines lost from
+ * the live log) or two rotations overwrote each other's .1. The lock
+ * is short (one stat + one append); contention queues FIFO in-process.
+ * A short timeout keeps logging from ever stalling a hunt tick: on
+ * storage_busy the entry is dropped (null) rather than blocking.
+ */
+const LOG_LOCK_OPTS = { staleMs: 15000, timeoutMs: 5000 };
+const appendCounts = new Map(); // file -> appends since last trim check
+
+async function rotateIfNeededLocked(file, incomingBytes = 0) {
   const { stat, rename } = await import('node:fs/promises');
   const size = await stat(file).then((s) => s.size).catch(() => 0);
   if (size > 0 && size + incomingBytes > HUNT_LOG_MAX_BYTES) {
@@ -187,27 +202,53 @@ async function rotateIfNeeded(file, incomingBytes = 0) {
   return false;
 }
 
+async function appendEntriesLocked(userId, chatId, entries) {
+  const file = huntLogFile(userId, chatId);
+  const lines = entries.map((entry) => ({ ts: new Date().toISOString(), ...sanitizeHuntLogEntry(entry) }));
+  const bytes = lines.reduce((sum, l) => sum + Buffer.byteLength(JSON.stringify(l)) + 1, 0);
+  await rotateIfNeededLocked(file, bytes);
+  await getStore().appendLines(file, lines);
+  // Trim is no longer dead code: every 500 appends the live file is
+  // trimmed back under its byte/line budget inside the same lock, so
+  // a long supervisor hunt cannot outgrow the rotation bound if
+  // rotation ever fails (e.g. rename refused).
+  const count = (appendCounts.get(file) ?? 0) + lines.length;
+  if (count >= 500) {
+    appendCounts.set(file, 0);
+    await trimHuntLogLocked(userId, chatId, {}).catch(() => {});
+  } else {
+    appendCounts.set(file, count);
+  }
+  return lines;
+}
+
 /** Appends one hunt-log line. Never throws. Sanitised here, so a caller can never leak a secret or forge a line by forgetting. */
 export async function appendHuntLog(userId, chatId, entry) {
   try {
-    const safe = sanitizeHuntLogEntry(entry);
-    const line = { ts: new Date().toISOString(), ...safe };
-    await rotateIfNeeded(huntLogFile(userId, chatId), Buffer.byteLength(JSON.stringify(line)));
-    await getStore().appendLine(huntLogFile(userId, chatId), line);
-    return line;
+    const file = huntLogFile(userId, chatId);
+    const [line] = await getStore().withLock(
+      file, () => appendEntriesLocked(userId, chatId, [entry]), LOG_LOCK_OPTS,
+    );
+    return line ?? null;
   } catch {
     /* logging must never break a hunt */
     return null;
   }
 }
 
-/** Append several entries (one tick's lifecycle events). Never throws. */
+/** Append several entries (one tick's lifecycle events) under ONE lock
+ * acquisition and one write. Never throws. */
 export async function appendHuntLogs(userId, chatId, entries) {
-  const out = [];
-  for (const entry of Array.isArray(entries) ? entries.slice(0, 120) : []) {
-    out.push(await appendHuntLog(userId, chatId, entry));
+  const list = Array.isArray(entries) ? entries.slice(0, 120) : [];
+  if (!list.length) return [];
+  try {
+    const file = huntLogFile(userId, chatId);
+    return await getStore().withLock(
+      file, () => appendEntriesLocked(userId, chatId, list), LOG_LOCK_OPTS,
+    );
+  } catch {
+    return list.map(() => null);
   }
-  return out;
 }
 
 /** Last `limit` lines of a hunt's log (newest last). */
@@ -221,25 +262,35 @@ export async function readHuntLog(userId, chatId, { limit = HUNT_LOG_MAX_LINES }
  * Shrink a hunt log back under a byte + line budget, keeping the newest
  * lines (supervisor volume guard for long hunts on the 1 GB disk).
  * Returns { before, after, removed } line counts. Never throws.
+ * Runs under the same lock as appends (no trim/append race) and writes
+ * via the store's atomic tmp+fsync+rename (unique tmp, crash-safe) —
+ * the old fixed `${file}.trim` tmp could collide across processes.
  */
-export async function trimHuntLog(userId, chatId, {
+async function trimHuntLogLocked(userId, chatId, {
   maxBytes = HUNT_LOG_MAX_BYTES, maxLines = 2000,
 } = {}) {
+  const file = huntLogFile(userId, chatId);
+  const lines = await getStore().readLines(file, { maxBytes: Math.max(maxBytes * 2, 1_000_000) });
+  let kept = lines.slice(-Math.max(1, maxLines));
+  let bytes = kept.reduce((sum, l) => sum + Buffer.byteLength(JSON.stringify(l)) + 1, 0);
+  while (kept.length > 1 && bytes > maxBytes) {
+    bytes -= Buffer.byteLength(JSON.stringify(kept[0])) + 1;
+    kept = kept.slice(1);
+  }
+  if (kept.length === lines.length) return { before: lines.length, after: kept.length, removed: 0 };
+  const text = kept
+    .map((l) => JSON.stringify({ ts: typeof l?.ts === 'string' ? l.ts.slice(0, 40) : null, ...sanitizeHuntLogEntry(l) }))
+    .join('\n') + (kept.length ? '\n' : '');
+  await getStore().writeBuffer(file, Buffer.from(text, 'utf8'));
+  return { before: lines.length, after: kept.length, removed: lines.length - kept.length };
+}
+
+export async function trimHuntLog(userId, chatId, opts = {}) {
   try {
     const file = huntLogFile(userId, chatId);
-    const lines = await getStore().readLines(file);
-    let kept = lines.slice(-Math.max(1, maxLines));
-    let bytes = kept.reduce((sum, l) => sum + Buffer.byteLength(JSON.stringify(l)) + 1, 0);
-    while (kept.length > 1 && bytes > maxBytes) {
-      bytes -= Buffer.byteLength(JSON.stringify(kept[0])) + 1;
-      kept = kept.slice(1);
-    }
-    if (kept.length === lines.length) return { before: lines.length, after: kept.length, removed: 0 };
-    const { writeFile, rename } = await import('node:fs/promises');
-    const tmp = `${file}.trim`;
-    await writeFile(tmp, kept.map((l) => JSON.stringify({ ts: typeof l?.ts === 'string' ? l.ts.slice(0, 40) : null, ...sanitizeHuntLogEntry(l) })).join('\n') + (kept.length ? '\n' : ''));
-    await rename(tmp, file);
-    return { before: lines.length, after: kept.length, removed: lines.length - kept.length };
+    return await getStore().withLock(
+      file, () => trimHuntLogLocked(userId, chatId, opts), LOG_LOCK_OPTS,
+    );
   } catch {
     return { before: 0, after: 0, removed: 0 };
   }

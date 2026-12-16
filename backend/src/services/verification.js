@@ -26,10 +26,12 @@
  * techniques first. A candidate or legacy self-attestation teaches
  * nothing.
  */
+import fsp from 'node:fs/promises';
 import { id } from '../lib/crypto.js';
-import { readFile, writeFile } from '../storage/workspace.js';
-import { userData } from '../storage/userData.js';
-import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isBlindPassed, isEvidenceBoundVerified, isEvidenceCandidate, redactUrl, verificationClass } from './evidence.js';
+import { writeFile, noteQuotaDelta } from '../storage/workspace.js';
+import { getStore, safeSegment, userData } from '../storage/userData.js';
+import { errors } from '../lib/errors.js';
+import { annotateFinding, assessVerifiedGate, countFindings, dedupeFindings, findingFingerprint, isBlindPassed, isEvidenceBoundVerified, isEvidenceCandidate, markEvidenceBound, redactUrl, verificationClass } from './evidence.js';
 import { redactSecrets } from '../lib/redact.js';
 import { blindAttemptSummary, BLIND_ATTEMPT_SUMMARIES_CAP } from './blindCheck.js';
 import { authzReportAppendix } from './authzMatrix.js';
@@ -40,28 +42,131 @@ export { annotateFinding, countFindings, isBlindPassed, isEvidenceBoundVerified,
 
 export const EVIDENCE_DIR = 'evidence';
 
-/** Workspace path of one hunt's evidence file. */
+/** Workspace path of one hunt's evidence file. The chat id is a safe
+ * segment: a crafted id can never walk into another hunt's directory. */
 export function findingsPath(chatId) {
-  return `${EVIDENCE_DIR}/${String(chatId)}/findings.json`;
+  return `${EVIDENCE_DIR}/${safeSegment(chatId)}/findings.json`;
 }
 
+function findingsFile(userId, chatId) {
+  return getStore().userPath(userId, `workspace/${findingsPath(chatId)}`);
+}
+
+/** Bounded records per hunt: observations ring out first; findings are
+ * never silently dropped — at the cap, recording fails visibly. */
+export const FINDINGS_CAPS = Object.freeze({ records: 1000, observations: 500 });
+
+/**
+ * Guarded read (Cycle 17): corrupt findings quarantine + throw
+ * storage_corrupt. The old catch-all returned [] and the next record
+ * overwrote the remains with a one-item file — every prior finding
+ * gone. Only a genuinely absent file reads as empty.
+ */
 async function readRecords(userId, chatId) {
-  try {
-    const { content } = await readFile(userId, findingsPath(chatId));
-    const parsed = JSON.parse(content);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  return getStore().readJsonGuarded(findingsFile(userId, chatId), [], {
+    validate: (doc) => Array.isArray(doc),
+  });
 }
 
 async function writeRecords(userId, chatId, records) {
-  await writeFile(userId, findingsPath(chatId), JSON.stringify(records, null, 2));
+  const file = findingsFile(userId, chatId);
+  const before = await fsp.stat(file).then((s) => s.size).catch(() => 0);
+  const text = JSON.stringify(records, null, 2);
+  await getStore().writeJsonFile(file, records);
+  noteQuotaDelta(userId, Buffer.byteLength(text) - before);
   return records;
 }
 
+/** Serialise findings read-modify-write (parallel workers used to lose
+ * each other's records) with a brief retry on lock contention. */
+async function withFindingsLock(userId, chatId, fn) {
+  const store = getStore();
+  const file = findingsFile(userId, chatId);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await store.withLock(file, fn);
+    } catch (err) {
+      if (err?.code !== 'storage_busy' || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+  }
+}
+
+/** User-visible quarantine state for this hunt's findings, or null. */
+export async function findingsStorageStatus(userId, chatId) {
+  const marker = await getStore().quarantineStatus(findingsFile(userId, chatId));
+  return marker ? { kind: 'findings', corrupt: true, ...marker } : null;
+}
+
+/** Explicit recovery: 'restore' quarantined bytes or 'discard' the
+ * marker to start fresh (bytes retained). Never implicit. */
+export async function recoverFindings(userId, chatId, { action = 'discard' } = {}) {
+  return getStore().recoverQuarantine(findingsFile(userId, chatId), { action });
+}
+
 function cleanStr(v, max = 2000) {
-  return String(v ?? '').slice(0, max);
+  return redactSecrets(String(v ?? '')).slice(0, max);
+}
+
+/** Stored target: credentials in query AND path never persist. */
+function cleanTarget(v) {
+  return v ? redactUrl(String(v)).slice(0, 300) : null;
+}
+
+/** Deep bound + redact for caller-supplied retest/blindCheck objects:
+ * strings capped/redacted (URLs path-secret-safe), arrays/keys/depth
+ * bounded, so a stored record can never balloon or carry a credential. */
+function capDeep(value, depth = 0) {
+  if (value == null || typeof value === 'boolean') return value ?? null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    return (/^https?:\/\//i.test(value) ? redactUrl(value) : redactSecrets(value)).slice(0, 1000);
+  }
+  if (depth > 6) return '[truncated]';
+  if (Array.isArray(value)) return value.slice(0, 50).map((v) => capDeep(v, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value).slice(0, 80)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      out[String(k).slice(0, 80)] = capDeep(v, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+/** Evidence refs stored on a finding: allowlisted small fields only. */
+function sanitizeEvidenceRef(ref) {
+  if (!ref?.id) return null;
+  return {
+    id: String(ref.id).slice(0, 80),
+    kind: ref.kind ? String(ref.kind).slice(0, 32) : 'http',
+    path: ref.path ? String(ref.path).slice(0, 200) : null,
+    hash: ref.hash ? String(ref.hash).slice(0, 128) : null,
+    method: ref.method ? String(ref.method).toUpperCase().slice(0, 10) : null,
+    url: ref.url ? redactUrl(ref.url).slice(0, 1024) : null,
+    status: Number.isFinite(ref.status) ? ref.status : null,
+    actor: ref.actor ? String(ref.actor).slice(0, 16) : null,
+    tool: ref.tool ? String(ref.tool).slice(0, 64) : null,
+    capturedAt: ref.capturedAt ? String(ref.capturedAt).slice(0, 40) : null,
+  };
+}
+
+const sanitizeRefs = (refs) => (refs ?? []).map(sanitizeEvidenceRef).filter(Boolean);
+
+/** Enforce the records bound before a push: oldest observations ring
+ * out; a file full of findings refuses visibly instead of dropping one. */
+function admitRecord(records, kind) {
+  const observations = records.filter((r) => r.kind === 'observation');
+  if (kind === 'observation' && observations.length >= FINDINGS_CAPS.observations) {
+    const idx = records.findIndex((r) => r.kind === 'observation');
+    if (idx !== -1) records.splice(idx, 1);
+  }
+  if (records.length >= FINDINGS_CAPS.records) {
+    const idx = records.findIndex((r) => r.kind === 'observation');
+    if (idx !== -1) records.splice(idx, 1);
+    else throw errors.fileTooLarge(`Findings storage for this hunt is full (${FINDINGS_CAPS.records} records); refusing to drop a finding`);
+  }
 }
 
 /** Cap evidence refs at 50 WITHOUT ever dropping the blind-bound ref or
@@ -123,7 +228,26 @@ async function recordEvidenceLesson(userId, chatId, record) {
  * boundEvidenceId + markerHash: it only survives merges that keep that
  * bound evidence on the record.
  */
-export async function recordFinding(userId, chatId, {
+export async function recordFinding(userId, chatId, input = {}) {
+  // Bound + redact caller-supplied proof objects before they can reach
+  // disk (Cycle 17): refs allowlisted, retest/blindCheck deep-capped.
+  const clean = {
+    ...input,
+    evidenceRefs: input.evidenceRefs ? sanitizeRefs(input.evidenceRefs) : null,
+    retest: input.retest ? capDeep(input.retest) : null,
+    blindCheck: input.blindCheck ? capDeep(input.blindCheck) : null,
+  };
+  const { result, lesson, boundIds } = await withFindingsLock(
+    userId, chatId, () => recordFindingLocked(userId, chatId, clean),
+  );
+  // Side effects outside the findings lock: lesson memory + evidence
+  // retention protection (bound artefacts are never evicted).
+  if (lesson) await recordEvidenceLesson(userId, chatId, lesson);
+  if (boundIds?.length) await markEvidenceBound(userId, chatId, boundIds);
+  return result;
+}
+
+async function recordFindingLocked(userId, chatId, {
   title, bugClass = null, severity = 'low', target = null, evidence = '', reproduction = '', reproduced = false,
   evidenceRefs = null, retest = null, blindCheck = null, fingerprint = null, requireEvidenceGate = false,
   method = null, param = null,
@@ -160,7 +284,7 @@ export async function recordFinding(userId, chatId, {
       if (title) existing.title = cleanStr(title, 200);
       if (bugClass) existing.bugClass = String(bugClass).slice(0, 80);
       if (severity) existing.severity = String(severity).toLowerCase();
-      if (target) existing.target = cleanStr(target, 200);
+      if (target) existing.target = cleanTarget(target);
       if (evidence) existing.evidence = cleanStr(evidence, 4000);
       if (reproduction) existing.reproduction = cleanStr(reproduction, 4000);
       existing.reproduced = Boolean(reproduced) || existing.reproduced === true;
@@ -199,9 +323,12 @@ export async function recordFinding(userId, chatId, {
       // verificationClass is derived on read, never stored as authoritative.
       delete existing.verificationClass;
       await writeRecords(userId, chatId, records);
-      // Only the transition into blind-passed teaches the lesson.
-      if (!wasBlindPassed) await recordEvidenceLesson(userId, chatId, existing);
-      return { ...annotateFinding(existing), deduped: true };
+      return {
+        result: { ...annotateFinding(existing), deduped: true },
+        // Only the transition into blind-passed teaches the lesson.
+        lesson: wasBlindPassed ? null : existing,
+        boundIds: (existing.evidenceRefs ?? []).map((r) => r.id),
+      };
     }
   }
 
@@ -211,7 +338,7 @@ export async function recordFinding(userId, chatId, {
     title: cleanStr(title, 200),
     bugClass: bugClass ? String(bugClass).slice(0, 80) : null,
     severity: String(severity).toLowerCase(),
-    target: target ? cleanStr(target, 200) : null,
+    target: cleanTarget(target),
     evidence: cleanStr(evidence, 4000),
     reproduction: cleanStr(reproduction, 4000),
     status: verified ? 'verified' : 'unverified',
@@ -236,31 +363,38 @@ export async function recordFinding(userId, chatId, {
     } : {}),
     ...(evidenceBound && !gate.ok ? { gateMissing: gate.missing } : {}),
   };
+  admitRecord(records, 'finding');
   records.push(record);
   await writeRecords(userId, chatId, records);
-  // Learning memory: evidence-verified only (see recordEvidenceLesson).
-  await recordEvidenceLesson(userId, chatId, record);
-  return annotateFinding(record);
+  return {
+    result: annotateFinding(record),
+    // Learning memory: evidence-verified only (see recordEvidenceLesson).
+    lesson: record,
+    boundIds: (record.evidenceRefs ?? []).map((r) => r.id),
+  };
 }
 
 /** Records an observation that is explicitly NOT a verified bug. */
 export async function recordObservation(userId, chatId, { text, target = null, bugClass = null } = {}) {
-  const records = await readRecords(userId, chatId);
-  const record = {
-    id: id('obs'),
-    kind: 'observation',
-    title: cleanStr(text, 500),
-    bugClass: bugClass ? String(bugClass).slice(0, 80) : null,
-    severity: 'info',
-    target: target ? cleanStr(target, 200) : null,
-    evidence: cleanStr(text, 4000),
-    reproduction: '',
-    status: 'unverified',
-    createdAt: new Date().toISOString(),
-  };
-  records.push(record);
-  await writeRecords(userId, chatId, records);
-  return annotateFinding(record);
+  return withFindingsLock(userId, chatId, async () => {
+    const records = await readRecords(userId, chatId);
+    const record = {
+      id: id('obs'),
+      kind: 'observation',
+      title: cleanStr(text, 500),
+      bugClass: bugClass ? String(bugClass).slice(0, 80) : null,
+      severity: 'info',
+      target: cleanTarget(target),
+      evidence: cleanStr(text, 4000),
+      reproduction: '',
+      status: 'unverified',
+      createdAt: new Date().toISOString(),
+    };
+    admitRecord(records, 'observation');
+    records.push(record);
+    await writeRecords(userId, chatId, records);
+    return annotateFinding(record);
+  });
 }
 
 /** Findings with verificationClass derived on read (stored records are

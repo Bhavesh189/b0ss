@@ -54,6 +54,94 @@ export function redactDeep(value, depth = 0) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Path-segment secrets (Cycle 17): credentials hide in URL paths too —
+// /reset/<token>, /verify/<code>, /magic/<jwt>, /download/<signed-key>.
+// Query redaction alone left those on disk in graph keys, evidence URLs,
+// findings targets and hunt logs. A segment is secret-shaped when its
+// predecessor names a credential flow, or when the segment itself looks
+// like a token/key/email rather than a readable route word.
+// ---------------------------------------------------------------------------
+
+const SECRET_CONTEXT_SEGMENTS = new Set([
+  'reset', 'verify', 'verification', 'confirm', 'confirmation', 'activate',
+  'activation', 'magic', 'invite', 'invitation', 'token', 'auth', 'otp',
+  'code', 'key', 'secret', 'session', 'password', 'passwd', 'credential',
+  'credentials', 'signed', 'signature', 'share', 'download', 'access',
+  'login', 'recover', 'recovery', 'unlock', 'approve', 'callback',
+]);
+const TOKEN_PREFIX_RE = /^(sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|AIza|xox[baprs]|AKIA|ASIA)[-_]/;
+const JWT_SEGMENT_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+const EMAIL_SEGMENT_RE = /^[^@\s/]+@[^@\s/]+\.[^@\s/]+$/;
+
+/**
+ * True when one decoded path segment must never be stored/shown raw.
+ * `prevSegment` is the decoded predecessor ('' at the root): a short
+ * opaque value after /reset/ is a credential even when it is too short
+ * to look token-shaped on its own. Plain route words (users, settings,
+ * oauth2callback, password-reset) stay readable; numeric/uuid ids are
+ * object identity, not secrets, and are handled by the caller's
+ * templating — except in a secret context, where they are codes.
+ */
+export function isSecretPathSegment(segment, prevSegment = '') {
+  const seg = String(segment ?? '');
+  if (!seg) return false;
+  const prevParts = String(prevSegment ?? '').toLowerCase().split(/[-_]/).filter(Boolean);
+  const stem = seg.includes('.') ? seg.slice(0, seg.lastIndexOf('.')) : seg;
+  if (prevParts.some((p) => SECRET_CONTEXT_SEGMENTS.has(p))) {
+    // /auth/login, /password/reset are routes, not values.
+    if (/^[a-z][a-z-]{1,30}$/.test(seg) && !/\d/.test(seg)) return false;
+    return true;
+  }
+  // UUID / long-hex object ids are identity, not credentials (graph
+  // templates them as {uuid}/{hex}; evidence keeps them as proof).
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stem)) return false;
+  if (/^[0-9a-f]{16,}$/i.test(stem)) return false;
+  if (EMAIL_SEGMENT_RE.test(seg)) return true;
+  if (TOKEN_PREFIX_RE.test(seg)) return true;
+  if (JWT_SEGMENT_RE.test(seg)) return true;
+  if (seg.includes('=')) return true; // key=value smuggled into a segment
+  const hasDigit = /\d/.test(stem);
+  const hasLower = /[a-z]/.test(stem);
+  const hasUpper = /[A-Z]/.test(stem);
+  // Opaque mixed-case token: 16+ chars with digit+upper+lower is not a
+  // route word (camelCase routes with digits that long are vanishingly
+  // rare; hyphenated slugs are excluded by the charset test).
+  if (/^[A-Za-z0-9_-]+$/.test(stem) && stem.length >= 16 && hasDigit && hasLower && hasUpper) return true;
+  // Long alphanumeric blob with a digit: session/reset keys, signed ids.
+  if (/^[A-Za-z0-9_-]+$/.test(stem) && stem.length >= 20 && hasDigit && (hasLower || hasUpper)) return true;
+  // Very long single segment with no slug structure: never a route word.
+  if (stem.length > 64 && !stem.includes('-')) return true;
+  return false;
+}
+
+/**
+ * URL string with secret path segments replaced by {secret} (query and
+ * userinfo handling lives in redactUrlString; combine both). Non-URL
+ * text is returned with secret shapes masked only.
+ */
+export function redactUrlPathSecrets(raw) {
+  const text = String(raw ?? '');
+  try {
+    const url = new URL(text);
+    const parts = url.pathname.split('/');
+    let prev = '';
+    // Placeholder first: assigning '{secret}' to url.pathname would
+    // percent-encode the braces (%7Bsecret%7D).
+    url.pathname = parts.map((part) => {
+      if (!part) return part;
+      let decoded = part;
+      try { decoded = decodeURIComponent(part); } catch { /* keep raw */ }
+      const secret = isSecretPathSegment(decoded, prev);
+      prev = decoded;
+      return secret ? '__b0ss_secret__' : part;
+    }).join('/');
+    return url.toString().split('__b0ss_secret__').join('{secret}');
+  } catch {
+    return redactSecrets(text);
+  }
+}
+
 /** True when a string contains one of the server's own secret values. */
 export function containsServerSecret(text) {
   if (typeof text !== 'string' || !text) return false;
@@ -107,7 +195,9 @@ export function redactUrlString(raw) {
     for (const key of [...url.searchParams.keys()]) {
       if (SENSITIVE_QUERY_RE.test(key)) url.searchParams.set(key, '[redacted]');
     }
-    return redactSecrets(url.toString());
+    // Path segments carry credentials too (/reset/<token>): mask them in
+    // the same pass so no caller can forget (Cycle 17).
+    return redactSecrets(redactUrlPathSecrets(url.toString()));
   } catch {
     // Not a URL: still mask `?token=...` / `&api_key=...` shapes in text.
     return redactSecrets(text.replace(/([?&](?:api[_-]?key|access[_-]?token|auth|token|secret|password|session|key|sig|signature|code)=)[^&\s"']+/gi, '$1[redacted]'));

@@ -164,11 +164,22 @@ function manifestPath(userId) {
 }
 
 export async function readToolManifest(userId) {
-  try {
-    return JSON.parse(await fsp.readFile(manifestPath(userId), 'utf8'));
-  } catch {
-    return {};
-  }
+  // Guarded (Cycle 17): corrupt metadata quarantines + throws instead
+  // of reading as {} and being overwritten empty on the next write.
+  return getStore().readJsonGuarded(manifestPath(userId), {}, {
+    validate: (doc) => Boolean(doc) && typeof doc === 'object' && !Array.isArray(doc),
+  });
+}
+
+/** Locked manifest read-modify-write: parallel installs/runs/evictions
+ * cannot lose each other's entries. */
+async function updateToolManifest(userId, mutator) {
+  return getStore().withLock(manifestPath(userId), async () => {
+    const manifest = await readToolManifest(userId);
+    const result = await mutator(manifest);
+    await writeToolManifest(userId, manifest);
+    return result;
+  });
 }
 
 async function writeToolManifest(userId, manifest) {
@@ -200,7 +211,11 @@ async function freeDiskBytes(dir) {
  * (plus the incoming file) fits under maxToolsBytes and free disk is back
  * above the floor. Returns the evicted names.
  */
-export async function maybeEvictTools(userId, { neededBytes = 0, maxToolsBytes = DEFAULT_MAX_TOOLS_BYTES, minFreeBytes = MIN_FREE_DISK_BYTES } = {}) {
+export async function maybeEvictTools(userId, opts = {}) {
+  return getStore().withLock(manifestPath(userId), () => maybeEvictToolsLocked(userId, opts));
+}
+
+async function maybeEvictToolsLocked(userId, { neededBytes = 0, maxToolsBytes = DEFAULT_MAX_TOOLS_BYTES, minFreeBytes = MIN_FREE_DISK_BYTES } = {}) {
   const manifest = await readToolManifest(userId);
   const entries = Object.values(manifest).sort((a, b) => new Date(a.lastUsedAt ?? a.installedAt ?? 0) - new Date(b.lastUsedAt ?? b.installedAt ?? 0));
   const evicted = [];
@@ -275,19 +290,20 @@ export async function installTool(userId, { url, package: pkg, name, checksum, p
     await getStore().ensureDir(toolsDir(userId));
     await getStore().writeBuffer(full, bytes);
     await fsp.chmod(full, 0o755).catch(() => {});
-    const manifest = await readToolManifest(userId);
-    const now = new Date().toISOString();
-    manifest[toolName] = {
-      name: toolName,
-      url: downloadUrl,
-      source,
-      purpose: purpose ? String(purpose).slice(0, 500) : null,
-      sha256: sha256Hex(bytes),
-      size: bytes.length,
-      installedAt: manifest[toolName]?.installedAt ?? now,
-      lastUsedAt: now,
-    };
-    await writeToolManifest(userId, manifest);
+    const manifest = await updateToolManifest(userId, (manifest) => {
+      const now = new Date().toISOString();
+      manifest[toolName] = {
+        name: toolName,
+        url: downloadUrl,
+        source,
+        purpose: purpose ? String(purpose).slice(0, 500) : null,
+        sha256: sha256Hex(bytes),
+        size: bytes.length,
+        installedAt: manifest[toolName]?.installedAt ?? now,
+        lastUsedAt: now,
+      };
+      return manifest;
+    });
     return {
       ok: true,
       name: toolName,
@@ -327,11 +343,9 @@ export async function runInstalledTool(userId, { name, args = [], chatId = null,
   if (sha256Hex(bytes) !== entry.sha256) {
     return { ok: false, error: `Refused: installed tool ${named.name} changed since install (checksum mismatch) — reinstall it with install_tool` };
   }
-  const manifest2 = await readToolManifest(userId);
-  if (manifest2[named.name]) {
-    manifest2[named.name].lastUsedAt = new Date().toISOString();
-    await writeToolManifest(userId, manifest2);
-  }
+  await updateToolManifest(userId, (manifest2) => {
+    if (manifest2[named.name]) manifest2[named.name].lastUsedAt = new Date().toISOString();
+  }).catch(() => {});
   const toolPath = `/workspace/${TOOLS_DIR}/${named.name}`;
   return runSandboxed({ userId, chatId, command: toolPath, args, workspaceDir: workspaceRoot(userId), installedToolPath: toolPath, ...(execFn && { execFn }) });
 }

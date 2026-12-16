@@ -894,7 +894,12 @@ export function buildTools(ctx) {
             anchors: [args.target],
             severity: record.severity,
             source: 'verify_finding',
-            provenance: { findingId: record.id, verificationClass: verificationClass(record), evidenceBound: isEvidenceBoundVerified(record) },
+            provenance: {
+              findingId: record.id,
+              verificationClass: verificationClass(record),
+              evidenceBound: isEvidenceBoundVerified(record),
+              blindOutcome: (record.blindCheck ?? blindCheck)?.outcome ?? null,
+            },
           })).catch(() => null);
         }
         // Cycle 5 blind feeder write-back: a blind pass keeps the matrix

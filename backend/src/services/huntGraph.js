@@ -46,6 +46,7 @@
 import crypto from 'node:crypto';
 import { getStore, safeSegment } from '../storage/userData.js';
 import { errors } from '../lib/errors.js';
+import { isSecretPathSegment, redactSecrets } from '../lib/redact.js';
 import { id as newId } from '../lib/crypto.js';
 import {
   comparePriorityCandidates, interleaveByAsset, scoreFrontierCell,
@@ -108,10 +109,17 @@ const HEX_RE = /^[0-9a-f]{16,}$/i;
 const NUMERIC_RE = /^\d+$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
 
-/** One path segment -> its template form. Ids collapse; words stay. */
-export function templateSegment(segment) {
+/**
+ * One path segment -> its template form. Ids collapse; words stay;
+ * secret-shaped segments (Cycle 17: /reset/<token>, JWTs, key=value,
+ * emails, opaque mixed-case blobs — see isSecretPathSegment) become
+ * {secret} so a credential in a path is never stored in a graph key.
+ * `prevSegment` is the decoded predecessor for context (/verify/<code>).
+ */
+export function templateSegment(segment, prevSegment = '') {
   const seg = String(segment ?? '');
   if (!seg) return seg;
+  if (isSecretPathSegment(seg, prevSegment)) return '{secret}';
   // Keep a file extension readable: "12345.json" -> "{id}.json".
   const dot = seg.lastIndexOf('.');
   const stem = dot > 0 ? seg.slice(0, dot) : seg;
@@ -121,19 +129,30 @@ export function templateSegment(segment) {
   if (NUMERIC_RE.test(base)) return `{id}${ext}`;
   if (HEX_RE.test(base)) return `{hex}${ext}`;
   if (TOKEN_RE.test(base) && /\d/.test(base) && /[a-z]/i.test(base)) return `{token}${ext}`;
-  return seg;
+  // A kept word is bounded: an over-long slug is truncated in the key
+  // (identity still dedupes; the full slug was never needed).
+  return seg.length > 64 ? `${seg.slice(0, 64)}…` : seg;
 }
 
-/** "/users/42/posts/9f3a…" -> "/users/{id}/posts/{hex}". */
+export const MAX_PATH_SEGMENTS = 24;
+export const MAX_QUERY_PARAMS = 32;
+
+/** "/users/42/posts/9f3a…" -> "/users/{id}/posts/{hex}". Segment count
+ * is capped so a pathological URL cannot mint an unbounded graph key. */
 export function templatePath(pathname) {
   const raw = String(pathname ?? '/');
   const parts = raw.split('/').filter((p) => p !== '');
   if (!parts.length) return '/';
-  return `/${parts.map((p) => {
+  let prev = '';
+  const templated = parts.slice(0, MAX_PATH_SEGMENTS).map((p) => {
     let decoded = p;
     try { decoded = decodeURIComponent(p); } catch { /* keep raw */ }
-    return templateSegment(decoded);
-  }).join('/')}`;
+    const out = templateSegment(decoded, prev);
+    prev = decoded;
+    return out;
+  });
+  if (parts.length > MAX_PATH_SEGMENTS) templated.push('{more}');
+  return `/${templated.join('/')}`;
 }
 
 /** Normalised hostname from a URL, bare host, host:port or wildcard. '' if none. */
@@ -163,10 +182,17 @@ export function canonicalizeTarget(input, { method = null } = {}) {
   } catch {
     return null;
   }
-  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  let host = url.hostname.toLowerCase().replace(/\.$/, '');
   if (!host) return null;
+  // A token-shaped subdomain label (<signed-key>.example.com) is a
+  // credential, not an asset name: template it like a path secret.
+  host = host.split('.').map((label) => (isSecretPathSegment(label) ? '{secret}' : label)).join('.');
   const pathTemplate = templatePath(url.pathname);
-  const params = [...new Set([...url.searchParams.keys()].map((k) => k.slice(0, 64)))].sort();
+  // Parameter NAMES only, bounded: count capped, and a secret-shaped
+  // "name" (?<token>=1) is templated, never stored raw.
+  const params = [...new Set([...url.searchParams.keys()]
+    .map((k) => (isSecretPathSegment(k) ? '{param}' : k.slice(0, 64))))]
+    .sort().slice(0, MAX_QUERY_PARAMS);
   const isEndpoint = pathTemplate !== '/' || params.length > 0;
   const m = method ? String(method).toUpperCase().slice(0, 10) : null;
   // Method is recorded on the asset but never part of its identity: the same
@@ -210,7 +236,59 @@ export function hashValue(value) {
 }
 
 function cleanText(value, max = GRAPH_CAPS.textChars) {
-  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+  // Secret shapes never persist in graph text/reasons (Cycle 17).
+  return redactSecrets(String(value ?? '')).replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function cleanLabel(value, max = 64) {
+  return value == null ? null : redactSecrets(String(value)).replace(/\s+/g, ' ').trim().slice(0, max) || null;
+}
+
+// Provenance is an audit trail, not a data dump: allowlisted scalar
+// fields only, each capped and secret-redacted. The old spread stored
+// whatever object a caller passed — unbounded, nested, possibly with
+// credentials — on every node, forever (Cycle 17). The allowlist must
+// still carry the fields callers actually record — above all a finding
+// node's verificationClass / evidenceBound / blindOutcome, the graph's
+// honest record of whether the blind gate passed — so those are kept
+// as closed enums / booleans, never free-form strings a caller (or a
+// legacy/forged document) could stuff with unbounded or secret text.
+const PROVENANCE_STRING_KEYS = [
+  'source', 'tool', 'roundId', 'actor', 'evidenceId', 'method', 'status', 'family',
+  'findingId', 'jobId', 'intentId', 'via', 'riskFamily',
+];
+const PROVENANCE_ID_KEYS = new Set(['roundId', 'evidenceId', 'findingId', 'jobId', 'intentId']);
+// Closed vocabularies (evidence.js verificationClass, blindCheck outcomes).
+const PROVENANCE_ENUM_KEYS = {
+  verificationClass: new Set(['evidence-verified', 'evidence-candidate', 'legacy-verified', 'suspected']),
+  blindOutcome: new Set(['passed', 'failed', 'blocked', 'error']),
+};
+const PROVENANCE_BOOLEAN_KEYS = ['ok', 'evidenceBound', 'tested'];
+export function sanitizeProvenance(prov, { at = null, source = null } = {}) {
+  const src = prov && typeof prov === 'object' && !Array.isArray(prov) ? prov : {};
+  const out = { at: nowIso(at ?? src.at), source: cleanLabel(source ?? src.source) };
+  for (const key of PROVENANCE_STRING_KEYS) {
+    if (key === 'source') continue;
+    if (typeof src[key] === 'string' && src[key]) out[key] = cleanLabel(src[key], PROVENANCE_ID_KEYS.has(key) ? 80 : 64);
+  }
+  for (const [key, allowed] of Object.entries(PROVENANCE_ENUM_KEYS)) {
+    if (typeof src[key] === 'string' && allowed.has(src[key])) out[key] = src[key];
+  }
+  for (const key of PROVENANCE_BOOLEAN_KEYS) {
+    if (typeof src[key] === 'boolean') out[key] = src[key];
+  }
+  if (Array.isArray(src.actors)) {
+    const actors = [...new Set(src.actors
+      .filter((a) => typeof a === 'string' && a)
+      .map((a) => cleanLabel(a, 16))
+      .filter(Boolean))].slice(0, 4);
+    if (actors.length) out.actors = actors;
+  }
+  if (Number.isFinite(src.phase)) out.phase = Math.trunc(src.phase);
+  if (typeof src.argsHash === 'string' && /^[a-f0-9]{8,64}$/i.test(src.argsHash)) {
+    out.argsHash = src.argsHash.slice(0, 16);
+  }
+  return out;
 }
 
 function nowIso(at) {
@@ -281,6 +359,27 @@ function ensureShape(doc, chatId) {
   ensureTruncation(shaped);
   ensureAuthz(shaped); // normalise actors/resources/cells sub-shape
   ensurePlanIn(shaped); // normalise intents/reviews/ledger sub-shape
+  // Cycle 17: legacy documents may carry unbounded provenance/anchors/
+  // sources (the old spread). Bound + redact them on load so the next
+  // write persists the capped form and briefs never echo secrets.
+  shaped.ingestedRounds = shaped.ingestedRounds.slice(-GRAPH_CAPS.ingestedRounds)
+    .map((r) => String(r).slice(0, 80));
+  for (const asset of Object.values(shaped.assets)) {
+    if (!asset || typeof asset !== 'object') continue;
+    asset.sources = (Array.isArray(asset.sources) ? asset.sources : [])
+      .slice(-GRAPH_CAPS.sourcesPerAsset).map((s) => cleanLabel(s)).filter(Boolean);
+    asset.params = (Array.isArray(asset.params) ? asset.params : [])
+      .slice(0, MAX_QUERY_PARAMS).map((p) => String(p).slice(0, 64));
+  }
+  for (const node of Object.values(shaped.nodes)) {
+    if (!node || typeof node !== 'object') continue;
+    node.anchors = (Array.isArray(node.anchors) ? node.anchors : []).slice(0, 20)
+      .map((a) => String(a).slice(0, 300));
+    node.provenance = (Array.isArray(node.provenance) ? node.provenance : [])
+      .slice(-GRAPH_CAPS.provenancePerNode).map((p) => sanitizeProvenance(p));
+    node.ledger = (Array.isArray(node.ledger) ? node.ledger : []).slice(-GRAPH_CAPS.ledgerPerNode);
+    if (typeof node.text === 'string') node.text = cleanText(node.text);
+  }
   return shaped;
 }
 
@@ -298,7 +397,7 @@ export function upsertAssetIn(graph, input, { method = null, source = null, at =
     existing.lastSeenAt = ts;
     existing.seenCount = (existing.seenCount ?? 1) + 1;
     if (source && !existing.sources.includes(source)) {
-      boundedPushAccounted(graph, existing.sources, String(source).slice(0, 64),
+      boundedPushAccounted(graph, existing.sources, cleanLabel(source),
         GRAPH_CAPS.sourcesPerAsset, 'asset-sources', 'per-asset sources ring cap; oldest source label dropped');
     }
     // An endpoint also implies its host asset exists.
@@ -320,7 +419,7 @@ export function upsertAssetIn(graph, input, { method = null, source = null, at =
     firstSeenAt: ts,
     lastSeenAt: ts,
     seenCount: 1,
-    sources: source ? [String(source).slice(0, 64)] : [],
+    sources: source ? [cleanLabel(source)] : [],
   };
   graph.assets[canon.key] = asset;
   if (canon.kind === 'endpoint') upsertAssetIn(graph, canon.host, { source, at });
@@ -359,7 +458,7 @@ export function addNodeIn(graph, { kind, text, anchors = [], status = null, seve
   }
   const dedupKey = nodeDedupKey(kind, clean, anchorKeys);
   const existing = Object.values(graph.nodes).find((n) => n.dedupKey === dedupKey);
-  const prov = { at: ts, source: source ? String(source).slice(0, 64) : null, ...(provenance ?? {}) };
+  const prov = sanitizeProvenance(provenance, { at: ts, source });
   if (existing) {
     existing.lastSeenAt = ts;
     existing.seenCount = (existing.seenCount ?? 1) + 1;
@@ -1048,22 +1147,67 @@ export function graphPath(userId, chatId) {
   return getStore().userPath(userId, `hunts/${safeSegment(chatId)}/graph.json`);
 }
 
+const isGraphDoc = (doc) => Boolean(doc) && typeof doc === 'object' && !Array.isArray(doc);
+
+/**
+ * Load the graph. A corrupt graph QUARANTINES + throws storage_corrupt
+ * (Cycle 17) — it never reads as an empty graph, because an empty graph
+ * tells the guard "nothing tested, nothing open" and the next write
+ * would overwrite the remains. Only a genuinely absent graph (no
+ * quarantine marker) starts empty.
+ */
 export async function loadGraph(userId, chatId) {
-  const doc = await getStore().readJsonFile(graphPath(userId, chatId), null).catch(() => null);
+  const doc = await getStore().readJsonGuarded(graphPath(userId, chatId), null, { validate: isGraphDoc });
   return ensureShape(doc, chatId);
 }
 
-/** Locked read-modify-write. `mutator(graph)` may return a value. */
+/** User-visible quarantine state for this hunt's graph, or null. */
+export async function graphStorageStatus(userId, chatId) {
+  const marker = await getStore().quarantineStatus(graphPath(userId, chatId));
+  return marker ? { kind: 'graph', corrupt: true, ...marker } : null;
+}
+
+/** Explicit recovery: 'restore' quarantined bytes or 'discard' the
+ * marker to start fresh (bytes retained). Never implicit. */
+export async function recoverGraph(userId, chatId, { action = 'discard' } = {}) {
+  return getStore().recoverQuarantine(graphPath(userId, chatId), { action });
+}
+
+/**
+ * Locked read-modify-write. `mutator(graph)` may return a value.
+ * Corrupt state fails closed (quarantine + throw, no overwrite).
+ * Unchanged documents are not rewritten (idempotent ingest, read-only
+ * mutators): the whole-graph rewrite + fsync only happens on change.
+ * Lock contention (supervisor workers) retries briefly on the
+ * retryable storage_busy code instead of failing the tick.
+ */
 export async function withHuntGraph(userId, chatId, mutator) {
   const store = getStore();
   const file = graphPath(userId, chatId);
-  return store.withLock(file, async () => {
-    const graph = ensureShape(await store.readJsonFile(file, null).catch(() => null), chatId);
-    const result = await mutator(graph);
-    graph.updatedAt = new Date().toISOString();
-    await store.writeJsonFile(file, graph);
-    return result;
-  });
+  let lastBusy = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await store.withLock(file, async () => {
+        const raw = await store.readJsonGuarded(file, null, { validate: isGraphDoc });
+        const graph = ensureShape(raw, chatId);
+        // Compare against the RAW stored document: legacy sanitisation
+        // (bounded/redacted provenance) persists even on a no-op
+        // mutator, while a truly unchanged graph is not rewritten.
+        const before = raw ? JSON.stringify(raw) : null;
+        const result = await mutator(graph);
+        if (JSON.stringify(graph) !== before) {
+          graph.updatedAt = new Date().toISOString();
+          await store.writeJsonFile(file, graph);
+        }
+        return result;
+      });
+    } catch (err) {
+      if (err?.code !== 'storage_busy' || attempt === 2) throw err;
+      lastBusy = err;
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+  }
+  throw lastBusy;
 }
 
 export const upsertAsset = (userId, chatId, input, opts) =>

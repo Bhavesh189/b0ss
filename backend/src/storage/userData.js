@@ -32,12 +32,18 @@ export function setStore(next) {
 // mtime-validated cache so repeated reads in one request don't hit the disk.
 const cache = new Map();
 
+const isCollectionDoc = (doc) => Boolean(doc) && typeof doc === 'object'
+  && !Array.isArray(doc) && Array.isArray(doc.items);
+
 async function readCollectionFile(file) {
+  // A quarantined collection must fail closed, never read as empty —
+  // the file is gone (moved aside), so the marker check comes first.
+  await getStore().assertNotQuarantined(file);
   const stat = await fsp.stat(file).catch(() => null);
   if (!stat) return { items: [] };
   const hit = cache.get(file);
   if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return structuredClone(hit.value);
-  const value = (await getStore().readJsonFile(file, { items: [] })) ?? { items: [] };
+  const value = await getStore().readJsonGuarded(file, { items: [] }, { validate: isCollectionDoc });
   cache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, value });
   return structuredClone(value);
 }
@@ -69,9 +75,15 @@ export class Collection {
   async update(mutator) {
     const s = getStore();
     return s.withLock(this.file, async () => {
-      const doc = (await s.readJsonFile(this.file, { items: [] })) ?? { items: [] };
+      // Guarded: corrupt bytes quarantine + throw; the empty fallback
+      // is only for a genuinely absent file, so an update can never
+      // overwrite the remains of a torn collection with {items: []}.
+      const doc = await s.readJsonGuarded(this.file, { items: [] }, { validate: isCollectionDoc });
+      const before = JSON.stringify(doc);
       const result = await mutator(doc.items);
-      await s.writeJsonFile(this.file, doc);
+      // Skip the whole-document rewrite when nothing changed (read-only
+      // patches, no-op removes) — disk + fsync saved on the 1 GB VM.
+      if (JSON.stringify(doc) !== before) await s.writeJsonFile(this.file, doc);
       cache.delete(this.file);
       return result;
     });
@@ -111,7 +123,10 @@ export class Collection {
   }
 
   async clear() {
+    // Explicit clear is also explicit quarantine recovery: the marker
+    // goes too (quarantined bytes stay on disk for forensics).
     await getStore().remove(this.file);
+    await getStore().remove(getStore().quarantineMarkerPath(this.file));
     cache.delete(this.file);
   }
 }

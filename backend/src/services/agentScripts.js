@@ -57,11 +57,11 @@ function metaPath(userId) {
 }
 
 async function readScriptMeta(userId) {
-  try {
-    return JSON.parse(await fsp.readFile(metaPath(userId), 'utf8'));
-  } catch {
-    return {};
-  }
+  // Guarded (Cycle 17): corrupt metadata quarantines + throws instead
+  // of reading as {} and being overwritten empty on the next write.
+  return getStore().readJsonGuarded(metaPath(userId), {}, {
+    validate: (doc) => Boolean(doc) && typeof doc === 'object' && !Array.isArray(doc),
+  });
 }
 
 async function writeScriptMeta(userId, meta) {
@@ -84,18 +84,23 @@ export async function writeScript(userId, { name, content, note, chatId = null }
   if (!text.trim()) return { ok: false, error: 'Refused: empty script' };
   const rel = `${SCRIPTS_DIR}/${valid.name}`;
   await writeFile(userId, rel, text);
-  const meta = await readScriptMeta(userId);
-  const prev = meta[valid.name];
-  const now = new Date().toISOString();
-  meta[valid.name] = {
-    name: valid.name,
-    language: valid.language,
-    version: (prev?.version ?? 0) + 1,
-    note: note ? String(note).slice(0, 500) : (prev?.note ?? null),
-    updatedAt: now,
-    createdAt: prev?.createdAt ?? now,
-  };
-  await writeScriptMeta(userId, meta);
+  // Locked meta read-modify-write: parallel script writes cannot lose
+  // each other's version records.
+  const { meta, prev } = await getStore().withLock(metaPath(userId), async () => {
+    const meta = await readScriptMeta(userId);
+    const prev = meta[valid.name];
+    const now = new Date().toISOString();
+    meta[valid.name] = {
+      name: valid.name,
+      language: valid.language,
+      version: (prev?.version ?? 0) + 1,
+      note: note ? String(note).slice(0, 500) : (prev?.note ?? null),
+      updatedAt: now,
+      createdAt: prev?.createdAt ?? now,
+    };
+    await writeScriptMeta(userId, meta);
+    return { meta, prev };
+  });
   // Library: scripts are agent output the user should be able to open.
   const shared = await shareWorkspaceFile(userId, rel, { chatId }).catch(() => null);
   return {
