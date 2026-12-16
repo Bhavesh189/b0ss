@@ -22,6 +22,7 @@ import { poolSummary, POOL_CAPS } from './huntPool.js';
 import { replanSummary } from './huntReplan.js';
 import { sanitizeLogValue } from './huntLog.js';
 import { redactSecrets } from '../lib/redact.js';
+import { browseSummary } from './huntBrowse.js';
 
 export const SPEND_ROLES = Object.freeze(['planner', 'manager', 'workers', 'verify', 'other']);
 
@@ -157,6 +158,7 @@ export function stallLadderStatus(plan) {
 }
 
 const CHECKLIST = [
+  ['browse-first', 'Browse-first accounted (pages/flows or recorded waiver)', ['browse-first-unaccounted']],
   ['coverage', 'Coverage checklist complete', ['vacuous-scope', 'coverage-incomplete']],
   ['frontier', 'Frozen frontier epochs accounted', ['frozen-epochs-missing', 'frozen-epochs-unaccounted']],
   ['authz', 'Authorization matrix resolved', ['authz-open']],
@@ -260,7 +262,7 @@ export function budgetPacingStatus({ envelope = null, options = {}, spendByRole 
  * spend/jobs from the stores. No model text is consulted.
  */
 export function supervisorStatus({
-  plan, predicate = null, envelope = null, options = {},
+  plan, predicate = null, envelope = null, options = {}, browseFirst = null,
   spendByRole = null, jobs = [], running = false, outcome = null,
   control = null, now = Date.now(),
 } = {}) {
@@ -307,6 +309,7 @@ export function supervisorStatus({
     stallLadder: stallLadderStatus(p),
     budget: budgetPacingStatus({ envelope: envelope ?? sup.lastEnvelope ?? null, options: { ...sup.options, ...options }, spendByRole: spend }),
     spendByRole: spend,
+    browseFirst: browseSummary(browseFirst),
     completion: completionChecklist(predicate ?? sup.lastPredicate ?? null),
     replan: replanSummary(p),
     progress: sup.progress ?? null,
@@ -356,6 +359,9 @@ export function chatStatusFromSupervisor(status = {}) {
   if (outcome === 'paused-gate') return make('thinking', 'Hunt paused — waiting on a gate', 'supervisor');
   if (outcome === 'scope-exhausted') return make('thinking', 'Hunt ended — scope exhausted', 'supervisor');
   if (outcome === 'stopped') return make('thinking', 'Hunt stopped', 'supervisor');
+  if (status.browseFirst?.required && !status.browseFirst?.accounted && status.running) {
+    return make('scanning', `Browse-first: exploring ${status.browseFirst.unaccountedHosts?.length ?? 0} host(s) like a real user before attacking`, 'supervisor');
+  }
   if (workersActive > 0) {
     return make('scanning', `Supervisor: ${workersActive} worker${workersActive === 1 ? '' : 's'} running · ${queueCount} queued`, 'supervisor');
   }
@@ -458,7 +464,7 @@ export function tickLogEvents({
  * values come from recorded state; prose is sanitised + capped and
  * markdown-escaped so target/model text cannot break out of the table.
  */
-export function reportAppendix({ plan, predicate = null, spendByRole = null, outcome = null } = {}) {
+export function reportAppendix({ plan, predicate = null, spendByRole = null, outcome = null, browseFirst = null } = {}) {
   const p = ensurePlan(plan ?? {});
   const stats = intentStats(p);
   const spend = spendByRole?.roles ? spendByRole : spendByRoleSummary(spendByRole ?? []);
@@ -485,6 +491,20 @@ export function reportAppendix({ plan, predicate = null, spendByRole = null, out
       : '- Predicate not recorded for this hunt (no supervisor tick completed).',
     `Predicate complete: **${checklist.complete ? 'yes' : 'no'}**.`,
   ];
+  // Browse-first appendix (Cycle 19): code-generated from recorded
+  // pages/flows/blocked/waiver — model prose cannot spoof it.
+  const browse = browseSummary(browseFirst);
+  if (browse.required || browse.legacy) {
+    lines.push('', '### Browse-first (real-user exploration before attacking)', '');
+    if (browse.legacy) {
+      lines.push('- Grandfathered legacy hunt (started before browse-first existed); no browse accounting recorded.');
+    } else {
+      lines.push(`- Status: **${mdCell(browse.status, 40)}** · ${browse.accountedHosts}/${browse.totalHosts} host(s) accounted · ${browse.toolPages} tool-derived page pattern(s) · ${browse.toolFlows} tool-backed flow(s) · ${browse.blockedCount} blocked record(s) · ${browse.waivedHosts} waived host(s).`);
+      for (const h of browse.hosts) {
+        lines.push(`- ${mdCell(h.asset, 160)} — ${mdCell(h.status, 40)} · pages ${h.toolPages} tool / ${h.claimedPages} claimed · flows ${h.flowKinds.length ? h.flowKinds.map((k) => mdCell(k, 40)).join(', ') : 'none recorded'}${h.blocked.length ? ` · blocked: ${h.blocked.map((b) => mdCell(b.reason, 40)).join(', ')}` : ''}${h.waiver ? ` · waived (${mdCell(h.waiver.basis, 40)}): ${mdCell(h.waiver.reason, 240)}` : ''}`);
+      }
+    }
+  }
   if (stats.droppedIntents.length) {
     lines.push('', '### Dropped intents (with reasons)', '');
     for (const intent of stats.droppedIntents) {

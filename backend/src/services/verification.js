@@ -593,7 +593,7 @@ export async function writeHuntReport(userId, chatId, { title, ...rest } = {}) {
     ]);
     const spendByRole = await spendByRoleForChat(userId, chatId).catch(() => null);
     planAppendix = reportAppendix({
-      plan: authzGraph.plan, spendByRole,
+      plan: authzGraph.plan, browseFirst: authzGraph.browseFirst ?? null, spendByRole,
       outcome: rest.outcome ?? authzGraph.plan.supervisor?.outcome ?? null,
     });
   }

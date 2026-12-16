@@ -49,7 +49,7 @@ export async function getSupervisorStatus(userId, chatId) {
     nonStop: Boolean(latest?.payload?.nonStop),
     entrySource: latest?.payload?.entrySource ?? null,
     ...supervisorStatus({
-      plan,
+      plan, browseFirst: graph?.browseFirst ?? null,
       options,
       spendByRole,
       running: busy,

@@ -59,6 +59,9 @@ import {
   clearUnadmitted, concreteReason, emptyPlan, ensurePlanIn, ensureTruncation,
   recordPlanDropped, recordUnadmitted,
 } from './huntPlan.js';
+import {
+  browseBriefLine, browseGate, ensureBrowseFirst, recordBrowseObservationIn,
+} from './huntBrowse.js';
 
 export const GRAPH_VERSION = 1;
 
@@ -335,6 +338,9 @@ export function emptyGraph(chatId) {
     // only this cycle — generated/logged beside the guard, never executed
     // from and never blocking completion (see huntPlan.js).
     plan: emptyPlan(),
+    // Cycle 19 browse-first: null until a non-stop hunt initialises it
+    // (null = legacy/pre-Cycle-19 graph, grandfathered semantics).
+    browseFirst: null,
   };
 }
 
@@ -356,10 +362,12 @@ function ensureShape(doc, chatId) {
     authz: doc.authz && typeof doc.authz === 'object' ? doc.authz : emptyAuthz(),
     // Legacy graphs have no plan: backfill an empty intent ledger in place.
     plan: doc.plan && typeof doc.plan === 'object' ? doc.plan : emptyPlan(),
+    browseFirst: doc.browseFirst && typeof doc.browseFirst === 'object' ? doc.browseFirst : null,
   };
   ensureTruncation(shaped);
   ensureAuthz(shaped); // normalise actors/resources/cells sub-shape
   ensurePlanIn(shaped); // normalise intents/reviews/ledger sub-shape
+  if (shaped.browseFirst) shaped.browseFirst = ensureBrowseFirst(shaped.browseFirst);
   // Cycle 17: legacy documents may carry unbounded provenance/anchors/
   // sources (the old spread). Bound + redact them on load so the next
   // write persists the capped form and briefs never echo secrets.
@@ -1065,6 +1073,47 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
       if (addedNode?.created) summary.facts += 1;
     }
   }
+  // Cycle 19 browse-first auto-ingest: a settled read-only navigation
+  // (browser_open / http_fetch GET / http_probe) is tool-derived browse
+  // evidence — pages/flows land in graph.browseFirst without trusting a
+  // model summary. State-changing calls never count as browsing.
+  if (graph.browseFirst?.required) {
+    for (const call of callList.slice(0, 100)) {
+      try {
+        const name = String(call?.name ?? call?.tool ?? '');
+        if (!['browser_open', 'http_fetch', 'http_probe'].includes(name)) continue;
+        const args = call.args && typeof call.args === 'object' ? call.args : {};
+        const method = String(args.method ?? 'GET').toUpperCase();
+        if (!['GET', 'HEAD'].includes(method)) continue;
+        const result = call.result && typeof call.result === 'object' ? call.result : {};
+        const url = result.finalUrl ?? result.url ?? args.url ?? args.target ?? null;
+        if (!url) continue;
+        const body = String(result.body ?? result.text ?? '').slice(0, 20000);
+        const title = result.title
+          ?? (body.match(/<title[^>]*>([^<]{1,200})<\/title>/i)?.[1] ?? null);
+        const links = [...body.matchAll(/href\s*=\s*["']([^"'#]{1,300})["']/gi)]
+          .map((m) => m[1]).slice(0, 24);
+        const forms = [...body.matchAll(/<form\b([^>]*)>([\s\S]{0,2000}?)<\/form>/gi)]
+          .slice(0, 12).map((m) => ({
+            method: /method\s*=\s*["']?post/i.test(m[1]) ? 'POST' : 'GET',
+            action: m[1].match(/action\s*=\s*["']([^"']{1,300})["']/i)?.[1] ?? null,
+            fields: [...m[2].matchAll(/<(?:input|select|textarea)\b[^>]*\bname\s*=\s*["']([^"']{1,64})["']/gi)]
+              .map((f) => f[1]).slice(0, 24),
+          }));
+        const apis = [...body.matchAll(/["'](\/(?:api|graphql|rest)\/[^"'\s]{1,200})["']/gi)]
+          .map((m) => m[1]).slice(0, 24);
+        const actor = normalizeActor(args.actor ?? result.actor) ?? 'unauth';
+        const out = recordBrowseObservationIn(graph, {
+          url, method, actor, status: result.status ?? null, title,
+          links, forms, apis,
+          evidenceRefs: result.evidenceRef ? [result.evidenceRef] : [],
+          blockedReason: result.ok === false && /captcha|bot|cloudflare|datadome/i.test(String(result.error ?? ''))
+            ? 'botwall' : null,
+        }, { provenance: 'tool', tool: name, at: ts });
+        if (out.recorded) summary.browsePages = (summary.browsePages ?? 0) + 1;
+      } catch { /* browse ingest never breaks graph ingest */ }
+    }
+  }
   // Cycle 5 discovery: endpoint assets with id/uuid/hex slots, id params or
   // admin-ish segments become authz matrix candidates (known hosts, capped,
   // deduped; sensitivity stays unknown until declared — never a finding).
@@ -1112,6 +1161,10 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
     lines.push(`Frontier next${priorityNote}: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`);
   }
   try {
+    const browseLine = browseBriefLine(graph.browseFirst);
+    if (browseLine) lines.splice(1, 0, browseLine);
+  } catch { /* browse state is advisory in the brief */ }
+  try {
     // Authz line rides right after the header so truncation never eats it.
     const authzLine = authzBrief(graph);
     if (authzLine) lines.splice(1, 0, authzLine);
@@ -1130,13 +1183,15 @@ export function guardState(graph, { phase = null, priorityContext = null } = {})
   const open = openHypotheses(graph);
   let authz = null;
   try { authz = authzCompletionBlockers(graph); } catch { authz = null; }
+  const browse = browseGate(graph.browseFirst);
   return {
     frontier,
     authz,
+    browseFirst: browse,
     openHypotheses: open.map((n) => ({ id: n.id, text: n.text, anchors: n.anchors, createdAt: n.createdAt })),
     openHypothesisCount: open.length,
-    complete: frontier.complete && open.length === 0 && !authz?.blocks,
-    hasWork: frontier.unresolved > 0 || open.length > 0 || Boolean(authz?.blocks),
+    complete: frontier.complete && open.length === 0 && !authz?.blocks && browse.accounted,
+    hasWork: frontier.unresolved > 0 || open.length > 0 || Boolean(authz?.blocks) || !browse.accounted,
   };
 }
 

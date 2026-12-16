@@ -45,6 +45,7 @@ import {
 } from './huntCoverage.js';
 import { verificationClass } from './evidence.js';
 import { frameUntrusted } from '../lib/untrusted.js';
+import { browseHostAccounted } from './huntBrowse.js';
 
 export const REVIEW_VERDICTS = ['accept', 'reject-requeue', 'escalate', 'drop'];
 
@@ -83,6 +84,7 @@ export const TESTING_TOOLS = new Set([
 const CONSULT_TOOLS = new Set(['get_playbook']);
 /** Intent kinds whose success requires a testing tool to have run. */
 const TESTING_KINDS = new Set([
+  'flow',
   'frontier-cell', 'authz-cell', 'lead', 'hypothesis', 'coverage',
   'recon-widen', 'verify', 'blind', 'chain',
 ]);
@@ -145,6 +147,13 @@ export function activityRelevantForIntent(intent, act) {
   if (!act || !TESTING_TOOLS.has(act.tool) || act.reconOnly) return false;
   if (!intent) return true;
   const kind = intent.kind;
+  if (kind === 'browse-first') {
+    // Browsing is read-only navigation; a state-changing fetch is an
+    // attack action, not browse evidence.
+    return ['browser_open', 'http_probe'].includes(act.tool)
+      || (act.tool === 'http_fetch' && ['GET', 'HEAD', undefined, null].includes(
+        act.method ? String(act.method).toUpperCase() : null));
+  }
   if (kind === 'recon-widen') {
     return RECON_ONLY_TOOLS.has(act.tool)
       || ['http_probe', 'analyze_js', 'discover_params', 'http_fetch', 'run_command', 'run_script'].includes(act.tool);
@@ -603,11 +612,11 @@ export function reviewResult(intent, evidence = {}) {
     .map(normalizeToolLogEntry).filter(Boolean);
   const okTool = (names) => earlyToolLog.some((t) => t.ok && names.includes(t.tool));
   const waiverToolEvidence = outcome === 'blocked'
-    ? okTool(['mark_asset_blocked', 'close_frontier_cells', 'authz_matrix'])
+    ? okTool(['mark_asset_blocked', 'close_frontier_cells', 'authz_matrix', 'record_browse_observation'])
     : outcome === 'scope-refused'
       ? earlyDecisions.some((d) => d.decision === 'refused')
       : outcome === 'dropped'
-        ? okTool(['drop_lead', 'close_frontier_cells', 'authz_matrix', 'record_hypothesis', 'mark_asset_blocked'])
+        ? okTool(['drop_lead', 'close_frontier_cells', 'authz_matrix', 'record_hypothesis', 'mark_asset_blocked', 'record_browse_observation'])
         : false;
   const honestBlock = ['blocked', 'scope-refused', 'dropped'].includes(outcome)
     && concreteReason(result.closeReason ?? result.summary, 40)
@@ -753,6 +762,33 @@ export function reviewResult(intent, evidence = {}) {
     const overlap = [...want].filter((w) => got.has(w)).length;
     if (want.size && overlap === 0) {
       fail('shallow', `mutation fidelity: worker mutated "${result.mutation}" — the intent asked for "${intent.mutation}"`);
+    }
+  }
+
+  // --- browse-first delta (Cycle 19) --------------------------------------
+  // Claimed browsing satisfies nothing: accept only when the graph's
+  // browse host is code-accounted (tool pages/flows, waiver, or blocked
+  // accounting) AND this worker's tool log shows read-only navigation
+  // or a successful record_browse_observation. Partial browse requeues
+  // sharper; bounded attempts close the host blocked in the supervisor.
+  if (intent?.kind === 'browse-first' && claimsDone && !honestBlock) {
+    const browseState = ev.browseFirst ?? null;
+    const hostKey = intent.sourceRef?.store === 'browse' ? intent.sourceRef.id : null;
+    const host = browseState?.hosts?.[hostKey]
+      ?? Object.values(browseState?.hosts ?? {}).find((h) => anchors.includes(
+        String(h.asset ?? '').replace(/^(https?:\/\/)?\*\./i, '').split('/')[0].toLowerCase()));
+    const accounted = host ? browseHostAccounted(host, browseState?.budget) : false;
+    const browseTools = earlyToolLog.filter((t) => t.ok
+      && ['browser_open', 'http_fetch', 'http_probe', 'record_browse_observation'].includes(t.tool));
+    const toolPages = asArray(host?.pages).filter((pg) => pg.provenance === 'tool').length;
+    if (!accounted) {
+      fail('shallow',
+        `browse-first host is not code-accounted (tool pages=${toolPages}, claimed pages do not count) — browse read-only, record pages/flows with evidenceRefs, or record blocked/waiver accounting`);
+    } else if (!browseTools.length && !honestBlock) {
+      fail('untested',
+        'browse-first claimed done but the tool log shows no read-only navigation or record_browse_observation by this worker');
+    } else {
+      pass('shallow', `browse-first host code-accounted with ${toolPages} tool-derived page(s)`);
     }
   }
 
@@ -1087,7 +1123,11 @@ export function escalationIntentPartial(intent, review, { assignee = null, deadl
     anchors: intent?.anchors ?? [],
     cellKeys: intent?.cellKeys ?? [],
     leadRef: intent?.leadRef ?? null,
-    sourceRef: { store: 'intent', id: intent?.id ?? 'unknown' },
+    // Browse/flow escalations keep their source binding (host/flow), so
+    // the gate and manager delta checks still resolve after escalation.
+    sourceRef: ['browse-first', 'flow'].includes(intent?.kind) && intent?.sourceRef
+      ? intent.sourceRef
+      : { store: 'intent', id: intent?.id ?? 'unknown' },
     playbookId: intent?.playbookId ?? null,
     family: intent?.family ?? null,
     actor: intent?.actor ?? null,

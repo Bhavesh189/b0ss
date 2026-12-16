@@ -110,7 +110,11 @@ test('generation: every deterministic source produces its intent kind', () => {
   const plan = emptyPlan();
   const { intents, candidates, byKind, skipped } = generateIntents(allSources(), { plan });
   const kinds = new Set(intents.map((i) => i.kind));
-  for (const kind of INTENT_KINDS) assert.ok(kinds.has(kind), `kind ${kind} generated`);
+  // browse-first/flow are phase-exclusive (gate vs accounted) and are
+  // covered end-to-end in browse-first.test.js.
+  for (const kind of INTENT_KINDS.filter((k) => !['browse-first', 'flow'].includes(k))) {
+    assert.ok(kinds.has(kind), `kind ${kind} generated`);
+  }
   // Cycle 11: the graph/log hypothesis twin dedups twice — once as a
   // hypothesis intent, once as a confirmed+hypothesis chain intent.
   assert.equal(candidates, intents.length + 2, 'only the graph/log hypothesis twin dedups (hypothesis + chain)');

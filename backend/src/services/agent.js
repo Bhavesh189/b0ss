@@ -85,6 +85,10 @@ import {
   refreshWidenAccounting, ensureReplan, replanSummary, availableActors,
   REPLAN_CAPS,
 } from './huntReplan.js';
+import {
+  browseGate, browseHostAccounted, browseSummary, closeStalledBrowseHostsIn,
+  detectBrowseSkip, ensureBrowseFirstIn, recordBrowseAttemptIn,
+} from './huntBrowse.js';
 
 /** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
 export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
@@ -147,6 +151,7 @@ function buildSystemPrompt({ settings, profile, memories, scope, toggles, userTe
     `REQUEST / RESPONSE REASONING: for every request you make, read the FULL request you sent and the FULL response (status, every header, cookies, body). Before you mutate anything, say what you expect: "if I change this header to X, the server should …; if I change this parameter to Y, …". Then change ONE thing at a time — a header, the method, a parameter, the auth, the content-type, the encoding — and read the new response against your expectation. Record each hypothesis → test → outcome with record_hypothesis (confirmed / refuted) or drop_lead with a reason. Never guess from one probe: compare the baseline response with the mutated one.`,
     `YOUR ACCESS: tools show you all of this user's B0SS (hunts, files, Library, goals, Armory, Feed, settings, device voices); answer from them, never guess.`,
     `WAR ROOM + GOALS: put what you map into the attack graph as you go (add_graph_node for assets, endpoints, tech and findings with severity + evidence; link_findings to connect them; propose_chain when findings combine into a bigger impact). When you find a lead you can't finish now, make it a goal (create_goal with runAt/inMinutes so you come back to it yourself) instead of dropping it. Files you write under reports/, logs/, screenshots/, exports/, evidence/ or notes/ go to the user's Library for this hunt. The public Feed only ever shows reports the platform has publicly disclosed (check_disclosure); never publish anything else.`,
+    nonStop ? `BROWSE-FIRST (mandatory, before attacking): at hunt start browse the whole target like a real human user first — open the site, follow in-scope navigation, understand what it does and inventory its features/flows (auth, search, cart/checkout, profile, upload, admin-ish, forms, APIs seen). Browsing is read-only (browser_open goto / http_fetch GET): never submit a form that mutates/pays/deletes, never log out, never follow out-of-scope links. Record pages/flows with record_browse_observation backed by evidenceRefs; login/captcha/bot walls are recorded blocked and browsing continues unauthenticated (credentials via Secure Vault gate). Attack/testing intents are code-gated until browse-first is accounted or waived with a recorded reason (API-only/no-UI/unreachable/user skip). Planner intents then come from the real flows you discovered.` : '',
     nonStop ? `SUPERVISOR: a deterministic supervisor plans intents, assigns queued work to workers/specialists, manager-reviews their results and replans. hunt_complete is advisory only — the hunt completes when the strict completion predicate passes (coverage, frontier epochs, authz, both lead stores, hypotheses, active intents, blind-resolved candidates, widen/replan, report), never on a nudge/phase/empty counter. Stall recoveries rotate intent/asset/host, use fresh workers with sharper briefs, switch family/playbook, replan epochs, widen frontier, defer governor-braked hosts and work other hosts, and escalate to verify/blind/chain. Never retry identically. PLANNER REPLAN: only on code triggers (queue empty with predicate blocking, stall ladder rung 4+, epoch widen) an LLM planner proposes new hypotheses; code validates anchor scope, family/playbook, actor credentials, dedup against dropped/refuted work, per-epoch cap and cost envelope, and discards/logs anything invalid — proposals are never executed directly, never submit anything, never expand scope. Epoch widen freezes a new frontier denominator from discovered in-scope endpoints only.` : '',
     nonStop ? `WORKER POOL: the manager dynamically spawns up to ${POOL_CAPS.maxWorkers} fresh-context workers (${SPECIALISTS.map((s) => s.id).join(', ')} families plus general) from queued planner intents — desired count clamps by queued work, budget pacing, governor headroom and RAM, with at most ${POOL_CAPS.maxHeavy} heavy and ${POOL_CAPS.maxBrowser} browser worker at a time. Spawning is not model-discretionary in a non-stop hunt: you and the workers cannot spawn; the supervisor watches (no LLM while workers run), the manager assigns/reviews, the planner replans, workers execute one intent inside a step budget and reserved token slice. Worker spend counts against this hunt's budget and caps; scope and program rules bind every worker.` : '',
     ``,
@@ -340,7 +345,12 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
     freeTurn: Boolean(gate.free),
   });
   const entryNonStop = entry.nonStop;
-  const entryOptions = normalizeHuntOptions(huntOptions ?? {});
+  const entryOptions = normalizeHuntOptions({
+    ...(huntOptions ?? {}),
+    // Explicit user instruction to skip browsing (code-detected from the
+    // user's own message, never model text) waives browse-first.
+    ...(detectBrowseSkip(content) ? { skipBrowseFirst: true } : {}),
+  });
   if (Object.keys(entryOptions).length) {
     await withHuntGraph(userId, chatId, (graph) => {
       const sup = ensureSupervisor(graph.plan);
@@ -589,7 +599,7 @@ export async function reviewAndApplySubagentResult(userId, chatId, rawResult) {
         state: t.to ?? t.state ?? cell.state, at: t.at ?? null,
       })));
     const reviewOf = (graph, intent) => reviewResult(intent, {
-      result, chatId, findings,
+      result, chatId, findings, browseFirst: graph.browseFirst ?? null,
       evidenceArtefacts: artefacts,
       cells: graph.cells ?? {},
       cellBaseline: result.cellBaseline ?? null,
@@ -1127,7 +1137,7 @@ export const UNTRUSTED_TOOLS = new Set([
   'read_past_messages', 'read_hunt', 'hunt_steps', 'list_hunts',
   'list_past_jobs',
   // Lists + lead/hypothesis/graph echoes (titles quote target text)
-  'list_leads', 'post_lead', 'drop_lead', 'escalate_lead', 'chain_leads',
+  'list_leads', 'post_lead', 'drop_lead', 'escalate_lead', 'chain_leads', 'record_browse_observation',
   'propose_chain', 'link_findings', 'add_graph_node', 'record_hypothesis',
   'record_observation', 'mark_asset_blocked', 'close_frontier_cells',
   'list_goals', 'create_goal', 'update_goal', 'complete_goal',
@@ -1334,10 +1344,43 @@ export async function shadowPlanIntents(userId, chatId, sources = {}, { epoch = 
  * assets (hunt-program filtered, capped). First freeze wins per phase, so
  * resumes/paused checkpoints never move a denominator. Never throws.
  */
-export async function freezeGraphPhase(userId, chatId, phase) {
+export async function freezeGraphPhase(userId, chatId, phase, { userSkip = false } = {}) {
   if (!chatId) return null;
   try {
     const scope = await resolveScope(userId, { chatId });
+    // Browse-first (Cycle 19): initialise at non-stop hunt start from
+    // the bound scope's web assets. A graph with prior hunt activity
+    // and no browseFirst is a legacy hunt — grandfathered, never
+    // trapped mid-hunt. Resume/pause keeps recorded browse state.
+    await withHuntGraph(userId, chatId, (graph) => {
+      const legacyActivity = !graph.browseFirst && (
+        (graph.counters?.toolCalls ?? 0) > 0
+        || Object.keys(graph.cells ?? {}).length > 0
+        || Object.keys(graph.plan?.intents ?? {}).length > 0
+        || Object.values(graph.nodes ?? {}).some((n) => n.kind !== 'fact'));
+      const attackWorked = Object.values(graph.plan?.intents ?? {})
+        .some((i) => !['browse-first', 'report'].includes(i.kind)
+          && ['done', 'running', 'review', 'accepted'].includes(i.status));
+      ensureBrowseFirstIn(graph, {
+        targets: (scope.assets ?? []).map((a) => ({ identifier: a.identifier, assetType: a.assetType })),
+        required: true,
+        legacyActivity: legacyActivity || attackWorked,
+        userSkip,
+      });
+      // Explicit user skip waives every host with the recorded reason.
+      if (userSkip && graph.browseFirst?.required) {
+        for (const host of Object.values(graph.browseFirst.hosts ?? {})) {
+          if (!host.waiver) {
+            host.waiver = {
+              basis: 'user-skip',
+              reason: 'The user explicitly instructed skipping browse-first for this hunt (hunt option / direct instruction).',
+              by: 'user', evidenceRefs: [], at: new Date().toISOString(),
+            };
+          }
+        }
+      }
+      return browseSummary(graph.browseFirst);
+    }).catch(() => null);
     // Static selection only: dynamic signals must not alter frozen membership.
     // All in-program web assets are candidates (window + over-cap);
     // freezePhaseIn rotation prefers unphased assets so large programs
@@ -1621,7 +1664,7 @@ export async function buildHuntSummary(userId, chatId, job, { outcome, reason, f
       loadGraph(userId, chatId).catch(() => null),
       spendByRoleForChat(userId, chatId).catch(() => null),
     ]).then(([graph, spendByRole]) => (graph?.plan
-      ? reportAppendix({ plan: graph.plan, spendByRole, outcome })
+      ? reportAppendix({ plan: graph.plan, browseFirst: graph.browseFirst ?? null, spendByRole, outcome })
       : '')).catch(() => '')
     : '';
   const parts = [
@@ -1829,7 +1872,14 @@ export async function runTurn(job) {
     ];
     const planSources = {
       phase, frontier,
+      browseFirst: graph?.browseFirst ?? null,
+      browseTargets: (coverage?.assetMeta ?? []).map((a) => ({
+        identifier: a.identifier, assetType: a.assetType,
+      })),
       frontierNext: [...(frontier?.next ?? []), ...widenCells],
+      frontierFamilies: Object.values(graph?.cells ?? {})
+        .filter((c) => !cellAccountedFor(c))
+        .map((c) => `${String(c.assetKey ?? '').replace(/^(host|endpoint):/, '').split('/')[0].replace(/:\d+$/, '')}|${String(c.riskFamily ?? '').toLowerCase()}`),
       authzNext: authzNextList,
       extractedLeads: sortOpenLeads(open.leads, priorityContext),
       boardLeads, hypotheses, coverage, findings,
@@ -1846,7 +1896,7 @@ export async function runTurn(job) {
       reportNeeded: Boolean(coverage?.complete && !reportWritten),
     };
     const completionInputs = {
-      coverage, graph,
+      coverage, graph, browseFirst: graph?.browseFirst ?? null,
       authzOpen: authzBlockers?.blocks ? authzBlockers.count : 0,
       extractedOpen: open.leads.length,
       boardOpen: boardLeads.length,
@@ -1888,7 +1938,9 @@ export async function runTurn(job) {
       resolvedHypotheses: graphHypothesisNodes
         .filter((n) => n.status && n.status !== 'open')
         .map((n) => n.text),
-      resolvedSourceRefs: [],
+      resolvedSourceRefs: Object.values(graph?.browseFirst?.hosts ?? {})
+        .filter((h) => browseHostAccounted(h, graph.browseFirst?.budget))
+        .map((h) => `browse:${h.key}`),
       authzBlockingKeys,
       unresolvedCandidateKeys: findings
         .filter((f) => !candidateResolved(f))
@@ -1912,7 +1964,8 @@ export async function runTurn(job) {
       findings: findings.filter((f) => f.kind !== 'observation'
         && ['evidence-verified', 'evidence-candidate'].includes(
           verificationClass({ kind: 'finding', ...f }))).length,
-      assets: Object.keys(graph?.assets ?? {}).length,
+      assets: Object.keys(graph?.assets ?? {}).length
+        + Object.values(graph?.browseFirst?.hosts ?? {}).reduce((n, h) => n + (h.pages?.filter((pg) => pg.provenance === 'tool').length ?? 0), 0),
       coverage: coverage ? coverage.covered : 0,
     });
     return {
@@ -1968,6 +2021,13 @@ export async function runTurn(job) {
   // along so the planner sees the frozen denominator.
   const guardNudge = async (coverage, { huntCompleteCalled = false } = {}) => {
     const open = await guardOpenItems(coverage);
+    const browse = browseGate(open.graph?.browseFirst ?? null);
+    if (browse.required && !browse.accounted) {
+      return {
+        text: `[system] Browse-first is not accounted yet — browse like a real user before attacking. Unaccounted host(s): ${browse.unaccounted.map((h) => h.asset).join(', ')}. Your next message MUST contain a read-only browse tool call (browser_open goto / http_fetch GET on in-scope navigation), then record pages/flows with record_browse_observation backed by evidenceRefs. Login/captcha/bot walls: record blocked with the reason and continue unauthenticated. Attack tools are gated until browse is accounted or waived with a recorded reason.`,
+        lead: null, openCount: 0,
+      };
+    }
     const chosen = chooseNudgeNext(coverage, lastNudgeAsset);
     if (chosen) lastNudgeAsset = chosen.asset;
     const rotated = chosen && chosen !== coverage.next ? { ...coverage, next: chosen } : coverage;
@@ -2072,6 +2132,7 @@ export async function runTurn(job) {
     const tickSup = open.graph?.plan ? ensureSupervisor(open.graph.plan) : null;
     const huntOptions = normalizeHuntOptions({
       ...(job.payload?.huntOptions ?? {}),
+      ...(tickSup?.options?.skipBrowseFirst === true ? { skipBrowseFirst: true } : {}),
       ...(tickSup?.options?.budgetCapTokens != null ? { budgetCapTokens: tickSup.options.budgetCapTokens } : {}),
       ...(tickSup?.options?.workerCap != null ? { workerCap: tickSup.options.workerCap } : {}),
     });
@@ -2323,6 +2384,32 @@ export async function runTurn(job) {
         discoveryWatermark: open.discovery?.watermark ?? null,
         latestDiscoveryAt: open.discovery?.latestDiscoveryAt ?? null,
       });
+      // Scope may only become known mid-hunt (program verified after
+      // start): browse hosts join then, unless attack work already ran
+      // (legacy/grandfathered — never reopen the phase behind attacks).
+      ensureBrowseFirstIn(graph, {
+        targets: open.planSources.browseTargets ?? [],
+        required: true,
+        legacyActivity: Object.values(plan.intents ?? {})
+          .some((i) => !['browse-first', 'report'].includes(i.kind)
+            && ['done', 'running', 'review', 'accepted'].includes(i.status)),
+        userSkip: huntOptions.skipBrowseFirst === true,
+      });
+      if (huntOptions.skipBrowseFirst === true && graph.browseFirst?.required) {
+        for (const host of Object.values(graph.browseFirst.hosts ?? {})) {
+          if (!host.waiver) {
+            host.waiver = {
+              basis: 'user-skip',
+              reason: 'The user explicitly instructed skipping browse-first for this hunt (hunt option / direct instruction).',
+              by: 'user', evidenceRefs: [], at: new Date().toISOString(),
+            };
+          }
+        }
+      }
+      // Browse anti-stall (Cycle 19): bounded attempts/epochs close a
+      // host blocked with a recorded reason — rotate host, defer braked
+      // hosts via governor, never identical-retry forever, never trap.
+      closeStalledBrowseHostsIn(graph);
       const reconcileState = { ...open.resolvedState, widenExhausted, jobsByIntent };
       const firstPass = reconcilePlan(plan, reconcileState);
       // Replan: generate from current sources (dedup makes this the
@@ -2414,8 +2501,10 @@ export async function runTurn(job) {
           .map(([k, v]) => [k, v === Infinity ? 'unlimited' : v])),
         low: envelope.low,
       };
+      base.browseFirst = browseSummary(graph.browseFirst ?? null);
       base.statusSnapshot = supervisorStatus({
         plan, predicate, envelope, options: huntOptions, running: true,
+        browseFirst: graph.browseFirst ?? null,
         outcome: sup.outcome, control: sup.control,
       });
       if (stoppedByUser) {
@@ -2512,8 +2601,10 @@ export async function runTurn(job) {
       }
       const assign = choice.assign.map((d) => ({ ...d.intent }));
       const assignDescriptors = choice.assign.map((d) => ({ ...d, intent: { ...d.intent } }));
-      const nextIntent = queued.find((i) => !assign.some((a) => a.id === i.id)
-        && !choice.deferred.some((d) => d.intentId === i.id)) ?? null;
+      const nextIntent = queued.find((i) => i.kind === 'browse-first'
+          && !assign.some((a) => a.id === i.id))
+        ?? queued.find((i) => !assign.some((a) => a.id === i.id)
+          && !choice.deferred.some((d) => d.intentId === i.id)) ?? null;
       if (!assign.length && !inFlightJobIds.length) {
         const blockers = predicate.blockers;
         const onlyGate = sup.gateIntentIds.length > 0
@@ -2636,6 +2727,9 @@ export async function runTurn(job) {
               assignee: intent.assignee ?? `Worker: ${descriptor.family} g${descriptor.generation}`,
               leaseUntil: worker.leaseUntil, worker,
             });
+            if (intent.kind === 'browse-first' && intent.sourceRef?.store === 'browse') {
+              recordBrowseAttemptIn(graph, intent.sourceRef.id, { epoch: phase });
+            }
             if (intent.kind === 'recon-widen') {
               sup.widen.attemptIntentId = intent.id;
               sup.widen.vectorBefore = {
@@ -3086,7 +3180,7 @@ export async function runTurn(job) {
     }
     // Freeze this phase's graph frontier (non-stop hunts; first freeze wins,
     // so a resumed/paused hunt keeps its denominator).
-    if (nonStop) await freezeGraphPhase(userId, chatId, phase);
+    if (nonStop) await freezeGraphPhase(userId, chatId, phase, { userSkip: job.payload?.huntOptions?.skipBrowseFirst === true });
 
     // A decision (approval / vault) or sub-agent result arrived while waiting: tell the agent and continue.
     const inbox = await takeInbox(job._id);
@@ -3156,7 +3250,7 @@ export async function runTurn(job) {
         // open hypotheses, so the next phase follows leads instead of
         // re-testing blindly. Pure prompt text — no extra LLM call.
         transcript.push({ role: 'system', content: reflectPrompt(phase) });
-        await freezeGraphPhase(userId, chatId, phase);
+        await freezeGraphPhase(userId, chatId, phase, { userSkip: job.payload?.huntOptions?.skipBrowseFirst === true });
         const phaseHyps = await readHypotheses(userId, scope.assets?.[0]?.identifier ?? '').catch(() => []);
         const hb = hypothesisBlock(phase, phaseHyps);
         if (hb) transcript.push({ role: 'system', content: framedBlock(hb, 'hunt-hypotheses') });

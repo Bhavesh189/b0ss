@@ -443,6 +443,7 @@ export function toolActivityFromCall(name, args, result = null) {
     case 'port_scan':
     case 'tls_check':
     case 'browser_open':
+    case 'record_browse_observation':
       return { tool: name, host: targetHost(name, args), target: targetOfSafe(name, args), ...activitySignals(name, args, result) };
     case 'differential_test':
       return {

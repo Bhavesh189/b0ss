@@ -214,6 +214,34 @@ function decide(messages) {
           method, ownerActor: 'public', sensitivity: 'public', functionKind: 'function',
         }),
       });
+      if (kind === 'browse-first') {
+        // Real-user browse: read-only GET of the seed page — never
+        // invented query variants, which would spawn phantom
+        // endpoint/authz surface — then record the inventory backed by
+        // evidenceRefs (demo target is a single page; inventory
+        // close-out is the honest accounting for a smaller site).
+        if (!done('http_fetch')) {
+          kgCalls += 1;
+          return { content: '', toolCalls: [
+            { id: `call_sup_${intentId.slice(-6)}_b1`, name: 'http_fetch', arguments: JSON.stringify({ url: target, method: 'GET' }) },
+          ] };
+        }
+        if (!done('record_browse_observation')) {
+          const refId = (toolResultsText(messages).match(/"evidenceRef":\{"id":"([^"]+)"/) ?? [])[1];
+          return { content: '', toolCalls: [{
+            id: `call_sup_${intentId.slice(-6)}_br`, name: 'record_browse_observation',
+            arguments: JSON.stringify({
+              action: 'inventory', url: target, actor: 'unauth',
+              inventory: {
+                exhausted: true, noFlows: true,
+                reason: 'Browsed the seed page read-only like a real user; the demo target exposes no further in-scope navigation or user flows.',
+              },
+              ...(refId ? { evidenceRefs: [{ id: refId }] } : {}),
+            }),
+          }] };
+        }
+        return { content: `Supervisor worker browsed ${target} like a real user (read-only GET navigation, inventory recorded with evidence) for intent ${intentId}. Outcome: negative, no attack claimed.`, toolCalls: [] };
+      }
       if (kind === 'report') {
         if (!done('write_report')) {
           return { content: '', toolCalls: [{ id: `call_sup_${intentId.slice(-6)}_r`, name: 'write_report', arguments: JSON.stringify({ title: 'Supervisor hunt report', markdown: '# Supervisor hunt report\n\nEvidence-verified / evidence-candidate / legacy-verified / suspected separated honestly. No submission made.' }) }] };

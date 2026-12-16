@@ -451,6 +451,7 @@ export function hostOfIntent(intent) {
 }
 
 const KIND_WEIGHT = {
+  'browse-first': 110, flow: 74,
   blind: 100, chain: 92, verify: 86, 'authz-cell': 80, lead: 74,
   hypothesis: 68, 'frontier-cell': 60, coverage: 52, 'recon-widen': 40, report: 30,
 };
@@ -470,8 +471,13 @@ export function chooseAssignments(plan, {
   const braked = brakedHosts instanceof Map
     ? brakedHosts
     : new Map(Object.entries(brakedHosts ?? {}).map(([h, until]) => [String(h).toLowerCase(), until]));
+  // Browse-first gate (Cycle 19): while a browse intent is queued, only
+  // browse work is assignable — attack intents queued earlier defer.
+  const browseQueued = Object.values(p.intents)
+    .some((i) => i.kind === 'browse-first' && ACTIVE_STATUSES.includes(i.status));
   const queued = Object.values(p.intents)
-    .filter((i) => i.status === 'queued' && !s.gateIntentIds.includes(i.id))
+    .filter((i) => i.status === 'queued' && !s.gateIntentIds.includes(i.id)
+      && (!browseQueued || i.kind === 'browse-first'))
     .sort((a, b) => {
       if (pausedIntentId) {
         if (a.id === pausedIntentId) return -1;
@@ -807,6 +813,7 @@ const SPECIALIST_BY_FAMILY = {
 };
 
 export function specialistForIntent(intent) {
+  if (intent?.kind === 'browse-first') return 'recon';
   if (intent?.kind === 'recon-widen') return 'recon';
   if (intent?.playbookId) {
     const id = String(intent.playbookId).toLowerCase();
@@ -870,6 +877,12 @@ export function workerBriefForIntent(intent, {
       : '',
     intent.kind === 'report'
       ? `Report work: write the hunt report with write_report, separating evidence-verified / evidence-candidate / legacy-verified / suspected honestly. A report is never a submission.`
+      : '',
+    intent.kind === 'browse-first'
+      ? `Browse-first work: browse the target like a real user BEFORE attacking. Read-only navigation only (browser_open goto / http_fetch GET): follow in-scope links, inventory features/flows (auth, search, cart/checkout, profile, upload, admin-ish, forms, APIs seen), and record every page/flow with record_browse_observation backed by the evidenceRef each fetch/browser call returns — claimed browsing without evidence does not satisfy the gate. Never submit a form that mutates/pays/deletes, never log out, never follow an out-of-scope link. Login/captcha/bot walls: record them blocked with the reason and continue unauthenticated; credentials come via the Secure Vault gate, never typed from chat. Finish only when the host shows tool-derived pages + flow inventory, or a recorded blocked/waiver accounting.`
+      : '',
+    intent.kind === 'flow'
+      ? `Flow work: this intent is anchored to a flow real browsing discovered. Test that flow (not a generic surface) as actor ${intent.actor ?? 'unauth'}; state-changing steps only on your own test object with existing confirm guards.`
       : '',
     intent.kind === 'recon-widen'
       ? `Widen work: map unmapped in-scope surface (subdomains, archived URLs, JS endpoints, parameters) and record every new asset/lead/hypothesis you find. If nothing new exists, say so plainly with what you checked.`

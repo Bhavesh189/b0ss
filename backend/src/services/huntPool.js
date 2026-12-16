@@ -67,11 +67,12 @@ export function toolBudgetForLane(lane) {
 }
 
 const KIND_WEIGHT = {
+  'browse-first': 110, flow: 74,
   blind: 100, chain: 92, verify: 86, 'authz-cell': 80, lead: 74,
   hypothesis: 68, 'frontier-cell': 60, coverage: 52, 'recon-widen': 40, report: 30,
 };
 const VERIFY_KINDS = new Set(['verify', 'blind', 'chain']);
-const RECON_KINDS = new Set(['recon-widen']);
+const RECON_KINDS = new Set(['recon-widen', 'browse-first']);
 const RECON_FAMILIES = new Set(['recon', 'info-disclosure', 'cloud']);
 
 const clean = (v, max = 500) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
@@ -121,7 +122,8 @@ export function resourceNeedForIntent(intent) {
   return {
     heavy: intent?.kind === 'recon-widen' || HEAVY_PLAYBOOKS.has(playbookId)
       || family === 'recon',
-    browser: BROWSER_PLAYBOOKS.has(playbookId) || family === 'xss',
+    // Browse-first is browser work: one at a time (1 GB VM).
+    browser: intent?.kind === 'browse-first' || BROWSER_PLAYBOOKS.has(playbookId) || family === 'xss',
   };
 }
 
@@ -581,8 +583,19 @@ export function planPoolAssignments(plan, {
     : new Map(Object.entries(brakedHosts ?? {}).map(([h, until]) => [String(h).toLowerCase(), until]));
   const gate = new Set(asArray(gateIntentIds).map(String));
   const registry = Object.values(p.workers);
-  const queued = Object.values(p.intents)
+  // Browse-first gate (Cycle 19): only browse work assigns while a
+  // browse intent is active; attack intents defer (not a stall).
+  const browseActive = Object.values(p.intents)
+    .some((i) => i.kind === 'browse-first' && !['done', 'dropped'].includes(i.status));
+  const queuedAll = Object.values(p.intents)
     .filter((i) => i.status === 'queued' && !gate.has(i.id));
+  const queued = browseActive
+    ? queuedAll.filter((i) => i.kind === 'browse-first')
+    : queuedAll;
+  const browseDeferred = browseActive
+    ? queuedAll.filter((i) => i.kind !== 'browse-first')
+      .map((i) => ({ intentId: i.id, reason: 'browse-first-gate', stall: false }))
+    : [];
   const deferred = [];
   const assignable = [];
   for (const intent of queued) {
@@ -752,7 +765,7 @@ export function planPoolAssignments(plan, {
     });
   }
   return {
-    assign, deferred, skipped: [...rotationSkipped, ...skipped],
+    assign, deferred, skipped: [...browseDeferred, ...rotationSkipped, ...skipped],
     queued: queued.length, assignable: assignable.length,
     desired, governorHeadroom: headroom,
     pool: poolSummary(p, { now, desired }),

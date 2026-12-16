@@ -343,6 +343,9 @@ export function normalizeHuntOptions(input = {}) {
       Math.min(HUNT_OPTION_CAPS.budgetCapMaxTokens, Number(src.budgetCapTokens)),
     ));
   }
+  // Cycle 19: explicit user skip of browse-first (toggle/option only;
+  // a model can never set this — entry options come from the user turn).
+  if (src.skipBrowseFirst === true) out.skipBrowseFirst = true;
   if (src.workerCap != null && Number.isFinite(Number(src.workerCap))) {
     out.workerCap = Math.round(Math.max(
       HUNT_OPTION_CAPS.workerCapMin,

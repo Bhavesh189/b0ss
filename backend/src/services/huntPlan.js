@@ -47,10 +47,12 @@
  */
 import crypto from 'node:crypto';
 import { errors } from '../lib/errors.js';
+import { browseGate, browseSummary } from './huntBrowse.js';
 
 export const PLAN_VERSION = 1;
 
 export const INTENT_KINDS = [
+  'browse-first', 'flow',
   'frontier-cell', 'authz-cell', 'lead', 'hypothesis', 'coverage',
   'recon-widen', 'verify', 'blind', 'chain', 'report',
 ];
@@ -97,6 +99,8 @@ export const DEFAULT_MAX_ATTEMPTS = 3;
 
 /** Deterministic cost estimates per kind (planning hints, not spend caps). */
 const ESTIMATES = {
+  'browse-first': { estTokens: 6000, estRequests: 12 },
+  flow: { estTokens: 5000, estRequests: 6 },
   'frontier-cell': { estTokens: 4000, estRequests: 6 },
   'authz-cell': { estTokens: 4000, estRequests: 4 },
   lead: { estTokens: 5000, estRequests: 6 },
@@ -110,6 +114,7 @@ const ESTIMATES = {
 };
 
 const KIND_BASE_PRIORITY = {
+  'browse-first': 99, flow: 72,
   blind: 95, chain: 88, verify: 82, 'authz-cell': 75, lead: 68,
   hypothesis: 62, 'frontier-cell': 55, coverage: 48, 'recon-widen': 35, report: 25,
 };
@@ -780,9 +785,114 @@ function anchorOf(target) {
  * stable; generateIntents ranks by priorityScore (stable within a score, so
  * frontier/coverage priorityContext order survives).
  */
+const FLOW_INTENT_MAP = {
+  auth: { family: 'auth-session', playbookId: 'auth-session', mutation: 'test the discovered auth flow session handling changing one variable at a time (fixation, logout invalidation, credential stuffing defences within program rules)' },
+  'password-reset': { family: 'auth-session', playbookId: 'auth-session', mutation: 'test the discovered password-reset flow token entropy expiry reuse and host-header handling changing one variable at a time' },
+  search: { family: 'injection', playbookId: 'injection', mutation: 'test the discovered search flow input handling with benign markers then injection families changing one variable at a time' },
+  cart: { family: 'business-logic', playbookId: 'business-logic', mutation: 'test the discovered cart flow price quantity and coupon logic on your own cart changing one variable at a time' },
+  checkout: { family: 'business-logic', playbookId: 'business-logic', mutation: 'test the discovered checkout flow total discount and step-skipping logic on your own order changing one variable at a time, never completing a real payment' },
+  payment: { family: 'business-logic', playbookId: 'business-logic', mutation: 'test the discovered payment flow amount currency and callback logic with your own test object changing one variable at a time, never moving real money' },
+  profile: { family: 'access-control', playbookId: 'idor-access-control', mutation: 'differential-test the discovered profile flow object access as unauth A and B changing only the actor' },
+  account: { family: 'access-control', playbookId: 'idor-access-control', mutation: 'differential-test the discovered account flow object access as unauth A and B changing only the actor' },
+  upload: { family: 'file-handling', playbookId: 'file-upload', mutation: 'test the discovered upload flow file type size and storage handling with a harmless test file changing one variable at a time' },
+  download: { family: 'access-control', playbookId: 'idor-access-control', mutation: 'differential-test the discovered download flow object access and path handling as unauth A and B changing one variable at a time' },
+  admin: { family: 'access-control', playbookId: 'broken-function-auth', mutation: 'differential-test the discovered admin-ish flow function access as unauth A and B changing only the actor' },
+  form: { family: 'xss', playbookId: 'xss', mutation: 'test the discovered form input reflection and stored rendering with a benign marker changing one variable at a time' },
+  api: { family: 'api-exposure', playbookId: 'api-bola', mutation: 'test the discovered API flow object authorization and excessive data exposure as unauth A and B changing one variable at a time' },
+  content: { family: 'xss', playbookId: 'xss', mutation: 'test the discovered content flow stored rendering with a benign marker changing one variable at a time' },
+  comment: { family: 'xss', playbookId: 'xss', mutation: 'test the discovered comment flow stored rendering with a benign marker changing one variable at a time' },
+  redirect: { family: 'ssrf-redirect', playbookId: 'open-redirect', mutation: 'test the discovered redirect flow destination validation with an example.invalid target changing one variable at a time' },
+  'import-export': { family: 'file-handling', playbookId: 'file-upload', mutation: 'test the discovered import export flow file parsing and object access with a harmless test file changing one variable at a time' },
+  settings: { family: 'access-control', playbookId: 'idor-access-control', mutation: 'differential-test the discovered settings flow object access as unauth A and B changing only the actor' },
+};
+
 function candidatePartials(sources) {
   const out = [];
   const push = (partial) => { if (partial) out.push(partial); };
+
+  // Browse-first gate (Cycle 19): while a required host is unaccounted,
+  // the planner emits ONLY browse intents — attack/testing intents are
+  // deferred, never generated, until browse is accounted or waived with
+  // a recorded reason. Assignment layers enforce the same gate for
+  // intents queued before the phase existed.
+  const browseState = sources.browseFirst ?? sources.graph?.browseFirst ?? null;
+  const browse = browseState ? browseGate(browseState) : null;
+  if (browse?.required && !browse.accounted) {
+    for (const host of browse.unaccounted) {
+      push({
+        kind: 'browse-first', source: 'browse-first',
+        title: `Browse ${clean(host.asset, 160)} like a real user before attacking`,
+        hypothesis: `${clean(host.asset, 160)} exposes features and flows that must be understood from real browsing before any attack intent is planned`,
+        anchors: anchorOf(host.wildcard ? host.asset : (host.seedPattern ?? host.asset)),
+        sourceRef: { store: 'browse', id: host.key },
+        family: 'recon', actor: 'unauth',
+        mutation: `browse ${clean(host.asset, 160)} read-only like a real user: open the seed page, follow in-scope navigation links, inventory features and flows (auth search cart checkout profile upload admin forms APIs), record each page and flow with record_browse_observation backed by evidenceRefs, note login captcha or bot walls as blocked, and never submit pay delete or log out during browsing`,
+        expectedSignal: 'tool-derived pages and a flow inventory for this host, or a recorded blocked/waiver accounting',
+        successCriteria: [
+          'at least 3 distinct tool-derived page patterns visited (or a tool-backed inventory close-out for a smaller site)',
+          'feature/flow inventory recorded with evidenceRefs (auth/search/cart/checkout/profile/upload/admin/forms/APIs as present, or tool-backed no-flows)',
+          'blocked flows (login wall, captcha, botwall, unreachable) recorded with reasons; claimed-only browsing does not satisfy the gate',
+          'read-only only: no form submits that mutate, pay or delete, no logout, no out-of-scope links followed',
+        ],
+        evidenceRequired: ['browser_open/http_fetch evidenceRefs per recorded page', 'record_browse_observation entries backed by those refs'],
+        priorityScore: 99,
+        priorityReasons: ['browse-first-unaccounted'],
+        estTokens: 6000, estRequests: 12,
+      });
+    }
+    return out;
+  }
+
+  // Flow-derived intents (Cycle 19): testing work anchored to flows a
+  // real browse discovered (tool-backed only), deduped against frontier/
+  // authz candidates for the same host+family below and against the
+  // ledger by dedupKey. Economics ordering rides priorityScore.
+  const flowCandidates = [];
+  if (browse?.required && browse.accounted) {
+    const summary = browseSummary(browseState);
+    const frontierFamilies = new Set([
+      ...asArray(sources.frontierNext ?? sources.frontier?.next)
+        .map((c) => `${String(c.assetKey ?? '').replace(/^(host|endpoint):/, '').split('/')[0].replace(/:\d+$/, '')}|${clean(c.riskFamily ?? c.family, 80).toLowerCase()}`),
+      // Full frozen-frontier family set (not just the next slice): a flow
+      // whose family the frontier already covers on this host is the
+      // frontier cell's work, not duplicate flow work.
+      ...asArray(sources.frontierFamilies).map((f) => clean(f, 240).toLowerCase()),
+    ]);
+    const authzHosts = new Set(asArray(sources.authzNext ?? sources.authz?.next)
+      .map((c) => `${clean(c.host, 160)}|access-control`));
+    for (const host of browse.hosts) {
+      for (const flow of asArray(host.flows).filter((f) => f.provenance === 'tool')) {
+        const map = FLOW_INTENT_MAP[flow.kind];
+        if (!map) continue;
+        const flowHost = String(flow.pattern ?? '').split('/')[0].replace(/:\d+$/, '');
+        if (frontierFamilies.has(`${flowHost}|${map.family}`)
+          || authzHosts.has(`${flowHost}|${map.family}`)) continue;
+        flowCandidates.push({
+          kind: 'flow', source: 'browse-flow',
+          title: `Test discovered ${flow.kind} flow on ${clean(flow.pattern, 160)}`,
+          hypothesis: `The ${flow.kind} flow discovered by browsing ${clean(flow.pattern, 160)} misbehaves under the ${map.family} checks`,
+          anchors: anchorOf(flow.assetKey ?? `endpoint:${flow.pattern}`),
+          sourceRef: { store: 'flow', id: flow.id },
+          playbookId: map.playbookId, family: map.family,
+          actor: flow.actor ?? 'unauth',
+          mutation: map.mutation,
+          expectedSignal: 'response differs from the browsed baseline in a way the family predicts, or a clean negative',
+          successCriteria: [
+            'flow tested with a testing tool as the named actor, outcome recorded',
+            'state-changing steps only on your own test object with existing confirm guards; never pay/delete/logout another session',
+          ],
+          evidenceRequired: ['testing tool result against the flow pattern', 'evidenceRef when the response is interesting'],
+          priorityScore: Math.min(92, 72 + (['checkout', 'payment', 'admin', 'upload', 'auth'].includes(flow.kind) ? 12 : 0)),
+          priorityReasons: [`browse-flow-${flow.kind}`, ...(summary.toolPages ? ['browse-first-accounted'] : [])],
+        });
+      }
+    }
+    const page = Math.max(0, Math.round(Number(sources.pageOffset) || 0));
+    const capped = flowCandidates.length > 12
+      ? Array.from({ length: 12 }, (_, i) => flowCandidates[(page * 12 + i) % flowCandidates.length])
+      : flowCandidates;
+    for (const partial of capped) push(partial);
+  }
 
   // Frontier next cells (frontierStatus with priorityContext upstream).
   const frontierNext = asArray(sources.frontierNext ?? sources.frontier?.next ?? sources.frontierStatus?.next);
@@ -1645,6 +1755,17 @@ export function completionPredicate(state = {}) {
       `cap-refused work is unadmitted (${Object.entries(unadmitted.byKind).map(([k, v]) => `${k}:${v}`).join(', ') || 'see truncation ledger'}) — admit it via rotation/compaction or end scope-exhausted, never completed`);
   }
 
+  // Browse-first (Cycle 19): a required-but-unaccounted browse phase
+  // blocks completion. Legacy graphs (no browseFirst) keep old semantics.
+  const browseState = s.browseFirst ?? s.graph?.browseFirst ?? null;
+  const browse = browseState ? browseGate(browseState) : null;
+  const browseUnaccounted = browse?.required && !browse.accounted
+    ? browse.unaccounted.length : 0;
+  if (browseUnaccounted > 0) {
+    block('browse-first-unaccounted', browseUnaccounted,
+      'browse-first phase is unaccounted for in-scope host(s) — browse like a real user and record tool-backed pages/flows, or waive/block with a recorded reason');
+  }
+
   const reportWritten = s.reportWritten === true || s.report?.written === true;
   if (!reportWritten) block('report-not-written', 0, 'hunt report not written');
 
@@ -1661,6 +1782,9 @@ export function completionPredicate(state = {}) {
       truncatedFrontierAssets: truncatedFrontierCount,
       unadmittedTruncation: unadmittedCount,
       widenReplanStale: stale(lastWiden) || stale(lastReplan),
+      browseFirstRequired: browse?.required === true,
+      browseFirstAccounted: browse ? browse.accounted : true,
+      browseFirstUnaccounted: browseUnaccounted,
       reportWritten,
     },
   };

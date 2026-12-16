@@ -40,6 +40,11 @@ import {
   applyBlindOutcomeIn, authzSummary, closeAuthzCellsIn, discoverFromAssetsIn,
   publicAuthzView, registerActorIn, syncLeadsIn, upsertResourceIn,
 } from './authzMatrix.js';
+import {
+  browseGate, browseGateBlocksTool, browseSummary, canonicalBrowsePattern,
+  recordBrowseObservationIn, waiveBrowseHostIn, FLOW_KINDS, WAIVER_BASES,
+  BLOCKED_REASONS,
+} from './huntBrowse.js';
 
 // ---------------------------------------------------------------------------
 // Activity + audit log (per-user JSONL, one file per month)
@@ -269,6 +274,7 @@ const WORKER_BASE_TOOLS = [
   'get_playbook', 'post_lead', 'list_leads', 'record_hypothesis',
   'drop_lead', 'close_frontier_cells', 'authz_matrix', 'verify_finding',
   'add_graph_node', 'record_observation', 'mark_asset_blocked',
+  'record_browse_observation',
 ];
 export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
   recon: [...WORKER_BASE_TOOLS,
@@ -307,9 +313,12 @@ export function workerToolAllowlist({ family = 'general', kind = null } = {}) {
     for (const t of ['dns_lookup', 'subdomain_enum', 'port_scan', 'tls_check', 'http_probe']) tools.add(t);
   }
   if (kind === 'chain') { tools.add('chain_leads'); tools.add('propose_chain'); tools.add('link_findings'); }
-  if (kind === 'recon-widen') {
+  if (kind === 'recon-widen' || kind === 'browse-first') {
     for (const t of WORKER_TOOL_ALLOWLISTS.recon) tools.add(t);
   }
+  // Browse-first is real-user navigation: browser goto rides along for
+  // that intent only (recon lane otherwise stays browser-free).
+  if (kind === 'browse-first') tools.add('browser_open');
   // Defence in depth: spawning/gates/submission never ride along.
   for (const banned of [
     'spawn_subagent', 'spawn_specialist', 'request_approval',
@@ -1230,6 +1239,122 @@ export function buildTools(ctx) {
     ),
 
     tool(
+      'record_browse_observation',
+      'Browse-first phase (mandatory at non-stop hunt start): record what real read-only browsing found. action=record: one visited page (url, title, flowKinds, forms/links/apis seen, actor, blockedReason for login/captcha/bot walls) — pass the evidenceRef from the browser_open/http_fetch that visited it, or the record is claimed-only and does NOT satisfy the browse gate. action=inventory: close the flow inventory for a host (exhausted small site / no flows) with evidenceRefs + concrete reason. action=waive: waive browse for a host (api-only/no-web-ui/unreachable/botwall/login-wall/user-skip) — code validates the basis, prose alone waives nothing. action=list: browse-first status per host. Browsing is read-only: never submit/pay/delete/logout while browsing; attack tools stay gated until browse is accounted.',
+      obj(
+        {
+          action: { type: 'string', enum: ['record', 'inventory', 'waive', 'list'], description: 'record | inventory | waive | list' },
+          url: str('Visited page URL (record/inventory) — in-scope, GET navigation only'),
+          hostKey: str('Browse host key from list (waive/inventory, optional alternative to url)'),
+          title: str('Page title as seen (record, optional; redacted + truncated in storage)'),
+          snippet: str('One-line what-this-page-does note (record, optional; no PII/secrets, bodies are never stored)'),
+          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Actor context browsed as (default unauth)' },
+          status: { type: 'integer', description: 'HTTP status seen (record, optional)' },
+          flowKinds: { type: 'array', items: { type: 'string', enum: FLOW_KINDS }, description: 'Flows present on this page: auth, search, cart, checkout, profile, upload, admin, form, api, …' },
+          forms: { type: 'array', description: 'Forms seen: [{method, action, fields:[names only]}] — never field values', items: { type: 'object' } },
+          links: { type: 'array', items: { type: 'string' }, description: 'In-scope navigation link URLs seen (patterns stored, query values stripped)' },
+          apis: { type: 'array', items: { type: 'string' }, description: 'API endpoint URLs seen in network/page (patterns stored)' },
+          blockedReason: { type: 'string', enum: BLOCKED_REASONS, description: 'Wall hit on this page: login-wall, captcha, botwall, unreachable, …' },
+          blockedDetail: str('What blocked it, concretely (with blockedReason)'),
+          evidenceRefs: { type: 'array', description: 'Captured evidenceRefs from browser_open/http_fetch for this page — REQUIRED for the record to count toward the gate', items: { type: ['object', 'string'] } },
+          screenshotRef: str('Screenshot/evidence reference if the browser captured one (optional)'),
+          exhausted: { type: 'boolean', description: 'inventory: the whole site was browsed and has fewer pages than the minimum' },
+          noFlows: { type: 'boolean', description: 'inventory: no feature flows exist on this host' },
+          basis: { type: 'string', enum: WAIVER_BASES, description: 'Waiver basis (waive)' },
+          reason: str('Concrete 40+ char reason (waive/inventory)'),
+        },
+        ['action'],
+      ),
+      async (args) => {
+        if (!chatId) return { ok: false, code: 'validation', error: 'record_browse_observation needs a hunt chat.' };
+        try {
+          if (args.action === 'list') {
+            const graph = await loadGraph(userId, chatId).catch(() => null);
+            return { ok: true, browseFirst: browseSummary(graph?.browseFirst ?? null) };
+          }
+          // Scope-exact (Cycle 13): the recorded URL must be in this
+          // hunt's bound scope for a GET; a link/redirect out of scope
+          // is refused here and never becomes browse surface.
+          let asset = null;
+          if (args.url) asset = await assertInScope(userId, args.url, { chatId, method: 'GET' });
+          // Evidence provenance: a record counts as tool-derived only
+          // with a hash-verified captured artefact for the same host.
+          const refIds = [...new Set((Array.isArray(args.evidenceRefs) ? args.evidenceRefs : [])
+            .map((r) => (typeof r === 'string' ? r : r?.id)).filter(Boolean))];
+          const verifiedRefs = [];
+          const pageHost = args.url ? hostOf(args.url) : null;
+          for (const id of refIds.slice(0, 8)) {
+            const read = await readEvidence(userId, chatId, id).catch(() => null);
+            if (!read?.ok || !read.hashOk) continue;
+            const artHost = hostOf(read.evidence?.request?.url ?? '');
+            if (pageHost && artHost !== pageHost) continue;
+            verifiedRefs.push(id);
+          }
+          const provenance = verifiedRefs.length ? 'tool' : 'claimed';
+          if (args.action === 'waive') {
+            const hostKey = args.hostKey ?? (() => {
+              const canon = args.url ? canonicalBrowsePattern(args.url) : null;
+              return canon ? canon.host : null;
+            })();
+            if (!hostKey) return { ok: false, code: 'validation', error: 'waive needs hostKey (from list) or the host url.' };
+            const out = await withHuntGraph(userId, chatId, (graph) => {
+              // Resolve hostKey by exact key, asset, or host match.
+              const hosts = Object.values(graph.browseFirst?.hosts ?? {});
+              const host = hosts.find((h) => h.key === hostKey || h.asset === hostKey
+                || hostOf(String(h.asset).replace(/^\*\./, '')) === hostKey);
+              if (!host) throw errors.validation(`Unknown browse host: ${hostKey}`);
+              return waiveBrowseHostIn(graph, host.key, {
+                basis: args.basis, reason: args.reason, by: 'worker',
+                evidenceRefs: verifiedRefs,
+              });
+            });
+            return {
+              ok: true, ...out,
+              browseFirst: browseSummary((await loadGraph(userId, chatId).catch(() => null))?.browseFirst ?? null),
+              note: `Browse-first waived for ${out.host} (${args.basis}) with the recorded reason.`,
+            };
+          }
+          if (!args.url) return { ok: false, code: 'validation', error: `${args.action} needs the visited page url.` };
+          const out = await withHuntGraph(userId, chatId, (graph) => recordBrowseObservationIn(graph, {
+            url: args.url, method: 'GET', actor: args.actor ?? 'unauth',
+            status: args.status ?? null, title: args.title ?? null,
+            snippet: args.snippet ?? null, flowKinds: args.flowKinds ?? [],
+            forms: args.forms ?? [], links: args.links ?? [], apis: args.apis ?? [],
+            blockedReason: args.blockedReason ?? null,
+            blockedDetail: args.blockedDetail ?? null,
+            evidenceRefs: verifiedRefs,
+            screenshotRef: args.screenshotRef ?? null,
+            ...(args.action === 'inventory' ? {
+              inventory: {
+                exhausted: args.exhausted === true,
+                noFlows: args.noFlows === true,
+                reason: args.reason ?? '',
+              },
+            } : {}),
+          }, { provenance, tool: 'record_browse_observation' }));
+          if (!out.recorded) {
+            return { ok: false, code: 'browse_not_recorded', error: out.detail ?? out.reason ?? 'Browse observation not recorded.' };
+          }
+          const graph = await loadGraph(userId, chatId).catch(() => null);
+          return {
+            ok: true, recorded: true, provenance,
+            host: out.host, pattern: out.page?.pattern ?? null,
+            flows: out.flows.map((f) => f.kind),
+            hostAccounted: out.accounted,
+            browseFirst: browseSummary(graph?.browseFirst ?? null),
+            ...(provenance === 'claimed' ? {
+              note: 'Recorded as CLAIMED only — no hash-verified evidenceRef for this host, so it does not satisfy the browse-first gate. Browse with browser_open/http_fetch and pass its evidenceRef.',
+            } : {}),
+            ...(asset?.assetType === 'api' ? { assetType: 'api' } : {}),
+          };
+        } catch (err) {
+          return { ok: false, code: err.code ?? 'validation', error: err.message ?? 'record_browse_observation failed' };
+        }
+      },
+      { action: true },
+    ),
+
+    tool(
       'record_observation',
       'Record something you noticed that you could NOT reproduce (a missing header, a strange response, an old version string). It is stored as an unverified observation and labelled as such in the hunt report — never presented as a bug.',
       obj({ text: str('What you saw'), target: str('Target URL or host (optional)'), bugClass: str('Playbook class (optional)') }, ['text']),
@@ -1754,7 +1879,7 @@ export function buildTools(ctx) {
           const graph = chatId ? await loadGraph(userId, chatId).catch(() => null) : null;
           if (graph?.plan) {
             const spendByRole = await spendByRoleForChat(userId, chatId).catch(() => null);
-            body = `${body.trim()}\n\n${reportAppendix({ plan: graph.plan, spendByRole, outcome: graph.plan.supervisor?.outcome ?? null })}\n`;
+            body = `${body.trim()}\n\n${reportAppendix({ plan: graph.plan, browseFirst: graph.browseFirst ?? null, spendByRole, outcome: graph.plan.supervisor?.outcome ?? null })}\n`;
           }
         } catch { /* appendix is additive; the report still writes */ }
         const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'report';
@@ -2485,6 +2610,23 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
   }
   const runtime = huntRuntimeFor(ctx.userId, ctx.chatId, ctx);
   try {
+    // Browse-first gate (Cycle 19): while a required browse phase is
+    // unaccounted, attack/state-changing tools refuse — browsing
+    // (read-only navigation, recon, recording) always passes. Legacy
+    // hunts (no browseFirst / grandfathered) are never gated.
+    if (ctx.chatId && browseGateBlocksTool(name, args)) {
+      const graph = await loadGraph(ctx.userId, ctx.chatId).catch(() => null);
+      const gate = browseGate(graph?.browseFirst ?? null);
+      if (gate.required && !gate.accounted) {
+        const result = {
+          ok: false,
+          code: 'browse_first',
+          error: `Browse-first: browse the target like a real user before attacking. Unaccounted host(s): ${gate.unaccounted.map((h) => h.asset).join(', ')}. Use browser_open/http_fetch GET read-only, record pages/flows with record_browse_observation (evidenceRefs required), or record a blocked/waiver accounting — then attack intents unlock.`,
+        };
+        await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: false, ms: Date.now() - started, error: result.error });
+        return result;
+      }
+    }
     // Duplicate tool-call cache (hunt-4: 11 duplicate calls): an identical
     // read-only call inside the hunt returns the settled result instead of
     // re-hitting the target. Scope is re-verified before reuse — a cached
