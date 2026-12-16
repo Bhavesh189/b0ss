@@ -151,7 +151,8 @@ test('re-nudge text: names the next uncovered check; silent when coverage is com
   const list = buildCoverageChecklist({ assets: [{ identifier: '127.0.0.1', assetType: 'url' }] });
   const open = coverageStatus(list, []);
   const text = subagentEmptyNudgeText({ title: 'Recon helper' }, open);
-  assert.match(text, /Sub-agent "Recon helper" finished without testing anything/);
+  assert.match(text, /A sub-agent finished without testing anything/);
+  assert.match(text, /Sub-agent title: Recon helper/);
   assert.match(text, /Next uncovered check: headers-cors-cookies on 127\.0\.0\.1/);
   assert.match(text, /Do not call hunt_complete/);
   const closed = coverageStatus(list, deepActivity('127.0.0.1'));

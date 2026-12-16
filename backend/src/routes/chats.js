@@ -98,8 +98,8 @@ export function chatRoutes() {
   }), asyncHandler(async (req, res) => {
     // Stream only this turn's events (replay from just before the new user message).
     const before = await lastSeq(req.userId, req.params.chatId);
-    await startTurn(req.userId, req.params.chatId, req.body, { deviceHash: deviceHashFromReq(req) });
-    streamHuntEvents(req.userId, req.params.chatId, before, res);
+    const { job } = await startTurn(req.userId, req.params.chatId, req.body, { deviceHash: deviceHashFromReq(req) });
+    streamHuntEvents(req.userId, req.params.chatId, before, res, job?._id ?? null);
   }));
 
   // A message typed while B0SS is still replying (the open stream keeps showing
@@ -126,8 +126,8 @@ export function chatRoutes() {
     body: z.object({}).strict(),
   }), asyncHandler(async (req, res) => {
     const before = await lastSeq(req.userId, req.params.chatId);
-    await startTurn(req.userId, req.params.chatId, { content: '', regenerateOf: req.params.messageId }, { deviceHash: deviceHashFromReq(req) });
-    streamHuntEvents(req.userId, req.params.chatId, before, res);
+    const { job } = await startTurn(req.userId, req.params.chatId, { content: '', regenerateOf: req.params.messageId }, { deviceHash: deviceHashFromReq(req) });
+    streamHuntEvents(req.userId, req.params.chatId, before, res, job?._id ?? null);
   }));
 
   // Delete one of your own messages (not while the hunt is replying).

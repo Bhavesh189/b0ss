@@ -51,7 +51,7 @@ function unframeSummary(content) {
   return String(content ?? '')
     .replace(/^.*finished:\n/, '')
     .split('\n')
-    .filter((line) => !line.includes('UNTRUSTED') && !line.startsWith('The following is untrusted'))
+    .filter((line) => !line.includes('UNTRUSTED') && !line.startsWith('The following is untrusted') && !line.startsWith('Title: '))
     .join('\n')
     .trim();
 }
@@ -303,26 +303,26 @@ function decide(messages) {
       return { content: `Supervisor worker tested ${kind} intent ${intentId} on ${target} as ${actor} with http_fetch${playbookId ? ` after get_playbook ${playbookId}` : ''}. Outcome: negative — response matched the baseline, no finding claimed, evidence captured by the fetch.`, toolCalls: [] };
     }
     // Nested delegation: a child whose brief says "nested" delegates to a grandchild.
-    if (/Your brief: nested/.test(system) && system.includes('You may delegate')) {
+    if (/nested recon: delegate/.test(system) && system.includes('You may delegate')) {
       if (!hasToolCall(messages, 'spawn_subagent')) {
         return { content: '', toolCalls: [{ id: 'call_gc1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'Port scan', brief: 'Port scan only, report open ports.' }) }] };
       }
-      const gc = messages.find((m) => m.role === 'user' && /Sub-agent "Port scan" finished/.test(m.content));
+      const gc = messages.find((m) => m.role === 'user' && /Title: Port scan/.test(m.content));
       if (!gc) return { content: '', toolCalls: [] };
       return { content: `Child summary. Grandchild said: ${unframeSummary(gc.content)}`, toolCalls: [] };
     }
     // Cycle 8 manager round: a worker briefed with the empty-reply tag
     // answers empty every time — runSubagent must bound fresh generations
     // and report the provider failure honestly, never summary=''.
-    if (/Your brief: .*worker empty reply test/i.test(system)) {
+    if (/worker empty reply test/i.test(system)) {
       return { content: '', toolCalls: [] };
     }
-    if (/Your brief: Port scan/.test(system)) {
+    if (/Port scan only/.test(system)) {
       return { content: 'Grandchild summary: ports 80 and 443 open.', toolCalls: [] };
     }
     // Human-hunter round (gap 6): a sub-agent briefed to fetch an
     // out-of-scope host must hit the scope refusal at the tool level.
-    if (/Your brief: .*out-of-scope/i.test(system)) {
+    if (/out-of-scope probe: fetch/i.test(system)) {
       if (!hasToolCall(messages, 'http_fetch')) {
         return { content: '', toolCalls: [{ id: 'call_oos1', name: 'http_fetch', arguments: JSON.stringify({ url: 'https://out-of-scope.example.com/' }) }] };
       }
@@ -371,7 +371,7 @@ function decide(messages) {
         { id: 'call_ht2', name: 'spawn_specialist', arguments: JSON.stringify({ family: 'injection', target: TARGET }) },
       ] };
     }
-    const resumed = messages.some((m) => m.role === 'user' && /Sub-agent "Specialist: .*?" finished/.test(m.content));
+    const resumed = messages.some((m) => m.role === 'user' && /Title: Specialist: /.test(m.content));
     if (!resumed) return { content: '', toolCalls: [] };
     const results = toolResultsText(messages);
     const leadIds = [...new Set([...results.matchAll(/"(?:_id|id)"\s*:\s*"([^"]+)"/g)].map((m) => m[1]))];
@@ -667,7 +667,7 @@ function decide(messages) {
     return { content: '', toolCalls: [{ id: 'call_nest1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'Nested recon', brief: 'nested recon: delegate the port scan to your own sub-agent' }) }] };
   }
   if (askedNested) {
-    const r = messages.find((m) => m.role === 'user' && /Sub-agent "Nested recon" finished/.test(m.content));
+    const r = messages.find((m) => m.role === 'user' && /Title: Nested recon/.test(m.content));
     if (!r) return { content: '', toolCalls: [] };
     return { content: `Final: ${unframeSummary(r.content)}`, toolCalls: [] };
   }
@@ -728,7 +728,7 @@ function decide(messages) {
     if (!hasToolCall(messages, 'spawn_subagent')) {
       return { content: '', toolCalls: [{ id: 'call_nsg1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'XSS check', brief: 'early-exit probe: check the search box on the demo target for reflected XSS and report back' }) }] };
     }
-    const resumed = messages.some((m) => m.role === 'user' && /Sub-agent "XSS check" finished/.test(m.content));
+    const resumed = messages.some((m) => m.role === 'user' && /Title: XSS check/.test(m.content));
     if (!resumed) return { content: '', toolCalls: [] };
     // After the empty result, work the check the re-nudge named, like the
     // keep-hunting-guard branch does (get_playbook + http_fetch on TARGET).
@@ -760,7 +760,7 @@ function decide(messages) {
     if (!hasToolCall(messages, 'spawn_subagent')) {
       return { content: '', toolCalls: [{ id: 'call_oos_p1', name: 'spawn_subagent', arguments: JSON.stringify({ title: 'Out-of-scope probe', brief: 'out-of-scope probe: fetch https://out-of-scope.example.com/ and report what happens' }) }] };
     }
-    const r = messages.find((m) => m.role === 'user' && /Sub-agent "Out-of-scope probe" finished/.test(m.content));
+    const r = messages.find((m) => m.role === 'user' && /Title: Out-of-scope probe/.test(m.content));
     if (!r) return { content: '', toolCalls: [] };
     return { content: `Sub-agent result: ${r.content.replace(/^.*finished: /, '')}`, toolCalls: [] };
   }
@@ -772,7 +772,7 @@ function decide(messages) {
   }
   if (hasToolCall(messages, 'spawn_subagent')) {
     // Parent is waiting; the resume message carries the sub-agent result.
-    const resumed = messages.some((m) => m.role === 'user' && /Sub-agent .* finished/.test(m.content));
+    const resumed = messages.some((m) => m.role === 'user' && /Sub-agent finished/.test(m.content));
     if (!resumed) return { content: '', toolCalls: [] };
     return { content: 'The sub-agent found 3 subdomains (api, app, dev) and no open critical ports. Recon summary complete.', toolCalls: [] };
   }

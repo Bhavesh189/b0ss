@@ -30,6 +30,7 @@ import { recordActivity } from './activity.js';
 import { detectLanguage, callLine, turnLanguageFor } from './language.js';
 import { isLikelyEcho, isDuplicateTurn, estimateSpeechMs } from './voiceTurns.js';
 import { parseVoiceCommand, callbackConfirmLine } from './voiceCommands.js';
+import { frameUntrusted, untrustedFramingRule } from '../lib/untrusted.js';
 
 /** Live voice sockets by call id, so the REST end-call route can close one too (not only the WS 'end' frame). */
 const callSockets = new Map();
@@ -202,7 +203,9 @@ async function reportsBrief(userId) {
       const last = r.activities.filter((a) => a.fromProgram).slice(-1)[0];
       return `- "${r.title}" (${r.platform}, ${r.programName}): ${r.platformState ?? r.status}${last ? `; latest triage message: ${String(last.message).slice(0, 200)}` : ''}`;
     });
-    return `\n\nThe user's bug bounty reports (most recent first):\n${lines.join('\n')}`;
+    // Report titles + triage messages are platform/third-party text
+    // (Cycle 18): framed, never system-voice instructions on a call.
+    return `\n\nThe user's bug bounty reports (most recent first). ${untrustedFramingRule()}\n${frameUntrusted(lines.join('\n'), { source: 'platform-reports', maxChars: 3000 })}`;
   } catch {
     return '';
   }

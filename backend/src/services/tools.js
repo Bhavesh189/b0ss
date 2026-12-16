@@ -10,6 +10,7 @@
  * through a Secure Vault card instead of ever seeing the value.
  */
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import { config } from '../config/env.js';
 import { maskServerSecrets, redactForLog, redactHeadersForLog } from '../lib/redact.js';
@@ -76,22 +77,127 @@ export async function listActivity(userId, { limit = 50 } = {}) {
 
 
 // ---------------------------------------------------------------------------
-// Per-hunt runtime brakes (architecture upgrade): noise governor + duplicate
-// tool-call cache, shared by the parent turn and its sub-agents (same
-// user+chat), snapshot-able into the job checkpoint so a paused/resumed hunt
-// keeps its backoff and cache. In-memory only, capped — the 1 GB VM never
-// accumulates runtimes for old hunts.
+// Runtime brakes (Cycle 18): ONE noise governor per target host, shared by
+// every hunt and every user in this process — previously each user+chat
+// hunt owned a bucket, so N hunts multiplied the aggregate rate against
+// one target and a 429 brake in one hunt did not slow the others. The
+// duplicate tool-call cache stays per hunt (same user+chat). Backoff
+// (strikes/blockedUntil/epoch) persists to system/noise-governor.json on
+// every strike/clear and reloads on boot / when another process updates
+// the file, so a restart never resets a brake. Per-owner fairness inside
+// the governor stops one user draining the shared refill stream.
 // ---------------------------------------------------------------------------
 
 export const GOVERNOR_DEFAULTS = Object.freeze({ capacity: 30, refillPerSec: 5, baseBackoffMs: 5000, maxBackoffMs: 300000 });
 const RUNTIME_MAX = 50;
-const huntRuntimes = new Map(); // `${userId}:${chatId}` -> { governor, cache, lastUsed }
+const huntRuntimes = new Map(); // `${userId}:${chatId}` -> { governor(view), cache, lastUsed }
+
+let sharedGovernor = null;
+let sharedGovernorPath = null;
+let sharedGovernorMtimeMs = 0;
+let governorPersisting = false;
+
+export function governorStatePath() {
+  return path.join(getStore().systemRoot(), 'noise-governor.json');
+}
+
+function readPersistedGovernor(file) {
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && parsed.hosts ? parsed : null;
+  } catch {
+    return null; // absent/corrupt persisted brake file: start clean, never fail a hunt
+  }
+}
+
+function persistSharedGovernor() {
+  if (!sharedGovernor || governorPersisting) return;
+  governorPersisting = true;
+  try {
+    const file = governorStatePath();
+    // Merge-before-write: another process (API vs worker) may have braked
+    // a host since our last read; its strike must survive our write.
+    const existing = readPersistedGovernor(file);
+    if (existing) sharedGovernor.mergeSnapshot(existing);
+    const snapshot = sharedGovernor.snapshot();
+    // Persist brakes, not rate buckets: only hosts with strike memory.
+    snapshot.hosts = Object.fromEntries(Object.entries(snapshot.hosts)
+      .filter(([, h]) => h.strikes > 0 || h.blockedUntil > Date.now()));
+    fsSync.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fsSync.writeFileSync(tmp, JSON.stringify(snapshot));
+    fsSync.renameSync(tmp, file);
+    sharedGovernorPath = file;
+    sharedGovernorMtimeMs = fsSync.statSync(file).mtimeMs;
+  } catch (err) {
+    logger.warn({ err: err.message }, 'noise governor persistence failed; brake kept in memory');
+  } finally {
+    governorPersisting = false;
+  }
+}
+
+/** The process-wide per-host governor, (re)loaded from its persisted file. */
+export function sharedNoiseGovernor() {
+  const file = governorStatePath();
+  if (!sharedGovernor || sharedGovernorPath !== file) {
+    sharedGovernor = new NoiseGovernor({
+      ...GOVERNOR_DEFAULTS,
+      onChange: () => persistSharedGovernor(),
+    });
+    sharedGovernorPath = file;
+    sharedGovernorMtimeMs = 0;
+    const persisted = readPersistedGovernor(file);
+    if (persisted) {
+      governorPersisting = true; // loading must not rewrite the file
+      try { sharedGovernor.mergeSnapshot(persisted); } finally { governorPersisting = false; }
+      try { sharedGovernorMtimeMs = fsSync.statSync(file).mtimeMs; } catch { /* absent */ }
+    }
+    return sharedGovernor;
+  }
+  // Another process updated the brake file: fold its strikes in before
+  // the next acquire so cross-process hunts share backoff too.
+  try {
+    const mtimeMs = fsSync.statSync(file).mtimeMs;
+    if (mtimeMs !== sharedGovernorMtimeMs) {
+      const persisted = readPersistedGovernor(file);
+      if (persisted) {
+        governorPersisting = true;
+        try { sharedGovernor.mergeSnapshot(persisted); } finally { governorPersisting = false; }
+      }
+      sharedGovernorMtimeMs = mtimeMs;
+    }
+  } catch { /* no file yet */ }
+  return sharedGovernor;
+}
+
+/** Drop in-memory governor state and reload persisted brakes (restart). */
+export function resetSharedGovernor() {
+  sharedGovernor = null;
+  sharedGovernorPath = null;
+  sharedGovernorMtimeMs = 0;
+  return sharedNoiseGovernor();
+}
+
+/**
+ * Owner-bound view of the shared governor: acquire spends the aggregate
+ * host bucket plus this owner's fairness share; record/snapshot delegate.
+ */
+class GovernorView {
+  constructor(owner) { this.owner = owner != null ? String(owner) : null; }
+  acquire(host, cost = 1) { return sharedNoiseGovernor().acquire(host, cost, { owner: this.owner }); }
+  recordResponse(host, status, opts = {}) { return sharedNoiseGovernor().recordResponse(host, status, opts); }
+  snapshot() { return sharedNoiseGovernor().snapshot(); }
+  mergeSnapshot(snapshot) { return sharedNoiseGovernor().mergeSnapshot(snapshot); }
+  get hosts() { return sharedNoiseGovernor().hosts; }
+  get capacity() { return sharedNoiseGovernor().capacity; }
+  get refillPerSec() { return sharedNoiseGovernor().refillPerSec; }
+}
 
 export function huntRuntimeFor(userId, chatId, overrides = {}) {
   if (overrides.governor || overrides.cache) {
-    return { governor: overrides.governor ?? new NoiseGovernor(GOVERNOR_DEFAULTS), cache: overrides.cache ?? new ToolCallCache() };
+    return { governor: overrides.governor ?? new GovernorView(userId), cache: overrides.cache ?? new ToolCallCache() };
   }
-  if (!chatId) return { governor: new NoiseGovernor(GOVERNOR_DEFAULTS), cache: new ToolCallCache() };
+  if (!chatId) return { governor: new GovernorView(userId), cache: new ToolCallCache() };
   const key = `${userId}:${chatId}`;
   let runtime = huntRuntimes.get(key);
   if (!runtime) {
@@ -99,7 +205,7 @@ export function huntRuntimeFor(userId, chatId, overrides = {}) {
       const oldest = [...huntRuntimes.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
       if (oldest) huntRuntimes.delete(oldest[0]);
     }
-    runtime = { governor: new NoiseGovernor(GOVERNOR_DEFAULTS), cache: new ToolCallCache(), lastUsed: Date.now() };
+    runtime = { governor: new GovernorView(userId), cache: new ToolCallCache(), lastUsed: Date.now() };
     huntRuntimes.set(key, runtime);
   }
   runtime.lastUsed = Date.now();
@@ -120,7 +226,9 @@ export function snapshotHuntRuntime(userId, chatId) {
 export function restoreHuntRuntime(userId, chatId, snapshot) {
   if (!chatId || !snapshot) return huntRuntimeFor(userId, chatId);
   const runtime = huntRuntimeFor(userId, chatId);
-  if (snapshot.governor) runtime.governor = NoiseGovernor.restore(snapshot.governor, GOVERNOR_DEFAULTS);
+  // Merge, never replace: the governor is shared across hunts now, and a
+  // checkpoint restore must not un-brake a host another hunt braked.
+  if (snapshot.governor) runtime.governor.mergeSnapshot(snapshot.governor);
   if (Array.isArray(snapshot.cacheEntries)) {
     for (const [key, entry] of snapshot.cacheEntries.slice(-100)) {
       if (typeof key === 'string' && entry && typeof entry === 'object' && 'result' in entry) {
@@ -2398,11 +2506,14 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
     // redirect hop inside scopeCheckedFetch instead). Rate waits briefly;
     // a 429 backoff window refuses with a retry hint, never hammers.
     const host = TARGET_FACING_TOOLS.has(name) ? targetHostForCall(name, args) : '';
+    let gateEpoch = null;
     if (host && !SELF_GOVERNED_TOOLS.has(name)) {
       let gate = runtime.governor.acquire(host);
+      gateEpoch = gate.epoch ?? null;
       if (!gate.allowed && gate.reason === 'rate' && gate.retryAfterMs <= 3000) {
         await new Promise((r) => setTimeout(r, gate.retryAfterMs));
         gate = runtime.governor.acquire(host);
+        gateEpoch = gate.epoch ?? null;
       }
       if (!gate.allowed) {
         const result = {
@@ -2427,9 +2538,10 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
       if (status === 429 || status === 503) {
         runtime.governor.recordResponse(host, status, {
           retryAfterMs: parseRetryAfterMs(result.headers?.['retry-after'] ?? result.headers?.['Retry-After']),
+          epoch: gateEpoch,
         });
       } else if (status >= 200 && status < 400) {
-        runtime.governor.recordResponse(host, status, {});
+        runtime.governor.recordResponse(host, status, { epoch: gateEpoch });
       }
     }
     if (ctx.chatId && cacheableHere(name, args) && result && typeof result === 'object' && !result.waiting) {

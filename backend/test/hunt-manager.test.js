@@ -346,7 +346,17 @@ test('architecture: manager is deterministic, absorb reviews before merge, brake
   const reviewAt = agent.indexOf('reviewAndApplySubagentResult(userId, chatId, raw)', absorbAt);
   const mergeAt = agent.indexOf('mergeSubagentCoverage(coverageActivity', absorbAt);
   assert.ok(reviewAt > absorbAt && mergeAt > reviewAt, 'review before merge in absorb');
-  assert.ok(agent.includes('frameUntrusted(result.summary'), 'summary still framed untrusted');
+  // Cycle 18: absorb hands title+summary to the framing helper, and the
+  // helper frames BOTH inside one provenance-tagged untrusted frame —
+  // stronger than the old inline frameUntrusted(result.summary) check.
+  assert.ok(
+    agent.includes('subagentResultMessage(result.title, result.summary)'),
+    'absorb passes title+summary through the framing helper',
+  );
+  assert.ok(
+    agent.includes("frameUntrusted(`Title: ${String(title ?? '')}\\n${String(summary ?? '')}`, { source: 'subagent-summary'"),
+    'summary (and title) framed untrusted with subagent-summary provenance',
+  );
   const jobs = fs.readFileSync(path.join(here, '../src/services/jobs.js'), 'utf8');
   assert.ok(jobs.includes('deliverSubagentFailure'), 'terminal child failure wakes parent');
   const tools = fs.readFileSync(path.join(here, '../src/services/tools.js'), 'utf8');

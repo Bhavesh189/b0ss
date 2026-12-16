@@ -211,7 +211,7 @@ test('late sub-agent result after the parent finished wakes the agent in the hun
   const parent = await Job.create({ userId, kind: 'turn', chatId, title: 'done parent', status: 'done', payload: {} });
   const child = await Job.create({ userId, kind: 'subagent', chatId, title: 'Late scan', parentJobId: parent._id, depth: 1, payload: { brief: 'Late scan of the API', chatId } });
   await waitFor(async () => (await Job.findById(child._id).lean()).status === 'done', { label: 'child done' });
-  const wake = await waitFor(async () => (await messages(chatId)).find((m) => m.role === 'user' && /Sub-agent "Late scan" finished after your last reply/.test(m.content)), { label: 'follow-up turn' });
+  const wake = await waitFor(async () => (await messages(chatId)).find((m) => m.role === 'user' && /Sub-agent finished after your last reply/.test(m.content)), { label: 'follow-up turn' });
   assert.ok(wake);
   await waitFor(async () => (await messages(chatId)).some((m) => m.role === 'assistant'), { label: 'follow-up reply' });
 });
