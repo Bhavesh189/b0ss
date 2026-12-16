@@ -1602,10 +1602,10 @@ export function buildTools(ctx) {
     tool(
       'spawn_subagent',
       'Delegate a focused piece of work to a sub-agent (recon, analysis, report writing). Give it a specialist role in the title and a full brief — e.g. title "JS-file analyst", brief "Read every JS file served by <target>, list endpoints and inputs, report anything that looks like a bug with file + line". You may spawn several independent specialists in one step and they run at the same time (at most 2 running per hunt — a further spawn is refused, so do that work yourself or wait). Each works in the background with the same tools and scope rules, and its summary comes back into this hunt. You cannot ask it to do anything that needs the user.',
-      obj({ title: str('Short title for the sub-agent job'), brief: str('Full brief: what to do, which target, what to return') }, ['title', 'brief']),
-      async ({ title, brief }) => {
+      obj({ title: str('Short title for the sub-agent job'), brief: str('Full brief: what to do, which target, what to return'), intentId: str('Planner intent id this worker is assigned (optional; the manager reviews its result against that intent before it counts)') }, ['title', 'brief']),
+      async ({ title, brief, intentId }) => {
         const { spawnSubagent } = await import('./agent.js');
-        const sub = await spawnSubagent(userId, { chatId, parentJobId: job?._id, title, brief, depth: (job?.depth ?? 0) + 1 });
+        const sub = await spawnSubagent(userId, { chatId, parentJobId: job?._id, title, brief, depth: (job?.depth ?? 0) + 1, intentId: intentId ?? null });
         // Pause this turn until the sub-agent reports back.
         const { Job } = await import('../db/models/ops.js');
         if (job?._id) {
@@ -1613,7 +1613,7 @@ export function buildTools(ctx) {
           await Job.updateOne({ _id: job._id, 'waitingFor.subagents': { $not: { $type: 'array' } } }, { $set: { waitingFor: { subagents: [] } } });
           await Job.updateOne({ _id: job._id }, { $set: { status: 'waiting' }, $push: { 'waitingFor.subagents': sub._id } });
         }
-        return { ok: true, waiting: true, subagentJobId: String(sub._id), note: 'Paused until the sub-agent finishes. Its summary will arrive here.' };
+        return { ok: true, waiting: true, subagentJobId: String(sub._id), ...(intentId ? { intentId } : {}), note: 'Paused until the sub-agent finishes. Its summary will arrive here.' };
       },
     ),
 
@@ -1622,8 +1622,8 @@ export function buildTools(ctx) {
     tool(
       'spawn_specialist',
       'Spawn a specialist sub-agent for one bug family (recon, auth, injection, logic, headers, cloud, api). It works its family\'s playbooks against the in-scope targets and posts every "what if I change this?" hypothesis to the shared board. At most 3 specialists run per hunt (a further spawn is refused with ok:false, so do that work yourself or wait). Use in non-stop hunts, early, one per family that fits the target.',
-      obj({ family: { type: 'string', enum: ['recon', 'auth', 'injection', 'logic', 'headers', 'cloud', 'api'], description: 'Bug family for this specialist' }, target: str('Target to focus on, e.g. https://api.example.com (optional)') }, ['family']),
-      async ({ family, target }) => {
+      obj({ family: { type: 'string', enum: ['recon', 'auth', 'injection', 'logic', 'headers', 'cloud', 'api'], description: 'Bug family for this specialist' }, target: str('Target to focus on, e.g. https://api.example.com (optional)'), intentId: str('Planner intent id this specialist is assigned (optional; manager-reviewed on return)') }, ['family']),
+      async ({ family, target, intentId }) => {
         const { spawnSpecialist } = await import('./agent.js');
         // Current scope: in-scope assets + the hunt's program name/rules.
         const scope = await resolveScope(userId, { chatId });
@@ -1636,7 +1636,7 @@ export function buildTools(ctx) {
         const programRules = String(huntScope?.rules ?? scope.assets.map((a) => a.instruction).filter(Boolean).join(' ') ?? '').slice(0, 600);
         let sub;
         try {
-          sub = await spawnSpecialist(userId, { chatId, parentJobId: job?._id, family, scopeText, programRules, target: target ?? '' });
+          sub = await spawnSpecialist(userId, { chatId, parentJobId: job?._id, family, scopeText, programRules, target: target ?? '', intentId: intentId ?? null });
         } catch (err) {
           // Capped or unknown family: the parent sees ok:false and carries
           // on (same shape runTool gives spawn_subagent's rate-limit throw).
@@ -1649,7 +1649,7 @@ export function buildTools(ctx) {
           await Job.updateOne({ _id: job._id, 'waitingFor.subagents': { $not: { $type: 'array' } } }, { $set: { waitingFor: { subagents: [] } } });
           await Job.updateOne({ _id: job._id }, { $set: { status: 'waiting' }, $push: { 'waitingFor.subagents': sub._id } });
         }
-        return { ok: true, waiting: true, subagentJobId: String(sub._id), note: 'Paused until the specialist finishes. Its summary will arrive here.' };
+        return { ok: true, waiting: true, subagentJobId: String(sub._id), ...(intentId ? { intentId } : {}), note: 'Paused until the specialist finishes. Its summary will arrive here.' };
       },
     ),
 
@@ -2011,13 +2011,23 @@ export function buildTools(ctx) {
     ),
     tool(
       'escalate_lead',
-      'Escalate one board lead: mark it as the strongest to chase next.',
-      obj({ leadId: str('Lead id, from list_leads'), assignee: str('Who should chase it: a specialist family or "parent" (optional)') }, ['leadId']),
-      async ({ leadId, assignee }) => {
+      'Escalate one board lead: mark it as the strongest to chase next. This also creates a manager intent in the hunt plan (assignee + deadline, queued for dispatch) — escalation is assigned work, not just a label.',
+      obj({ leadId: str('Lead id, from list_leads'), assignee: str('Who should chase it: a specialist family or "parent" (optional)'), deadlineHours: { type: 'number', description: 'Hours until the manager intent deadline (optional, default 24)' } }, ['leadId']),
+      async ({ leadId, assignee, deadlineHours }) => {
         try {
           const { updateLead } = await import('./huntBoard.js');
           const lead = await updateLead(userId, { chatId, leadId, status: 'escalated', ...(assignee ? { assignee } : {}) });
-          return { ok: true, lead };
+          let intent = null;
+          if (chatId) {
+            const { escalateLeadIntent } = await import('./huntManager.js');
+            const hours = Number.isFinite(Number(deadlineHours)) && Number(deadlineHours) > 0 ? Number(deadlineHours) : 24;
+            const deadline = new Date(Date.now() + hours * 3600_000).toISOString();
+            intent = await withHuntGraph(userId, chatId, (graph) => {
+              const out = escalateLeadIntent(graph.plan, lead, { assignee: assignee ?? lead.assignee ?? 'parent', deadline });
+              return { id: out.intent.id, kind: out.intent.kind, status: out.intent.status, assignee: out.intent.assignee, deadline: out.intent.deadline, created: out.created };
+            }).catch(() => null);
+          }
+          return { ok: true, lead, intent, note: intent ? `Manager intent ${intent.id} queued for ${intent.assignee} (deadline ${intent.deadline}); dispatch happens in the supervisor cycle — chase it yourself or spawn a worker with this intentId.` : 'Lead escalated; manager intent could not be recorded.' };
         } catch (err) {
           return { ok: false, error: err.message ?? 'Could not escalate the lead' };
         }

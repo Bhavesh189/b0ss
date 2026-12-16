@@ -47,17 +47,18 @@ import { userData } from '../storage/userData.js';
 import { playbookPromptBlock, PLAYBOOKS } from './playbooks.js';
 import { SPECIALISTS, specialistById, buildSpecialistBrief } from './huntTeam.js';
 import { checkCoverage, coverageNudgeText, deeperPassNudgeText, toolActivityFromCall, isOutOfScopeRefusal, buildCoverageChecklist } from './huntCoverage.js';
-import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText } from './huntGraph.js';
+import { freezePhase, ingestToolRound, loadGraph, graphBrief, guardState, withHuntGraph, addNodeIn, upsertAssetIn, closeFrontierCellsIn, frontierBlocksCompletion, frontierNudgeText, closeHypothesisIn } from './huntGraph.js';
 import { frameUntrusted, untrustedFramingRule } from './brakes.js';
-import { openHuntItems, leadsBlock, nextLead, markTestedLeads, listLeads, openHuntHypotheses, sortOpenLeads } from './huntLeads.js';
+import { openHuntItems, leadsBlock, nextLead, markTestedLeads, listLeads, openHuntHypotheses, sortOpenLeads, followLead, dropLeadStore } from './huntLeads.js';
 import { authzNudgeText, authzNext, blindFeederFor, discoverFromAssetsIn, syncLeadsIn } from './authzMatrix.js';
-import { generateIntents, completionPredicate, planSummary } from './huntPlan.js';
+import { generateIntents, completionPredicate, planSummary, transitionIntent } from './huntPlan.js';
 import { buildPriorityContext } from './huntPriority.js';
-import { listLeads as listBoardLeads } from './huntBoard.js';
+import { listLeads as listBoardLeads, updateLead as updateBoardLead } from './huntBoard.js';
 import { listFindings } from './verification.js';
 import { recentSubmissionSignals } from './platform.js';
 import { costUsd } from '../config/pricing.js';
-import { verificationClass } from './evidence.js';
+import { verificationClass, readEvidence } from './evidence.js';
+import { buildWorkerResult, normalizeWorkerResult, reviewResult, planManagerAction, verifiedCoverageDelta } from './huntManager.js';
 
 /** The chat message a paused hunt posts (Bhavesh's words, 2026-12-07). */
 export const BALANCE_PAUSE_MESSAGE = 'balance khatam, recharge/grant karo to wahin se resume hoga';
@@ -359,49 +360,164 @@ async function takeInbox(jobId) {
 }
 
 /**
- * Delivers a finished sub-agent's summary to its parent job and wakes the
- * parent: re-queues it when it was waiting on this child (and no others), or,
- * when the parent turn already finished, starts a follow-up turn in the hunt
- * so the result is never dropped.
+ * Manager review + ledger application for one worker result (Cycle 8).
+ * The summary is untrusted; reviewResult checks it against system-recorded
+ * facts (verified coverage delta, tool log, graph cells, scope decisions,
+ * bound evidence artefacts read back from the store, earned class from
+ * finding records). With an intentId the verdict is applied to graph.plan
+ * under the graph lock and an accepted/dropped result closes its lead /
+ * hypothesis with the recorded reason. Without an intent the review is
+ * advisory — ordinary chat sub-agents are never trapped, only the verified
+ * delta merges. Never throws: a review failure degrades to advisory.
+ */
+export async function reviewAndApplySubagentResult(userId, chatId, rawResult) {
+  const result = normalizeWorkerResult(rawResult ?? {});
+  try {
+    if (!chatId || !result.intentId) {
+      const review = reviewResult(null, { result, chatId });
+      return { result, review, action: null, intent: null };
+    }
+    const [findings, artefacts] = await Promise.all([
+      listFindings(userId, chatId).catch(() => []),
+      Promise.all(result.evidenceRefs.slice(0, 20).map(async (ref) => {
+        const read = await readEvidence(userId, chatId, ref.id).catch(() => null);
+        return read?.ok ? read.evidence : null;
+      })).then((list) => list.filter(Boolean)),
+    ]);
+    const applied = await withHuntGraph(userId, chatId, (graph) => {
+      const intent = graph.plan?.intents?.[result.intentId] ?? null;
+      if (!intent) return { intent: null, review: reviewResult(null, { result, chatId }), action: null };
+      const authzTransitions = Object.values(graph.authz?.cells ?? {}).flatMap((cell) =>
+        (cell.transitions ?? []).slice(-3).map((t) => ({ actor: cell.actor, cellKey: cell.key ?? `${cell.resourceKey}|${cell.actor}`, state: t.to ?? t.state ?? cell.state })));
+      const review = reviewResult(intent, {
+        result, chatId, findings,
+        evidenceArtefacts: artefacts,
+        cells: graph.cells ?? {},
+        authzTransitions,
+      });
+      const action = planManagerAction(graph.plan, intent.id, review, { result });
+      return { intent: { ...intent }, review, action: action ? { applied: action.applied, escalationIntent: action.escalationIntent ? { id: action.escalationIntent.id, kind: action.escalationIntent.kind, status: action.escalationIntent.status } : null } : null };
+    });
+    const { intent, review } = applied;
+    await appendHuntLog(userId, chatId, {
+      kind: 'manager-review', intentId: result.intentId, jobId: result.jobId,
+      verdict: review.verdict, codes: review.codes, advisory: review.advisory,
+      mergeCoverage: review.mergeCoverage.length, claimedClass: review.claimedClass,
+      earnedClass: review.earnedClass, reason: String(review.reason ?? '').slice(0, 300),
+      ...machineSnapshot(),
+    }).catch(() => {});
+    // Accept/drop closes the underlying lead/hypothesis with the reason.
+    if (intent && (review.verdict === 'accept' || review.verdict === 'drop')) {
+      const reason = String(result.closeReason || review.reason || result.summary || 'manager review').slice(0, 300);
+      const outcome = result.outcome;
+      if (intent.leadRef?.store === 'board' && intent.leadRef.id) {
+        const status = review.verdict === 'drop' || outcome === 'dropped' ? 'dropped'
+          : outcome === 'confirmed' ? 'confirmed'
+            : outcome === 'lead' || outcome === 'new-lead' ? 'escalated' : 'refuted';
+        await updateBoardLead(userId, { chatId, leadId: intent.leadRef.id, status, reason }).catch(() => null);
+      }
+      if (intent.leadRef?.store === 'extracted' && intent.leadRef.id) {
+        if (review.verdict === 'drop' || ['refuted', 'negative', 'tested-negative', 'dropped'].includes(outcome)) {
+          await dropLeadStore(userId, chatId, intent.leadRef.id, reason).catch(() => null);
+        } else {
+          await followLead(userId, chatId, intent.leadRef.id).catch(() => null);
+        }
+      }
+      if (intent.kind === 'hypothesis' || intent.hypothesis) {
+        const status = review.verdict === 'drop' || outcome === 'dropped' ? 'dropped'
+          : outcome === 'confirmed' ? 'confirmed' : 'refuted';
+        await withHuntGraph(userId, chatId, (graph) => {
+          const node = Object.values(graph.nodes ?? {}).find((n) => n.kind === 'hypothesis'
+            && n.status === 'open'
+            && (n.id === intent.sourceRef?.id
+              || String(n.text ?? '').trim().toLowerCase() === String(intent.hypothesis ?? '').trim().toLowerCase()));
+          if (node) closeHypothesisIn(graph, node.id, { status, reason });
+          return node?.id ?? null;
+        }).catch(() => null);
+      }
+    }
+    return { result, review, action: applied.action, intent };
+  } catch (err) {
+    logger.debug({ err: err.message }, 'manager review failed; advisory fallback');
+    return { result, review: reviewResult(null, { result, chatId }), action: null, intent: null };
+  }
+}
+
+/** One-line manager verdict for the parent transcript (system voice). */
+export function managerVerdictText(review, result) {
+  if (!review || review.advisory) return null;
+  const parts = [`[system] Manager review of sub-agent "${result?.title ?? 'helper'}": ${review.verdict}${review.codes.length ? ` (${review.codes.join(', ')})` : ''} — ${review.reason}`];
+  if (review.verdict === 'reject-requeue' || review.verdict === 'escalate') {
+    parts.push('The intent is requeued in the plan with a sharper brief (below); cover it yourself now or re-delegate with that brief. Only the verified coverage delta was merged — claimed coverage/class beyond the recorded proof does not count.');
+    if (review.briefDelta) parts.push(review.briefDelta);
+  }
+  if (review.verdict === 'drop') parts.push('The intent was dropped with the recorded reason; do not re-test it.');
+  return parts.join('\n');
+}
+
+/**
+ * Delivers a finished sub-agent's structured result to its parent job and
+ * wakes the parent: re-queues it when it was waiting on this child (and no
+ * others), or, when the parent turn already finished, starts a follow-up
+ * turn in the hunt so the result is never dropped.
  *
  * Spend roll-up (gap 6): the child's token use is added to the parent's
- * `payload.subagentTokens`, which the parent's budget checks read — a
- * sub-agent burning tokens trips the parent hunt's cap, not just the user's
- * balance. Coverage roll-up (gap 7): the child's testing activity rides along
- * in the result so the parent's keep-hunting guard can count it.
+ * `payload.subagentTokens`. Coverage roll-up (gap 7) rides in the contract
+ * as the system-recorded delta; the manager (Cycle 8) decides at absorb
+ * time how much of it merges. Delivery is claimed once on the child job,
+ * so a crash/retry after delivery never duplicates the result.
  */
-async function deliverToParent(job, summary, { tokensUsed = 0, coverageActivity = [] } = {}) {
+async function deliverToParent(job, summary, opts = {}) {
+  const {
+    tokensUsed = 0, coverageActivity = [], outcome = null, closeReason = null,
+    evidenceRefs = [], cellsAccounted = [], scopeDecisions = [], toolLog = [],
+    claimedTested = null, claimedClass = null, failed = false, newLead = null,
+  } = opts;
+  const result = buildWorkerResult({
+    title: job.title, jobId: String(job._id),
+    intentId: job.payload?.intentId ?? opts.intentId ?? null,
+    summary: String(summary ?? ''), outcome, closeReason,
+    coverageActivity, evidenceRefs, cellsAccounted, scopeDecisions, toolLog,
+    tokensUsed, claimedTested, claimedClass, failed, newLead,
+  });
+  // Delivery claimed once (idempotent across crash/retry): check first,
+  // set the claim after the parent push below, so a crash mid-delivery
+  // re-delivers (absorb/plan action are idempotent) instead of losing it.
+  const already = await Job.findById(job._id, { 'payload.resultDelivered': 1 }).lean().catch(() => null);
+  if (already?.payload?.resultDelivered) return result;
   // Specialist result persistence (hunt-4 fix): every specialist lands a
   // structured record even when it found/tested nothing — a graph fact with
-  // its summary, plus an unverified observation when it did no testing, so
-  // "headers specialist produced zero leads" is visible state, not silence.
+  // its summary, plus an unverified observation when it did no TESTING
+  // (a playbook consult alone is not testing — Cycle 8 manager rule).
   if (job.chatId && String(job.title ?? '').startsWith('Specialist:')) {
     const userId = String(job.userId);
-    const tested = coverageActivity.length > 0;
     await withHuntGraph(userId, job.chatId, (graph) => addNodeIn(graph, {
       kind: 'fact',
-      text: `${job.title} ${tested ? 'finished' : 'finished WITHOUT testing anything in scope'}: ${String(summary ?? '').slice(0, 600)}`,
+      text: `${job.title} ${result.tested ? 'finished' : 'finished WITHOUT testing anything in scope'}: ${result.summary.slice(0, 600)}`,
       anchors: [],
       source: 'specialist',
-      provenance: { jobId: String(job._id), tested },
+      provenance: { jobId: String(job._id), tested: result.tested, intentId: result.intentId },
     })).catch(() => null);
-    if (!tested) {
+    if (!result.tested) {
       const { recordObservation } = await import('./verification.js');
       await recordObservation(userId, job.chatId, {
-        text: `${job.title} finished without testing anything in scope (no coverage activity). Summary: ${String(summary ?? '').slice(0, 400)}`,
+        text: `${job.title} finished without testing anything in scope (no testing activity). Summary: ${result.summary.slice(0, 400)}`,
       }).catch(() => null);
     }
   }
-  if (!job.parentJobId) return;
-  const result = { title: job.title, summary: summary.slice(0, 4000), jobId: String(job._id), tokensUsed, tested: coverageActivity.length > 0, coverageActivity: coverageActivity.slice(0, 100) };
+  if (!job.parentJobId) {
+    await Job.updateOne({ _id: job._id }, { $set: { 'payload.resultDelivered': true } }).catch(() => null);
+    return result;
+  }
   const pushed = await Job.updateOne({ _id: job.parentJobId }, { $push: { 'payload.subagentResults': result } });
-  if (!pushed.matchedCount) return;
+  if (!pushed.matchedCount) return result;
+  await Job.updateOne({ _id: job._id }, { $set: { 'payload.resultDelivered': true } }).catch(() => null);
   if (tokensUsed > 0) {
     await Job.updateOne({ _id: job.parentJobId }, { $inc: { 'payload.subagentTokens': tokensUsed, 'payload.subagentCalls': 1 } });
   }
   await Job.updateOne({ _id: job.parentJobId, 'waitingFor.subagents': job._id }, { $pull: { 'waitingFor.subagents': job._id } });
   const parent = await Job.findById(job.parentJobId);
-  if (!parent) return;
+  if (!parent) return result;
   const userId = String(parent.userId);
   if (parent.status === 'waiting' && Array.isArray(parent.waitingFor?.subagents)) {
     if (!parent.waitingFor.subagents.length) {
@@ -409,14 +525,18 @@ async function deliverToParent(job, summary, { tokensUsed = 0, coverageActivity 
       await Job.updateOne({ _id: parent._id, status: 'waiting' }, { $set: { status: 'queued', waitingFor: null, runAfter: new Date(), leaseOwner: null, leaseUntil: null } });
       kickInlineWorker();
     }
-    return;
+    return result;
   }
   if (['done', 'failed'].includes(parent.status) && parent.kind === 'turn' && parent.chatId) {
-    // The parent already replied. Wake the agent in the same hunt with the result.
+    // The parent already replied. Review now (the follow-up turn's inbox
+    // would also work, but the verdict belongs in the wake-up message),
+    // then wake the agent in the same hunt with the result.
     await Job.updateOne({ _id: parent._id }, { $set: { 'payload.subagentResults': [] } });
+    const { review } = await reviewAndApplySubagentResult(userId, parent.chatId, result);
+    const verdict = managerVerdictText(review, result);
     try {
       await startSystemTurn(userId, parent.chatId, {
-        content: `Sub-agent "${job.title}" finished after your last reply:\n${frameUntrusted(summary.slice(0, 4000), { source: 'subagent-summary', maxChars: 4000 })}\n\nContinue from here.`,
+        content: `Sub-agent "${job.title}" finished after your last reply:\n${frameUntrusted(result.summary, { source: 'subagent-summary', maxChars: 4000 })}${verdict ? `\n\n${verdict}` : ''}\n\nContinue from here.`,
         title: `Follow-up: ${job.title}`,
         source: 'subagent_result',
         dedupeKey: `subresult@${String(job._id)}`,
@@ -425,20 +545,48 @@ async function deliverToParent(job, summary, { tokensUsed = 0, coverageActivity 
     } catch (err) {
       if (err?.code === 'already_running') {
         // A turn is running in that hunt now; it picks the result up via a reminder-like retry.
-        await Job.create({ userId: parent.userId, kind: 'deliver', chatId: parent.chatId, title: `Deliver: ${job.title}`, payload: { childJobId: String(job._id), title: job.title, summary: summary.slice(0, 4000) }, runAfter: new Date(Date.now() + 15_000) });
+        await Job.create({ userId: parent.userId, kind: 'deliver', chatId: parent.chatId, title: `Deliver: ${job.title}`, payload: { childJobId: String(job._id), title: job.title, summary: result.summary, result }, runAfter: new Date(Date.now() + 15_000) });
       } else if (err?.code !== 11000) {
         logger.warn({ err: err.message }, 'sub-agent follow-up failed');
       }
     }
   }
+  return result;
+}
+
+/**
+ * Terminal child failure (Cycle 8): a sub-agent that dies for good must
+ * wake its parent with a synthetic failed result — the manager requeues
+ * the intent — instead of leaving waitingFor.subagents hanging forever.
+ * Called by the worker loop (jobs.js) on terminal failure/cancel.
+ * Idempotent via deliverToParent's delivery claim.
+ */
+export async function deliverSubagentFailure(job, error) {
+  if (!job?.parentJobId) return null;
+  const checkpoint = (await loadCheckpoint(job).catch(() => null)) ?? {};
+  const message = String(error?.message ?? error ?? 'unknown error').slice(0, 300);
+  return deliverToParent(job, `Sub-agent "${job.title}" failed terminally and will not report back: ${message}. Its assigned work is still open.`, {
+    tokensUsed: checkpoint.tokensUsed ?? 0,
+    coverageActivity: checkpoint.coverageActivity ?? [],
+    evidenceRefs: checkpoint.evidenceRefs ?? [],
+    scopeDecisions: checkpoint.scopeDecisions ?? [],
+    toolLog: checkpoint.toolLog ?? [],
+    outcome: 'failed',
+    closeReason: message,
+    failed: true,
+  });
 }
 
 /** Retries a late sub-agent result until the hunt is free to take it. */
 async function runDeliver(job) {
-  const { childJobId, title, summary } = job.payload;
+  const { childJobId, title, summary, result } = job.payload;
+  const workerResult = result ? normalizeWorkerResult(result) : null;
+  const verdict = workerResult
+    ? managerVerdictText((await reviewAndApplySubagentResult(String(job.userId), job.chatId, workerResult)).review, workerResult)
+    : null;
   try {
     await startSystemTurn(String(job.userId), job.chatId, {
-      content: `Sub-agent "${title}" finished after your last reply:\n${frameUntrusted(String(summary ?? ''), { source: 'subagent-summary', maxChars: 4000 })}\n\nContinue from here.`,
+      content: `Sub-agent "${title}" finished after your last reply:\n${frameUntrusted(String(summary ?? ''), { source: 'subagent-summary', maxChars: 4000 })}${verdict ? `\n\n${verdict}` : ''}\n\nContinue from here.`,
       title: `Follow-up: ${title}`,
       source: 'subagent_result',
       dedupeKey: `subresult@${childJobId}`,
@@ -1369,24 +1517,34 @@ export async function runTurn(job) {
   };
 
   /**
-   * Folds finished sub-agents into this turn (gap 7): each summary reaches
-   * the next LLM call as a user message, and any testing the child did counts
-   * toward this hunt's coverage. A child that finished without testing
-   * anything is re-nudged — its assigned work is still open — bounded by the
-   * same nudge cap as the keep-hunting guard (a model that keeps spawning
-   * empty sub-agents reaches the bound and the hunt ends instead of looping).
+   * Folds finished sub-agents into this turn (gap 7 + Cycle 8 manager):
+   * each summary reaches the next LLM call framed as untrusted, the manager
+   * reviews the structured result BEFORE anything merges, and only the
+   * verified coverage delta counts toward this hunt's coverage — claimed
+   * coverage/class beyond the recorded proof never does. With an intent,
+   * accept closes it (and its lead/hypothesis) in the plan, reject requeues
+   * it with a sharper brief, escalate queues a verify/blind/larger intent,
+   * drop records the reason. Without an intent review is advisory and a
+   * child that finished without testing is re-nudged exactly as before,
+   * bounded by the same nudge cap.
    */
   const absorbSubagentResults = async (results) => {
-    for (const r of results ?? []) {
-      transcript.push({ role: 'user', content: subagentResultMessage(r.title, r.summary) });
-      coverageActivity = mergeSubagentCoverage(coverageActivity, r);
-      if (nonStop && r.tested === false) {
+    for (const raw of results ?? []) {
+      const { result, review } = await reviewAndApplySubagentResult(userId, chatId, raw);
+      transcript.push({ role: 'user', content: subagentResultMessage(result.title, result.summary) });
+      coverageActivity = mergeSubagentCoverage(coverageActivity, { ...result, coverageDelta: review.mergeCoverage });
+      const verdictText = managerVerdictText(review, result);
+      if (verdictText) transcript.push({ role: 'system', content: verdictText });
+      const rejected = !review.advisory && (review.verdict === 'reject-requeue' || review.verdict === 'escalate');
+      if (nonStop && (result.tested === false || rejected)) {
         const coverage = await guardCoverage();
         if (!coverage.complete) {
-          transcript.push({ role: 'system', content: subagentEmptyNudgeText(r, coverage) });
+          transcript.push({ role: 'system', content: result.tested === false
+            ? subagentEmptyNudgeText(result, coverage)
+            : `[system] Manager rejected sub-agent "${result.title}" (${review.codes.join(', ')}); its intent is requeued with the sharper brief above. Next uncovered check: ${coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : 'none left on the checklist'} — cover the requeued intent yourself or re-delegate it with that brief. Do not call hunt_complete on the rejected claim.` });
           nudges += 1;
           totalNudges += 1;
-          await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, subagentEmpty: true, subagentTitle: r.title, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...machineSnapshot() });
+          await appendHuntLog(userId, chatId, { kind: 'nudge', jobId: String(job._id), phase, nudges, totalNudges, subagentEmpty: result.tested === false, managerVerdict: review.verdict, managerCodes: review.codes, intentId: result.intentId, subagentTitle: result.title, covered: coverage.covered, total: coverage.total, next: coverage.next ? `${coverage.next.playbookId} on ${coverage.next.asset}` : null, ...machineSnapshot() });
         }
       }
     }
@@ -2103,7 +2261,10 @@ export const AGENT_MAX_SUBAGENTS_PER_PARENT = 2;
  * empty finish is never coverage progress. Pure, exported for tests.
  */
 export function mergeSubagentCoverage(activity, result) {
-  const extra = Array.isArray(result?.coverageActivity) ? result.coverageActivity : [];
+  // Cycle 8: only the manager-verified delta merges. Claimed coverage
+  // beyond the system-recorded delta (or uncorroborated by the tool log)
+  // is ignored; legacy results keep merging their recorded activity.
+  const extra = verifiedCoverageDelta(result ?? {});
   return extra.length ? [...(activity ?? []), ...extra] : (activity ?? []);
 }
 
@@ -2126,7 +2287,7 @@ export function subagentEmptyNudgeText(result, coverage) {
   ].join('\n');
 }
 
-export async function spawnSubagent(userId, { chatId, parentJobId, title, brief, depth = 1 }, options = {}) {
+export async function spawnSubagent(userId, { chatId, parentJobId, title, brief, depth = 1, intentId = null }, options = {}) {
   if (depth > config.AGENT_MAX_SUBAGENT_DEPTH) throw errors.validation('Sub-agent depth limit reached', { field: 'depth' });
   const running = await Job.countDocuments({ userId, kind: 'subagent', status: { $in: ['queued', 'running', 'waiting'] } });
   if (running >= config.AGENT_MAX_CONCURRENT_JOBS_PER_USER) throw errors.rateLimited(60);
@@ -2141,7 +2302,24 @@ export async function spawnSubagent(userId, { chatId, parentJobId, title, brief,
       if (siblings >= AGENT_MAX_SUBAGENTS_PER_PARENT) throw errors.rateLimited(60);
     }
   }
-  const job = await enqueueJob(userId, { kind: 'subagent', chatId, title, payload: { brief, chatId }, depth, parentJobId });
+  const job = await enqueueJob(userId, { kind: 'subagent', chatId, title, payload: { brief, chatId, ...(intentId ? { intentId } : {}) }, depth, parentJobId });
+  if (intentId && chatId) {
+    // Carry the intent in the ledger: assigned -> running (attempts++),
+    // so the manager review at absorb time has a lifecycle to close.
+    // Best effort — an unknown intentId still spawns (advisory review).
+    await withHuntGraph(userId, chatId, (graph) => {
+      const intent = graph.plan?.intents?.[intentId];
+      if (!intent) return null;
+      try {
+        if (intent.status === 'queued' || intent.status === 'requeued') {
+          if (intent.status === 'requeued') transitionIntent(graph.plan, intentId, 'queued', { by: 'manager' });
+          transitionIntent(graph.plan, intentId, 'assigned', { by: 'manager', assignee: title, leaseUntil: new Date(Date.now() + 30 * 60_000).toISOString() });
+        }
+        if (intent.status === 'assigned') transitionIntent(graph.plan, intentId, 'running', { by: 'manager' });
+      } catch { /* lifecycle already moved; review handles the rest */ }
+      return intent.id;
+    }).catch(() => null);
+  }
   kickInlineWorker();
   return job;
 }
@@ -2153,18 +2331,18 @@ export async function spawnSubagent(userId, { chatId, parentJobId, title, brief,
  * spawn_subagent). The specialist cap (HUNT_SPECIALISTS_MAX) applies
  * instead of the generic per-parent cap.
  */
-export async function spawnSpecialist(userId, { chatId, parentJobId, family, scopeText, programRules, target }) {
+export async function spawnSpecialist(userId, { chatId, parentJobId, family, scopeText, programRules, target, intentId = null }) {
   const spec = specialistById(family);
   if (!spec) throw errors.validation('Unknown specialist family', { field: 'family' });
   const brief = buildSpecialistBrief(spec, { scopeText, programRules, target });
   const parent = parentJobId ? await Job.findById(parentJobId, { depth: 1 }).lean() : null;
-  return spawnSubagent(userId, { chatId, parentJobId, title: `Specialist: ${spec.name}`, brief, depth: (parent?.depth ?? 0) + 1 }, { specialist: true });
+  return spawnSubagent(userId, { chatId, parentJobId, title: `Specialist: ${spec.name}`, brief, depth: (parent?.depth ?? 0) + 1, intentId }, { specialist: true });
 }
 
 export async function runSubagent(job) {
   const userId = String(job.userId);
   const chatId = job.chatId;
-  const { brief } = job.payload;
+  const { brief, intentId = null } = job.payload;
   const settings = await getSettings(userId);
   // Sub-agents cannot ask the user anything. They may delegate further while
   // under AGENT_MAX_SUBAGENT_DEPTH (spawn_subagent checks the depth itself).
@@ -2175,43 +2353,89 @@ export async function runSubagent(job) {
   restoreHuntRuntime(userId, chatId, checkpoint.huntRuntime ?? null);
   const graphBriefText = checkpoint.messages ? '' : await graphBriefBlock(userId, chatId, checkpoint.phase ?? 0);
   const messages = checkpoint.messages ?? [
-    { role: 'system', content: `You are a sub-agent of ${settings.assistantName || 'B0SS'}. Your brief: ${brief}\nWork autonomously with your tools. You cannot ask the user anything — if you need a decision or a secret, stop and say so in your final summary.${canDelegate ? ' You may delegate a focused piece to your own sub-agent with spawn_subagent; its summary comes back to you.' : ''} Reply with a concise summary of what you did and found. ${untrustedFramingRule()} Post every hypothesis to the board (post_lead) and record outcomes (record_hypothesis / drop_lead with a reason) — an empty summary with no board lead and no testing is recorded as such.` },
+    { role: 'system', content: `You are a sub-agent of ${settings.assistantName || 'B0SS'}. Your brief: ${brief}\nWork autonomously with your tools. You cannot ask the user anything — if you need a decision or a secret, stop and say so in your final summary.${canDelegate ? ' You may delegate a focused piece to your own sub-agent with spawn_subagent; its summary comes back to you.' : ''} Reply with a concise summary of what you did and found. ${untrustedFramingRule()} Post every hypothesis to the board (post_lead) and record outcomes (record_hypothesis / drop_lead with a reason) — an empty summary with no board lead and no testing is recorded as such.${intentId ? `\nMANAGER CONTRACT: you are working planner intent ${intentId}. A manager reviews your result against the system-recorded tool/coverage/evidence log before it counts: actually test the intent target as the named actor, capture evidenceRefs for interesting responses, close confirmed/refuted with a concrete reason or hand back a new lead, and never claim a verification class the proof legs have not earned. Your summary alone proves nothing.` : ''}` },
     ...(graphBriefText ? [{ role: 'system', content: graphBriefText }] : []),
     { role: 'user', content: brief },
   ];
   let step = checkpoint.step ?? 0;
-  // Spend + coverage so far, restored on resume (a pause on our own
-  // sub-agent must not lose what this child already spent or tested).
+  // Spend + coverage + contract facts so far, restored on resume (a pause on
+  // our own sub-agent must not lose what this child already spent/tested).
   let tokensUsed = checkpoint.tokensUsed ?? 0;
   let promptTokens = checkpoint.promptTokens ?? 0;
   let completionTokens = checkpoint.completionTokens ?? 0;
   let coverageActivity = checkpoint.coverageActivity ?? [];
-  // Results from our own sub-agents (resumed after waiting on them).
-  const inbox = await takeInbox(job._id);
-  for (const r of inbox.results) {
-    messages.push({ role: 'user', content: subagentResultMessage(r.title, r.summary) });
-    // A grandchild's testing counts as this child's testing (gap 7): it
-    // rolls up to the parent with this child's own activity on delivery.
-    coverageActivity = mergeSubagentCoverage(coverageActivity, r);
-    // …and its spend rolls up the same way (gap 6): the parent cap sees
-    // the whole subtree, not just this child's own calls. tokensUsed is
-    // checkpointed, so a second pause cannot lose or double-count it.
-    tokensUsed += r.tokensUsed ?? 0;
+  let toolLog = checkpoint.toolLog ?? [];
+  let scopeDecisions = checkpoint.scopeDecisions ?? [];
+  let evidenceRefs = checkpoint.evidenceRefs ?? [];
+  let cellsAccounted = checkpoint.cellsAccounted ?? [];
+  let outcome = checkpoint.outcome ?? null;
+  let closeReason = checkpoint.closeReason ?? null;
+  let newLead = checkpoint.newLead ?? null;
+  let emptyReplies = checkpoint.emptyReplies ?? 0;
+  // Checkpoint EVERY round (Cycle 8 — previously only when waiting on an
+  // own child, so a crash mid-work restarted the worker from zero).
+  const saveWorker = (extra = {}) => saveCheckpoint(job, {
+    messages, step, tokensUsed, promptTokens, completionTokens,
+    coverageActivity, toolLog, scopeDecisions, evidenceRefs, cellsAccounted,
+    outcome, closeReason, newLead, emptyReplies,
+    huntRuntime: snapshotHuntRuntime(userId, chatId), ...extra,
+  });
+  // Crash after the final round but before delivery: deliver the recorded
+  // summary instead of burning another generation.
+  if (checkpoint.finished && typeof checkpoint.finalSummary === 'string') {
+    const result = await deliverToParent(job, checkpoint.finalSummary, {
+      tokensUsed, coverageActivity, outcome, closeReason, evidenceRefs,
+      cellsAccounted, scopeDecisions, toolLog, newLead,
+    });
+    return { summary: result.summary, result };
   }
+  // Results from our own sub-agents (resumed after waiting on them). The
+  // manager reviews them the same way (intent results close/requeue in the
+  // plan); only the verified delta + spend roll up into this worker.
+  const inbox = await takeInbox(job._id);
+  for (const raw of inbox.results) {
+    const { result, review } = await reviewAndApplySubagentResult(userId, chatId, raw);
+    messages.push({ role: 'user', content: subagentResultMessage(result.title, result.summary) });
+    const verdictText = managerVerdictText(review, result);
+    if (verdictText) messages.push({ role: 'system', content: verdictText });
+    coverageActivity = mergeSubagentCoverage(coverageActivity, { ...result, coverageDelta: review.mergeCoverage });
+    evidenceRefs = [...evidenceRefs, ...result.evidenceRefs].slice(-20);
+    toolLog = [...toolLog, ...result.toolLog].slice(-100);
+    scopeDecisions = [...scopeDecisions, ...result.scopeDecisions].slice(-50);
+    tokensUsed += result.tokensUsed ?? 0;
+  }
+  if (inbox.results.length) await saveWorker();
 
   let summary = '';
-  // Gap 6/7: the child's own spend and testing activity, rolled up to the
-  // parent on delivery (parent cap checks read the spend; the parent's
-  // keep-hunting guard counts the activity as coverage).
+  // Gap 6/7 + Cycle 8: spend, testing activity and the structured contract
+  // roll up to the parent on delivery; the manager checks the claim there.
   for (; step < 12; step += 1) {
     const res = await chatCompletions({ messages, tools: toolSchemas(tools), stream: false });
     tokensUsed += (res.usage?.prompt_tokens ?? 0) + (res.usage?.completion_tokens ?? 0);
     promptTokens += res.usage?.prompt_tokens ?? 0;
     completionTokens += res.usage?.completion_tokens ?? 0;
     if (!res.toolCalls?.length) {
+      if (!String(res.content ?? '').trim()) {
+        // Empty reply (Cycle 8): never a silent summary=''. Bounded fresh
+        // generations with an explicit nudge; after the bound the worker
+        // reports the provider failure honestly as its outcome.
+        emptyReplies += 1;
+        messages.push({ role: 'system', content: '[system] Your last reply came back empty — no text and no tool calls. Reply again now: either continue with a tool call, or write your final summary as text (what you tested, what you found, evidenceRefs, outcome).' });
+        await saveWorker({ step: step + 1 });
+        if (emptyReplies >= 2) {
+          summary = `The AI provider returned ${emptyReplies} empty replies in a row, so this sub-agent could not finish its brief.${coverageActivity.length ? ' Testing recorded before that is in the coverage delta.' : ' No testing was recorded.'}`;
+          outcome = outcome ?? 'failed';
+          closeReason = closeReason ?? 'provider empty replies';
+          break;
+        }
+        continue;
+      }
       summary = res.content;
+      messages.push({ role: 'assistant', content: res.content });
+      await saveWorker({ step: step + 1, finished: true, finalSummary: summary });
       break;
     }
+    emptyReplies = 0;
     let waiting = false;
     messages.push({ role: 'assistant', content: res.content || '', tool_calls: res.toolCalls.map(toWireToolCall) });
     const settled = [];
@@ -2219,32 +2443,109 @@ export async function runSubagent(job) {
       const result = await runTool({ userId, chatId, job }, tools, tc);
       if (result?.waiting) waiting = true;
       settled.push({ tc, result });
+      let args = {};
+      try { args = JSON.parse(tc.arguments || '{}'); } catch { args = {}; }
+      // Contract facts, system-recorded per settled call.
+      const decision = scopeDecisionFor(tc.name, args, result);
+      toolLog.push({
+        tool: tc.name,
+        target: String(args.url ?? args.target ?? args.host ?? '').slice(0, 300) || undefined,
+        ok: result?.ok !== false,
+        ...(result?.cached ? { cached: true } : {}),
+        ...(args.actor || args.authAs ? { actor: String(args.actor ?? args.authAs) } : {}),
+        ...(decision ? { scopeDecision: decision } : {}),
+      });
+      if (decision) {
+        scopeDecisions.push({ tool: tc.name, target: String(args.url ?? args.target ?? args.host ?? '').slice(0, 300), decision, ok: result?.ok !== false });
+      }
+      const refs = [
+        ...(result?.evidenceRef ? [result.evidenceRef] : []),
+        ...(Array.isArray(result?.record?.evidenceRefs) ? result.record.evidenceRefs : []),
+        ...(Array.isArray(result?.evidenceRefs) ? result.evidenceRefs : []),
+      ];
+      for (const ref of refs) {
+        if (ref?.id && !evidenceRefs.some((r) => r.id === ref.id)) evidenceRefs.push(ref);
+      }
+      // Outcome signals from code-settled tools, never from summary prose.
+      if (result?.ok !== false) {
+        if (tc.name === 'verify_finding' && result?.record) {
+          const cls = verificationClass({ kind: 'finding', ...result.record });
+          if (cls === 'evidence-verified' || cls === 'evidence-candidate') {
+            outcome = 'confirmed';
+            closeReason = `${cls} finding recorded: ${String(result.record.title ?? '').slice(0, 200)}`;
+          } else if (args.reproduced === true) {
+            outcome = outcome ?? 'confirmed';
+            closeReason = closeReason ?? `legacy-verified finding recorded: ${String(args.title ?? '').slice(0, 200)}`;
+          }
+        }
+        if (tc.name === 'record_hypothesis' && ['confirmed', 'refuted'].includes(args.status)) {
+          outcome = args.status;
+          closeReason = String(args.reason ?? args.hypothesis ?? '').slice(0, 300) || closeReason;
+        }
+        if (tc.name === 'drop_lead') {
+          outcome = 'dropped';
+          closeReason = String(args.reason ?? '').slice(0, 300) || closeReason;
+        }
+        if (tc.name === 'post_lead') {
+          newLead = String(result?.lead?.id ?? args.title ?? 'board lead').slice(0, 300);
+          outcome = outcome ?? 'lead';
+        }
+        if (tc.name === 'close_frontier_cells' && (result?.closed > 0 || result?.backfilled > 0)) {
+          outcome = outcome ?? 'done';
+          closeReason = closeReason ?? String(args.reason ?? '').slice(0, 300);
+        }
+      }
       // Only a call that reached its target counts — a refused/failed call
       // proved nothing about the asset (same rule as the parent's guard).
       if (result?.ok !== false) {
-        const activity = toolActivityFromCall(tc.name, JSON.parse(tc.arguments || '{}'), result);
+        const activity = toolActivityFromCall(tc.name, args, result);
         if (activity) coverageActivity.push(activity);
       }
       messages.push({ role: 'tool', tool_call_id: tc.id, content: toolResultContent(tc.name, result) });
     }
-    // Sub-agent work lands in the same hunt graph as the parent's.
+    toolLog = toolLog.slice(-100);
+    scopeDecisions = scopeDecisions.slice(-50);
+    evidenceRefs = evidenceRefs.slice(-20);
+    // Sub-agent work lands in the same hunt graph as the parent's; the
+    // intent's cells that now read tested/closed are its accounted cells.
     await ingestSettledRound(userId, chatId, {
       roundId: `${job._id}:sub:${step}:${settled.map(({ tc }) => tc.id).join(',')}`,
       phase: checkpoint.phase ?? 0,
       settled,
       coverageActivity,
     });
+    if (intentId && chatId) {
+      const graph = await loadGraph(userId, chatId).catch(() => null);
+      const intent = graph?.plan?.intents?.[intentId];
+      if (intent?.cellKeys?.length) {
+        cellsAccounted = intent.cellKeys.filter((key) => {
+          const cell = graph.cells?.[key];
+          return cell?.status === 'tested'
+            || ((cell?.status === 'blocked' || cell?.status === 'skipped') && String(cell.closeReason ?? '').length >= 3);
+        });
+      }
+    }
     summary = 'Completed tool work; see the hunt log for details.';
+    await saveWorker({ step: step + 1 });
     if (waiting) {
       // Paused until our own sub-agent reports back (it re-queues this job).
-      await saveCheckpoint(job, { messages, step: step + 1, tokensUsed, promptTokens, completionTokens, coverageActivity, huntRuntime: snapshotHuntRuntime(userId, chatId) });
       throw new WaitingError();
     }
   }
+  if (!summary) summary = 'Sub-agent reached its step limit without a final summary; recorded testing is in the coverage delta.';
+  if (!outcome && scopeDecisions.length && scopeDecisions.every((d) => d.decision === 'refused')) {
+    outcome = 'scope-refused';
+    closeReason = closeReason ?? 'every scope decision refused the target';
+  }
+  await saveWorker({ finished: true, finalSummary: summary });
   await Job.updateOne({ _id: job._id }, { $set: { usage: { promptTokens, completionTokens, steps: step } } });
-  await deliverToParent(job, summary, { tokensUsed, coverageActivity });
+  const result = await deliverToParent(job, summary, {
+    tokensUsed, coverageActivity, outcome, closeReason, evidenceRefs,
+    cellsAccounted, scopeDecisions, toolLog, newLead,
+    claimedTested: null,
+  });
   await emit(userId, chatId, 'tool', { job: { id: String(job._id), chatId, label: job.title, status: 'done', progress: 1 } });
-  return { summary: summary.slice(0, 4000) };
+  return { summary: result.summary, result };
 }
 
 // ---------------------------------------------------------------------------

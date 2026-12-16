@@ -331,12 +331,20 @@ export function runWorkerLoop(handlers, { ownerId = `worker-${crypto.randomBytes
       }
       if (fresh?.cancelRequested) {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'cancelled', finishedAt: new Date() } });
+        // Terminal child: wake the parent with a synthetic failed result
+        // (Cycle 8) — waitingFor.subagents must never hang on a dead child.
+        if (fresh.kind === 'subagent' && fresh.parentJobId) {
+          await import('./agent.js').then((m) => m.deliverSubagentFailure(fresh, new Error('cancelled'))).catch(() => null);
+        }
         return;
       }
       const attempts = (fresh?.attempts ?? 1) + 1;
       // Out of tokens / over budget: retrying would only fail again.
       if (attempts >= 3 || err?.code === 'budget_exceeded' || err?.noRetry) {
         await Job.updateOne({ _id: job._id }, { $set: { status: 'failed', error: { message: String(err.message ?? err).slice(0, 500) }, finishedAt: new Date(), leaseOwner: null, leaseUntil: null } });
+        if (fresh?.kind === 'subagent' && fresh.parentJobId) {
+          await import('./agent.js').then((m) => m.deliverSubagentFailure(fresh, err)).catch(() => null);
+        }
       } else {
         // Transient failure: re-queue with backoff so a restart resumes from the checkpoint.
         await Job.updateOne({ _id: job._id }, { $set: { status: 'queued', runAfter: new Date(Date.now() + attempts * 5000), leaseOwner: null, leaseUntil: null }, $inc: { attempts: 1 } });

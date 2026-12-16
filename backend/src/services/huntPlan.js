@@ -310,6 +310,12 @@ export function createIntent(partial = {}, { plan = null, at = null, epoch = nul
     maxAttempts: Number.isInteger(partial.maxAttempts) && partial.maxAttempts > 0
       ? partial.maxAttempts : DEFAULT_MAX_ATTEMPTS,
     assignee: partial.assignee ? clean(partial.assignee, 120) : null,
+    // Manager fields (Cycle 8, additive): dispatch deadline, reject count
+    // and the sharper brief a requeued intent carries. Queued intents may
+    // carry an assignee/deadline before the supervisor dispatches them.
+    deadline: partial.deadline ? nowIso(partial.deadline) : null,
+    rejectCount: Number.isInteger(partial.rejectCount) && partial.rejectCount > 0 ? partial.rejectCount : 0,
+    briefDelta: partial.briefDelta ? clean(partial.briefDelta, 2000) : null,
     leaseUntil: partial.leaseUntil ? nowIso(partial.leaseUntil) : null,
     deferUntil: partial.deferUntil ? nowIso(partial.deferUntil) : null,
     deferReason: partial.deferReason ? clean(partial.deferReason, 500) : null,

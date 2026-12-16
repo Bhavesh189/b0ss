@@ -124,6 +124,12 @@ function decide(messages) {
       if (!gc) return { content: '', toolCalls: [] };
       return { content: `Child summary. Grandchild said: ${unframeSummary(gc.content)}`, toolCalls: [] };
     }
+    // Cycle 8 manager round: a worker briefed with the empty-reply tag
+    // answers empty every time — runSubagent must bound fresh generations
+    // and report the provider failure honestly, never summary=''.
+    if (/Your brief: .*worker empty reply test/i.test(system)) {
+      return { content: '', toolCalls: [] };
+    }
     if (/Your brief: Port scan/.test(system)) {
       return { content: 'Grandchild summary: ports 80 and 443 open.', toolCalls: [] };
     }
