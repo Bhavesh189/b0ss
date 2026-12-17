@@ -355,8 +355,14 @@ export function resetWarmEdgeVoice() {
  */
 export function warmEdgeVoice({ minGapMs = 120_000 } = {}) {
   if (!edgeConfigured() || Date.now() - lastWarmAt < minGapMs) return;
-  lastWarmAt = Date.now();
-  edgeSpeech('Hi.', { timeoutMs: 10000 }).catch(() => {});
+  const stamp = Date.now();
+  lastWarmAt = stamp;
+  // A failed warm-up must not block the next one for the whole gap: the
+  // connection is still cold, so the next user_speaking / reply retries
+  // at once instead of paying the cold first byte on the real sentence.
+  edgeSpeech('Hi.', { timeoutMs: 10000 })
+    .then((audio) => { if (!audio && lastWarmAt === stamp) lastWarmAt = 0; })
+    .catch(() => { if (lastWarmAt === stamp) lastWarmAt = 0; });
 }
 
 export async function endCall(userId, callId) {
@@ -925,7 +931,7 @@ export function attachVoiceServer(httpServer) {
         // Speech in progress (not finished yet): it is not silence.
         // Warm the voice NOW, while the user is still talking, so the
         // reply lands on a warm connection (gap-throttled).
-        warmEdgeVoice({ minGapMs: 8_000 });
+        warmEdgeVoice({ minGapMs: 3_000 });
         idle?.userSpoke();
         if (!busy && !speaking) idle?.pause();
         return;
@@ -1032,6 +1038,7 @@ export function attachVoiceServer(httpServer) {
       spokenLines.push(line);
       if (spokenLines.length > 4) spokenLines.shift();
       let sentAudio = false;
+      let captionSent = false; // edge path sends it before TTS (instant reply); never twice
       let ttsPath = null; // { provider, voice } of the voice that spoke this line (logged below, no text)
       try {
         // The turn's voice, decided ONCE by the caller (respond() pins it
@@ -1054,6 +1061,34 @@ export function attachVoiceServer(httpServer) {
           // voice speaks the reply instead.
           const chunks = splitSpokenChunks(say);
           const [first, ...restChunks] = chunks;
+          // Instant reply (Bhavesh, 2026-12-17: reply latency): the caption
+          // goes out NOW, before synthesis — the client holds the line for
+          // the voice (no flash, no re-type; a duplicate caption for the
+          // same lineId is ignored there, and captionSent stops a second
+          // frame here). The user sees B0SS answering at once instead of
+          // staring at silence for the whole TTS round-trip.
+          if (!stale()) {
+            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+            captionSent = true;
+            sent = true;
+          }
+          // Rest chunks synthesize IN PARALLEL with the first (same fixed
+          // voice, so no voice decision waits on chunk 1), capped at 4 in
+          // flight for the 1 GB box; they are still sent in order below.
+          // Sequential synthesis left silent gaps on long replies whenever
+          // a chunk took longer than the previous chunk's playback.
+          const restAudio = restChunks.map(() => {
+            let resolve; const promise = new Promise((r) => { resolve = r; });
+            return { promise, resolve };
+          });
+          let restNext = 0;
+          const restWorkers = Array.from({ length: Math.min(4, restChunks.length) }, async () => {
+            while (restNext < restChunks.length) {
+              const i = restNext; restNext += 1;
+              restAudio[i].resolve(await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) }).catch(() => null));
+            }
+          });
+          void Promise.all(restWorkers);
           // The first sentence gets the same floor as the rest and the /tts
           // preview (15 s): a cold Edge connection takes ~4.7 s to its first
           // byte and occasionally over 8 s (live, 2026-12-07: 8.0 s on a
@@ -1079,7 +1114,7 @@ export function attachVoiceServer(httpServer) {
           if (audio) {
             sent = true;
             audioBytesSent += audio.buffer.length;
-            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+            if (!captionSent) send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !restChunks.length, lineId: lineUid });
             sentAudio = true;
             ttsPath = { provider: 'edge', voice: audio.voice || edge };
@@ -1089,7 +1124,7 @@ export function attachVoiceServer(httpServer) {
             // chunk N, so a long reply has no silent gap mid-line. Every
             // chunk keeps the voice that spoke the first one.
             for (let i = 0; i < restChunks.length; i += 1) {
-              const more = await edgeSpeech(restChunks[i], { voice: audio.voice || edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+              const more = await restAudio[i].promise; // already synthesizing since before chunk 1 landed
               if (more) audioBytesSent += more.buffer.length;
               // A chunk failed (or a newer turn took over): close the line
               // so the client stops waiting for audio that will not come.
@@ -1140,7 +1175,7 @@ export function attachVoiceServer(httpServer) {
         // the client speak the caption itself.
         const serverVoiceExpected = edgeConfigured() && !String(voiceId ?? '').startsWith('device:');
         if (serverVoiceExpected) {
-          send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+          if (!captionSent) send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
           ttsPath = { provider: 'none', voice: null };
         } else {
           send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });

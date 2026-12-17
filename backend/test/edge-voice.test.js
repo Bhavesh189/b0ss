@@ -145,6 +145,11 @@ async function callOpening(token, userId, chatId, update) {
   ws.send(JSON.stringify({ type: 'auth', token }));
   const deadline = Date.now() + 20000;
   while (!frames.some((f) => f.type === 'caption' && f.role === 'assistant') && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+  // Caption now arrives before synthesis (instant reply); slow/flaky
+  // sidecars still owe the audio frame after it.
+  if (mode.startsWith('slow') || mode === 'flaky') {
+    while (!frames.some((f) => f.type === 'audio') && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+  }
   await new Promise((r) => setTimeout(r, 200));
   ws.close();
   return frames;
@@ -282,6 +287,10 @@ test('on a call: user speaking warms the voice again seconds after call start', 
   const openDeadline = Date.now() + 20000;
   while (!frames.some((f) => f.type === 'caption' && f.role === 'assistant') && Date.now() < openDeadline) await new Promise((r) => setTimeout(r, 100));
   const captionsBefore = frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length;
+  // Caption is instant now, so this test no longer takes >8 s to reach
+  // user_speaking; reset the throttle stamp (not the count) so the
+  // user-speaking warm-up is exercised deterministically, not by clock.
+  resetWarmEdgeVoice();
   ws.send(JSON.stringify({ type: 'user_speaking' }));
   await new Promise((r) => setTimeout(r, 200));
   ws.send(JSON.stringify({ type: 'text', text: 'hello there' }));
@@ -294,9 +303,26 @@ test('on a call: user speaking warms the voice again seconds after call start', 
   mode = 'ok';
 });
 
+test('on a call: caption is instant (before slow TTS), exactly once, audio follows same line', async () => {
+  config.EDGE_TTS_URL = sidecarUrl;
+  const u = await signup('Call Voice Instant');
+  await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
+  const chatId = (await request.post('/v1/chats').set(auth(u.token)).send({})).body.id;
+  mode = 'slow'; // 2.5 s synthesis: caption must not wait for it
+  heard.length = 0;
+  const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: instant caption please.');
+  mode = 'ok';
+  const caps = frames.filter((f) => f.type === 'caption' && f.role === 'assistant');
+  assert.equal(caps.length, 1, 'one caption, never re-typed');
+  const audioIdx = frames.findIndex((f) => f.type === 'audio');
+  assert.ok(audioIdx > frames.indexOf(caps[0]), 'caption frame precedes audio frame');
+  assert.equal(frames[audioIdx].lineId, caps[0].lineId, 'same line');
+});
+
 test('teardown', async () => {
   config.EDGE_TTS_URL = '';
   clearVoicesCache();
   sidecar.close();
   await t.teardown();
 });
+
