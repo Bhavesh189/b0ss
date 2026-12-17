@@ -52,6 +52,8 @@ export function speakable(text, lang = 'en') {
     saidCode = true;
     return ` ${phrase('code', lang)}. `;
   });
+  // markdown images ![alt](url) -> alt text only (never the URL)
+  s = s.replace(/!\[([^\]]{0,80})\]\((?:https?:\/\/|www\.)[^)\s]+\)/g, '$1');
   // markdown links [label](url) -> label
   s = s.replace(/\[([^\]]{1,80})\]\((?:https?:\/\/|www\.)[^)\s]+\)/g, '$1');
   // bare URLs, www. hosts and emails
@@ -63,6 +65,8 @@ export function speakable(text, lang = 'en') {
   s = s
     .replace(/`([^`]{1,60})`/g, '$1') // inline code: keep the words
     .replace(/`[^`]*`/g, ' ')
+    .replace(/^\s*\|?[\s:|-]+\|\s*$/gm, '') // table separator rows |---|---|
+    .replace(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/gm, '') // horizontal rules
     .replace(/^\s{0,3}#{1,6}\s+/gm, '') // headings
     .replace(/^\s*(?:[-*+•]|\d+[.)])\s+/gm, '') // list markers
     .replace(/^\s*>\s?/gm, '') // quotes
@@ -97,7 +101,18 @@ export function speechChunks(text, maxLen = 220) {
     }
     let cur = '';
     // commas first; a piece still too long is cut between words
-    const pieces = p.split(/(?<=[,;:])\s+/).flatMap((x) => (x.length <= maxLen ? [x] : x.split(/\s+/)));
+    // A single unbroken token (long id, hash, compound word) longer than
+    // maxLen must still be cut — TTS providers reject over-long chunks,
+    // and one bad chunk must not silence the whole reply. Cut on code
+    // points so a surrogate pair is never split in half.
+    const hardSplit = (x) => {
+      if (x.length <= maxLen) return [x];
+      const chars = Array.from(x);
+      const out = [];
+      for (let i = 0; i < chars.length; i += maxLen) out.push(chars.slice(i, i + maxLen).join(''));
+      return out;
+    };
+    const pieces = p.split(/(?<=[,;:])\s+/).flatMap((x) => (x.length <= maxLen ? [x] : x.split(/\s+/).flatMap(hardSplit)));
     for (const piece of pieces) {
       if (cur && (cur + ' ' + piece).length > maxLen) {
         out.push(cur);

@@ -6,7 +6,7 @@
  */
 import { errors } from '../lib/errors.js';
 import { id } from '../lib/crypto.js';
-import { pageArray, newestFirst, oldestFirst, parseLimit, decodeCursor, encodeCursor } from '../lib/pagination.js';
+import { pageArray, newestFirst, oldestFirst, parseLimit, decodeIndexCursor, encodeCursor } from '../lib/pagination.js';
 import { userData, huntDir, getStore } from '../storage/userData.js';
 import { attachmentWithUrl } from './files.js';
 import { isPathAttachment, toPathAttachment } from './messageFiles.js';
@@ -136,8 +136,8 @@ export async function listMessages(userId, chatId, { cursor, limit }) {
   await getChatRecord(userId, chatId);
   const all = await userData(userId).messages(chatId).all();
   const n = parseLimit(limit, 50);
-  const before = decodeCursor(cursor); // index (exclusive) to page back from
-  const end = before === null ? all.length : Math.max(0, Math.min(Number(before), all.length));
+  const before = decodeIndexCursor(cursor); // index (exclusive) to page back from
+  const end = before === null ? all.length : Math.min(before, all.length);
   const start = Math.max(0, end - n);
   return {
     items: all.slice(start, end).map((m) => toMessage(userId, m)),

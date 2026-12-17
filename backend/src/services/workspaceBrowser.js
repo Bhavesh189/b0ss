@@ -99,7 +99,11 @@ export async function listWorkspace(userId, { path: rawPath, cursor, limit } = {
   visible.sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
 
   const size = Math.min(MAX_LIMIT, Math.max(1, Number(limit) || DEFAULT_LIMIT));
-  const start = Math.max(0, Number(decodeCursor(cursor)?.o) || 0);
+  const decoded = decodeCursor(cursor);
+  if (decoded !== null && (typeof decoded !== 'object' || Array.isArray(decoded) || !Number.isSafeInteger(decoded.o) || decoded.o < 0)) {
+    throw errors.validation('Invalid cursor', { field: 'cursor' });
+  }
+  const start = decoded?.o ?? 0;
   const page = visible.slice(start, start + size);
 
   // Library names for uploads, so "files/file_ab12.pdf" reads as "scope.pdf".

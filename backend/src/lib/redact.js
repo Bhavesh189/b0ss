@@ -12,6 +12,11 @@ const SECRET_ENV_KEYS = [
   'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET',
   'MONGODB_URI', 'SLACK_CLIENT_SECRET', 'NOTION_CLIENT_SECRET', 'GITHUB_CLIENT_SECRET', 'GOOGLE_CLIENT_SECRET',
   'CONTROL_TOKEN', 'CONTROL_SIGNING_SECRET', 'SMTP_PASS', 'SMTP_PASSWORD',
+  // Every other secret the server actually holds (config/env.js): the
+  // exact-value layer only masks what is listed here, so a Groq STT key
+  // or Resend key leaking into a log/tool result stayed readable.
+  'STT_API_KEY', 'TTS_API_KEY', 'IMAGE_GEN_API_KEY', 'WEB_SEARCH_API_KEY',
+  'RESEND_API_KEY', 'VAPID_PRIVATE_KEY',
 ];
 
 const PATTERNS = [
@@ -22,6 +27,12 @@ const PATTERNS = [
   /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{4,}/gi,
   /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|passwd|token|authorization|cookie|session(?:id)?|x-api-key)["']?\s*[:=]\s*["']?)[^\s"',;&]{4,}/gi,
   /(mongodb(?:\+srv)?:\/\/[^:\s/]+:)[^@\s]+@/gi,
+  /\bgsk_[A-Za-z0-9_-]{20,}\b/g, // Groq (call speech-to-text / TTS)
+  /\bre_[A-Za-z0-9_-]{20,}\b/g, // Resend
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, // Slack
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, // AWS access key id
+  /\b(?:glpat-|hf_|npm_)[A-Za-z0-9_-]{20,}\b/g, // GitLab / HuggingFace / npm
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,10000}?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, // PEM private keys
 ];
 
 function exactSecrets() {

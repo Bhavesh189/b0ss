@@ -9,8 +9,13 @@ import { errors } from './errors.js';
 
 export function parseLimit(raw, fallback = LIMITS.defaultPageSize) {
   if (raw === undefined || raw === '') return fallback;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1) throw errors.validation('limit must be a positive integer', { field: 'limit' });
+  // Query values arrive as strings; Number() alone would also accept
+  // '0x10', '1e2', true and ['5'] — none of which is a page size a
+  // client meant to send. Only a plain decimal integer counts.
+  const text = typeof raw === 'number' ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
+  if (!/^\d+$/.test(text)) throw errors.validation('limit must be a positive integer', { field: 'limit' });
+  const n = Number(text);
+  if (!Number.isSafeInteger(n) || n < 1) throw errors.validation('limit must be a positive integer', { field: 'limit' });
   return Math.min(n, LIMITS.maxPageSize);
 }
 
@@ -18,13 +23,30 @@ export function encodeCursor(value) {
   return Buffer.from(JSON.stringify(value)).toString('base64url');
 }
 
+const MAX_CURSOR_CHARS = 1024;
+
 export function decodeCursor(cursor) {
   if (!cursor) return null;
+  // A real cursor is a short sort key / position object. Anything huge
+  // or non-string is tampered input, not a page position — reject it
+  // instead of decoding megabytes or coercing objects into comparisons
+  // that silently return the first page (or an empty one).
+  if (typeof cursor !== 'string' || cursor.length > MAX_CURSOR_CHARS) {
+    throw errors.validation('Invalid cursor', { field: 'cursor' });
+  }
   try {
-    return JSON.parse(Buffer.from(String(cursor), 'base64url').toString('utf8'));
+    return JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
   } catch {
     throw errors.validation('Invalid cursor', { field: 'cursor' });
   }
+}
+
+/** Cursor that must decode to a non-negative integer position (or null). */
+export function decodeIndexCursor(cursor) {
+  const value = decodeCursor(cursor);
+  if (value === null) return null;
+  if (!Number.isSafeInteger(value) || value < 0) throw errors.validation('Invalid cursor', { field: 'cursor' });
+  return value;
 }
 
 /**
@@ -33,6 +55,10 @@ export function decodeCursor(cursor) {
  */
 export function pageArray(sorted, { cursor, limit, keyOf, compare }) {
   const after = decodeCursor(cursor);
+  if (after !== null && (typeof after !== 'string' || !after)) {
+    throw errors.validation('Invalid cursor', { field: 'cursor' });
+  }
+  if (!Number.isSafeInteger(limit) || limit < 1) throw errors.validation('limit must be a positive integer', { field: 'limit' });
   let start = 0;
   if (after) {
     start = sorted.findIndex((item) => compare(keyOf(item), after) > 0);
