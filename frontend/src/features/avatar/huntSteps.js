@@ -27,10 +27,13 @@
  * never while the user is reading higher up. Only a genuinely new step
  * while the user is already near the bottom is followed.
  */
-export function shouldFollowSteps({ seen, previousCount, count, distanceFromBottom }) {
-  if (!seen) return false;
-  if (count <= previousCount) return false;
-  return distanceFromBottom < 160;
+export function shouldFollowSteps() {
+  // The panel never scrolls by itself — not on load, refresh, return, a
+  // restored batch, or a live step (Bhavesh, 2026-12-17, after the
+  // near-bottom follow still moved it on hard refresh: a short restored
+  // list measured "near the bottom" after render and got followed).
+  // Avatar, Call and Schedule stay put; the user scrolls when they want.
+  return false;
 }
 
 export const REPLY_STEP = 'Writing the reply';

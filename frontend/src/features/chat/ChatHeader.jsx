@@ -39,7 +39,7 @@ export default function ChatHeader({ chatId, title, canManage = false, spend = n
   const [isSaving, setIsSaving] = useState(false);
 
   const openRename = () => {
-    setDraftTitle(title);
+    setDraftTitle(displayChatTitle(title) ?? '');
     setDialog('rename');
   };
 

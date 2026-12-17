@@ -29,6 +29,9 @@
   padding: var(--space-3) var(--space-4) var(--space-4);
   overflow-x: hidden;
   overflow-y: auto;
+  /* Async sections (scope, scheduled, steps) growing must never shift
+     the panel's scroll position via browser scroll anchoring. */
+  overflow-anchor: none;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
@@ -126,6 +129,7 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   /* reaching the end of the list must not hand the scroll to the page */
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -216,9 +220,6 @@
   white-space: nowrap;
 }
 
-.step-log__end {
-  height: 0;
-}
 
 .step-log__start {
   display: inline-flex;

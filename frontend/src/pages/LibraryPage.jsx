@@ -18,6 +18,7 @@ import { formatRelativeDate } from '../utils/date';
 import { errorMessage } from '../utils/errors';
 import { goToSafeUrl } from '../utils/url';
 import { formatBytes } from '../utils/format';
+import { displayChatTitle } from '../features/chat/chatTitle';
 import './LibraryPage.css';
 
 const SEARCH_DELAY_MS = 300;
@@ -71,7 +72,7 @@ export default function LibraryPage() {
 
   // Files grouped by the hunt that made them (newest group first); uploads last.
   const groups = useMemo(() => {
-    const titles = new Map((chats.items ?? []).map((c) => [c.id, c.title]));
+    const titles = new Map((chats.items ?? []).map((c) => [c.id, displayChatTitle(c.title)]));
     const byKey = new Map();
     for (const file of files.items) {
       const key = file.chatId ? `hunt:${file.chatId}` : file.source === 'agent' ? 'other' : 'uploads';

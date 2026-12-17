@@ -13,6 +13,7 @@ import { shortcutLabel } from '../hooks/useHotkeys';
 import { t } from '../i18n';
 import { formatRelativeDate } from '../utils/date';
 import AccountMenu from './AccountMenu';
+import { displayChatTitle } from '../features/chat/chatTitle';
 import NotificationsBell from './NotificationsBell';
 import {
   EDGE_DRAG_START_PX,
@@ -515,7 +516,7 @@ function RecentHunts({ chats, onClose, searchable = false }) {
           <NavLink to={ROUTES.chat(chat.id)} className="sidebar__hunt" onClick={onClose}>
             {/* Hunts keep running server-side; a pulsing dot marks the live ones */}
             {chat.status === 'running' && <span className="sidebar__hunt-live" role="img" aria-label={t('home.running')} />}
-            <span className="sidebar__hunt-title">{chat.title || t('chat.untitled')}</span>
+            <span className="sidebar__hunt-title">{displayChatTitle(chat.title) || t('chat.untitled')}</span>
             <span className="sidebar__hunt-meta">{formatRelativeDate(chat.updatedAt)}</span>
           </NavLink>
         </li>

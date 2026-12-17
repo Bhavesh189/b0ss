@@ -18,6 +18,7 @@ import { goToSafeUrl } from '../utils/url';
 import { layoutGraph } from '../features/warroom/layout';
 import PlanPanel from '../features/warroom/PlanPanel';
 import { CVSS_METRICS, looseParseVector, parsePartialVector, setMetricInVector, draftReportMarkdown } from '../features/findings/cvss';
+import { displayChatTitle } from '../features/chat/chatTitle';
 import './WarRoomPage.css';
 
 /*
@@ -361,7 +362,7 @@ function HuntTimeline({ nodes }) {
   const [chatId, setChatId] = useState(null);
   const active = chatId ?? huntIds[0] ?? null;
   const steps = useAsync(() => (active ? api.warroom.timeline(active) : Promise.resolve([])), [active]);
-  const titleOf = (id) => (chats.items ?? []).find((c) => c.id === id)?.title || t('library.unknownHunt');
+  const titleOf = (id) => displayChatTitle((chats.items ?? []).find((c) => c.id === id)?.title) || t('library.unknownHunt');
 
   if (!huntIds.length) return <p className="warroom-muted">{t('warRoom.noHunts')}</p>;
   return (
@@ -422,7 +423,7 @@ function AuthzTab({ nodes }) {
     () => (active ? api.findings.authzMatrix(active) : Promise.resolve(null)),
     [active],
   );
-  const titleOf = (id) => (chats.items ?? []).find((c) => c.id === id)?.title || t('library.unknownHunt');
+  const titleOf = (id) => displayChatTitle((chats.items ?? []).find((c) => c.id === id)?.title) || t('library.unknownHunt');
   const rows = matrix.data?.rows ?? [];
   const summary = matrix.data?.summary ?? null;
 

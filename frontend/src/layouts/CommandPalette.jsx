@@ -9,6 +9,7 @@ import { shortcutLabel } from '../hooks/useHotkeys';
 import { t } from '../i18n';
 import './CommandPalette.css';
 import { useCallPath } from '../features/call/callLink';
+import { displayChatTitle } from '../features/chat/chatTitle';
 
 const MAX_HUNT_RESULTS = 8;
 
@@ -66,7 +67,7 @@ export default function CommandPalette({ isOpen, onClose, onOpenShortcuts }) {
                       key={chat.id}
                       value={`${chat.title || t('chat.untitled')} ${chat.id}`}
                       icon="chat"
-                      label={chat.title || t('chat.untitled')}
+                      label={displayChatTitle(chat.title) || t('chat.untitled')}
                       onSelect={go(ROUTES.chat(chat.id))}
                     />
                   ))}

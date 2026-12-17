@@ -19,7 +19,7 @@
   When closed, the edge line on the right edge brings it back. Below 1100px
   the panel is not rendered; the header DP opens <AvatarSheet> instead.
 */
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useMatch } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import Wordmark from '../../components/brand/Wordmark';
@@ -28,7 +28,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { StatusLabel, useAvatarActivity, useAvatarSteps } from '../avatar';
 import { DEFAULT_LABELS } from '../avatar/avatarStore';
-import { shouldFollowSteps, visibleSteps } from '../avatar/huntSteps';
+import { visibleSteps } from '../avatar/huntSteps';
 import HuntTools from './HuntTools';
 import AvatarStage from './AvatarStage';
 import ScheduleMessageDialog from './ScheduleMessage';
@@ -291,30 +291,9 @@ const STEP_STATUS = { active: 'avatarPanel.stepRunning', done: 'avatarPanel.step
 /** Every step of this hunt as a card (oldest first); nothing when there are none yet. */
 export function StepLog() {
   const steps = visibleSteps(useAvatarSteps());
-  const endRef = useRef(null);
-  const last = steps.at(-1);
-  const seenRef = useRef(false);
-  const previousCountRef = useRef(0);
 
-  // The panel must stay fixed on load/refresh/return: restored steps never
-  // scroll it (that was the auto-scroll Bhavesh reported, 2026-12-17 — this
-  // effect used to smooth-scroll the whole panel to the bottom on mount).
-  // Only a new step arriving while the user is already near the bottom is
-  // followed, and only the panel/list itself scrolls, never the page.
-  useEffect(() => {
-    const list = endRef.current?.closest('.avatar-panel__inner') ?? endRef.current?.closest('.step-log');
-    const distanceFromBottom = list ? list.scrollHeight - list.scrollTop - list.clientHeight : Infinity;
-    if (list && shouldFollowSteps({
-      seen: seenRef.current,
-      previousCount: previousCountRef.current,
-      count: steps.length,
-      distanceFromBottom,
-    })) {
-      list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
-    }
-    seenRef.current = true;
-    previousCountRef.current = steps.length;
-  }, [steps.length, last?.status]);
+  // No auto-scroll, ever: restored or live steps must not move the panel
+  // (Bhavesh, 2026-12-17). The list grows downward; the user scrolls.
 
   if (steps.length === 0) return null;
 
@@ -338,7 +317,6 @@ export function StepLog() {
           <span className="visually-hidden">{t(STEP_STATUS[step.status] ?? STEP_STATUS.done)}</span>
         </li>
       ))}
-      <li ref={endRef} className="step-log__end" aria-hidden="true" />
     </ol>
   );
 }
