@@ -92,6 +92,10 @@ export function tailEvents(userId, chatId, afterSeq, onEvent, { intervalMs = 150
     if (stopped) return;
     try {
       const stat = await fsp.stat(log).catch(() => null);
+      // Trim rewrites the log smaller: offset past EOF would freeze the
+      // stream until it regrows past the old size. Restart from 0;
+      // lastDelivered seq dedupe prevents replays.
+      if (stat && stat.size < offset) { offset = 0; buffered = ''; }
       if (stat && stat.size > offset) {
         const handle = await fsp.open(log, 'r');
         const length = stat.size - offset;

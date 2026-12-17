@@ -161,7 +161,10 @@ export async function recordUsage({
       const admin = isAdminUser(user);
       freeTokens = free ? billable : Math.min(billable, await freeRemaining(userId));
       paidTokens = admin ? 0 : billable - freeTokens;
-      if (paidTokens > 0) await User.updateOne({ _id: userId }, { $inc: { credits: -paidTokens } });
+      // Floor at zero: one call bigger than the balance (or parallel
+      // workers passing the pre-check) must not drive credits negative
+      // and silently eat the next top-up.
+      if (paidTokens > 0) await User.updateOne({ _id: userId }, [{ $set: { credits: { $max: [0, { $subtract: [{ $ifNull: ['$credits', 0] }, paidTokens] }] } } }]);
       const inc = { tokens, freeTokens, costUsd: usd, calls: 1 };
       await Promise.all([bump(userId, dayKey(), inc), bump(userId, monthKey(), inc), bump(userId, 'all', inc)]);
     }

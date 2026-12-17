@@ -157,3 +157,23 @@ const oauthStateSchema = new Schema({
 });
 oauthStateSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 export const OAuthState = mongoose.models.OAuthState || mongoose.model('OAuthState', oauthStateSchema);
+
+/**
+ * OAuth token awaiting confirmation by the account that started the flow.
+ * The public callback never stores a token directly: an attacker could
+ * start a flow on their account and send the consent link to a victim,
+ * landing the victim's token in the attacker's account (login CSRF).
+ * The token is stored only when the initiating user confirms from their
+ * own authenticated session.
+ */
+const oauthPendingSchema = new Schema({
+  pendingId: { type: String, required: true, unique: true },
+  userId: { type: Schema.Types.ObjectId, required: true },
+  connectorId: { type: String, required: true },
+  ...encrypted,
+  account: { type: String, default: null },
+  tokenExpiresAt: { type: Date, default: null },
+  pendingExpiresAt: { type: Date, required: true },
+});
+oauthPendingSchema.index({ pendingExpiresAt: 1 }, { expireAfterSeconds: 0 });
+export const OAuthPending = mongoose.models.OAuthPending || mongoose.model('OAuthPending', oauthPendingSchema);

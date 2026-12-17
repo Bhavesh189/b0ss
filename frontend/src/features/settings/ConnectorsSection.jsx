@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import Button from '../../components/Button';
 import Skeleton from '../../components/Skeleton';
 import { ErrorState } from '../../components/StateMessage';
@@ -22,6 +22,29 @@ export default function ConnectorsSection() {
   const run = useSettingsAction();
   const connectors = useAsync(() => api.connectors.list(), []);
   const [busyId, setBusyId] = useState(null);
+  const [params, setParams] = useSearchParams();
+  const confirming = useRef(false);
+
+  // Back from provider consent: the token is parked server-side and only
+  // this authenticated session can confirm it into this account.
+  useEffect(() => {
+    const pending = params.get('pending');
+    const connectorId = params.get('connector');
+    if (!pending || !connectorId || confirming.current) return;
+    confirming.current = true;
+    (async () => {
+      try {
+        await api.connectors.confirm(connectorId, pending);
+        connectors.reload();
+      } catch { /* expired or not this account's link: list stays as-is */ }
+      const next = new URLSearchParams(params);
+      next.delete('pending');
+      next.delete('status');
+      next.delete('connector');
+      setParams(next, { replace: true });
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params]);
 
   const connect = async (connector) => {
     if (connector.kind === 'armory') return navigate(ROUTES.armory);

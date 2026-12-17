@@ -16,7 +16,7 @@ import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { id, encryptJson, decryptJson, randomToken } from '../lib/crypto.js';
 import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
-import { ConnectorToken, OAuthState } from '../db/models/secrets.js';
+import { ConnectorToken, OAuthState, OAuthPending } from '../db/models/secrets.js';
 import { WalletTransaction } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
 import { ArmoryCredential, ArmoryProgram, ArmoryReport, VaultSecret, PlatformLogin } from '../db/models/secrets.js';
@@ -128,7 +128,13 @@ export async function connectConnector(userId, connectorId, { redirectUri }) {
   if (def.availability === 'coming_soon') throw errors.conflict(`${def.name} is not available yet`, 'not_available');
   const provider = OAUTH[connectorId];
   if (!provider || !provider.clientId()) throw errors.conflict(`${def.name} is not configured on this server`, 'not_available');
-  if (!redirectUri || !/^https?:\/\//.test(redirectUri)) throw errors.validation('redirectUri is required', { field: 'redirectUri' });
+  // Open-redirect guard: only the app's own origins may receive the
+  // browser back after consent.
+  let redirectOrigin = null;
+  try { redirectOrigin = new URL(redirectUri).origin; } catch { /* invalid below */ }
+  if (!redirectOrigin || !config.corsOrigins.includes(redirectOrigin)) {
+    throw errors.validation('redirectUri must be an app origin', { field: 'redirectUri' });
+  }
   const state = randomToken(24);
   await OAuthState.create({ state, userId, connectorId, redirectUri, expiresAt: new Date(Date.now() + 10 * 60 * 1000) });
   const url = new URL(provider.authorize);
@@ -153,12 +159,32 @@ export async function handleOAuthCallback(connectorId, { code, state }) {
   const data = await res?.json().catch(() => null);
   const token = data?.access_token;
   if (!token) return fail(connectorId);
+  // Never store directly from the public callback (login CSRF: a consent
+  // link started by an attacker would land the victim's token in the
+  // attacker's account). Park it pending; the initiating user confirms
+  // from their own session and only then is it stored.
+  const pendingId = randomToken(24);
+  await OAuthPending.create({
+    pendingId, userId: saved.userId, connectorId,
+    ...encryptJson({ accessToken: token, refreshToken: data.refresh_token ?? null }),
+    account: data?.account ?? null,
+    tokenExpiresAt: data.expires_in ? new Date(Date.now() + data.expires_in * 1000) : null,
+    pendingExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+  });
+  return `${saved.redirectUri}?connector=${connectorId}&status=pending&pending=${pendingId}`;
+}
+
+export async function confirmConnector(userId, connectorId, { pending }) {
+  const parked = await OAuthPending.findOneAndDelete({
+    pendingId: String(pending ?? ''), userId, connectorId, pendingExpiresAt: { $gt: new Date() },
+  });
+  if (!parked) throw errors.notFound('Pending connector link');
   await ConnectorToken.findOneAndUpdate(
-    { userId: saved.userId, connectorId },
-    { $set: { ...encryptJson({ accessToken: token, refreshToken: data.refresh_token ?? null }), account: data?.account ?? null, status: 'connected', expiresAt: data.expires_in ? new Date(Date.now() + data.expires_in * 1000) : null, connectedAt: new Date() } },
+    { userId, connectorId },
+    { $set: { ciphertext: parked.ciphertext, iv: parked.iv, tag: parked.tag, keyVersion: parked.keyVersion, account: parked.account, status: 'connected', expiresAt: parked.tokenExpiresAt, connectedAt: new Date() } },
     { upsert: true },
   );
-  return `${saved.redirectUri}?connector=${connectorId}&status=connected`;
+  return { status: 'connected' };
 }
 
 export async function disconnectConnector(userId, connectorId) {
@@ -244,6 +270,13 @@ export async function importMemory(userId, buffer) {
  * sessions, wallet/usage history and support tickets (those belong to the account).
  */
 export async function resetData(userId) {
+  // Stop running hunts FIRST: wiping under a live turn let it keep
+  // spending and recreate the wiped data (agent treats a deleted job
+  // row as stopped, and cancelRequested lands before the wipe).
+  await Job.updateMany(
+    { userId, status: { $in: ['queued', 'running', 'waiting', 'paused'] } },
+    { $set: { status: 'cancelled', cancelRequested: true } },
+  ).catch(() => {});
   await wipeUserStorage(userId);
   await Promise.all([
     ArmoryCredential.deleteMany({ userId }),
@@ -260,6 +293,7 @@ export async function resetData(userId) {
     VaultSecret.deleteMany({ userId }),
     PlatformSubmission.deleteMany({ userId }),
     Settings.updateOne({ userId }, { $set: { profile: {} } }),
+    User.updateOne({ _id: userId }, { $set: { avatarKey: null } }), // file wiped; Google photo fallback must engage
   ]);
   logger.info({ userId }, 'user data reset');
 }

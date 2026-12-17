@@ -2514,7 +2514,7 @@ export async function runTurn(job) {
     });
     const freshJobNow = await Job.findById(job._id, { status: 1, cancelRequested: 1, 'payload.pausedByUser': 1 }).lean().catch(() => null);
     const stoppedByUser = tickSup?.control?.state === 'stopped'
-      || freshJobNow?.status === 'cancelled' || freshJobNow?.cancelRequested === true;
+      || !freshJobNow || freshJobNow.status === 'cancelled' || freshJobNow.cancelRequested === true; // deleted row (reset) = stopped
     const pausedByUser = !stoppedByUser && (Boolean(freshJobNow?.payload?.pausedByUser)
       || tickSup?.control?.state === 'paused-by-user');
     // Cumulative envelope (Cycle 16): role spend for the whole hunt
@@ -3110,7 +3110,7 @@ export async function runTurn(job) {
       for (const descriptor of descriptors) {
         // Pause/stop landing mid-loop stops further spawns (Cycle 16).
         const ctl = await Job.findById(job._id, { status: 1, cancelRequested: 1, 'payload.pausedByUser': 1 }).lean().catch(() => null);
-        if (ctl?.status === 'cancelled' || ctl?.cancelRequested || ctl?.payload?.pausedByUser) break;
+        if (!ctl || ctl.status === 'cancelled' || ctl.cancelRequested || ctl.payload?.pausedByUser) break;
         const intent = descriptor.intent;
         const brief = workerBriefForIntent(intent, {
           recovery: decision.recovery, scopeText, programRules,
@@ -3616,7 +3616,7 @@ export async function runTurn(job) {
 
     for (;; steps += 1) {
       const freshJob = await Job.findById(job._id).lean();
-      if (freshJob?.cancelRequested || freshJob?.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+      if (!freshJob || freshJob.cancelRequested || freshJob.status === 'cancelled') throw Object.assign(new Error('cancelled'), { code: 'cancelled' }); // deleted row (reset) = stopped
       if (freshJob?.payload?.pausedByUser) {
         supervisorState.controlState = 'paused-by-user';
         await save().catch(() => {});
@@ -3900,7 +3900,7 @@ export async function runTurn(job) {
         // after the flag lands; settled calls this round are ingested
         // below before the pause/cancel takes effect at the loop top.
         const drainJob = await Job.findById(job._id, { status: 1, cancelRequested: 1, 'payload.pausedByUser': 1 }).lean().catch(() => null);
-        if (drainJob?.status === 'cancelled' || drainJob?.cancelRequested || drainJob?.payload?.pausedByUser) break;
+        if (!drainJob || drainJob.status === 'cancelled' || drainJob.cancelRequested || drainJob.payload?.pausedByUser) break;
         const toolDef = tools.find((t) => t.name === tc.name);
         const args = JSON.parse(tc.arguments || '{}');
         if (toolDef && ACTION_TOOLS.has(tc.name)) {

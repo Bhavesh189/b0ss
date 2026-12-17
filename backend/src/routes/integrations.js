@@ -37,6 +37,12 @@ export function integrationRoutes() {
   }), asyncHandler(async (req, res) => {
     res.json(await integrations.connectConnector(req.userId, req.params.id, req.body));
   }));
+  r.post('/connectors/:id/confirm', requireFullAccount(), validate({
+    params: z.object({ id: z.string().regex(/^[a-z_]+$/) }),
+    body: z.object({ pending: z.string().min(8).max(200) }).strict(),
+  }), asyncHandler(async (req, res) => {
+    res.json(await integrations.confirmConnector(req.userId, req.params.id, req.body));
+  }));
   r.delete('/connectors/:id', validate({ params: z.object({ id: z.string().regex(/^[a-z_]+$/) }) }), asyncHandler(async (req, res) => {
     await integrations.disconnectConnector(req.userId, req.params.id);
     res.status(204).end();
