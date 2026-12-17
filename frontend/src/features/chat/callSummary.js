@@ -6,7 +6,7 @@
   "Call summary · 2:34" marker that expands on click.
 */
 
-const CALL_SUMMARY_RE = /^(?:Call summary|कॉल सारांश)\s*—\s*(\d+:\d{2})\b/;
+const CALL_SUMMARY_RE = /^(?:Call summary|कॉल सारांश)\s*—\s*(\d+:\d{2}(?::\d{2})?)\b/;
 
 /** { duration } when the message is a saved call summary, else null. */
 export function parseCallSummary(content) {

@@ -17,7 +17,7 @@ import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } f
   phase: connecting | listening | thinking | speaking | ended | failed
 */
 // How long a reply waits for its voice before it types out on its own
-const HOLD_FOR_VOICE_MS = 6000;
+const HOLD_FOR_VOICE_MS = 800; // reply text types at once; never blank-wait for voice
 /** One quick typewriter pass for a reply that was never spoken (2–3 s for a long one). */
 const typingPassMs = (text) => Math.min(3000, Math.max(600, String(text).length * 12));
 /**

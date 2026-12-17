@@ -13,7 +13,7 @@ const AUDIO_CHUNK_MS = 250;
 const LEVEL_MS = 50;
 const SPEECH_RATE = 0.97; // a touch slower than default sounds calmer and more human (typewriter uses it too)
 const SPEECH_PITCH = 1; // natural pitch, never shifted
-const SENTENCE_PAUSE_MS = 250; // short breath between sentences
+const SENTENCE_PAUSE_MS = 80; // short breath between sentences
 const VOICES_WAIT_MS = 1200; // voices load asynchronously in Chrome; wait this long at most
 
 const Recognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
@@ -119,7 +119,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let awaitingAudio = null; // { text, lineId }: caption that a server audio frame will voice
       let audioFailed = false; // this line's server audio could not play: the device voice speaks it, later audio frames for the line are ignored
       let audioFailedLineId = null; // the line that failed: only its audio is ignored, the next line plays
-      let lastAudioLineId = null; // the line whose part 0 started speaking last (a later part 0 for it is a continuation, not a new line)
+      let lastAudioLineId = null;
+      const deadLineIds = new Set(); // barged-in lines: later parts never play again // the line whose part 0 started speaking last (a later part 0 for it is a continuation, not a new line)
       const spokenLineTexts = new Map(); // lineId -> caption texts already spoken by the device voice: a re-sent caption never speaks twice, but the rest of a line (a different caption, same lineId) still speaks
       const deviceLineChars = new Map(); // lineId -> chars of the line already handed to the device voice (boundary offset for the rest)
       const deviceSpeechQueue = []; // rest-of-line device speech waiting for the first chunk to finish (pipelined captions arrive while it plays)
@@ -160,7 +161,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
               audioFailed = false; // a new line: its audio is tried again
               audioFailedLineId = null;
             }
-            if (audioFailed) return; // this line's audio failed: the device voice is speaking it
+            if (audioFailed || deadLineIds.has(lineId)) return; // failed/interrupted line: never resurrect
             if (isFirst && lineId !== lastAudioLineId) {
               const { text, lineId: awaited } = awaitingAudio ?? {};
               awaitingAudio = null;
@@ -223,11 +224,12 @@ export function createCallApi(http, { voiceSocketUrl }) {
         },
         onClose: () => {
           ended = true;
+          player.stop(); voice.stop(); modelVoice.stop();
           stopListening();
           engine.releaseAfterCall();
           if (!endedByAgent) onEvent({ type: 'ended' });
         },
-        onError: () => onEvent({ type: 'error', error: { code: 'network' } }),
+        onError: () => { player.stop(); voice.stop(); modelVoice.stop(); onEvent({ type: 'error', error: { code: 'network' } }); },
       });
       socket.send({ type: 'auth', token: tokenStore.get(), caps: ['playback', 'eot'] });
 
@@ -345,7 +347,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       /** The user talks over B0SS: silence it at once and listen. */
       function bargeIn() {
-        if (!speaking) return;
+        if (speaking?.lineId) deadLineIds.add(speaking.lineId);
+        if (!speaking) { socket.send({ type: 'barge_in' }); return; }
         player.stop();
         voice.stop();
         modelVoice.stop();
