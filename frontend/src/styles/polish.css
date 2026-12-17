@@ -51,7 +51,7 @@
 /* --- buttons + icon buttons ---------------------------------------------- */
 
 :root .button {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   transition:
     background-color var(--duration-fast) ease,
     border-color var(--duration-fast) ease,
@@ -92,7 +92,7 @@
 /* --- fields ---------------------------------------------------------------- */
 
 :root .input {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   transition: border-color var(--duration-fast) ease, box-shadow var(--duration-base) ease, background-color var(--duration-fast) ease;
 }
 
@@ -113,28 +113,28 @@
 }
 
 :root .menu__popover {
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 5px;
 }
 
 :root .menu__item {
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 
 :root .sidebar__flyout {
-  border-radius: 16px;
+  border-radius: var(--radius-xl);
 }
 
 :root .palette__panel {
-  border-radius: 18px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--shadow-lg), var(--edge-hi);
 }
 
 /* --- modals ---------------------------------------------------------------- */
 
 :root .modal__panel {
-  border-radius: 20px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--shadow-lg), var(--edge-hi);
 }
 
@@ -146,7 +146,7 @@
 /* --- toasts ---------------------------------------------------------------- */
 
 :root .toast {
-  border-radius: 14px !important;
+  border-radius: var(--radius-lg) !important;
   border: 1px solid var(--glass-border) !important;
   background: var(--glass-bg) !important;
   color: var(--text) !important;
@@ -159,7 +159,7 @@
 /* --- composer -------------------------------------------------------------- */
 
 :root .composer__box {
-  border-radius: 22px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--lift), var(--edge-hi);
   transition: border-color var(--duration-base) ease, box-shadow var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
 }
@@ -170,7 +170,7 @@
 
 @media (max-width: 760px) {
   :root .composer__box {
-    border-radius: 20px;
+    border-radius: var(--radius-xl);
   }
 }
 
@@ -185,14 +185,14 @@
 :root .approval-card,
 :root .secure-card,
 :root .google-gate {
-  border-radius: 16px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--lift), var(--edge-hi);
 }
 
 /* --- home starters + recent ----------------------------------------------- */
 
 :root .starter {
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--edge-hi);
   transition:
     border-color var(--duration-fast) ease,
@@ -206,7 +206,7 @@
 }
 
 :root .recent-hunt {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   padding-inline: 8px;
   transition: background-color var(--duration-fast) ease;
 }
@@ -232,7 +232,7 @@
 :root .usage-view__summary,
 :root .trust-notice,
 :root .help-center {
-  border-radius: 16px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--edge-hi);
 }
 
@@ -263,7 +263,7 @@
 
 :root .topup__pack,
 :root .mode-card {
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
 }
 
 :root .theme-swatch:active,
@@ -273,13 +273,13 @@
 }
 
 :root .settings-nav__link {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 
 :root .data-table-wrap,
 :root .scope-table-wrap {
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
 }
 
 /* Numbers in stats line up and read as data */
@@ -337,7 +337,7 @@
 }
 
 :root .warroom-detail {
-  border-radius: 16px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--lift), var(--edge-hi);
 }
 
@@ -366,13 +366,13 @@
 /* --- avatar panel + sheet ------------------------------------------------- */
 
 :root .avatar-sheet__panel {
-  border-radius: 24px 24px 0 0;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
   box-shadow: var(--shadow-lg), var(--edge-hi);
 }
 
 @media (min-width: 600px) {
   :root .avatar-sheet__panel {
-    border-radius: 24px;
+    border-radius: var(--radius-xl);
     bottom: 12px;
   }
 }
@@ -390,19 +390,19 @@
 }
 
 :root .call-chat {
-  border-radius: 18px;
+  border-radius: var(--radius-xl);
 }
 
 /* --- auth ----------------------------------------------------------------- */
 
 :root .auth__card {
-  border-radius: 22px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--shadow-lg), var(--edge-hi);
 }
 
 @media (max-width: 480px) {
   :root .auth__card {
-    border-radius: 18px;
+    border-radius: var(--radius-xl);
   }
 }
 
@@ -425,7 +425,7 @@
 /* --- skeletons: a calm shimmer ------------------------------------------- */
 
 :root .skeleton {
-  border-radius: 8px;
+  border-radius: var(--radius-md);
 }
 
 /* --- motion off ----------------------------------------------------------- */
