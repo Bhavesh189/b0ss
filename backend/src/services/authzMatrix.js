@@ -31,6 +31,7 @@ import { canonicalizeTarget, hashValue, templatePath } from './huntGraph.js';
 import { errors } from '../lib/errors.js';
 import { redactSecrets } from '../lib/redact.js';
 import { frameUntrusted } from '../lib/untrusted.js';
+import { ensureJars, jarMetaSummaries } from './sessionJars.js';
 import {
   clearUnadmitted, concreteReason, recordPlanDropped, recordUnadmitted,
 } from './huntPlan.js';
@@ -118,6 +119,7 @@ export function ensureAuthz(graph) {
   if (!a.actors || typeof a.actors !== 'object') a.actors = {};
   if (!a.resources || typeof a.resources !== 'object') a.resources = {};
   if (!a.cells || typeof a.cells !== 'object') a.cells = {};
+  ensureJars(a); // per-actor session jars (sealed values, redacted meta)
   return a;
 }
 
@@ -860,6 +862,8 @@ export function authzSummary(graph, { now = Date.now() } = {}) {
   return {
     ...counts,
     actors: AUTHZ_ACTORS.filter((a) => authz.actors[a]).map((a) => publicActor(authz.actors[a])),
+    // Session jars: redacted metadata only (names/domains/counts/epoch).
+    sessions: jarMetaSummaries(authz),
     next: authzNext(graph, { limit: 3, now }),
   };
 }
@@ -871,6 +875,9 @@ export function authzBrief(graph, { now = Date.now() } = {}) {
   const lines = [
     `Authz matrix: resources=${summary.resources} allowed=${summary.allowed} denied=${summary.denied} leak=${summary.leak} (unverified) suspected=${summary.suspected} unknown=${summary.unknown} stale=${summary.stale} closed=${summary.closed}`,
   ];
+  const jarLine = (summary.sessions ?? []).filter((j) => j.cookies > 0)
+    .map((j) => `${j.actor}:${j.cookies} cookie(s) [${j.names.join(',')}]`).join(' · ');
+  if (jarLine) lines.push(`Session jars: ${jarLine} (values sealed, never shown)`);
   if (summary.next.length) {
     lines.push(`Authz next: ${summary.next.map((n) => `${n.method} ${n.host}${n.pathTemplate} [${n.actor}:${n.state}${n.stale ? ',stale' : ''}]`).join(' · ')}`);
   }

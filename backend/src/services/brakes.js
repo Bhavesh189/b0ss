@@ -652,11 +652,17 @@ function headerValue(headers, name) {
  * `assertScope(url, method)` throws when out of scope (scope.js assertInScope bound
  * to user/chat, or evaluateScope-based). A redirect out of scope is refused
  * BEFORE the request is made — the target never sees it.
+ * Session jars: `headersForHop(url, headers)` may rewrite headers per hop
+ * AFTER the scope check (jar Cookie for exactly this hop's URL; a throw
+ * fails closed before the request). `onHopResponse(url, res)` observes
+ * each scope-checked hop's response (Set-Cookie capture); its errors are
+ * counted in `captureErrors`, never losing the response itself.
  */
 export async function scopeCheckedFetch(rawUrl, {
   method = 'GET', headers = {}, body = undefined,
   assertScope, transport, governor = null, denyRules = [], maxRedirects = 5,
   backoffStatuses = [429, 403, 503], captureRefusedRedirect = false,
+  headersForHop = null, onHopResponse = null,
 } = {}) {
   if (typeof assertScope !== 'function') throw errors.validation('scopeCheckedFetch needs an assertScope(url) function');
   if (typeof transport !== 'function') throw errors.validation('scopeCheckedFetch needs a transport(url, opts) function');
@@ -670,6 +676,7 @@ export async function scopeCheckedFetch(rawUrl, {
   let currentBody = body;
   let currentHeaders = { ...(headers ?? {}) };
   const hops = [];
+  let captureErrors = 0;
   let lastResponse = null;
   for (let hop = 0; ; hop += 1) {
     if (!['http:', 'https:'].includes(url.protocol)) {
@@ -686,7 +693,7 @@ export async function scopeCheckedFetch(rawUrl, {
       // artefact. Opt-in callers get it back as a terminal response
       // (never fetched); everyone else keeps the throw.
       if (captureRefusedRedirect && hop > 0 && lastResponse) {
-        return { ...lastResponse, hops, redirectRefused: { to: url.toString(), reason: err?.message ?? 'out of scope' } };
+        return { ...lastResponse, hops, captureErrors, redirectRefused: { to: url.toString(), reason: err?.message ?? 'out of scope' } };
       }
       throw err;
     }
@@ -701,8 +708,12 @@ export async function scopeCheckedFetch(rawUrl, {
         throw err;
       }
     }
+    if (headersForHop) currentHeaders = headersForHop(url.toString(), currentHeaders);
     const startedAt = Date.now();
     const res = await transport(url.toString(), { method: currentMethod, headers: currentHeaders, body: currentBody, redirect: 'manual' });
+    if (onHopResponse) {
+      try { onHopResponse(url.toString(), res); } catch { captureErrors += 1; }
+    }
     const timingMs = Date.now() - startedAt; // time-based probes need this
     const status = res?.status ?? 0;
     if (governor && backoffStatuses.includes(status)) {
@@ -717,10 +728,10 @@ export async function scopeCheckedFetch(rawUrl, {
     hops.push({ url: url.toString(), status, timingMs, ...(location ? { location } : {}) });
     lastResponse = { status, headers: res?.headers ?? {}, body: res?.body ?? res?.text ?? '', finalUrl: url.toString(), timingMs };
     if (!REDIRECT_STATUSES.has(status) || !location) {
-      return { ...lastResponse, hops };
+      return { ...lastResponse, hops, captureErrors };
     }
     // maxRedirects 0 = manual mode: return the redirect itself as proof.
-    if (maxRedirects === 0) return { ...lastResponse, hops };
+    if (maxRedirects === 0) return { ...lastResponse, hops, captureErrors };
     if (hop >= maxRedirects) throw errors.validation('Too many redirects', { field: 'url' });
     const next = new URL(location, url);
     currentHeaders = headersForRedirect(currentHeaders, url, next);

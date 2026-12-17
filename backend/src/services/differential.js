@@ -11,6 +11,13 @@
  *
  * Actor credentials (headers) are used for the replay and then dropped:
  * evidence capture redacts them, and the return value carries labels only.
+ * Session cookies persist per actor in sealed jars (sessionJars.js):
+ * Set-Cookie is captured from every scope-checked hop, replayed under
+ * domain/path/secure/expiry rules, and never crosses actors — unauth
+ * never carries an auth cookie. An explicit Cookie header seeds that
+ * actor's jar once (host-only); the server-rotated jar value then wins
+ * over a stale pasted header until freshSession / a credential-epoch
+ * change (re-login) clears the jar.
  *
  * Integration contract for the agent loop (worker 2):
  *   const out = await runDifferential(userId, chatId, {
@@ -29,6 +36,10 @@ import {
   hasAuthHeaders, inferFunctionKind, normalizeAuthzActor, objectSlotFor,
   recordObservationIn, registerActorIn, stripAuthHeaders, upsertResourceIn,
 } from './authzMatrix.js';
+import {
+  CookieJar, applyCaptureEvents, headersWithJar, loadJarsIn, saveJarsIn,
+  sharedAuthCookieNames,
+} from './sessionJars.js';
 
 const SENSITIVE_KEY_RE = /(password|secret|token|api[_-]?key|authorization|cookie|session|otp)/i;
 const VOLATILE_KEY_RE = /^(timestamp|time|date|request[_-]?id|trace[_-]?id|nonce|csrf.*|.*_at)$/i;
@@ -221,6 +232,7 @@ export async function runDifferential(userId, chatId, {
       headers: actor.headers ?? {},
       vaultRef: actor.vaultRef ?? null,
       authKind: actor.authKind ?? (actor.vaultRef ? 'vault' : (Object.keys(actor.headers ?? {}).length ? 'headers' : null)),
+      freshSession: actor.freshSession === true,
     };
   });
   if (actorList.length < 2) throw errors.validation('A differential test needs at least two actors (e.g. A and B)');
@@ -237,6 +249,7 @@ export async function runDifferential(userId, chatId, {
   // declared state, and check the fresh-cell cache.
   let resourceKey = null;
   let cached = null;
+  let jars = null; // per-actor session jars (in-memory; sealed at rest)
   if (recordGraph && chatId) {
     const pre = await withHuntGraph(userId, chatId, (graph) => {
       for (const actor of actorList) {
@@ -250,7 +263,10 @@ export async function runDifferential(userId, chatId, {
         url, method, ownerActor, sensitivity, functionKind, objectParam,
         source: 'differential',
       });
-      if (!resource) return { resourceKey: null, cached: null };
+      if (!resource) {
+        const loaded = loadJarsIn(ensureAuthz(graph));
+        return { resourceKey: null, cached: null, jars: loaded };
+      }
       const guardOk = confirmOwnObject === true && resource.declared
         && resource.sensitivity === 'private'
         && (resource.ownerActor === 'A' || resource.ownerActor === 'B');
@@ -260,7 +276,7 @@ export async function runDifferential(userId, chatId, {
         );
       }
       let hit = null;
-      if (!force) {
+      if (!force && !actorList.some((a) => a.freshSession)) {
         const authz = ensureAuthz(graph);
         const cells = orderedActors.map((a) => authz.cells[`${resource.key}|${a.label}`]);
         if (cells.every((c) => cellIsFresh(graph, c))) {
@@ -274,10 +290,26 @@ export async function runDifferential(userId, chatId, {
           };
         }
       }
-      return { resourceKey: resource.key, cached: hit };
+      // Session jars: epoch-synced load (re-login clears), explicit
+      // Cookie headers seed A/B once, freshSession clears + reseeds.
+      const authz = ensureAuthz(graph);
+      const loaded = loadJarsIn(authz);
+      for (const actor of actorList) {
+        if (actor.freshSession) loaded[actor.label].clear();
+        const explicitCookie = Object.entries(actor.headers ?? {})
+          .find(([k]) => k.toLowerCase() === 'cookie')?.[1]
+          ?? Object.entries(request.headers ?? {})
+            .find(([k]) => k.toLowerCase() === 'cookie')?.[1];
+        if (explicitCookie && actor.label !== 'unauth') {
+          loaded[actor.label].seedFromCookieHeader(url, explicitCookie);
+        }
+      }
+      saveJarsIn(authz, loaded);
+      return { resourceKey: resource.key, cached: hit, jars: loaded };
     });
     resourceKey = pre.resourceKey;
     cached = pre.cached;
+    jars = pre.jars;
   } else if (STATE_CHANGING.has(method)) {
     const guardOk = confirmOwnObject === true && sensitivity === 'private' && declaredOwner;
     if (!guardOk) {
@@ -298,6 +330,7 @@ export async function runDifferential(userId, chatId, {
       hints: hintsFor(comparisons, results),
       evidenceRefs: results.map((r) => r.evidenceRef).filter(Boolean),
       warnings, cached: true, requestsMade: 0,
+      sessions: jars ? Object.values(jars).map((j) => j.summary()) : [],
       authz: { resourceKey, resource: cached.resource, cells: cached.cells, summary: cached.summary, unverified: true },
     };
   }
@@ -309,6 +342,24 @@ export async function runDifferential(userId, chatId, {
     scopeCheck ??= (target, hopMethod) => scope.assertInScope(userId, target, { chatId, method: hopMethod ?? method });
     send ??= (target, opts) => scope.rawHttpTransport(target, opts);
   }
+  if (!jars) {
+    jars = Object.fromEntries(['unauth', 'A', 'B'].map((label) => [label, new CookieJar(label)]));
+    for (const actor of actorList) {
+      const explicitCookie = Object.entries(actor.headers ?? {})
+        .find(([k]) => k.toLowerCase() === 'cookie')?.[1]
+        ?? Object.entries(request.headers ?? {})
+          .find(([k]) => k.toLowerCase() === 'cookie')?.[1];
+      if (explicitCookie && actor.label !== 'unauth') {
+        jars[actor.label].seedFromCookieHeader(url, explicitCookie);
+      }
+    }
+  }
+  const sharedAuth = sharedAuthCookieNames(jars);
+  if (sharedAuth.length) {
+    warnings.push(`shared-session: A and B jars hold the same auth cookie value (${sharedAuth.join(', ')}) — they may be the same session; differential results are meaningless until B logs in separately (freshSession)`);
+  }
+  const captureEvents = { unauth: [], A: [], B: [] };
+  const captureLive = { unauth: { stored: [], deleted: [], refused: [] }, A: { stored: [], deleted: [], refused: [] }, B: { stored: [], deleted: [], refused: [] } };
   const activeGovernor = governor ?? new NoiseGovernor();
   const family = normalizeRiskFamily(riskFamily) ?? 'access-control';
 
@@ -317,12 +368,35 @@ export async function runDifferential(userId, chatId, {
   for (const actor of orderedActors) {
     let headers = { ...(request.headers ?? {}), ...actor.headers };
     if (actor.label === 'unauth') headers = stripAuthHeaders(headers);
+    // The jar owns the Cookie header from here: explicit cookies entered
+    // via the host-only seed, so nothing pasted can leak cross-host.
+    const jar = jars[actor.label];
+    const sentCookieNames = new Set();
+    let firstHopHeaders = null;
     try {
       const res = await scopeCheckedFetch(url, {
         method, headers, body: request.body,
         assertScope: scopeCheck, transport: send, governor: activeGovernor,
         backoffStatuses: [429, 503],
+        headersForHop: (hopUrl, hopHeaders) => {
+          for (const name of jar.cookieNamesFor(hopUrl)) sentCookieNames.add(name);
+          const out = headersWithJar(jar, hopUrl, hopHeaders);
+          if (!firstHopHeaders) firstHopHeaders = out;
+          return out;
+        },
+        onHopResponse: (hopUrl, hopRes) => {
+          // Hop already passed assertScope inside scopeCheckedFetch.
+          captureEvents[actor.label].push({ url: hopUrl, headers: hopRes?.headers ?? {} });
+          // Apply immediately so a login redirect's next hop already
+          // carries the rotated session cookie (browser behaviour).
+          const applied = applyCaptureEvents(jars, actor.label,
+            [{ url: hopUrl, headers: hopRes?.headers ?? {} }]);
+          captureLive[actor.label].stored.push(...applied.stored);
+          captureLive[actor.label].deleted.push(...applied.deleted);
+          captureLive[actor.label].refused.push(...applied.refused);
+        },
       });
+      headers = firstHopHeaders ?? headersWithJar(jar, url, headers);
       const body = bodyTextOf(res);
       const ref = captureEvidence
         ? await captureHttpEvidence(userId, chatId, {
@@ -336,6 +410,11 @@ export async function runDifferential(userId, chatId, {
         label: actor.label, status: res.status, finalUrl: res.finalUrl,
         bodyLength: body.length, body, evidenceRef: ref, error: null,
         errorKind,
+        session: {
+          sentCookieNames: [...sentCookieNames],
+          jarCookies: jar.summary().cookies,
+          jarCookieNames: jar.summary().names,
+        },
       });
     } catch (err) {
       const errorKind = errorKindFor(err);
@@ -354,9 +433,33 @@ export async function runDifferential(userId, chatId, {
   const hints = hintsFor(comparisons, results);
   const cmpByActor = Object.fromEntries(comparisons.map((c) => [c.other, c]));
 
+  // Capture summary (names/reasons only) from the in-memory application;
+  // persistence below re-applies events onto the stored jars.
+  const captureSummary = {};
+  for (const actor of orderedActors) {
+    const live = captureLive[actor.label];
+    captureSummary[actor.label] = {
+      stored: [...new Set(live.stored)], deleted: [...new Set(live.deleted)], refused: live.refused,
+    };
+  }
   let authzOut = null;
   if (recordGraph && chatId) {
     authzOut = await withHuntGraph(userId, chatId, (graph) => {
+      // Persist session jars: reload stored jars (epoch-synced — a
+      // credential change mid-run drops this run's captures), then
+      // re-apply the scope-checked hop events in order.
+      const authz = ensureAuthz(graph);
+      const storedJars = loadJarsIn(authz);
+      for (const actor of orderedActors) {
+        if (storedJars[actor.label].epoch === jars[actor.label].epoch) {
+          captureSummary[actor.label] = applyCaptureEvents(
+            storedJars, actor.label, captureEvents[actor.label]);
+        } else {
+          captureSummary[actor.label] = { stored: [], deleted: [], refused: [{ name: null, reason: 'epoch-changed' }] };
+        }
+      }
+      saveJarsIn(authz, storedJars);
+      jars = storedJars;
       const resource = resourceKey
         ? ensureAuthz(graph).resources[resourceKey]
         : upsertResourceIn(graph, { url, method, ownerActor, sensitivity, functionKind, objectParam, source: 'differential' });
@@ -418,6 +521,18 @@ export async function runDifferential(userId, chatId, {
     }).catch(() => null);
   }
 
+  for (const [label, summary] of Object.entries(captureSummary)) {
+    for (const refused of summary.refused ?? []) {
+      if (refused.reason === 'unauth-auth-cookie' || refused.reason === 'matches-auth-session-value') {
+        warnings.push(`session-jar: ${label} jar refused auth cookie ${refused.name ?? ''} (${refused.reason}) — unauth stays unauthenticated; label the login as A or B to keep its session`);
+      }
+    }
+  }
+  const sharedAfter = sharedAuthCookieNames(jars);
+  if (sharedAfter.length && !sharedAuth.length) {
+    warnings.push(`shared-session: A and B jars now hold the same auth cookie value (${sharedAfter.join(', ')}) — B may have logged in as A; re-login B with freshSession`);
+  }
+
   // Scope refusal throws — it is not a denied cell and not a hint.
   if (scopeError) throw scopeError;
 
@@ -432,6 +547,8 @@ export async function runDifferential(userId, chatId, {
     warnings,
     cached: false,
     requestsMade: results.length,
+    sessions: Object.values(jars).map((j) => j.summary()),
+    sessionCapture: captureSummary,
     ...(authzOut ? { authz: authzOut } : {}),
   };
 }

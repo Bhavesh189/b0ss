@@ -49,6 +49,11 @@ import {
   BLOCKED_REASONS,
 } from './huntBrowse.js';
 import {
+  applyCaptureEvents, headersWithJar, loadJarsIn, saveJarsIn,
+  syncJarEpochIn,
+} from './sessionJars.js';
+import { ensureAuthz } from './authzMatrix.js';
+import {
   applyLogicBlindOutcomeIn, closeLogicCasesIn, declareWorkflowIn,
   deriveLogicFromBrowseIn, publicLogicView, recordLogicRunIn, runLogicCase,
   WORKFLOW_KINDS, CLOSE_BASES,
@@ -585,11 +590,12 @@ export function buildTools(ctx) {
           body: str('Request body for POST/PUT/PATCH'),
           vaultRef: str('Optional "vault:<id>" reference: a secret the user supplied via a Secure Vault card, sent as the Authorization header'),
           followRedirects: { type: 'boolean', description: 'Default true. Set false to get the redirect response itself (status + Location) — how open-redirect is proven; a redirect out of scope is returned as evidence, never fetched.' },
-          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Which test account this fetch acts as (default: inferred — A when credentials are sent, else unauth). Set B when fetching with account B credentials so the evidence artefact is bound to B for verify_finding blind checks.' },
+          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Which test account this fetch acts as (default: inferred — A when credentials are sent, else unauth). Set B when fetching with account B credentials so the evidence artefact is bound to B for verify_finding blind checks. SESSION JARS: Set-Cookie from in-scope responses is captured into this actor\'s sealed jar and replayed automatically (domain/path/secure rules) on later http_fetch/differential_test calls as the same actor — log in once as A (and separately as B), then stop pasting Cookie headers. Unauth never carries an auth cookie.' },
+          freshSession: { type: 'boolean', description: 'Clear this actor\'s session jar before the fetch (re-login: old session cookies are dropped, then this response\'s Set-Cookie starts a fresh jar)' },
         },
         ['url'],
       ),
-      async ({ url, method = 'GET', headers = {}, body, vaultRef, actor, followRedirects = true }) => {
+      async ({ url, method = 'GET', headers = {}, body, vaultRef, actor, followRedirects = true, freshSession = false }) => {
         const explicitActor = actor != null && String(actor).trim() !== '' ? normalizeActor(actor) : null;
         if (actor != null && String(actor).trim() !== '' && !explicitActor) {
           throw errors.validation('actor must be unauth, A or B', { field: 'actor' });
@@ -605,6 +611,28 @@ export function buildTools(ctx) {
         // redirect hop, and the noise governor brakes per hop (429/503
         // backoff; a 403 is an authz/WAF answer to read, not a brake signal).
         const runtime = huntRuntimeFor(userId, chatId, ctx);
+        const jarActor = explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth');
+        // Session jar for this actor (sealed at rest, names-only in
+        // results). Explicit Cookie seeds A/B once; jar rotation wins.
+        let jars = null;
+        const captureEvents = [];
+        const captureLive = { stored: [], deleted: [], refused: [] };
+        const sentCookieNames = new Set();
+        let firstSentCookie = undefined;
+        if (chatId) {
+          jars = await withHuntGraph(userId, chatId, (graph) => {
+            const authz = ensureAuthz(graph);
+            const loaded = loadJarsIn(authz);
+            if (freshSession) loaded[jarActor].clear();
+            const explicitCookie = Object.entries(headers ?? {})
+              .find(([k]) => k.toLowerCase() === 'cookie')?.[1];
+            if (explicitCookie && jarActor !== 'unauth') {
+              loaded[jarActor].seedFromCookieHeader(url, explicitCookie);
+            }
+            saveJarsIn(authz, loaded);
+            return loaded;
+          }).catch(() => null);
+        }
         const fetchOnce = () => scopeCheckedFetch(url, {
           method: verb,
           headers: finalHeaders,
@@ -615,6 +643,22 @@ export function buildTools(ctx) {
           backoffStatuses: [429, 503],
           maxRedirects: followRedirects === false ? 0 : 5,
           captureRefusedRedirect: true,
+          ...(jars ? {
+            headersForHop: (hopUrl, hopHeaders) => {
+              for (const name of jars[jarActor].cookieNamesFor(hopUrl)) sentCookieNames.add(name);
+              const out = headersWithJar(jars[jarActor], hopUrl, hopHeaders);
+              if (firstSentCookie === undefined) firstSentCookie = out.Cookie ?? null;
+              return out;
+            },
+            onHopResponse: (hopUrl, hopRes) => {
+              captureEvents.push({ url: hopUrl, headers: hopRes?.headers ?? {} });
+              const applied = applyCaptureEvents(jars, jarActor,
+                [{ url: hopUrl, headers: hopRes?.headers ?? {} }]);
+              captureLive.stored.push(...applied.stored);
+              captureLive.deleted.push(...applied.deleted);
+              captureLive.refused.push(...applied.refused);
+            },
+          } : {}),
         });
         let res;
         try {
@@ -625,7 +669,28 @@ export function buildTools(ctx) {
           if (err?.governorReason === 'rate' && err.retryAfterMs <= 3000) {
             await new Promise((r) => setTimeout(r, err.retryAfterMs));
             res = await fetchOnce();
-          } else throw err;
+          } else {
+            await persistJarCapture();
+            throw err;
+          }
+        }
+        await persistJarCapture();
+        async function persistJarCapture() {
+          if (!chatId || !jars || !captureEvents.length) return;
+          await withHuntGraph(userId, chatId, (graph) => {
+            const authz = ensureAuthz(graph);
+            const stored = loadJarsIn(authz);
+            if (stored[jarActor].epoch === jars[jarActor].epoch) {
+              applyCaptureEvents(stored, jarActor, captureEvents);
+              saveJarsIn(authz, stored);
+              jars = stored;
+            }
+          }).catch(() => null);
+        }
+        if (jars) {
+          // Evidence/echo reflect what the jar actually sent (redacted).
+          if (firstSentCookie) finalHeaders.Cookie = firstSentCookie;
+          else delete finalHeaders.Cookie;
         }
         const text = typeof res.body === 'string' ? res.body : String(res.body ?? '');
         // Capture redacted evidence for every fetch: the artefact a finding
@@ -635,7 +700,7 @@ export function buildTools(ctx) {
               request: { method: verb, url, headers: finalHeaders, body: body ?? '' },
               response: { status: res.status, headers: res.headers, body: text },
               tool: 'http_fetch',
-              actor: explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth'),
+              actor: jarActor,
             }).catch(() => null)
           : null;
         // Echo the request next to the response, so the agent can reason
@@ -644,7 +709,9 @@ export function buildTools(ctx) {
         // query secrets and body secrets never echo back.
         const sentHeaders = redactHeadersForLog(finalHeaders);
         return {
-          ok: res.status < 400,
+          // A refused out-of-scope redirect is proof, not success.
+          ok: res.status < 400 && !res.redirectRefused,
+          ...(res.redirectRefused ? { error: res.redirectRefused.reason } : {}),
           status: res.status,
           headers: redactHeadersForLog(res.headers),
           body: text.slice(0, 20000),
@@ -654,7 +721,15 @@ export function buildTools(ctx) {
           timingMs: res.timingMs,
           ...(res.redirectRefused ? { redirectRefused: { to: redactUrl(res.redirectRefused.to), reason: res.redirectRefused.reason } } : {}),
           ...(evidence ? { evidenceRef: evidence } : {}),
-          actor: explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth'),
+          actor: jarActor,
+          ...(jars ? {
+            session: {
+              ...jars[jarActor].summary(),
+              sentCookieNames: [...sentCookieNames],
+              capturedCookieNames: [...new Set(captureLive.stored)],
+              refusedCookies: captureLive.refused,
+            },
+          } : {}),
           request: redactForLog({ method: verb, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) }),
         };
       },
@@ -1208,7 +1283,7 @@ export function buildTools(ctx) {
 
     tool(
       'differential_test',
-      'A/B differential test: replay the SAME request as unauth / account A / account B and compare status + body in code (broken access control shows up when B or nobody gets what only A should get). Each actor response is captured as redacted evidence; hints are NOT findings — confirm with verify_finding (evidenceRefs + bound retest + blind treatment/control check). Pass per-actor headers or a vaultRef for A/B, and declare ownerActor/sensitivity so the authz matrix can judge leak vs allowed (undeclared = suspected at most). Unauth always strips auth headers. PUT/PATCH/DELETE need confirmOwnObject + declared private owner. In-scope targets only, every redirect hop scope-checked, noise-governed.',
+      'A/B differential test: replay the SAME request as unauth / account A / account B and compare status + body in code (broken access control shows up when B or nobody gets what only A should get). Each actor response is captured as redacted evidence; hints are NOT findings — confirm with verify_finding (evidenceRefs + bound retest + blind treatment/control check). Pass per-actor headers or a vaultRef for A/B, and declare ownerActor/sensitivity so the authz matrix can judge leak vs allowed (undeclared = suspected at most). Unauth always strips auth headers and never carries an auth cookie. SESSION JARS: each actor replays its own sealed jar (captured from in-scope Set-Cookie via http_fetch login or earlier differential runs, domain/path/secure/expiry rules, no cross-actor leakage) — after logging in as A/B via http_fetch you do not need to paste Cookie headers here; an explicit Cookie seeds the jar once and server rotation then wins (freshSession per actor = re-login). PUT/PATCH/DELETE need confirmOwnObject + declared private owner. In-scope targets only, every redirect hop scope-checked, noise-governed.',
       obj(
         {
           url: str('Full in-scope URL to replay'),
@@ -1225,6 +1300,7 @@ export function buildTools(ctx) {
                 label: { type: 'string', enum: ['unauth', 'A', 'B'] },
                 headers: { type: 'object' },
                 vaultRef: str('Optional "vault:<id>" secret sent as Authorization for this actor'),
+                freshSession: { type: 'boolean', description: 'Clear this actor session jar before replay (re-login); explicit Cookie header then reseeds it' },
               },
               required: ['label'],
               additionalProperties: false,
@@ -1324,22 +1400,28 @@ export function buildTools(ctx) {
           }
           if (args.action === 'register') {
             if (!args.actorLabel) return { ok: false, code: 'validation', error: 'register needs actorLabel (unauth, A, B or admin).' };
-            const actor = await withHuntGraph(userId, chatId, (graph) => registerActorIn(graph, {
-              label: args.actorLabel, vaultRef: args.vaultRef ?? null,
-              authKind: args.vaultRef ? 'vault' : (args.actorLabel === 'unauth' ? 'none' : 'headers'),
-              host: args.url ? hostOf(args.url) : null,
-            }));
-            return { ok: true, actor, note: 'Credential provenance registered (vaultRef stored internally only). A changed vaultRef increments the credential epoch and stales that actor cells.' };
+            const actor = await withHuntGraph(userId, chatId, (graph) => {
+              const registered = registerActorIn(graph, {
+                label: args.actorLabel, vaultRef: args.vaultRef ?? null,
+                authKind: args.vaultRef ? 'vault' : (args.actorLabel === 'unauth' ? 'none' : 'headers'),
+                host: args.url ? hostOf(args.url) : null,
+              });
+              // Re-login (epoch bump) invalidates the old session jar now.
+              syncJarEpochIn(ensureAuthz(graph), args.actorLabel, registered.credentialEpoch);
+              return registered;
+            });
+            return { ok: true, actor, note: 'Credential provenance registered (vaultRef stored internally only). A changed vaultRef increments the credential epoch, stales that actor cells and clears its session jar (re-login).' };
           }
           if (args.action === 'declare') {
             if (!args.url) return { ok: false, code: 'validation', error: 'declare needs the resource url.' };
             await assertInScope(userId, args.url, { chatId, method: String(args.method ?? 'GET').toUpperCase() });
             const out = await withHuntGraph(userId, chatId, (graph) => {
               if (args.actorLabel) {
-                registerActorIn(graph, {
+                const registered = registerActorIn(graph, {
                   label: args.actorLabel, vaultRef: args.vaultRef ?? null,
                   authKind: args.vaultRef ? 'vault' : 'headers', host: hostOf(args.url),
                 });
+                syncJarEpochIn(ensureAuthz(graph), args.actorLabel, registered.credentialEpoch);
               }
               const resource = upsertResourceIn(graph, {
                 url: args.url, method: String(args.method ?? 'GET').toUpperCase(),
