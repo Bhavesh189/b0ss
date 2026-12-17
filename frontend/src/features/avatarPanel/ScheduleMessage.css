@@ -95,7 +95,7 @@
 
 .schedule-msg__item-when {
   font-size: var(--text-xs);
-  color: var(--brand);
+  color: var(--accent);
   font-weight: var(--weight-medium);
 }
 

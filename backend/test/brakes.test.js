@@ -160,3 +160,29 @@ test('scopeCheckedFetch: governor refusal surfaces retryAfterMs', async () => {
     (err) => err.retryAfterMs > 0 && err.governorReason === 'rate',
   );
 });
+
+test('scopeCheckedFetch: manual mode returns redirect proof; refused redirect captured, never fetched', async () => {
+  let fetched = [];
+  const transport = async (url) => {
+    fetched.push(url);
+    return { status: 302, headers: { location: 'https://evil.example/steal' }, body: '' };
+  };
+  const assertScope = async (url) => {
+    if (!url.startsWith('https://api.example.com')) throw new Error('out of scope');
+  };
+  // Manual: the 302 itself is the artefact.
+  const manual = await scopeCheckedFetch('https://api.example.com/go', {
+    assertScope, transport, maxRedirects: 0, captureRefusedRedirect: true,
+  });
+  assert.equal(manual.status, 302);
+  assert.equal(manual.hops[0].location, 'https://evil.example/steal');
+  assert.equal(typeof manual.timingMs, 'number');
+  // Follow mode with capture: refused hop returned, evil never fetched.
+  fetched = [];
+  const refused = await scopeCheckedFetch('https://api.example.com/go', {
+    assertScope, transport, captureRefusedRedirect: true,
+  });
+  assert.equal(refused.status, 302);
+  assert.equal(refused.redirectRefused.to, 'https://evil.example/steal');
+  assert.deepEqual(fetched, ['https://api.example.com/go']);
+});

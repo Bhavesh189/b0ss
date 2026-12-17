@@ -122,6 +122,19 @@ function excerpt(body) {
     const head = Math.floor(cap * 0.75);
     const tail = cap - head;
     text = `${redacted.slice(0, head)}\n…[excerpt: ${redacted.length - cap} chars omitted]…\n${redacted.slice(-tail)}`;
+    // Marker windows: the blind gate needs the victim-data marker inside
+    // the bound artefact; a marker mid-body (IDOR list endpoints) was
+    // amputated by head+tail. Keep small windows around identity-shaped
+    // values (emails, id fields) from the omitted middle, capped.
+    const middle = redacted.slice(head, redacted.length - tail);
+    const windows = [];
+    const markerRe = /[\w.+-]+@[\w-]+\.[\w.]+|"(?:id|user_?id|account_?id|email|username)"\s*:\s*"?[\w@.+-]+/gi;
+    let m;
+    while ((m = markerRe.exec(middle)) && windows.length < 4) {
+      const from = Math.max(0, m.index - 120);
+      windows.push(middle.slice(from, m.index + m[0].length + 120));
+    }
+    if (windows.length) text += `\n…[marker windows]\n${windows.join('\n…\n').slice(0, 2048)}`;
   }
   return {
     text,

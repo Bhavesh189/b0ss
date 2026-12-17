@@ -584,11 +584,12 @@ export function buildTools(ctx) {
           headers: { type: 'object', description: 'Extra request headers' },
           body: str('Request body for POST/PUT/PATCH'),
           vaultRef: str('Optional "vault:<id>" reference: a secret the user supplied via a Secure Vault card, sent as the Authorization header'),
+          followRedirects: { type: 'boolean', description: 'Default true. Set false to get the redirect response itself (status + Location) — how open-redirect is proven; a redirect out of scope is returned as evidence, never fetched.' },
           actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Which test account this fetch acts as (default: inferred — A when credentials are sent, else unauth). Set B when fetching with account B credentials so the evidence artefact is bound to B for verify_finding blind checks.' },
         },
         ['url'],
       ),
-      async ({ url, method = 'GET', headers = {}, body, vaultRef, actor }) => {
+      async ({ url, method = 'GET', headers = {}, body, vaultRef, actor, followRedirects = true }) => {
         const explicitActor = actor != null && String(actor).trim() !== '' ? normalizeActor(actor) : null;
         if (actor != null && String(actor).trim() !== '' && !explicitActor) {
           throw errors.validation('actor must be unauth, A or B', { field: 'actor' });
@@ -612,6 +613,8 @@ export function buildTools(ctx) {
           transport: singleHopTransport,
           governor: runtime.governor,
           backoffStatuses: [429, 503],
+          maxRedirects: followRedirects === false ? 0 : 5,
+          captureRefusedRedirect: true,
         });
         let res;
         try {
@@ -647,7 +650,9 @@ export function buildTools(ctx) {
           body: text.slice(0, 20000),
           truncated: text.length > 20000,
           finalUrl: redactUrl(res.finalUrl ?? url),
-          hops: (res.hops ?? []).map((h) => ({ url: redactUrl(h.url), status: h.status })),
+          hops: (res.hops ?? []).map((h) => ({ url: redactUrl(h.url), status: h.status, timingMs: h.timingMs, ...(h.location ? { location: redactUrl(h.location) } : {}) })),
+          timingMs: res.timingMs,
+          ...(res.redirectRefused ? { redirectRefused: { to: redactUrl(res.redirectRefused.to), reason: res.redirectRefused.reason } } : {}),
           ...(evidence ? { evidenceRef: evidence } : {}),
           actor: explicitActor ?? (vaultRef || headers.Authorization || headers.Cookie ? 'A' : 'unauth'),
           request: redactForLog({ method: verb, url, headers: sentHeaders, ...(body !== undefined ? { body: String(body).slice(0, 4000) } : {}) }),

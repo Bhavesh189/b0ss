@@ -425,7 +425,7 @@
 }
 
 .sidebar__empty-cta svg {
-  color: var(--brand);
+  color: var(--accent);
 }
 
 .sidebar__empty-cta:hover,
@@ -735,7 +735,7 @@
   }
 
   .hunts-panel__new svg {
-    color: var(--brand);
+    color: var(--accent);
   }
 
   .hunts-panel .sidebar__hunts {

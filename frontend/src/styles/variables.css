@@ -201,11 +201,11 @@
   :root { --type-scale: 1.12; }
 }
 @media (min-width: 1366px) {
-  :root { --type-scale: 1.15; }
+  :root { --type-scale: 1.12; }
 }
 @media (min-width: 1536px) {
-  :root { --type-scale: 1.19; }
+  :root { --type-scale: 1.12; }
 }
 @media (min-width: 1920px) {
-  :root { --type-scale: 1.25; }
+  :root { --type-scale: 1.12; }
 }

@@ -656,7 +656,7 @@ function headerValue(headers, name) {
 export async function scopeCheckedFetch(rawUrl, {
   method = 'GET', headers = {}, body = undefined,
   assertScope, transport, governor = null, denyRules = [], maxRedirects = 5,
-  backoffStatuses = [429, 403, 503],
+  backoffStatuses = [429, 403, 503], captureRefusedRedirect = false,
 } = {}) {
   if (typeof assertScope !== 'function') throw errors.validation('scopeCheckedFetch needs an assertScope(url) function');
   if (typeof transport !== 'function') throw errors.validation('scopeCheckedFetch needs a transport(url, opts) function');
@@ -670,6 +670,7 @@ export async function scopeCheckedFetch(rawUrl, {
   let currentBody = body;
   let currentHeaders = { ...(headers ?? {}) };
   const hops = [];
+  let lastResponse = null;
   for (let hop = 0; ; hop += 1) {
     if (!['http:', 'https:'].includes(url.protocol)) {
       throw errors.forbidden(`Refused a redirect to a non-http(s) URL (${url.protocol})`);
@@ -678,7 +679,17 @@ export async function scopeCheckedFetch(rawUrl, {
     if (deniedBy) throw errors.forbidden(`That target is on the deny list for this hunt (${url.hostname})`);
     // Method-aware: a 303/301 hop is checked as the GET it becomes,
     // never as the original verb (deny-method bypass).
-    await assertScope(url.toString(), currentMethod);
+    try {
+      await assertScope(url.toString(), currentMethod);
+    } catch (err) {
+      // Open-redirect proof: the 302 to an out-of-scope host IS the
+      // artefact. Opt-in callers get it back as a terminal response
+      // (never fetched); everyone else keeps the throw.
+      if (captureRefusedRedirect && hop > 0 && lastResponse) {
+        return { ...lastResponse, hops, redirectRefused: { to: url.toString(), reason: err?.message ?? 'out of scope' } };
+      }
+      throw err;
+    }
     let gateEpoch = null;
     if (governor) {
       const gate = governor.acquire(url.hostname);
@@ -690,7 +701,9 @@ export async function scopeCheckedFetch(rawUrl, {
         throw err;
       }
     }
+    const startedAt = Date.now();
     const res = await transport(url.toString(), { method: currentMethod, headers: currentHeaders, body: currentBody, redirect: 'manual' });
+    const timingMs = Date.now() - startedAt; // time-based probes need this
     const status = res?.status ?? 0;
     if (governor && backoffStatuses.includes(status)) {
       governor.recordResponse(url.hostname, status, {
@@ -700,11 +713,14 @@ export async function scopeCheckedFetch(rawUrl, {
     } else if (governor && status >= 200 && status < 400) {
       governor.recordResponse(url.hostname, status, { epoch: gateEpoch });
     }
-    hops.push({ url: url.toString(), status });
     const location = headerValue(res?.headers, 'location');
+    hops.push({ url: url.toString(), status, timingMs, ...(location ? { location } : {}) });
+    lastResponse = { status, headers: res?.headers ?? {}, body: res?.body ?? res?.text ?? '', finalUrl: url.toString(), timingMs };
     if (!REDIRECT_STATUSES.has(status) || !location) {
-      return { status, headers: res?.headers ?? {}, body: res?.body ?? res?.text ?? '', finalUrl: url.toString(), hops };
+      return { ...lastResponse, hops };
     }
+    // maxRedirects 0 = manual mode: return the redirect itself as proof.
+    if (maxRedirects === 0) return { ...lastResponse, hops };
     if (hop >= maxRedirects) throw errors.validation('Too many redirects', { field: 'url' });
     const next = new URL(location, url);
     currentHeaders = headersForRedirect(currentHeaders, url, next);
