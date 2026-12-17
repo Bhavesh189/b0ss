@@ -220,6 +220,13 @@ async function appendEntriesLocked(userId, chatId, entries) {
     await trimHuntLogLocked(userId, chatId, {}).catch(() => {});
   } else {
     appendCounts.set(file, count);
+    // Bounded (1 GB VM): forgetting a count only delays a trim check.
+    if (appendCounts.size > 5000) {
+      for (const k of appendCounts.keys()) {
+        if (appendCounts.size <= 4000) break;
+        if (k !== file) appendCounts.delete(k);
+      }
+    }
   }
   return lines;
 }

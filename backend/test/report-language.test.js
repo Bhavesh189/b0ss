@@ -167,6 +167,23 @@ test('legacy report defaults to English; canonical path resolution', async () =>
   assert.equal(await findChatReport(bob.user.id, chatId), null);
 });
 
+test('status is read-only: GET paths never register or patch a report', async () => {
+  await writeFile(alice.user.id, 'reports/unregistered.md', REPORT);
+  const before = await userData(alice.user.id).files.all();
+  const status = await reportLanguageStatus(alice.user.id, 'reports/unregistered.md', { chatId });
+  assert.equal(status.activeLanguage, 'en');
+  assert.equal(status.canonical.fileId, null, 'unregistered report has no Library entry yet');
+  const after = await userData(alice.user.id).files.all();
+  assert.equal(after.length, before.length, 'status created no Library entry');
+  assert.ok(!after.some((f) => f.workspacePath === 'reports/unregistered.md'));
+  // Registered report: status must not patch metadata either.
+  const metaBefore = after.find((f) => f.workspacePath === 'reports/hunt-example.md');
+  await reportLanguageStatus(alice.user.id, 'reports/hunt-example.md', { chatId });
+  const metaAfter = (await userData(alice.user.id).files.all())
+    .find((f) => f.workspacePath === 'reports/hunt-example.md');
+  assert.deepEqual(metaAfter, metaBefore, 'status patched nothing');
+});
+
 test('translate: sibling + manifest + label, canonical untouched, cache + English free', async () => {
   _resetReportLanguageState();
   const counter = { calls: 0 };

@@ -122,6 +122,9 @@ export function assertActionBudget(userId, now = Date.now()) {
   if (recent.length >= ACTION_CAPS.actionsPerHour) throw errors.rateLimited(3600);
   recent.push(now);
   actionHits.set(String(userId), recent.slice(-ACTION_CAPS.actionsPerHour));
+  if (actionHits.size > 1000) { // opportunistic sweep: idle users go
+    for (const [k, v] of actionHits) if (!v.some((t) => t > hourAgo)) actionHits.delete(k);
+  }
 }
 
 const confirmTokens = new Map(); // tokenHash -> {userId, chatId, action, targetId, expiresAt}
@@ -150,6 +153,9 @@ export async function issueConfirmToken(userId, chatId, { action, targetId = nul
   if (confirmTokens.size > 500) {
     const now = Date.now();
     for (const [k, v] of confirmTokens) if (v.expiresAt < now) confirmTokens.delete(k);
+    // Hard cap even if every token is unexpired: oldest (insertion
+    // order) evicted first; their owners simply request a fresh token.
+    while (confirmTokens.size > 5000) confirmTokens.delete(confirmTokens.keys().next().value);
   }
   return { confirmToken: token, action, targetId: targetId ?? null, expiresInSeconds: ACTION_CAPS.confirmTokenTtlMs / 1000 };
 }

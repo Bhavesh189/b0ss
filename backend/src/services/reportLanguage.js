@@ -429,7 +429,7 @@ async function canonicalMeta(userId, canonicalPath) {
  * and lazily on first language use (legacy reports default to English).
  * Returns { meta, state, markdown, sourceHash }.
  */
-export async function registerReportArtefact(userId, relPath, { chatId = null, name = null } = {}) {
+export async function registerReportArtefact(userId, relPath, { chatId = null, name = null, readOnly = false } = {}) {
   const canonicalPath = canonicalReportPath(relPath);
   if (!isReportPath(canonicalPath)) throw errors.validation('That file is not a report', { field: 'path' });
   const { content: markdown, size } = await readFile(userId, canonicalPath, { maxBytes: REPORT_LANGUAGE_CAPS.maxReportBytes + 1 })
@@ -439,6 +439,13 @@ export async function registerReportArtefact(userId, relPath, { chatId = null, n
   }
   const sourceHash = sha256(markdown);
   let meta = await canonicalMeta(userId, canonicalPath);
+  if (!meta && readOnly) {
+    // Status reads never write: an unregistered (legacy) report reports
+    // as English canonical with no translations, and registration stays
+    // with the write paths (report written / language set). A GET must
+    // not create Library entries or patch metadata.
+    meta = { id: null, name: name || canonicalPath.split('/').pop(), chatId: chatId ?? null };
+  }
   if (!meta) {
     const shared = await shareWorkspaceFile(userId, canonicalPath, {
       name: name || canonicalPath.split('/').pop(), mimeType: 'text/markdown', chatId,
@@ -458,7 +465,7 @@ export async function registerReportArtefact(userId, relPath, { chatId = null, n
     state.sourceUpdatedAt = new Date().toISOString();
     changed = true;
   }
-  if (changed) {
+  if (changed && !readOnly) {
     meta = await userData(userId).files.patch(meta.id, { reportLanguage: state, ...(chatId && !meta.chatId ? { chatId } : {}) });
   }
   return { meta, state, markdown, sourceHash };
@@ -487,7 +494,8 @@ function statusOf({ meta, state, sourceHash }) {
 
 /** Language status for one report (owner-only: the files collection is per-user). */
 export async function reportLanguageStatus(userId, relPath, { chatId = null } = {}) {
-  const registered = await registerReportArtefact(userId, relPath, { chatId });
+  // Read-only by construction: every caller is a status/GET path.
+  const registered = await registerReportArtefact(userId, relPath, { chatId, readOnly: true });
   return statusOf(registered);
 }
 
@@ -520,7 +528,9 @@ function withReportLock(userId, canonicalPath, fn) {
   const key = `${userId}:${canonicalPath}`;
   const prior = reportLocks.get(key) ?? Promise.resolve();
   const run = prior.then(fn, fn);
-  reportLocks.set(key, run.catch(() => {}));
+  const settled = run.catch(() => {});
+  reportLocks.set(key, settled);
+  settled.then(() => { if (reportLocks.get(key) === settled) reportLocks.delete(key); });
   return run;
 }
 
@@ -528,7 +538,11 @@ const userPaidAt = new Map(); // userId -> [timestamps] (in-process rate limit)
 function assertUserRate(userId, now) {
   const hourAgo = now - 60 * 60 * 1000;
   const recent = (userPaidAt.get(String(userId)) ?? []).filter((t) => t > hourAgo);
-  userPaidAt.set(String(userId), recent);
+  if (recent.length) userPaidAt.set(String(userId), recent);
+  else userPaidAt.delete(String(userId));
+  if (userPaidAt.size > 1000) { // opportunistic sweep: expired-only users go
+    for (const [k, v] of userPaidAt) if (!v.some((t) => t > hourAgo)) userPaidAt.delete(k);
+  }
   if (recent.length >= REPORT_LANGUAGE_CAPS.paidPerUserPerHour) {
     throw errors.rateLimited(3600);
   }

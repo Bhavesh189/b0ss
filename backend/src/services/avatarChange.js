@@ -208,7 +208,10 @@ const locks = new Map();
 function withAvatarLock(userId, fn) {
   const key = String(userId);
   const run = (locks.get(key) ?? Promise.resolve()).then(fn, fn);
-  locks.set(key, run.catch(() => {}));
+  const settled = run.catch(() => {});
+  locks.set(key, settled);
+  // Self-cleaning (1 GB VM): a settled chain leaves no per-user entry.
+  settled.then(() => { if (locks.get(key) === settled) locks.delete(key); });
   return run;
 }
 
