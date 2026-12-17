@@ -45,6 +45,7 @@ import { serverHealth } from '../services/serverHealth.js';
 import { adminListPayments, reviewPayment, grantTokens, MAX_TOKEN_GRANT } from '../services/payments.js';
 import { readHuntLog, huntLogForViewer } from '../services/huntLog.js';
 import { chatSpend } from '../services/metering.js';
+import { parseBoundedLimit } from '../lib/pagination.js';
 
 export function adminRoutes() {
   const r = Router();
@@ -92,7 +93,7 @@ export function adminRoutes() {
     }),
     query: z.object({ limit: z.string().max(4).optional() }),
   }), asyncHandler(async (req, res) => {
-    const limit = Math.min(9999, Math.max(1, Number(req.query.limit) || 1000));
+    const limit = parseBoundedLimit(req.query.limit, { fallback: 1000, max: 9999 });
     const [entries, spend] = await Promise.all([
       readHuntLog(req.params.userId, req.params.chatId, { limit }),
       chatSpend(req.params.userId, req.params.chatId),

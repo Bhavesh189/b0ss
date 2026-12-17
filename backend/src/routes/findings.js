@@ -9,7 +9,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../lib/errors.js';
 import { validate } from '../middleware/validate.js';
-import { parseLimit, pageArray, newestFirst } from '../lib/pagination.js';
+import { parseLimit, parseBoundedLimit, pageArray, newestFirst } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { baseScore } from '../lib/cvss.js';
 import { toNode, SEVERITIES } from '../services/warroom.js';
@@ -96,7 +96,7 @@ export function findingsRoutes() {
     }),
   }), asyncHandler(async (req, res) => {
     const graph = await loadGraph(req.userId, req.query.chatId);
-    const limit = Math.min(250, Math.max(1, Number(req.query.limit) || 100));
+    const limit = parseBoundedLimit(req.query.limit, { fallback: 100, max: 250 });
     res.json({ chatId: req.query.chatId, ...publicAuthzView(graph, { limit }) });
   }));
 
@@ -111,7 +111,7 @@ export function findingsRoutes() {
     }),
   }), asyncHandler(async (req, res) => {
     const graph = await loadGraph(req.userId, req.query.chatId);
-    const limit = Math.min(40, Math.max(1, Number(req.query.limit) || 40));
+    const limit = parseBoundedLimit(req.query.limit, { fallback: 40, max: 40 });
     res.json({ chatId: req.query.chatId, ...publicLogicView(graph, { limit }) });
   }));
 

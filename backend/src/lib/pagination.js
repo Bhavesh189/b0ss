@@ -19,6 +19,21 @@ export function parseLimit(raw, fallback = LIMITS.defaultPageSize) {
   return Math.min(n, LIMITS.maxPageSize);
 }
 
+/**
+ * Strict limit for non-paged capped lists (hunt log, authz/logic views)
+ * whose cap differs from the page-size cap. Same plain-decimal rule as
+ * parseLimit: '1e2', '2.5', '-5' and ' 5 ' are validation errors, never
+ * silently coerced counts. Values above `max` clamp to `max`.
+ */
+export function parseBoundedLimit(raw, { fallback, max } = {}) {
+  if (raw === undefined || raw === '') return fallback;
+  const text = typeof raw === 'number' ? String(raw) : typeof raw === 'string' ? raw : '';
+  if (!/^\d+$/.test(text)) throw errors.validation('limit must be a positive integer', { field: 'limit' });
+  const n = Number(text);
+  if (!Number.isSafeInteger(n) || n < 1) throw errors.validation('limit must be a positive integer', { field: 'limit' });
+  return Math.min(n, max);
+}
+
 export function encodeCursor(value) {
   return Buffer.from(JSON.stringify(value)).toString('base64url');
 }

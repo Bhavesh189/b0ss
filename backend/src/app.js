@@ -41,6 +41,10 @@ export function createApp() {
   app.use((req, res, next) => {
     req.id = crypto.randomUUID();
     res.set('X-Request-Id', req.id);
+    // API responses carry account/hunt data: never cacheable by default.
+    // The few intentionally cacheable surfaces (public Feed, avatar image)
+    // set their own Cache-Control later and override this.
+    res.set('Cache-Control', 'private, no-store');
     next();
   });
 

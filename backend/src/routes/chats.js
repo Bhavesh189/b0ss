@@ -20,6 +20,7 @@ import { chatSpend } from '../services/metering.js';
 import { resolveScope } from '../services/scope.js';
 import { getSupervisorStatus, pauseHunt, resumeHunt, stopHunt, updateHuntOptions } from '../services/huntControl.js';
 import { huntLogForViewer, readHuntLog } from '../services/huntLog.js';
+import { parseBoundedLimit } from '../lib/pagination.js';
 
 const idParam = z.object({ chatId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/) });
 const pageQuery = z.object({ cursor: z.string().max(500).optional(), limit: z.string().max(4).optional() });
@@ -179,7 +180,7 @@ export function chatRoutes() {
     query: z.object({ limit: z.string().max(4).optional() }),
   }), asyncHandler(async (req, res) => {
     await chats.getChatRecord(req.userId, req.params.chatId);
-    const limit = Math.min(9999, Math.max(1, Number(req.query.limit) || 1000));
+    const limit = parseBoundedLimit(req.query.limit, { fallback: 1000, max: 9999 });
     const entries = await readHuntLog(req.userId, req.params.chatId, { limit });
     res.json({ entries: huntLogForViewer(entries, 'user') });
   }));
