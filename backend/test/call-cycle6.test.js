@@ -80,7 +80,7 @@ const waitFor = async (fn, label, timeoutMs = 15000) => {
   }
 };
 const messages = async () => (await request.get(`/v1/chats/${chatId}/messages`).set(auth(user.token))).body.items ?? [];
-const captions = (frames) => frames.filter((f) => f.type === 'caption' && f.role === 'assistant');
+const captions = (frames) => frames.filter((f) => f.type === 'caption' && f.role === 'assistant' && !f.pending); // confirmed; pending = instant held line
 const realAsked = () => asked.filter((a) => a.text !== 'Hi.'); // drop warm-ups
 
 async function openCall({ ringId = null, autoAck = true } = {}) {

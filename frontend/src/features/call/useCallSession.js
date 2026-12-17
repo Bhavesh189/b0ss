@@ -168,6 +168,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
           setLiveTurn((state) => nextLiveTurn(state, event, Date.now(), seq));
         }
         if (event.final === false) setPartial({ role: event.role, text: event.text });
+        else if (event.pending) setPartial(null); // instant caption, voice not confirmed yet: held line only, no transcript (a superseded reply must not appear)
         else if (!event.text?.trim()) setPartial(null); // the turn was silence: its live line goes
         else if (event.text?.trim()) {
           setPartial(null);

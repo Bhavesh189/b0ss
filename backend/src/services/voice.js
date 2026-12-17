@@ -1069,9 +1069,13 @@ export function attachVoiceServer(httpServer) {
           // frame here). The user sees B0SS answering at once instead of
           // staring at silence for the whole TTS round-trip.
           if (!stale()) {
-            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+            // pending: client holds the line, adds no transcript yet, and
+            // it does NOT count as sent — if a newer turn supersedes this
+            // one during synthesis, the reply is neither spoken nor saved
+            // (gate-race invariant). The confirmed caption rides with
+            // the audio (or the silent fallback) below.
+            send({ type: 'caption', role: 'assistant', text, final: true, pending: true, lineId: lineUid });
             captionSent = true;
-            sent = true;
           }
           // Rest chunks synthesize IN PARALLEL with the first (same fixed
           // voice, so no voice decision waits on chunk 1), capped at 4 in
@@ -1115,7 +1119,7 @@ export function attachVoiceServer(httpServer) {
           if (audio) {
             sent = true;
             audioBytesSent += audio.buffer.length;
-            if (!captionSent) send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid }); // confirms the pending caption
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !restChunks.length, lineId: lineUid });
             sentAudio = true;
           expectPlayback = true;
@@ -1179,7 +1183,7 @@ export function attachVoiceServer(httpServer) {
         // the client speak the caption itself.
         const serverVoiceExpected = edgeConfigured() && !String(voiceId ?? '').startsWith('device:');
         if (serverVoiceExpected) {
-          if (!captionSent) send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+          send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid }); // confirms pending / silent caption
           ttsPath = { provider: 'none', voice: null };
         } else {
           send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });

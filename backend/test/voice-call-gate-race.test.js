@@ -46,7 +46,7 @@ async function waitFor(fn, { timeoutMs = 10000, label = 'condition' } = {}) {
   }
 }
 
-const replies = (frames) => frames.filter((f) => f.type === 'caption' && f.role === 'assistant');
+const replies = (frames) => frames.filter((f) => f.type === 'caption' && f.role === 'assistant' && !f.pending); // confirmed captions only; pending = instant held line
 let admin;
 
 test('setup', async () => {
@@ -91,7 +91,7 @@ test('Hindi message mid-turn gets a Hindi reply, not the stale English one', asy
   // Turn A, in English. Its reply is parked inside speak() (slow first-sentence TTS).
   ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
   await new Promise((r) => setTimeout(r, 250));
-  assert.equal(replies(frames).length, 0, 'A is still inside speak(): no reply out yet');
+  assert.equal(replies(frames).length, 0, 'A is still inside speak(): no confirmed reply out yet');
   const bAt = Date.now();
   // Turn B, in Hindi, while A is still streaming/finishing.
   ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
@@ -127,7 +127,7 @@ test('a superseded voice reply is neither spoken nor saved in the hunt', async (
   // caption or audio frame went out.
   ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
   await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'speaking'), { label: 'A speaking' });
-  assert.equal(replies(frames).length, 0, 'A is still inside speak(): no reply out yet');
+  assert.equal(replies(frames).length, 0, 'A is still inside speak(): no confirmed reply out yet');
   // Turn B, in Hindi, supersedes A before anything of A was spoken.
   ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
   await waitFor(() => replies(frames).some((f) => f.text.includes('ज़रूर')), { label: 'Hindi reply' });

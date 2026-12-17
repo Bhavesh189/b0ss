@@ -312,8 +312,11 @@ test('on a call: caption is instant (before slow TTS), exactly once, audio follo
   heard.length = 0;
   const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: instant caption please.');
   mode = 'ok';
-  const caps = frames.filter((f) => f.type === 'caption' && f.role === 'assistant');
-  assert.equal(caps.length, 1, 'one caption, never re-typed');
+  const caps = frames.filter((f) => f.type === 'caption' && f.role === 'assistant' && !f.pending);
+  assert.equal(caps.length, 1, 'one confirmed caption, never re-typed');
+  const pending = frames.filter((f) => f.type === 'caption' && f.pending);
+  assert.equal(pending.length, 1, 'one instant pending caption');
+  assert.ok(frames.indexOf(pending[0]) < frames.indexOf(caps[0]), 'pending precedes confirmed');
   const audioIdx = frames.findIndex((f) => f.type === 'audio');
   assert.ok(audioIdx > frames.indexOf(caps[0]), 'caption frame precedes audio frame');
   assert.equal(frames[audioIdx].lineId, caps[0].lineId, 'same line');
