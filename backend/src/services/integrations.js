@@ -231,7 +231,13 @@ export async function runExport(job) {
     schedules: (await Schedule.find({ userId }).lean()).map((x) => ({ id: x.sid, kind: x.kind, title: x.title, prompt: x.prompt, cron: x.cron, timezone: x.timezone, status: x.status, nextRunAt: x.nextRunAt, lastRunAt: x.lastRunAt })),
     files: (await userData(userId).files.all()).map((f) => ({ name: f.name, kind: f.kind, size: f.size, updatedAt: f.updatedAt })),
   };
-  // Messages per hunt (capped so the export stays sane).
+  // Messages per hunt (capped so the export stays sane) — and say so in
+  // the bundle: a silent truncation looks like a complete backup.
+  bundle.truncated = {
+    chatsTotal: bundle.chats.length,
+    chatsWithMessages: Math.min(50, bundle.chats.length),
+    files: 'metadata only (name/kind/size), contents stay in Library',
+  };
   for (const chat of bundle.chats.slice(0, 50)) {
     bundle[`messages:${chat.id}`] = await userData(userId).messages(chat.id).all();
   }
@@ -239,6 +245,18 @@ export async function runExport(job) {
   const full = getStore().userPath(userId, key);
   await getStore().writeBuffer(full, Buffer.from(JSON.stringify(bundle, null, 2)));
   const downloadUrl = signedUrl(`/exports/${userId}/${encodeURIComponent(key.split('/').pop())}`, 3600);
+  // Prune old exports: full-data JSON must not accumulate forever on the
+  // 1 GB VM. Keep the newest 3, drop anything older than a day.
+  try {
+    const fsp = await import('node:fs/promises');
+    const path = await import('node:path');
+    const dir = path.dirname(full);
+    const names = (await fsp.readdir(dir)).filter((n) => n.startsWith('export-')).sort().reverse();
+    for (const [i, name] of names.entries()) {
+      const ts = Number(name.replace(/\D/g, ''));
+      if (i >= 3 || (ts && Date.now() - ts > 86400000)) await fsp.unlink(path.join(dir, name)).catch(() => {});
+    }
+  } catch { /* pruning is best-effort */ }
   return { downloadUrl };
 }
 

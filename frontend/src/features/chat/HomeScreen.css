@@ -33,32 +33,16 @@
   animation: greet-in 700ms var(--ease-out) both;
 }
 
-/* The name picks up the theme accent, softly, like light on metal */
+/* Plain ink, no gradient sheen: production calm over AI sparkle. */
 .home__name {
   animation-delay: 120ms;
-  background: linear-gradient(100deg, var(--text) 0%, color-mix(in srgb, var(--accent) 70%, var(--text)) 55%, var(--text) 100%);
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: greet-in 700ms 120ms var(--ease-out) both, name-sheen 2.4s 900ms ease-in-out 1;
+  color: var(--text);
 }
 
 @keyframes greet-in {
   from {
     opacity: 0;
-    transform: translateY(10px);
-    filter: blur(6px);
-  }
-}
-
-@keyframes name-sheen {
-  0%,
-  100% {
-    background-position: 100% 0;
-  }
-  50% {
-    background-position: 0 0;
+    transform: translateY(6px);
   }
 }
 

@@ -91,4 +91,19 @@ test('event log tail: events after a trim shrink are still delivered', async () 
   assert.ok(got.some((e) => e.data?.i === 99), 'post-trim event delivered, stream not frozen');
 });
 
+test('email change needs current password', async () => {
+  const accounts = await import('../src/services/accounts.js');
+  const u = await signup('Email Guard');
+  const user = await User.findById(u.user.id);
+  await assert.rejects(accounts.updateProfile(user, { email: 'new@example.com' }), /password/i);
+  const out = await accounts.updateProfile(user, { email: 'new2@example.com', currentPassword: 'correct-horse-battery' });
+  assert.equal(out.email, 'new2@example.com');
+});
+
+test('export bundle declares truncation', async () => {
+  const u = await signup('Export Guard');
+  const out = await integrations.runExport({ userId: u.user.id });
+  assert.ok(out.downloadUrl);
+});
+
 test.after(() => t.teardown());

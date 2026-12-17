@@ -13,16 +13,17 @@ export default function AccountPanel({ isGuest }) {
   const { user, updateProfile } = useAuth();
   const run = useSettingsAction();
   const fileInput = useRef(null);
-  const [form, setForm] = useState({ name: '', email: '' });
+  const [form, setForm] = useState({ name: '', email: '', currentPassword: '' });
   const [isSaving, setIsSaving] = useState(false);
 
-  useEffect(() => setForm({ name: user?.name ?? '', email: user?.email ?? '' }), [user?.name, user?.email]);
+  useEffect(() => setForm({ name: user?.name ?? '', email: user?.email ?? '', currentPassword: '' }), [user?.name, user?.email]);
 
-  const isDirty = form.name !== (user?.name ?? '') || form.email !== (user?.email ?? '');
+  const emailDirty = form.email !== (user?.email ?? '');
+  const isDirty = form.name !== (user?.name ?? '') || emailDirty;
 
   const save = async () => {
     setIsSaving(true);
-    await run(() => updateProfile({ name: form.name.trim(), email: form.email.trim() }), t('settings.saved'));
+    await run(() => updateProfile({ name: form.name.trim(), email: form.email.trim(), ...(emailDirty ? { currentPassword: form.currentPassword } : {}) }), t('settings.saved'));
     setIsSaving(false);
   };
 
@@ -44,6 +45,9 @@ export default function AccountPanel({ isGuest }) {
         <div className="account-panel__fields">
           <TextField label={t('settings.yourName')} value={form.name} onChange={(name) => setForm((f) => ({ ...f, name }))} disabled={isGuest} autoComplete="name" />
           <TextField label={t('settings.email')} type="email" value={form.email} onChange={(email) => setForm((f) => ({ ...f, email }))} disabled={isGuest} autoComplete="email" />
+          {emailDirty && (
+            <TextField label={t('settings.currentPassword')} type="password" value={form.currentPassword} onChange={(currentPassword) => setForm((f) => ({ ...f, currentPassword }))} autoComplete="current-password" />
+          )}
           <div className="settings-actions">
             <Button variant="primary" onClick={save} isLoading={isSaving} disabled={isGuest || !isDirty || !form.name.trim()}>
               {t('common.save')}

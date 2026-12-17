@@ -75,7 +75,7 @@ export function authRoutes() {
     res.json(accounts.toUser(req.user));
   }));
 
-  r.patch('/me', requireAuth(), validate({ body: z.object({ name: name.optional(), email: email.optional() }).strict() }), asyncHandler(async (req, res) => {
+  r.patch('/me', requireAuth(), validate({ body: z.object({ name: name.optional(), email: email.optional(), currentPassword: z.string().max(LIMITS.passwordMaxChars).optional() }).strict() }), asyncHandler(async (req, res) => {
     res.json(await accounts.updateProfile(req.user, req.body));
   }));
 

@@ -140,6 +140,9 @@ export async function consumeMessage(userId, { language = null, deviceHash = nul
   if (!taken) throw rechargeRequiredError({ ...user, freeMessagesUsed: limit() }, { language });
 
   // Same device or network already had its free message on another account?
+  // A claim rejection must refund the increment above: shared college/office
+  // NAT users were permanently losing their free message on every retry.
+  try {
   for (const key of claimKeys(user, { deviceHash })) {
     // Check first (works even before the unique index exists), then claim.
     const prior = await FreeMessageClaim.findOne({ key }, { userId: 1 }).lean();
@@ -156,6 +159,10 @@ export async function consumeMessage(userId, { language = null, deviceHash = nul
         throw rechargeRequiredError({ ...user, freeMessagesUsed: limit() }, { language });
       }
     }
+  }
+  } catch (err) {
+    await User.updateOne({ _id: userId, freeMessagesUsed: { $gt: 0 } }, { $inc: { freeMessagesUsed: -1 } }).catch(() => {});
+    throw err;
   }
   return { mode: 'free', free: true };
 }

@@ -378,9 +378,14 @@ export async function logout(session) {
   await recordActivity(session.userId, 'logout', { device: session.device ?? null });
 }
 
-export async function updateProfile(user, { name, email }) {
+export async function updateProfile(user, { name, email, currentPassword }) {
   if (email && user.isGuest) throw errors.forbidden('Save your account to add an email');
   if (email && email.toLowerCase() !== user.email) {
+    // Email is the login + Google-link key: changing it needs proof it is
+    // really you, not just a held session (lockout + persistence path).
+    if (!user.passwordHash) throw errors.forbidden('Your email is managed by Google sign-in and cannot be changed here');
+    const ok = await verify(user.passwordHash, currentPassword || '').catch(() => false);
+    if (!ok) throw errors.wrongPassword();
     if (await User.exists({ email: email.toLowerCase(), _id: { $ne: user._id } })) {
       throw errors.conflict('That email is already registered', 'email_taken');
     }
