@@ -206,6 +206,12 @@ export function deriveAvailableActions(s = {}) {
   const chatId = s.chatId ?? ':chatId';
   const base = `/chats/${chatId}`;
   const stopped = s.controlState === 'stopped' || s.outcome === 'stopped';
+  // Cycle P: a chatBusy storage error used to read as idle here, so the
+  // panel offered apply-scope/recovery and claimed "not running" while
+  // the hunt may well have been running (mutations already fail closed,
+  // Cycle L — the display must not lie either). Unknown blocks the
+  // idle-only actions with an honest reason.
+  const runningUnknown = Boolean(s.runningUnknown) && !s.running;
   const completed = s.outcome === 'completed';
   const paused = s.controlState === 'paused-by-user';
   const quarantined = (s.quarantine ?? []).length > 0;
@@ -219,7 +225,9 @@ export function deriveAvailableActions(s = {}) {
   };
 
   add('pause-hunt', 'Pause hunt', 'hunt', s.running && !paused && !stopped,
-    stopped ? 'hunt is stopped' : paused ? 'already paused' : 'hunt is not running', 'POST', '/pause');
+    stopped ? 'hunt is stopped' : paused ? 'already paused'
+      : runningUnknown ? 'hunt state could not be read right now — refresh in a moment'
+        : 'hunt is not running', 'POST', '/pause');
   add('resume-hunt', 'Resume hunt', 'hunt', paused && !stopped,
     stopped ? 'hunt is stopped — start a new hunt' : 'hunt is not paused by you', 'POST', '/resume');
   add('stop-hunt', 'Stop hunt', 'hunt', !stopped && !completed,
@@ -271,16 +279,18 @@ export function deriveAvailableActions(s = {}) {
   add('scope-edit-next-hunt', 'Edit scope for next hunt', 'scope', true, null,
     'PUT', '/scope-next', { pendingScope: s.pendingScope ?? null });
   add('apply-scope-next', 'Apply next-hunt scope to this hunt', 'scope',
-    Boolean(s.pendingScope) && !s.running,
+    Boolean(s.pendingScope) && !s.running && !runningUnknown,
     !s.pendingScope ? 'no next-hunt scope saved'
-      : 'hunt is running — scope never changes mid-hunt', 'POST', '/actions/apply-scope-next');
+      : runningUnknown ? 'hunt state could not be read — scope is never applied on a guess'
+        : 'hunt is running — scope never changes mid-hunt', 'POST', '/actions/apply-scope-next');
   add('share-feed-state', 'Share / Feed submit state', 'share', true, null,
     'GET', '/actions/share-status',
     { submissions: (s.submissions ?? []).slice(0, 10) });
   add('recovery', 'Recover quarantined hunt data', 'recovery',
-    quarantined && !s.running,
+    quarantined && !s.running && !runningUnknown,
     !quarantined ? 'nothing is quarantined'
-      : 'hunt is running — pause/stop before recovery',
+      : runningUnknown ? 'hunt state could not be read — recovery waits until it can be'
+        : 'hunt is running — pause/stop before recovery',
     'GET', '/recovery', { count: (s.quarantine ?? []).length, destructive: true });
   add('avatar-reset', 'Reset B0SS avatar', 'account', true, null, 'POST', '', {});
   // Avatar reset is account-scoped, not hunt-scoped: fix its path.
@@ -968,7 +978,7 @@ export async function shareStatus(userId, chatId) {
 // ---------------------------------------------------------------------------
 
 export async function availableActionsFor(userId, chatId, {
-  graph = null, running = false, outcome = null, controlState = null,
+  graph = null, running = false, runningUnknown = false, outcome = null, controlState = null,
 } = {}) {
   const [recovery, leads, records, reportPath, approvals, pending, share] = await Promise.all([
     recoveryStatus(userId, chatId).catch(() => ({ quarantined: 0, items: [] })),
@@ -995,7 +1005,7 @@ export async function availableActionsFor(userId, chatId, {
   const connectable = platformIds.filter((_, i) => !connected[i]);
   const mine = approvals.filter((a) => a.chatId === chatId && a.status === 'pending');
   const snapshot = {
-    chatId, running, outcome,
+    chatId, running, runningUnknown, outcome,
     controlState: controlState ?? graph?.plan?.supervisor?.control?.state ?? null,
     quarantine: recovery.items,
     blockedCells: blocked.length,

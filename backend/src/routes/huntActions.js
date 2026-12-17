@@ -49,9 +49,10 @@ export function huntActionRoutes() {
     const { getChatRecord } = await import('../services/chats.js');
     await getChatRecord(req.userId, req.params.chatId);
     const graph = await loadGraph(req.userId, req.params.chatId).catch(() => null);
-    const running = await chatBusy(req.userId, req.params.chatId).catch(() => false);
+    const busyState = await chatBusy(req.userId, req.params.chatId)
+      .then((v) => ({ running: v, runningUnknown: false }), () => ({ running: false, runningUnknown: true }));
     const { availableActions, recovery } = await availableActionsFor(req.userId, req.params.chatId, {
-      graph, running,
+      graph, ...busyState,
       outcome: graph?.plan?.supervisor?.outcome ?? null,
     });
     res.json({ chatId: req.params.chatId, availableActions, recovery, audit: OPTIONS_AUDIT });

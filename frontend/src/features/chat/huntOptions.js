@@ -29,7 +29,7 @@ export function simpleActionBody(action) {
       return {};
     case 'reoffer-connect':
       return action.platforms?.length === 1 ? { platform: action.platforms[0] } : null;
-    case 'reopen-vault':
+    case 'reopen-vault-gate': // backend action id (was 'reopen-vault': button never rendered)
       return {};
     default:
       return null;
@@ -48,4 +48,14 @@ export function recoverySummary(recovery) {
     restorable: items.filter((i) => i.restorable).length,
     needsDiscard: items.filter((i) => !i.restorable).length,
   };
+}
+
+// Cycle Q (simple UI): the strip count must be options the user can
+// actually tap here — server-available actions that need a form
+// elsewhere (lead reason, scope hosts, platform pick) or are pure
+// views (filter/share) used to inflate "N available" while rendering
+// no button at all.
+export function runnableActions(actions = []) {
+  return (actions ?? []).filter((action) => action?.available
+    && (simpleActionBody(action) != null || findingActions(action).length > 0));
 }

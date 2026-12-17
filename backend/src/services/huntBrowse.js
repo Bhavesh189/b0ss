@@ -71,6 +71,60 @@ export const BLOCKED_REASONS = [
 
 const clean = (v, max = 500) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const asArray = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]);
+/**
+ * Side-effect GETs (Cycle O): a GET is not automatically read-only.
+ * /logout, /items/3/delete, /unsubscribe?token=..., ?action=delete and
+ * _method=DELETE all mutate on a plain navigation — exactly what
+ * browse-first must never do while "just looking around" (it can log
+ * the hunter out, delete target data, or consume a one-time token).
+ * Conservative verb-token match on path segments + action-style query
+ * params. False positives only delay the URL until browse-first is
+ * accounted and it becomes a deliberate testing action.
+ */
+const SIDE_EFFECT_VERBS = new Set([
+  'logout', 'signout', 'delete', 'destroy', 'remove', 'unsubscribe',
+  'deactivate', 'deregister', 'approve', 'reject', 'redeem', 'unfollow',
+  'follow', 'like', 'unlike', 'vote', 'upvote', 'downvote', 'join',
+  'leave', 'cancel', 'revoke', 'disable', 'enable', 'activate', 'claim',
+  'accept', 'decline', 'block', 'unblock', 'archive', 'trash', 'purge',
+  'buy', 'pay', 'confirm', 'verify',
+]);
+export function sideEffectGetReason(rawUrl) {
+  let url;
+  try { url = new URL(String(rawUrl ?? ''), 'https://browse.invalid/'); } catch { return null; }
+  const methodOverride = url.searchParams.get('_method') ?? url.searchParams.get('method');
+  if (methodOverride && !['GET', 'HEAD', 'OPTIONS'].includes(methodOverride.toUpperCase())) {
+    return `method override _method=${methodOverride.toUpperCase()}`;
+  }
+  for (const key of ['action', 'do', 'op', 'operation']) {
+    const value = (url.searchParams.get(key) ?? '').toLowerCase();
+    const tokens = value.split(/[^a-z]+/).filter(Boolean);
+    const verb = tokens.find((t) => SIDE_EFFECT_VERBS.has(t));
+    if (verb) return `query ${key}=${value} performs "${verb}"`;
+  }
+  for (const key of url.searchParams.keys()) {
+    if (SIDE_EFFECT_VERBS.has(key.toLowerCase())) return `query parameter "${key}" triggers a state change`;
+  }
+  // confirm/verify only mutate when they carry a one-time token/code;
+  // a bare /verify page is a form view and stays browsable.
+  const hasToken = ['token', 'code', 'key', 'signature', 'sig'].some((k) => url.searchParams.has(k));
+  for (const segment of url.pathname.split('/').filter(Boolean)) {
+    let decoded = segment;
+    try { decoded = decodeURIComponent(segment); } catch { /* keep raw */ }
+    const tokens = decoded.toLowerCase().replace(/\.[a-z0-9]{1,8}$/, '').split(/[^a-z]+/).filter(Boolean);
+    // Compounds: sign-out / log-out / delete-account join to a verb.
+    if (tokens.length > 1 && SIDE_EFFECT_VERBS.has(tokens.join(''))) {
+      return `path segment "${decoded}" performs "${tokens.join('')}"`;
+    }
+    for (const token of tokens) {
+      if (!SIDE_EFFECT_VERBS.has(token)) continue;
+      if ((token === 'confirm' || token === 'verify') && !hasToken && tokens.length === 1) continue;
+      return `path segment "${decoded}" performs "${token}"`;
+    }
+  }
+  return null;
+}
+
 const nowIso = (at) => {
   const d = at ? new Date(at) : new Date();
   return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
@@ -609,6 +663,9 @@ function normalizePatterns(values, pageCanon, cap) {
     if (!raw) continue;
     let abs = raw;
     try { abs = new URL(raw, `https://${pageCanon.host}/`).toString(); } catch { continue; }
+    // Side-effect GET links (/logout, /delete/3...) are never recorded
+    // as browse surface to follow — visiting them mutates (Cycle O).
+    if (sideEffectGetReason(abs)) continue;
     const canon = canonicalBrowsePattern(abs);
     // Same-host patterns only: out-of-scope links are recorded as a
     // blocked redirect signal by the caller, never as browse surface.
@@ -636,6 +693,12 @@ export function recordBrowseObservationIn(graph, obs = {}, {
   if (!['GET', 'HEAD'].includes(method)) {
     throw errors.validation(
       `Browse-first is read-only navigation: method ${method} is a testing/state-changing action, not browsing. Record it under a testing intent after browse-first is accounted.`,
+    );
+  }
+  const sideEffect = sideEffectGetReason(obs.url ?? obs.target ?? '');
+  if (sideEffect) {
+    throw errors.validation(
+      `Browse-first is read-only navigation: this GET is state-changing (${sideEffect}), not browsing. Record it under a testing intent after browse-first is accounted.`,
     );
   }
   const canon = canonicalBrowsePattern(obs.url ?? obs.target ?? '');
@@ -898,12 +961,16 @@ export function browseGateBlocksTool(name, args = {}) {
   const tool = String(name ?? '');
   if (tool === 'http_fetch' || tool === 'http_probe') {
     const method = String(args.method ?? 'GET').toUpperCase();
-    return !['GET', 'HEAD', 'OPTIONS'].includes(method);
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) return true;
+    // A GET to /logout or /items/3/delete mutates despite the method.
+    return Boolean(sideEffectGetReason(args.url ?? args.target ?? ''));
   }
   if (tool === 'browser_open') {
     // Read-only browsing: goto/wait/waitForSelector only. Click/fill/
     // type/press can submit, pay, delete or log out — testing actions.
-    return asArray(args.steps).some((s) => !['goto', 'wait', 'waitForSelector'].includes(s?.action));
+    // A goto straight at a side-effect GET mutates just the same.
+    return asArray(args.steps).some((s) => !['goto', 'wait', 'waitForSelector'].includes(s?.action)
+      || (s?.action === 'goto' && Boolean(sideEffectGetReason(s?.url ?? s?.target ?? ''))));
   }
   return [
     'differential_test', 'run_command', 'run_script', 'verify_finding', 'business_logic',

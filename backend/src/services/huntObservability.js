@@ -428,7 +428,7 @@ export function depthStatusView({ frontier = null, authz = null, findings = null
  */
 export function supervisorStatus({
   plan, predicate = null, envelope = null, options = {}, browseFirst = null, logic = null,
-  spendByRole = null, jobs = [], running = false, outcome = null,
+  spendByRole = null, jobs = [], running = false, runningUnknown = false, outcome = null,
   control = null, now = Date.now(), governor = null, contextCost = null, depth = null,
 } = {}) {
   const p = ensurePlan(plan ?? {});
@@ -454,6 +454,9 @@ export function supervisorStatus({
     tick: num(sup.tick),
     outcome: resolvedOutcome,
     running: running === true,
+    // True when the job store could not be read: running is unknown,
+    // not idle — the UI must not claim the hunt stopped (Cycle P).
+    runningUnknown: runningUnknown === true && running !== true,
     control: control ?? sup.control ?? null,
     options: {
       budgetCapTokens: options?.budgetCapTokens ?? sup.options?.budgetCapTokens ?? null,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../services';
-import { groupActions, simpleActionBody, findingActions, recoverySummary } from './huntOptions';
+import { groupActions, simpleActionBody, findingActions, recoverySummary, runnableActions } from './huntOptions';
 import './HuntOptionsPanel.css';
 
 // Cycle 25 (held frontend): proactive hunt options + recovery.
@@ -44,14 +44,16 @@ export default function HuntOptionsPanel({ chatId }) {
 
   if (!status) return null;
   const { available, unavailable } = groupActions(status.availableActions ?? []);
+  const runnable = runnableActions(status.availableActions ?? []);
   const rec = recoverySummary(recovery ?? status.recovery);
-  if (!available.length && !rec.quarantined) return null;
+  if (!runnable.length && !rec.quarantined && !status.runningUnknown) return null;
 
   return (
     <div className="hunt-options">
       <button type="button" className="hunt-options__strip" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span>
-          Hunt options · {available.length} available
+          Hunt options · {runnable.length} available
+          {status.runningUnknown ? ' · hunt state unknown right now' : ''}
           {rec.quarantined ? ` · ${rec.quarantined} quarantined file(s) need recovery` : ''}
         </span>
         <span aria-hidden="true">{open ? '▾' : '▸'}</span>
@@ -60,7 +62,7 @@ export default function HuntOptionsPanel({ chatId }) {
         <div className="hunt-options__body">
           {note && <p className="hunt-options__note" role="status">{note}</p>}
           <div className="hunt-options__row">
-            {available.map((action) => {
+            {runnable.map((action) => {
               const body = simpleActionBody(action);
               const perFinding = findingActions(action);
               if (perFinding.length) {
@@ -93,14 +95,17 @@ export default function HuntOptionsPanel({ chatId }) {
             })}
           </div>
           {unavailable.length > 0 && (
-            <ul className="hunt-options__unavailable">
-              {unavailable.map((action) => (
-                <li key={action.id}>
-                  <span>{action.label}</span>
-                  <span className="hunt-options__reason">{action.reason}</span>
-                </li>
-              ))}
-            </ul>
+            <details className="hunt-options__unavailable-wrap">
+              <summary>Why some options are unavailable</summary>
+              <ul className="hunt-options__unavailable">
+                {unavailable.map((action) => (
+                  <li key={action.id}>
+                    <span>{action.label}</span>
+                    <span className="hunt-options__reason">{action.reason}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
           )}
           {rec.quarantined > 0 && (
             <div className="hunt-options__recovery">

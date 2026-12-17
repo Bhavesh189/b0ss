@@ -37,10 +37,10 @@ async function latestTurnJob(userId, chatId) {
 /** Full supervisor/plan status for one of the caller's hunts. */
 export async function getSupervisorStatus(userId, chatId) {
   await getChatRecord(userId, chatId); // 404 for someone else's hunt
-  const [graph, spendByRole, busy, jobs, latest] = await Promise.all([
+  const [graph, spendByRole, busyState, jobs, latest] = await Promise.all([
     loadGraph(userId, chatId).catch(() => null),
     spendByRoleForChat(userId, chatId).catch(() => null),
-    chatBusy(userId, chatId).catch(() => false),
+    chatBusy(userId, chatId).then((v) => ({ busy: v, unknown: false }), () => ({ busy: false, unknown: true })),
     listJobs(userId, { chatId }).catch(() => ({ items: [] })),
     latestTurnJob(userId, chatId),
   ]);
@@ -63,7 +63,7 @@ export async function getSupervisorStatus(userId, chatId) {
   // Cycle 25: code-derived availableActions + recovery state. Fail-soft:
   // a corrupt graph (loadGraph caught above) must still surface recovery.
   const actionsState = await availableActionsFor(userId, chatId, {
-    graph, running: busy, outcome: sup.outcome ?? null,
+    graph, running: busyState.busy, runningUnknown: busyState.unknown, outcome: sup.outcome ?? null,
   }).catch(() => ({ availableActions: [], recovery: { quarantined: 0, items: [] } }));
   // Cycle 26 hunt-depth surfacing: frontier/authz from the loaded
   // graph, findings classes + media from their stores, report path
@@ -90,7 +90,8 @@ export async function getSupervisorStatus(userId, chatId) {
       logic: graph?.logic ?? null,
       options,
       spendByRole,
-      running: busy,
+      running: busyState.busy,
+      runningUnknown: busyState.unknown,
       jobs: jobs.items ?? jobs ?? [],
       outcome: sup.outcome ?? (latest?.payload?.pausedByUser ? null : null),
       governor,
