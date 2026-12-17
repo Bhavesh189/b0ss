@@ -9,6 +9,7 @@ const ROWS = [
   { labelKey: 'shortcuts.newHunt', keys: shortcutLabel(SHORTCUTS.newChat) },
   { labelKey: 'shortcuts.focusComposer', keys: shortcutLabel(SHORTCUTS.focusComposer) },
   { labelKey: 'shortcuts.toggleSidebar', keys: shortcutLabel(SHORTCUTS.toggleSidebar) },
+  { labelKey: 'shortcuts.togglePanel', keys: shortcutLabel(SHORTCUTS.togglePanel) },
   { labelKey: 'shortcuts.showShortcuts', keys: '?' },
   { labelKey: 'shortcuts.send', keys: 'Enter' },
   { labelKey: 'shortcuts.newLine', keys: 'Shift + Enter' },

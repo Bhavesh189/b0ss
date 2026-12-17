@@ -1,25 +1,38 @@
 /* Right-side avatar panel (desktop only; see AppLayout for the breakpoint) */
 
 .avatar-panel {
+  --avatar-panel-w: clamp(280px, 23vw, 336px);
   flex: none;
-  /* ~10% wider than before so "Schedule message" fits beside Hide */
-  width: clamp(280px, 23vw, 336px);
+  /* Stays mounted at width 0 when shut so the edge line can drag it open;
+     the inner keeps the full width and is clipped by the panel. */
+  width: 0;
+  overflow: hidden;
+  border-left: 1px solid transparent;
+  background: var(--bg-elevated);
+  transition: width 280ms cubic-bezier(0.32, 0.72, 0, 1), border-left-color 200ms ease;
+  box-sizing: border-box;
+}
+
+.avatar-panel--open {
+  width: var(--avatar-panel-w);
+  border-left-color: var(--border);
+}
+
+/* One scroll container at full panel width, so its slim scrollbar runs
+   the full height at the panel's edge and content never reflows mid-drag. */
+.avatar-panel__inner {
+  width: var(--avatar-panel-w);
+  height: 100%;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4) var(--space-4);
-  border-left: 1px solid var(--border);
-  background: var(--bg-elevated);
-  /* The whole panel is ONE scroll container, so its slim scrollbar runs the
-     full height, top to bottom, at the panel's edge (no short inner bar
-     starting halfway down next to the step list). */
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
   scrollbar-gutter: stable;
-  animation: avatar-panel-in var(--duration-slow, 280ms) var(--ease-out, ease-out);
   box-sizing: border-box;
 }
 
@@ -80,17 +93,17 @@
   flex: none;
 }
 
-.avatar-panel::-webkit-scrollbar {
+.avatar-panel__inner::-webkit-scrollbar {
   width: 6px;
 }
-.avatar-panel::-webkit-scrollbar-track {
+.avatar-panel__inner::-webkit-scrollbar-track {
   background: transparent;
 }
-.avatar-panel::-webkit-scrollbar-thumb {
+.avatar-panel__inner::-webkit-scrollbar-thumb {
   background: var(--border-strong);
   border-radius: 999px;
 }
-.avatar-panel > * {
+.avatar-panel__inner > * {
   flex-shrink: 0;
 }
 
@@ -252,39 +265,9 @@
   }
 }
 
-/* Reopen tab on the right edge of the window */
-.avatar-panel-tab {
-  position: absolute;
-  top: 50%;
-  right: 6px;
-  z-index: 5;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 52px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-faint);
-  box-shadow: var(--shadow-sm);
-  transform: translateY(-50%);
-  transition: color var(--duration-fast) ease, border-color var(--duration-fast) ease;
-}
-
-.avatar-panel-tab:hover {
-  color: var(--text);
-  border-color: var(--border-strong);
-}
-
-@keyframes avatar-panel-in {
-  from {
-    opacity: 0;
-    transform: translateX(16px);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .avatar-panel,
+  .avatar-panel__inner,
   .step-card,
   .step-card--done .step-card__mark {
     animation: none;
@@ -423,7 +406,7 @@
 
 /* ---------- Order (Bhavesh, 2026-12-03): avatar a little higher, then the
    name + status, the actions, Scheduled messages, then the work steps ---- */
-:root .avatar-panel {
+:root .avatar-panel__inner {
   padding-top: var(--space-2);
 }
 
@@ -600,4 +583,24 @@
 .avatar-panel__change-avatar:focus-visible {
   outline: 2px solid var(--focus, var(--accent));
   outline-offset: 2px;
+}
+
+/* ---------- Right edge line: same line as the left sidebar, mirrored ----
+   Sits on the panel's left edge; click toggles, hold + drag pulls it open
+   or pushes it shut (see PanelEdge in AvatarPanel.jsx). The base line
+   styling lives in Sidebar.css (.sidebar-edge). */
+.sidebar-edge.sidebar-edge--right {
+  left: auto;
+  right: -9px;
+  z-index: 30;
+  transition: right 280ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.sidebar-edge.sidebar-edge--right.sidebar-edge--open {
+  right: calc(clamp(280px, 23vw, 336px) - 9px);
+}
+.sidebar-edge.sidebar-edge--right.sidebar-edge--dragging {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-edge.sidebar-edge--right { transition: none; }
 }

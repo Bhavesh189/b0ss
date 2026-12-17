@@ -32,6 +32,19 @@ export function snapOpen(reveal, fullWidth, velocityX = 0) {
   return reveal > fullWidth * 0.4;
 }
 
+/** Right panel reveal from the pointer's x: 0 shut, maxWidth open. */
+export function rightPanelRevealFromPointer(pointerX, viewportWidth, maxWidth) {
+  return clamp(viewportWidth - pointerX, 0, maxWidth);
+}
+
+/**
+ * Snap for a right-edge panel: same 40% / flick rule, but a flick LEFT
+ * (negative velocity) opens it and a flick right shuts it.
+ */
+export function snapOpenRight(reveal, fullWidth, velocityX = 0) {
+  return snapOpen(reveal, fullWidth, -velocityX);
+}
+
 /** 0..1 openness, for fading panel content / backdrop while dragging. */
 export function edgeProgress(reveal, fullWidth) {
   if (!fullWidth) return 0;

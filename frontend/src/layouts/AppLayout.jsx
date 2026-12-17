@@ -19,7 +19,7 @@ import { lazyWithReload } from '../utils/lazyWithReload';
 import Sidebar from './Sidebar';
 import AvatarPanel from '../features/avatarPanel/AvatarPanel';
 import AvatarSheet from '../features/avatarPanel/AvatarSheet';
-import { useAvatarPanel } from '../features/avatarPanel/avatarPanelStore';
+import { setAvatarPanelOpen, useAvatarPanel } from '../features/avatarPanel/avatarPanelStore';
 import { FileViewerHost } from '../features/fileViewer/FileViewer';
 import StandbyBanner from './StandbyBanner';
 import './AppLayout.css';
@@ -90,6 +90,7 @@ export default function AppLayout() {
     [SHORTCUTS.commandPalette, () => FEATURES.commandPalette && setIsPaletteOpen((open) => !open)],
     [SHORTCUTS.newChat, () => navigate(ROUTES.home)],
     [SHORTCUTS.toggleSidebar, toggleSidebar],
+    [SHORTCUTS.togglePanel, () => setAvatarPanelOpen(!panelOpen)],
     [SHORTCUTS.showShortcuts, openShortcuts],
   ]);
 

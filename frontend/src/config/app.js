@@ -173,6 +173,7 @@ export const SHORTCUTS = Object.freeze({
   commandPalette: { key: 'k', mod: true },
   newChat: { key: 'o', mod: true, shift: true },
   toggleSidebar: { key: 'b', mod: true },
+  togglePanel: { key: 'b', mod: true, shift: true },
   showShortcuts: { key: '?', shift: true },
   focusComposer: { key: '/' },
 });

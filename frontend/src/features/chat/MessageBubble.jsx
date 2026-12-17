@@ -20,6 +20,7 @@ import MessageMenu from './MessageMenu';
 import { menuItems } from './menuOptions';
 import { useMessageMenu } from './useMessageMenu';
 import { useTypewriter } from './typewriter';
+import { parseCallSummary } from './callSummary';
 import { openFileViewer } from '../fileViewer/fileViewerStore';
 import { typeLabel } from '../fileViewer/fileKinds';
 import Modal from '../../components/Modal';
@@ -177,6 +178,10 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
   // "React" in the right-click menu (desktop) opens the emoji row; on a phone
   // the long-press sheet carries the emoji row itself
   const [isPicking, setIsPicking] = useState(false);
+  // Post-call summary: a small chip on the side, expandable on click
+  // (Bhavesh) instead of a big full-width text block.
+  const callSummary = !message.isStreaming && !message.notice ? parseCallSummary(message.content) : null;
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp') && !String(message.id).startsWith('reply_');
   const canReply = Boolean(onReply) && canQuote(message) && !message.notice;
   const myReaction = message.reactions?.user ?? null;
@@ -216,7 +221,23 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
             style={swipe.offset ? { transform: `translateX(${swipe.offset}px)` } : undefined}
             {...touchHandlers}
           >
-            {message.notice?.kind === 'recharge' || message.notice?.kind === 'blocked' ? (
+            {callSummary ? (
+              <span className="call-summary">
+                <button
+                  type="button"
+                  className={`call-summary__chip ${summaryOpen ? 'call-summary__chip--open' : ''}`}
+                  aria-expanded={summaryOpen}
+                  aria-label={summaryOpen ? t('chat.callSummaryHide') : t('chat.callSummaryShow')}
+                  onClick={() => setSummaryOpen((open) => !open)}
+                >
+                  <Icon name="phone" size={13} strokeWidth={2.2} />
+                  <span>{t('chat.callSummary')}</span>
+                  <span className="call-summary__duration">{callSummary.duration}</span>
+                  <Icon name="chevronDown" size={13} strokeWidth={2.4} className="call-summary__chevron" />
+                </button>
+                {summaryOpen && <span className="call-summary__body">{message.content}</span>}
+              </span>
+            ) : message.notice?.kind === 'recharge' || message.notice?.kind === 'blocked' ? (
               // Predefined text in the user's language (RTL where needed), never Markdown.
               <p className="message__notice" dir={message.notice.dir || 'auto'} lang={message.notice.language === 'hinglish' ? 'hi-Latn' : message.notice.language || undefined}>
                 {message.content}
