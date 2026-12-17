@@ -153,6 +153,23 @@ export async function dropLeadStore(userId, chatId, leadId, reason) {
   });
 }
 
+/**
+ * Reopens a dropped lead (Cycle 25 user option). The drop reason stays
+ * on the record as history; reopening needs its own reason so the
+ * ledger never shows a lead bouncing without a why.
+ */
+export async function reopenLeadStore(userId, chatId, leadId, reason) {
+  if (!clean(reason, 300)) throw new Error('A reason is required to reopen a lead');
+  return leadsStore(userId, chatId).update((items) => {
+    const lead = items.find((x) => x.id === leadId);
+    if (!lead || lead.status !== 'dropped') return null;
+    lead.status = 'open';
+    lead.reopenedAt = new Date().toISOString();
+    lead.reopenReason = clean(reason, 300);
+    return { ...lead };
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Hypotheses of THIS hunt (from the hunt log, hunt-scoped)
 // ---------------------------------------------------------------------------

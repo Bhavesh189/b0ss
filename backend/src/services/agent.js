@@ -42,6 +42,7 @@ import { recordActivity } from './activity.js';
 import { publishUserEvent } from './userEvents.js';
 import { detectLanguage } from './language.js';
 import { detectReportLanguageIntent, findChatReport, setReportLanguage } from './reportLanguage.js';
+import { detectHuntActionIntent, runChatActionIntent } from './huntActions.js';
 import {
   detectAvatarIntent, createAvatarOptionsFromUpload, createAvatarOptionsFromDescription,
   pickAvatarOption, resetAvatar, pendingAvatarOptions, imageGenConfig,
@@ -294,6 +295,28 @@ async function saveReportLanguageClarify(userId, chatId, { content, replyTo, int
 }
 
 /**
+ * Cycle 25 hunt-option chat command: code-detected, code-run, zero AI
+ * tokens. Only on an idle hunt (folded messages stay folded); the reply
+ * states exactly what was queued/done — never a faked completion.
+ */
+async function saveHuntActionExchange(userId, chatId, { content, replyTo, action }) {
+  let text;
+  try {
+    ({ text } = await runChatActionIntent(userId, chatId, action));
+  } catch (err) {
+    text = `Ye option abhi nahi chal paaya: ${err.message}`;
+  }
+  const userMessage = await addMessage(userId, chatId, { role: 'user', content, replyTo });
+  await appendEvent(userId, chatId, 'user_message', { message: userMessage });
+  const reply = await addMessage(userId, chatId, { role: 'assistant', content: text, meta: { source: 'hunt-action' } });
+  const updatedChat = await touchChat(userId, chatId, { preview: text.slice(0, 120) });
+  const seq = await lastSeq(userId, chatId);
+  await appendEvent(userId, chatId, 'done', { message: reply, chat: { ...updatedChat, status: 'idle', running: false, lastSeq: seq } });
+  await publishUserEvent(userId, 'chat_status', { chatId, running: false });
+  return { job: null, userMessage, huntAction: { action } };
+}
+
+/**
  * Cycle 22 avatar exchange: code-written, zero AI tokens (like the
  * report-language clarify). Options/pick/reset/rename-refusal are
  * local state changes; only provider generation (when configured)
@@ -455,6 +478,16 @@ export async function startTurn(userId, chatId, { content, attachmentIds = [], e
         return saveReportLanguageClarify(userId, chatId, { content, replyTo, intent, hasReport: Boolean(reportPath) });
       }
       reportLanguageJob = { code: intent.code, name: intent.name, reportPath };
+    }
+  }
+
+  // Cycle 25 hunt-option commands ("blocked host retry karo", "report
+  // export karo", "kya options hain"): code-detected with negation/
+  // discussion guards, idle only, zero tokens, no chat nagging.
+  if (!active && !regenerateOf && !editOf && nonStop !== true && !attachmentIds?.length) {
+    const actionIntent = detectHuntActionIntent(content);
+    if (actionIntent.intent) {
+      return saveHuntActionExchange(userId, chatId, { content, replyTo, action: actionIntent.action });
     }
   }
 

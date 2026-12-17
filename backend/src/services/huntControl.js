@@ -24,6 +24,7 @@ import { chatBusy, listJobs } from './jobs.js';
 import { appendHuntLog } from './huntLog.js';
 import { publishUserEvent } from './userEvents.js';
 import { governorStatusForHosts } from './tools.js';
+import { availableActionsFor } from './huntActions.js';
 
 async function latestTurnJob(userId, chatId) {
   return Job.findOne({ userId, chatId, kind: 'turn' }).sort({ createdAt: -1 }).lean().catch(() => null);
@@ -55,7 +56,14 @@ export async function getSupervisorStatus(userId, chatId) {
   ].filter(Boolean))].slice(0, 40);
   let governor = null;
   try { governor = governorStatusForHosts(huntHosts); } catch { governor = sup.governorStatus ?? null; }
+  // Cycle 25: code-derived availableActions + recovery state. Fail-soft:
+  // a corrupt graph (loadGraph caught above) must still surface recovery.
+  const actionsState = await availableActionsFor(userId, chatId, {
+    graph, running: busy, outcome: sup.outcome ?? null,
+  }).catch(() => ({ availableActions: [], recovery: { quarantined: 0, items: [] } }));
   return {
+    availableActions: actionsState.availableActions,
+    recovery: actionsState.recovery,
     chatId,
     nonStop: Boolean(latest?.payload?.nonStop),
     entrySource: latest?.payload?.entrySource ?? null,

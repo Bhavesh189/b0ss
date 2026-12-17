@@ -20,6 +20,7 @@ import { avatarRoutes } from './routes/avatar.js';
 import { findingsRoutes } from './routes/findings.js';
 import { onboardingRoutes } from './routes/onboarding.js';
 import { chatRoutes } from './routes/chats.js';
+import { huntActionRoutes } from './routes/huntActions.js';
 import { agentRoutes } from './routes/agent.js';
 import { armoryRoutes } from './routes/armory.js';
 import { adminUsageRoutes } from './routes/adminUsage.js';
@@ -92,6 +93,7 @@ export function createApp() {
   v1.use(findingsRoutes());
   v1.use(onboardingRoutes());
   v1.use(chatRoutes());
+  v1.use(huntActionRoutes()); // Cycle 25 proactive options + recovery (owner/admin)
   v1.use(agentRoutes());
   v1.use(armoryRoutes());
   v1.use(integrationRoutes());
