@@ -160,7 +160,15 @@ test('predicate only: board lead blocks completion; vacuous scope never complete
 // workers driven by hand — same shape as nonstop-subagent.test.js) -------
 
 async function driveHunt(job, chatId) {
+  // Bounded drive: a hunt that stops progressing must fail fast with
+  // diagnostics, never look like a hung suite (governor pacing makes
+  // each round seconds long; 100 silent rounds read as a hang).
+  const driveDeadline = Date.now() + 240000;
+  let idleRounds = 0;
   for (let round = 0; round < 100; round += 1) {
+    if (Date.now() > driveDeadline) {
+      throw new Error(`driveHunt exceeded 240s at round ${round} (chat ${chatId})`);
+    }
     const fresh = await Job.findById(job._id);
     try {
       await runMetered(
@@ -174,6 +182,15 @@ async function driveHunt(job, chatId) {
     const queued = await Job.find({
       kind: 'subagent', chatId, status: { $in: ['queued', 'waiting'] },
     }).lean();
+    if (queued.length === 0) {
+      idleRounds += 1;
+      if (idleRounds >= 5) {
+        const stuck = await Job.findById(job._id).lean();
+        throw new Error(`driveHunt stuck: parent waiting 5 rounds with no queued workers `
+          + `(round ${round}, job status ${stuck?.status}, `
+          + `pausedForBalance=${JSON.stringify(stuck?.payload?.pausedForBalance ?? null)})`);
+      }
+    } else idleRounds = 0;
     if (process.env.SUP_DEBUG) {
       const entries = await huntLog(admin.token, hunter.user.id, chatId).catch(() => []);
       const tick = [...entries].reverse().find((e) => e.kind === 'supervisor-tick');
@@ -208,7 +225,7 @@ test('setup: admin + hunter, owned asset, balance granted', async () => {
   await User.updateOne({ _id: hunter.user.id }, { $set: { credits: 100000000 } });
 });
 
-test('board lead blocks completion and supervisor assigns it; refusal parent recovers via workers', async () => {
+test('board lead blocks completion and supervisor assigns it; refusal parent recovers via workers', { timeout: 300000 }, async () => {
   const { chatId, job } = await seededHunt('keep hunting guard stubborn test on the demo target');
   const lead = await postLead(hunter.user.id, {
     chatId, playbookId: 'info-disclosure',
@@ -243,7 +260,7 @@ test('board lead blocks completion and supervisor assigns it; refusal parent rec
   assert.ok((graph.plan.replan?.log ?? []).length >= 1, 'replan state persisted on graph.plan');
 });
 
-test('budget pause: low envelope paused-budget, resume assigns the same intent', async () => {
+test('budget pause: low envelope paused-budget, resume assigns the same intent', { timeout: 300000 }, async () => {
   const { chatId, job } = await seededHunt('keep hunting guard stubborn test on the demo target');
   await User.updateOne({ _id: hunter.user.id }, { $set: { credits: 1000 } });
   await assert.rejects(

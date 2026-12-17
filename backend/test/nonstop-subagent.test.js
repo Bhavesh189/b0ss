@@ -80,7 +80,15 @@ let hunter;
 
 /** Drive parent + queued supervisor workers by hand (worker loop off). */
 async function driveHunt(job, chat) {
+  // Bounded drive: a hunt that stops progressing must fail fast with
+  // diagnostics, never look like a hung suite (governor pacing makes
+  // each round seconds long; 100 silent rounds read as a hang).
+  const driveDeadline = Date.now() + 240000;
+  let idleRounds = 0;
   for (let round = 0; round < 100; round += 1) {
+    if (Date.now() > driveDeadline) {
+      throw new Error(`driveHunt exceeded 240s at round ${round} (chat ${chat})`);
+    }
     const fresh = await Job.findById(job._id);
     try {
       await runMetered({ userId: hunter.user.id, chatId: chat, jobId: String(job._id), kind: 'turn' }, () => runTurn(fresh));
@@ -89,6 +97,15 @@ async function driveHunt(job, chat) {
       if (!err.waiting) throw err;
     }
     const queued = await Job.find({ kind: 'subagent', chatId: chat, status: { $in: ['queued', 'waiting'] } }).lean();
+    if (queued.length === 0) {
+      idleRounds += 1;
+      if (idleRounds >= 5) {
+        const stuck = await Job.findById(job._id).lean();
+        throw new Error(`driveHunt stuck: parent waiting 5 rounds with no queued workers `
+          + `(round ${round}, job status ${stuck?.status}, `
+          + `pausedForBalance=${JSON.stringify(stuck?.payload?.pausedForBalance ?? null)})`);
+      }
+    } else idleRounds = 0;
     for (const kid of queued) {
       await runMetered({ userId: hunter.user.id, chatId: chat, jobId: String(kid._id), kind: 'subagent' }, () => runSubagent(kid));
       await Job.updateOne({ _id: kid._id }, { $set: { status: 'done' } });

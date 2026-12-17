@@ -260,7 +260,7 @@ test('non-stop hunt pauses on zero balance and resumes from its checkpoint on gr
 // Integration: leads from JS analysis get followed; coverage-complete does
 // not end the hunt while a lead is open
 // ---------------------------------------------------------------------------
-test('leads from JS analysis are followed and the hunt does not end while one is open', { timeout: 300000 }, async () => {
+test('leads from JS analysis are followed and the hunt does not end while one is open', { timeout: 540000 }, async () => {
   const u = await signup();
   await addOwnedAsset(u.user.id, { identifier: '127.0.0.1' });
   const chatId = await newChat(u.token);
@@ -275,7 +275,7 @@ test('leads from JS analysis are followed and the hunt does not end while one is
   const finalMsg = await waitFor(async () => {
     const m = await lastAssistant(u.token, chatId);
     return m?.content?.includes('## Hunt finished') ? m : null;
-  }, { timeoutMs: 120000, label: 'final summary' });
+  }, { timeoutMs: 240000, label: 'final summary' }); // solo ~60s whole test; suite load triples pacing waits
   assert.ok(finalMsg?.content?.includes('Strict completion predicate passed'), `summary must report predicate completion: ${finalMsg?.content?.slice(0, 400)}`);
 
   const log = await huntLog(admin.token, u.user.id, chatId);

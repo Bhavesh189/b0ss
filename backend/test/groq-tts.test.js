@@ -325,7 +325,7 @@ test('call: a long English reply is spoken by Edge in order, exactly once — Gr
   try {
     await sendTurn(ws, 3, 'u-troy-3');
     const captions = await waitFor(() => {
-      const got = frames.filter((f) => f.type === 'caption' && f.role === 'assistant');
+      const got = frames.filter((f) => f.type === 'caption' && f.role === 'assistant' && !f.pending);
       const joined = got.map((f) => f.text).join(' ');
       return joined === LONG_REPLY ? got : null;
     }, 'full long reply captioned');
@@ -412,7 +412,7 @@ test('call: Groq failing is irrelevant on calls — English replies never call G
   try {
     await sendTurn(ws, 3, 'u-troy-6');
     const captions = await waitFor(() => {
-      const got = frames.filter((f) => f.type === 'caption' && f.role === 'assistant');
+      const got = frames.filter((f) => f.type === 'caption' && f.role === 'assistant' && !f.pending);
       return got.map((f) => f.text).join(' ') === LONG_REPLY ? got : null;
     }, 'full long reply captioned despite the Groq failure');
     assert.ok(captions.length >= 1);

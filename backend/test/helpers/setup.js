@@ -56,11 +56,13 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   const mockLlm = createMockLlmServer();
   const mockH1 = createHackerOneMock();
   const mockBc = createBugcrowdMock();
-  await Promise.all([
-    new Promise((r) => mockLlm.listen(PB, r)),
-    new Promise((r) => mockH1.listen(PB + 1, r)),
-    new Promise((r) => mockBc.listen(PB + 2, r)),
-  ]);
+  // A listen error (port still held by a previous file's server) must
+  // reject, never hang setup forever with every test pending.
+  const listen = (srv, port) => new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(port, () => { srv.removeListener('error', reject); resolve(); });
+  });
+  await Promise.all([listen(mockLlm, PB), listen(mockH1, PB + 1), listen(mockBc, PB + 2)]);
 
   const { connectMongo, disconnectMongo } = await import('../../src/db/mongo.js');
   await connectMongo();
@@ -75,7 +77,7 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
   const voiceWss = attachVoiceServer(server);
   const worker = startWorker ? runWorkerLoop({ ...jobHandlers, export: runExport }, { pollMs: 200 }) : null;
   if (worker) setInlineWorker(worker);
-  await new Promise((r) => server.listen(0, r));
+  await listen(server, 0);
   const port = server.address().port;
   const base = `http://127.0.0.1:${port}`;
   // Signed URLs (downloads, exports, voice socket) are built from the public
@@ -177,9 +179,15 @@ export async function setup({ allowPrivateTargets = true, startWorker = true } =
     for (const client of voiceWss?.clients ?? []) client.terminate();
     voiceWss?.close();
     server.closeAllConnections?.();
-    await new Promise((r) => server.close(r));
-    await disconnectMongo();
-    await mongod.stop();
+    // Bounded: a stuck close/stop must fail teardown fast, not hang the
+    // whole serial suite with no output.
+    const bounded = (promise, label) => Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`teardown timed out: ${label}`)), 20000).unref()),
+    ]);
+    await bounded(new Promise((r) => server.close(r)), 'server.close');
+    await bounded(disconnectMongo(), 'disconnectMongo');
+    await bounded(mongod.stop(), 'mongod.stop');
     mockLlm.close();
     mockH1.close();
     mockBc.close();
