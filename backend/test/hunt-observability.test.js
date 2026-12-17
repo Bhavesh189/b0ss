@@ -224,7 +224,9 @@ test('tick log events cover every Cycle 12 kind with ids/codes only', () => {
     budgetPause: { pausedIntentId: 'i1', reasonCode: 'envelope-low' },
   });
   const kinds = events.map((e) => e.kind);
-  for (const kind of PLAN_LOG_KINDS.filter((k) => !['intent-reviewed', 'hunt-control', 'hunt-entry', 'hunt-options'].includes(k))) {
+  // governor-event/context-cost (Cycle 24) are emitted by the tool layer /
+  // prompt accounting, not by tickLogEvents.
+  for (const kind of PLAN_LOG_KINDS.filter((k) => !['intent-reviewed', 'hunt-control', 'hunt-entry', 'hunt-options', 'governor-event', 'context-cost'].includes(k))) {
     assert.ok(kinds.includes(kind), kind);
   }
   assert.ok(!JSON.stringify(events).includes('prose'));

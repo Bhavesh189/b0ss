@@ -259,6 +259,89 @@ export function budgetPacingStatus({ envelope = null, options = {}, spendByRole 
 }
 
 /**
+ * Governor status projection (Cycle 24): aggregate per-host state for
+ * THIS hunt's hosts only. Input is the shared governor's owner-safe
+ * status(); this projection re-sanitises (host strings capped, counts
+ * numeric, no owner fields ever) so a caller cannot leak other
+ * tenants through the status API even by passing raw state.
+ */
+export function governorStatusView(governor = null) {
+  if (!governor || !Array.isArray(governor.hosts)) {
+    return { known: false, hosts: [], totals: null, config: null };
+  }
+  const hosts = governor.hosts.slice(0, 40).map((h) => ({
+    host: cleanText(h.host, 160),
+    tokens: num(h.tokens),
+    capacity: num(h.capacity),
+    refillPerSec: num(h.refillPerSec),
+    strikes: Math.max(0, Math.round(num(h.strikes))),
+    epoch: Math.max(0, Math.round(num(h.epoch))),
+    braked: h.braked === true,
+    backoffUntil: typeof h.backoffUntil === 'string' ? h.backoffUntil.slice(0, 40) : null,
+    backoffRemainingMs: Math.max(0, Math.round(num(h.backoffRemainingMs))),
+    stats: {
+      acquired: Math.max(0, Math.round(num(h.stats?.acquired))),
+      deniedRate: Math.max(0, Math.round(num(h.stats?.deniedRate))),
+      deniedBackoff: Math.max(0, Math.round(num(h.stats?.deniedBackoff))),
+      deferrals: Math.max(0, Math.round(num(h.stats?.deferrals))),
+      responses429: Math.max(0, Math.round(num(h.stats?.responses429))),
+      responses403: Math.max(0, Math.round(num(h.stats?.responses403))),
+      responses503: Math.max(0, Math.round(num(h.stats?.responses503))),
+      queueWaitMs: Math.max(0, Math.round(num(h.stats?.queueWaitMs))),
+      queueWaitMaxMs: Math.max(0, Math.round(num(h.stats?.queueWaitMaxMs))),
+    },
+  }));
+  const totals = {
+    hosts: hosts.length,
+    braked: hosts.filter((h) => h.braked).length,
+    deferrals: hosts.reduce((sum, h) => sum + h.stats.deferrals, 0),
+    deniedRate: hosts.reduce((sum, h) => sum + h.stats.deniedRate, 0),
+    deniedBackoff: hosts.reduce((sum, h) => sum + h.stats.deniedBackoff, 0),
+    responses429: hosts.reduce((sum, h) => sum + h.stats.responses429, 0),
+    responses503: hosts.reduce((sum, h) => sum + h.stats.responses503, 0),
+    queueWaitMs: hosts.reduce((sum, h) => sum + h.stats.queueWaitMs, 0),
+  };
+  return {
+    known: true, hosts, totals,
+    config: governor.config ? sanitizeLogValue(governor.config) : null,
+  };
+}
+
+/**
+ * Context-cost projection (Cycle 24): last prompt section accounting
+ * (code-counted ESTIMATES) beside provider actuals when recorded.
+ * Numbers only — no prompt text ever rides the status API.
+ */
+export function contextCostView(contextCost = null) {
+  if (!contextCost || typeof contextCost !== 'object') {
+    return { known: false, label: 'estimate', sections: null };
+  }
+  const sections = {};
+  for (const [name, section] of Object.entries(contextCost.sections ?? {}).slice(0, 12)) {
+    sections[cleanText(name, 40)] = {
+      chars: Math.max(0, Math.round(num(section?.chars))),
+      estTokens: Math.max(0, Math.round(num(section?.estTokens))),
+      count: Math.max(0, Math.round(num(section?.count))),
+    };
+  }
+  return {
+    known: true,
+    label: 'estimate',
+    estimator: cleanText(contextCost.estimator ?? 'chars/4', 20),
+    sections,
+    totalChars: Math.max(0, Math.round(num(contextCost.totalChars))),
+    estTokens: Math.max(0, Math.round(num(contextCost.estTokens))),
+    providerPromptTokens: contextCost.providerPromptTokens ?? null,
+    providerCompletionTokens: contextCost.providerCompletionTokens ?? null,
+    drift: contextCost.drift ?? null,
+    promptCompletionRatio: contextCost.promptCompletionRatio ?? null,
+    role: cleanText(contextCost.role ?? '', 20) || null,
+    at: typeof contextCost.at === 'string' ? contextCost.at.slice(0, 40) : null,
+    calls: Math.max(0, Math.round(num(contextCost.calls))),
+  };
+}
+
+/**
  * The full supervisor/plan status for one hunt (API + War Room panel).
  * Pure over recorded state; the caller supplies predicate/envelope/
  * spend/jobs from the stores. No model text is consulted.
@@ -266,7 +349,7 @@ export function budgetPacingStatus({ envelope = null, options = {}, spendByRole 
 export function supervisorStatus({
   plan, predicate = null, envelope = null, options = {}, browseFirst = null, logic = null,
   spendByRole = null, jobs = [], running = false, outcome = null,
-  control = null, now = Date.now(),
+  control = null, now = Date.now(), governor = null, contextCost = null,
 } = {}) {
   const p = ensurePlan(plan ?? {});
   const sup = ensureSupervisor(p);
@@ -328,6 +411,8 @@ export function supervisorStatus({
       intentId: j.intentId ?? j.payload?.intentId ?? null,
     })),
     supervisor: supervisorSummary(p),
+    governor: governorStatusView(governor ?? sup.governorStatus ?? null),
+    contextCost: contextCostView(contextCost ?? sup.contextCost ?? null),
   };
   status.chat = chatStatusFromSupervisor(status);
   return status;
@@ -467,7 +552,7 @@ export function tickLogEvents({
  * values come from recorded state; prose is sanitised + capped and
  * markdown-escaped so target/model text cannot break out of the table.
  */
-export function reportAppendix({ plan, predicate = null, spendByRole = null, outcome = null, browseFirst = null, logic = null } = {}) {
+export function reportAppendix({ plan, predicate = null, spendByRole = null, outcome = null, browseFirst = null, logic = null, governor = null, contextCost = null } = {}) {
   const p = ensurePlan(plan ?? {});
   const stats = intentStats(p);
   const spend = spendByRole?.roles ? spendByRole : spendByRoleSummary(spendByRole ?? []);
@@ -510,6 +595,36 @@ export function reportAppendix({ plan, predicate = null, spendByRole = null, out
   }
   const logicAppendix = logicReportAppendix(logic ? { logic } : null);
   if (logicAppendix) lines.push('', logicAppendix);
+  // Governor appendix (Cycle 24): code-generated from aggregate
+  // per-host state for this hunt's hosts + recorded deferrals. No
+  // other tenant's activity, no model prose.
+  const gov = governorStatusView(governor ?? ensureSupervisor(p).governorStatus ?? null);
+  const govRecord = ensureSupervisor(p).governor ?? null;
+  if (gov.known || govRecord) {
+    lines.push('', '### Noise governor (per-host rate brake)', '');
+    if (gov.known) {
+      lines.push(`- Hosts tracked for this hunt: ${gov.totals.hosts} · braked now: ${gov.totals.braked} · deferrals: ${gov.totals.deferrals} · rate denials: ${gov.totals.deniedRate} · backoff denials: ${gov.totals.deniedBackoff} · 429s: ${gov.totals.responses429} · 503s: ${gov.totals.responses503} · queue wait total: ${gov.totals.queueWaitMs}ms.`);
+      for (const h of gov.hosts.filter((x) => x.strikes > 0 || x.stats.deferrals > 0 || x.braked).slice(0, 12)) {
+        lines.push(`- ${mdCell(h.host, 160)} — tokens ${h.tokens}/${h.capacity} · strikes ${h.strikes} · epoch ${h.epoch}${h.braked ? ` · backoff until ${mdCell(h.backoffUntil, 40)}` : ''} · deferrals ${h.stats.deferrals} · 429 ${h.stats.responses429} · 503 ${h.stats.responses503}.`);
+      }
+    }
+    if (govRecord) {
+      lines.push(`- Supervisor deferrals recorded this hunt: ${Math.max(0, Math.round(num(govRecord.deferrals)))} intent deferral(s) across ${Math.max(0, Math.round(num(govRecord.ticks)))} tick(s) with a braked host (deferred work resumes via runAfter; other hosts proceed).`);
+    }
+  }
+  // Context-cost appendix (Cycle 24): estimates labelled, provider
+  // actuals beside them — never conflated.
+  const ctxCost = contextCostView(contextCost ?? ensureSupervisor(p).contextCost ?? null);
+  if (ctxCost.known) {
+    lines.push('', '### Context cost (prompt sections, last measured call)', '');
+    lines.push(`- Estimate (${mdCell(ctxCost.estimator, 20)}): ${ctxCost.estTokens} prompt tokens across ${ctxCost.totalChars} chars${ctxCost.providerPromptTokens != null ? ` · provider actual: ${ctxCost.providerPromptTokens} prompt / ${ctxCost.providerCompletionTokens ?? 0} completion tokens (drift x${ctxCost.drift ?? '?'}, prompt:completion ${ctxCost.promptCompletionRatio ?? '?'}x)` : ' · provider actual not recorded for that call'}.`);
+    const sectionLine = Object.entries(ctxCost.sections ?? {})
+      .filter(([, v]) => v.chars > 0)
+      .sort((a, b) => b[1].estTokens - a[1].estTokens)
+      .map(([k, v]) => `${mdCell(k, 40)} ~${v.estTokens}`)
+      .join(' · ');
+    if (sectionLine) lines.push(`- Sections (est. tokens): ${sectionLine}.`);
+  }
   if (stats.droppedIntents.length) {
     lines.push('', '### Dropped intents (with reasons)', '');
     for (const intent of stats.droppedIntents) {

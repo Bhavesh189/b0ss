@@ -26,6 +26,7 @@
 import { mongoose, Schema } from '../db/mongo.js';
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
+import { clampGovernorConfig, GOVERNOR_CONFIG_RANGES } from './brakes.js';
 
 export const MODES = ['test', 'production'];
 const KEY = 'platform';
@@ -59,6 +60,11 @@ const stateSchema = new Schema(
     maxAccountsPerDevice: { type: Number, default: null },
     modeChangedAt: { type: Date, default: null },
     modeChangedBy: { type: String, default: null },
+    // Noise-governor tuning (Cycle 24): bounded config + audit trail.
+    governor: { type: Schema.Types.Mixed, default: null },
+    governorChangedAt: { type: Date, default: null },
+    governorChangedBy: { type: String, default: null },
+    governorAudit: { type: [Schema.Types.Mixed], default: [] },
     admins: { type: [grantSchema], default: [] },
   },
   { timestamps: true, versionKey: false },
@@ -87,6 +93,7 @@ let cache = {
   guestTokenCap: DEFAULT_GUEST_TOKEN_CAP, freeTokenCap: DEFAULT_FREE_TOKEN_CAP,
   perMessageTokenCap: DEFAULT_PER_MESSAGE_TOKEN_CAP, maxAccountsPerDevice: DEFAULT_MAX_ACCOUNTS_PER_DEVICE,
   admins: [], modeChangedAt: null, modeChangedBy: null,
+  governor: null, governorChangedAt: null, governorChangedBy: null, governorAudit: [],
 };
 let loadedAt = 0;
 let loading = null;
@@ -106,6 +113,12 @@ function apply(doc) {
     admins: (doc?.admins ?? []).map((a) => ({ email: a.email, grantedBy: a.grantedBy ?? null, grantedAt: a.grantedAt ?? null })),
     modeChangedAt: doc?.modeChangedAt ?? null,
     modeChangedBy: doc?.modeChangedBy ?? null,
+    // Stored governor config re-clamps on every read: a hand-edited
+    // document can never widen the brake past the safe ranges.
+    governor: doc?.governor ? clampGovernorConfig(doc.governor) : null,
+    governorChangedAt: doc?.governorChangedAt ?? null,
+    governorChangedBy: doc?.governorChangedBy ?? null,
+    governorAudit: Array.isArray(doc?.governorAudit) ? doc.governorAudit.slice(-20) : [],
   };
   loadedAt = Date.now();
   return cache;
@@ -172,9 +185,45 @@ export function publicState() {
     maxAccountsPerDevice: cache.maxAccountsPerDevice,
     modeChangedAt: cache.modeChangedAt,
     modeChangedBy: cache.modeChangedBy,
+    governor: cache.governor,
+    governorRanges: GOVERNOR_CONFIG_RANGES,
+    governorChangedAt: cache.governorChangedAt,
+    governorChangedBy: cache.governorChangedBy,
+    governorAudit: cache.governorAudit,
     owners: [...config.adminEmails],
     admins: cache.admins.map((a) => ({ ...a })),
   };
+}
+
+/** Admin-set governor config (clamped) or null = env/defaults apply. */
+export const governorConfig = () => cache.governor;
+
+/**
+ * Save bounded governor tuning with an audit entry (who/when/before/
+ * after, ring-capped). Out-of-range values clamp into
+ * GOVERNOR_CONFIG_RANGES — config abuse cannot disable the brake or
+ * widen the aggregate rate past the ceiling. Returns publicState.
+ */
+export async function setGovernorConfig(partial = {}, byEmail = null) {
+  const before = cache.governor;
+  const after = clampGovernorConfig(partial, before ?? {});
+  const audit = {
+    at: new Date().toISOString(), by: byEmail ?? null, before, after,
+  };
+  const doc = await PlatformState.findOneAndUpdate(
+    { key: KEY },
+    {
+      $set: {
+        governor: after, governorChangedAt: new Date(),
+        governorChangedBy: byEmail ?? null,
+      },
+      $push: { governorAudit: { $each: [audit], $slice: -20 } },
+      $setOnInsert: { key: KEY },
+    },
+    { upsert: true, returnDocument: 'after' },
+  ).lean();
+  apply(doc);
+  return publicState();
 }
 
 export async function setMode(mode, byEmail) {
@@ -267,6 +316,7 @@ export function _resetPlatformCacheForTests() {
     guestTokenCap: DEFAULT_GUEST_TOKEN_CAP, freeTokenCap: DEFAULT_FREE_TOKEN_CAP,
     perMessageTokenCap: DEFAULT_PER_MESSAGE_TOKEN_CAP, maxAccountsPerDevice: DEFAULT_MAX_ACCOUNTS_PER_DEVICE,
     admins: [], modeChangedAt: null, modeChangedBy: null,
+    governor: null, governorChangedAt: null, governorChangedBy: null, governorAudit: [],
   };
   loadedAt = 0;
 }

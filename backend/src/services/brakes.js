@@ -39,6 +39,37 @@ export { frameUntrusted, verifyFraming, untrustedFramingRule } from '../lib/untr
 // 2. Noise governor (per-host token bucket + backoff)
 // ---------------------------------------------------------------------------
 
+/** Safe tuning ranges (Cycle 24): config abuse can never widen the
+ * aggregate rate past these bounds or disable the brake. Defaults are
+ * the long-standing shared-governor values; clamping is total — any
+ * env/admin input lands inside the range, never throws. */
+export const GOVERNOR_CONFIG_RANGES = Object.freeze({
+  capacity: Object.freeze({ min: 1, max: 120, fallback: 30 }),
+  refillPerSec: Object.freeze({ min: 0.1, max: 20, fallback: 5 }),
+  baseBackoffMs: Object.freeze({ min: 250, max: 120000, fallback: 5000 }),
+  maxBackoffMs: Object.freeze({ min: 5000, max: 1800000, fallback: 300000 }),
+  waitBudgetMs: Object.freeze({ min: 0, max: 30000, fallback: 3000 }),
+});
+
+export function clampGovernorConfig(input = {}, base = {}) {
+  const out = {};
+  for (const [key, range] of Object.entries(GOVERNOR_CONFIG_RANGES)) {
+    const raw = input?.[key] ?? base?.[key];
+    const n = Number(raw);
+    out[key] = Number.isFinite(n)
+      ? Math.min(range.max, Math.max(range.min, key === 'refillPerSec' ? n : Math.round(n)))
+      : range.fallback;
+  }
+  if (out.maxBackoffMs < out.baseBackoffMs) out.maxBackoffMs = out.baseBackoffMs;
+  return out;
+}
+
+const emptyGovernorStats = () => ({
+  acquired: 0, deniedRate: 0, deniedBackoff: 0, deferrals: 0,
+  responses429: 0, responses403: 0, responses503: 0, coalesced: 0,
+  queueWaitMs: 0, queueWaitMaxMs: 0, waits: 0, lastStatus: null, lastEventAt: null,
+});
+
 export class NoiseGovernor {
   /**
    * capacity/refillPerSec: burst + steady rate per host, AGGREGATE across
@@ -67,13 +98,19 @@ export class NoiseGovernor {
    */
   constructor({
     capacity = 10, refillPerSec = 2, baseBackoffMs = 5000, maxBackoffMs = 300000,
+    waitBudgetMs = 3000,
     maxHosts = 200, now = () => Date.now(), random = () => Math.random(),
-    onChange = null, ownerWindowMs = 60000, maxOwnersPerHost = 50,
+    onChange = null, onEvent = null, ownerWindowMs = 60000, maxOwnersPerHost = 50,
   } = {}) {
+    // Constructor values are code-chosen (tests use capacity 0 / tiny
+    // refill to exercise brakes); the bounded ranges bind the TUNING
+    // surface only — configure(), env and admin settings clamp.
     this.capacity = capacity;
     this.refillPerSec = refillPerSec;
     this.baseBackoffMs = baseBackoffMs;
     this.maxBackoffMs = maxBackoffMs;
+    this.waitBudgetMs = waitBudgetMs;
+    this.onEvent = onEvent;
     this.maxHosts = maxHosts;
     this.now = now;
     this.random = random;
@@ -105,11 +142,12 @@ export class NoiseGovernor {
       }
       state = {
         tokens: this.capacity, updatedAt: this.now(), strikes: 0,
-        blockedUntil: 0, epoch: 0, owners: new Map(),
+        blockedUntil: 0, epoch: 0, owners: new Map(), stats: emptyGovernorStats(),
       };
       this.hosts.set(key, state);
     }
     if (!(state.owners instanceof Map)) state.owners = new Map();
+    if (!state.stats || typeof state.stats !== 'object') state.stats = emptyGovernorStats();
     const elapsedSec = Math.max(0, (this.now() - state.updatedAt) / 1000);
     state.tokens = Math.min(this.capacity, state.tokens + elapsedSec * this.refillPerSec);
     state.updatedAt = this.now();
@@ -124,15 +162,134 @@ export class NoiseGovernor {
     return state.owners.size;
   }
 
+  #event(host, kind, detail = {}) {
+    if (!this.onEvent) return;
+    try { this.onEvent({ host, kind, at: this.now(), ...detail }); } catch { /* observability never breaks a hunt */ }
+  }
+
+  /** Current bounded config (tuning surface read-back). */
+  config() {
+    return {
+      capacity: this.capacity, refillPerSec: this.refillPerSec,
+      baseBackoffMs: this.baseBackoffMs, maxBackoffMs: this.maxBackoffMs,
+      waitBudgetMs: this.waitBudgetMs,
+    };
+  }
+
+  /**
+   * Apply bounded tuning live. Returns { before, after, clamped } —
+   * values outside the safe ranges clamp, they never apply raw and
+   * never disable the brake. Existing backoff windows are untouched
+   * (tuning can never un-brake a host mid-strike).
+   */
+  configure(partial = {}) {
+    const before = this.config();
+    const after = clampGovernorConfig(partial, before);
+    Object.assign(this, after);
+    for (const state of this.hosts.values()) {
+      state.tokens = Math.min(state.tokens, this.capacity);
+    }
+    this.#event(null, 'config', { before, after });
+    this.#changed();
+    return { before, after, clamped: JSON.stringify(after) !== JSON.stringify({ ...before, ...partial }) };
+  }
+
+  /**
+   * Owner-safe governor status (Cycle 24). Only the requested hosts
+   * (the caller's own hunt hosts) are exposed, as aggregate
+   * tokens/backoff/strikes/epoch/counts. Other tenants are invisible:
+   * no owner list, and activeOwners only for admin callers. Hosts with
+   * no state read as a full bucket, never as another hunt's activity.
+   */
+  status({ hosts = [], admin = false } = {}) {
+    const now = this.now();
+    const wanted = [...new Set((Array.isArray(hosts) ? hosts : [])
+      .map((h) => canonicalHost(h) || String(h ?? '').toLowerCase()).filter(Boolean))].slice(0, 40);
+    const rows = wanted.map((host) => {
+      const existing = this.hosts.get(host);
+      if (!existing) {
+        return {
+          host, tokens: this.capacity, capacity: this.capacity,
+          refillPerSec: this.refillPerSec, strikes: 0, epoch: 0,
+          backoffUntil: null, backoffRemainingMs: 0, braked: false,
+          stats: emptyGovernorStats(),
+        };
+      }
+      const { state } = this.#state(host);
+      const remaining = Math.max(0, state.blockedUntil - now);
+      return {
+        host,
+        tokens: Math.round(state.tokens * 100) / 100,
+        capacity: this.capacity, refillPerSec: this.refillPerSec,
+        strikes: state.strikes, epoch: state.epoch ?? 0,
+        backoffUntil: remaining > 0 ? new Date(state.blockedUntil).toISOString() : null,
+        backoffRemainingMs: remaining,
+        braked: remaining > 0,
+        stats: { ...emptyGovernorStats(), ...state.stats },
+        ...(admin ? { activeOwners: this.#activeOwners(state, now) } : {}),
+      };
+    });
+    return {
+      config: this.config(),
+      hosts: rows,
+      totals: {
+        hosts: rows.length,
+        braked: rows.filter((r) => r.braked).length,
+        deferrals: rows.reduce((sum, r) => sum + (r.stats.deferrals ?? 0), 0),
+        deniedRate: rows.reduce((sum, r) => sum + (r.stats.deniedRate ?? 0), 0),
+        deniedBackoff: rows.reduce((sum, r) => sum + (r.stats.deniedBackoff ?? 0), 0),
+        responses429: rows.reduce((sum, r) => sum + (r.stats.responses429 ?? 0), 0),
+        responses503: rows.reduce((sum, r) => sum + (r.stats.responses503 ?? 0), 0),
+        queueWaitMs: rows.reduce((sum, r) => sum + (r.stats.queueWaitMs ?? 0), 0),
+      },
+    };
+  }
+
+  /**
+   * Wait-budget decision (Cycle 24): a braked/rate-limited host waits
+   * only inside the per-hunt wait budget; past it the caller DEFERS
+   * (supervisor runAfter, other hosts proceed) instead of stalling.
+   * Pure decision over one acquire() — fairness/aggregate unchanged.
+   */
+  acquireWithWaitBudget(host, cost = 1, { owner = null, waitBudgetMs = null } = {}) {
+    const budget = clampGovernorConfig(
+      { waitBudgetMs: waitBudgetMs ?? this.waitBudgetMs }, this.config(),
+    ).waitBudgetMs;
+    const gate = this.acquire(host, cost, { owner });
+    if (gate.allowed) return { ...gate, action: 'proceed', waitBudgetMs: budget };
+    if (gate.retryAfterMs <= budget) {
+      return { ...gate, action: 'wait', waitMs: gate.retryAfterMs, waitBudgetMs: budget };
+    }
+    const { key, state } = this.#state(host);
+    state.stats.deferrals += 1;
+    state.stats.lastEventAt = this.now();
+    this.#event(key, 'deferral', { reason: gate.reason, retryAfterMs: gate.retryAfterMs, strikes: state.strikes, epoch: state.epoch });
+    return { ...gate, action: 'defer', defer: true, waitBudgetMs: budget };
+  }
+
+  /** Record an actual queue wait the caller slept through. */
+  recordWait(host, waitMs) {
+    const { state } = this.#state(host);
+    const ms = Math.max(0, Math.min(60000, Math.round(Number(waitMs) || 0)));
+    state.stats.waits += 1;
+    state.stats.queueWaitMs += ms;
+    state.stats.queueWaitMaxMs = Math.max(state.stats.queueWaitMaxMs, ms);
+    return { ...state.stats };
+  }
+
   /** Try to spend `cost` tokens for a host. Never blocks; caller waits. */
   acquire(host, cost = 1, { owner = null } = {}) {
     const { state } = this.#state(host);
     const now = this.now();
     const epoch = state.epoch;
     if (state.blockedUntil > now) {
+      state.stats.deniedBackoff += 1;
+      state.stats.lastEventAt = now;
       return { allowed: false, reason: 'backoff', retryAfterMs: state.blockedUntil - now, tokens: state.tokens, epoch };
     }
     if (state.tokens < cost) {
+      state.stats.deniedRate += 1;
+      state.stats.lastEventAt = now;
       const retryAfterMs = Math.ceil(((cost - state.tokens) / this.refillPerSec) * 1000);
       return { allowed: false, reason: 'rate', retryAfterMs, tokens: state.tokens, epoch };
     }
@@ -156,6 +313,8 @@ export class NoiseGovernor {
       mine.tokens = Math.min(shareCap, mine.tokens + elapsedSec * shareRefill);
       mine.updatedAt = now;
       if (mine.tokens < cost) {
+        state.stats.deniedRate += 1;
+        state.stats.lastEventAt = now;
         const retryAfterMs = Math.ceil(((cost - mine.tokens) / shareRefill) * 1000);
         return {
           allowed: false, reason: 'rate', retryAfterMs, tokens: state.tokens,
@@ -165,6 +324,7 @@ export class NoiseGovernor {
       mine.tokens -= cost;
     }
     state.tokens -= cost;
+    state.stats.acquired += 1;
     return { allowed: true, reason: null, retryAfterMs: 0, tokens: state.tokens, epoch };
   }
 
@@ -175,11 +335,23 @@ export class NoiseGovernor {
    * penalty applied.
    */
   recordResponse(host, status, { retryAfterMs = null, epoch = null } = {}) {
-    const { state } = this.#state(host);
+    const { key, state } = this.#state(host);
     const now = this.now();
     const stale = epoch != null && Number(epoch) < state.epoch;
-    if (status === 429 || status === 403 || (status === 503 && retryAfterMs)) {
+    // Retry-After is target-controlled (Cycle 24 spoofing guard): a
+    // hostile/buggy target cannot park a host for a year — the header
+    // is capped at maxBackoffMs before it ever shapes the penalty.
+    const cappedRetryAfterMs = retryAfterMs == null
+      ? null
+      : Math.min(this.maxBackoffMs, Math.max(0, Number(retryAfterMs) || 0));
+    if (status === 429 || status === 403 || (status === 503 && cappedRetryAfterMs)) {
+      state.stats.lastStatus = status;
+      state.stats.lastEventAt = now;
+      if (status === 429) state.stats.responses429 += 1;
+      if (status === 403) state.stats.responses403 += 1;
+      if (status === 503) state.stats.responses503 += 1;
       if (stale) {
+        state.stats.coalesced += 1;
         // A parallel request from the pre-strike epoch also got braked:
         // the strike already counted; never exponentiate one burst, and
         // never shorten the window a fresher strike set.
@@ -192,10 +364,14 @@ export class NoiseGovernor {
       state.epoch += 1;
       const exponential = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** (state.strikes - 1));
       const jitter = Math.floor(this.random() * Math.min(1000, exponential * 0.1));
-      const penalty = Math.min(this.maxBackoffMs, Math.max(retryAfterMs ?? 0, exponential + jitter));
+      const penalty = Math.min(this.maxBackoffMs, Math.max(cappedRetryAfterMs ?? 0, exponential + jitter));
       state.blockedUntil = Math.max(state.blockedUntil, now + penalty);
       state.tokens = 0;
       for (const o of state.owners.values()) o.tokens = 0;
+      this.#event(key, 'backoff', {
+        status, retryAfterMs: penalty, strikes: state.strikes, epoch: state.epoch,
+        retryAfterCapped: retryAfterMs != null && Number(retryAfterMs) > this.maxBackoffMs,
+      });
       this.#changed();
       return { backedOff: true, retryAfterMs: penalty, strikes: state.strikes };
     }
@@ -220,9 +396,12 @@ export class NoiseGovernor {
   snapshot() {
     return {
       capacity: this.capacity, refillPerSec: this.refillPerSec,
+      baseBackoffMs: this.baseBackoffMs, maxBackoffMs: this.maxBackoffMs,
+      waitBudgetMs: this.waitBudgetMs,
       hosts: Object.fromEntries([...this.hosts.entries()].map(([h, s]) => [h, {
         tokens: s.tokens, updatedAt: s.updatedAt, strikes: s.strikes,
         blockedUntil: s.blockedUntil, epoch: s.epoch ?? 0,
+        stats: { ...emptyGovernorStats(), ...(s.stats ?? {}) },
       }])),
     };
   }
@@ -254,6 +433,13 @@ export class NoiseGovernor {
         state.blockedUntil = Math.max(state.blockedUntil, Number(incoming.blockedUntil) || 0);
       }
       state.epoch = incomingEpoch;
+      if (incoming.stats && typeof incoming.stats === 'object') {
+        for (const k of Object.keys(emptyGovernorStats())) {
+          const v = Number(incoming.stats[k]);
+          if (Number.isFinite(v)) state.stats[k] = Math.max(state.stats[k] ?? 0, v);
+        }
+        if (incoming.stats.lastStatus != null) state.stats.lastStatus = incoming.stats.lastStatus;
+      }
       if (Number.isFinite(Number(incoming.tokens))) {
         state.tokens = Math.min(state.tokens, Math.max(0, Number(incoming.tokens)));
       }
@@ -278,6 +464,7 @@ export class NoiseGovernor {
         blockedUntil: Number(state.blockedUntil) || 0,
         epoch: Number(state.epoch) || 0,
         owners: new Map(),
+        stats: { ...emptyGovernorStats(), ...(state.stats ?? {}) },
       });
     }
     return governor;
@@ -285,12 +472,17 @@ export class NoiseGovernor {
 }
 
 /** Parse a Retry-After header (seconds or HTTP date) to ms, or null. */
+/** Absolute Retry-After ceiling (30 min): target headers never park longer. */
+export const RETRY_AFTER_CAP_MS = 1800000;
+
 export function parseRetryAfterMs(value, now = Date.now()) {
   if (value == null) return null;
   const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(RETRY_AFTER_CAP_MS, Math.round(seconds * 1000));
+  }
   const date = Date.parse(String(value));
-  return Number.isNaN(date) ? null : Math.max(0, date - now);
+  return Number.isNaN(date) ? null : Math.min(RETRY_AFTER_CAP_MS, Math.max(0, date - now));
 }
 
 // ---------------------------------------------------------------------------

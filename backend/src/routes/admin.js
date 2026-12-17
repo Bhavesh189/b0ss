@@ -35,7 +35,8 @@ import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { recordActivity } from '../services/activity.js';
-import { publicState, setMode, setLimits, grantAdmin, revokeAdmin, validAdminEmail, MODES, MAX_TEST_LIMIT, MAX_TOKEN_CAP, MAX_ACCOUNTS_PER_DEVICE } from '../services/platformState.js';
+import { publicState, setMode, setLimits, setGovernorConfig, grantAdmin, revokeAdmin, validAdminEmail, MODES, MAX_TEST_LIMIT, MAX_TOKEN_CAP, MAX_ACCOUNTS_PER_DEVICE } from '../services/platformState.js';
+import { applyGovernorConfig, governorStatusForHosts } from '../services/tools.js';
 import { blockUser, unblockUser, deleteAbuseAccounts } from '../services/abuse.js';
 import { adminUserDetail } from '../services/activity.js';
 import { User } from '../db/models/account.js';
@@ -126,6 +127,39 @@ export function adminRoutes() {
     const keys = Object.entries(req.body).map(([k, v]) => `${label[k] ?? k}:${v}`);
     await recordActivity(req.user._id, 'mode_changed', { meta: { keys } });
     res.json(await stateWithAccounts());
+  }));
+
+  // Noise-governor tuning (Cycle 24): bounded config, clamped in code
+  // (brakes GOVERNOR_CONFIG_RANGES) + audit entry in platform state and
+  // the activity log. Values outside the safe ranges clamp — tuning can
+  // never disable the per-host brake. Applies live to the shared governor.
+  r.put('/admin/platform/governor', adminOnly, limits.sensitive(), validate({
+    body: z.object({
+      capacity: z.number().min(0).max(100000).optional(),
+      refillPerSec: z.number().min(0).max(100000).optional(),
+      baseBackoffMs: z.number().min(0).max(100000000).optional(),
+      maxBackoffMs: z.number().min(0).max(100000000).optional(),
+      waitBudgetMs: z.number().min(0).max(100000000).optional(),
+    }).strict(),
+  }), asyncHandler(async (req, res) => {
+    const state = await setGovernorConfig(req.body, actor(req));
+    const applied = applyGovernorConfig();
+    applied.clamped = applied.clamped
+      || Object.entries(req.body).some(([k, v]) => Number(v) !== applied.after[k]);
+    await recordActivity(req.user._id, 'governor_config', {
+      meta: {
+        keys: Object.entries(applied.after).map(([k, v]) => `${k}:${v}`),
+        governor: applied.clamped ? 'clamped' : 'applied',
+      },
+    });
+    res.json({ ...state, governorApplied: applied.after, governorClamped: applied.clamped });
+  }));
+
+  r.get('/admin/platform/governor', adminOnly, validate({
+    query: z.object({ hosts: z.string().max(2000).optional() }).strict(),
+  }), asyncHandler(async (req, res) => {
+    const hosts = String(req.query.hosts ?? '').split(',').map((h) => h.trim()).filter(Boolean);
+    res.json({ ...publicState(), governorStatus: governorStatusForHosts(hosts, { admin: true }) });
   }));
 
   // ---- Users: block / approve / bulk-remove same-device accounts ----

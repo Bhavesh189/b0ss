@@ -65,6 +65,7 @@ import {
 import {
   deriveLogicFromBrowseIn, ensureLogicState, logicBriefLine, logicCompletionBlockers,
 } from './huntLogic.js';
+import { budgetedLines } from './contextCost.js';
 
 export const GRAPH_VERSION = 1;
 
@@ -104,7 +105,7 @@ export const GRAPH_CAPS = Object.freeze({
   ledgerPerNode: 50,
   ingestedRounds: 500,
   textChars: 1000,
-  briefChars: 2000,
+  briefChars: 1600,
 });
 
 // ---------------------------------------------------------------------------
@@ -1142,7 +1143,12 @@ export function ingestToolRoundIn(graph, { roundId = null, phase = null, calls =
 // Brief + guard (pure, prompt-sized)
 // ---------------------------------------------------------------------------
 
-/** Compact graph brief for prompt injection. Bounded by maxChars. */
+/** Compact graph brief for prompt injection. Bounded by maxChars.
+ * Cycle 24: priority-ordered budgeted lines — header + authz/browse/
+ * logic blockers + open hypotheses survive first, settled history folds
+ * to counts in the header, facts/assets drop first, and any omission
+ * is counted in a visible truncation line (never a silent slice that
+ * could eat a blocker mid-line). Hypotheses ride by id. */
 export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefChars, priorityContext = null } = {}) {
   if (!graph) return '';
   const assets = Object.values(graph.assets ?? {});
@@ -1150,43 +1156,84 @@ export function graphBrief(graph, { phase = null, maxChars = GRAPH_CAPS.briefCha
   const frontier = frontierStatus(graph, { phase, nextLimit: 5, priorityContext });
   const open = openHypotheses(graph);
   const findings = nodes.filter((n) => n.kind === 'finding');
+  const settledHyp = nodes.filter((n) => n.kind === 'hypothesis' && n.status !== 'open').length;
   const intents = nodes.filter((n) => n.kind === 'intent' && n.status === 'open');
+  const planIntents = Object.values(graph.plan?.intents ?? {});
+  const activePlan = planIntents.filter((i) => ['queued', 'assigned', 'running', 'review', 'deferred'].includes(i.status));
   const facts = nodes.filter((n) => n.kind === 'fact').slice(-5);
   const lines = [
-    `[hunt graph] assets=${assets.length} nodes=${nodes.length} tests=${graph.counters?.tests ?? 0}` +
-      (frontier.total ? ` frontier=${frontier.accounted}/${frontier.total} accounted${frontier.frozen ? ` (phase ${frontier.phase}, frozen)` : ''}${frontier.unresolved ? `, ${frontier.unresolved} unaccounted (test or close with a reason)` : ''}` : ' frontier=not-frozen') +
-      ` open-hypotheses=${open.length} findings=${findings.length}`,
+    {
+      text: `[hunt graph] assets=${assets.length} nodes=${nodes.length} tests=${graph.counters?.tests ?? 0}` +
+        (frontier.total ? ` frontier=${frontier.accounted}/${frontier.total} accounted${frontier.frozen ? ` (phase ${frontier.phase}, frozen)` : ''}${frontier.unresolved ? `, ${frontier.unresolved} unaccounted (test or close with a reason)` : ''}` : ' frontier=not-frozen') +
+        ` open-hypotheses=${open.length} settled-hypotheses=${settledHyp} findings=${findings.length}` +
+        (planIntents.length ? ` plan-intents active=${activePlan.length}/${planIntents.length}` : ''),
+      required: true, priority: 100, key: 'header',
+    },
   ];
-  const topAssets = [...assets].sort((a, b) => (b.seenCount ?? 0) - (a.seenCount ?? 0)).slice(0, 8);
-  if (topAssets.length) lines.push(`Assets: ${topAssets.map((a) => a.key.replace(/^(host|endpoint):/, '')).join(' · ')}`);
-  if (intents.length) lines.push(`Open intents: ${intents.slice(0, 4).map((n) => cleanText(n.text, 120)).join(' | ')}`);
+  // Blocker lines right after the header, required: truncation must
+  // never eat authz/browse/logic state (they block completion).
+  try {
+    const authzLine = authzBrief(graph);
+    if (authzLine) lines.push({ text: authzLine, required: true, priority: 98, key: 'authz' });
+  } catch { /* matrix is advisory in the brief */ }
+  try {
+    const browseLine = browseBriefLine(graph.browseFirst);
+    if (browseLine) lines.push({ text: browseLine, required: true, priority: 97, key: 'browse' });
+  } catch { /* browse state is advisory in the brief */ }
+  try {
+    const logicLine = logicBriefLine(graph);
+    if (logicLine) lines.push({ text: logicLine, required: true, priority: 96, key: 'logic' });
+  } catch { /* logic state is advisory in the brief */ }
   if (open.length) {
-    lines.push('Open hypotheses (close each with a reason, or test it):');
-    for (const h of open.slice(0, 6)) lines.push(`- [${h.id}] ${cleanText(h.text, 160)}${h.anchors[0] ? ` @ ${h.anchors[0].replace(/^(host|endpoint):/, '')}` : ''}`);
+    lines.push({ text: 'Open hypotheses (close each with a reason, or test it):', required: true, priority: 95, key: 'hypotheses-head' });
+    open.slice(0, 6).forEach((h, i) => lines.push({
+      text: `- [${h.id}] ${cleanText(h.text, 130)}${h.anchors[0] ? ` @ ${h.anchors[0].replace(/^(host|endpoint):/, '')}` : ''}`,
+      // First open hypotheses are blockers; the rest still outrank facts.
+      required: i < 3, priority: 94 - i, key: `hypothesis:${h.id}`,
+    }));
+    if (open.length > 6) {
+      lines.push({ text: `- +${open.length - 6} more open hypotheses (ids in graph; close/test the ones above first)`, priority: 88, key: 'hypotheses-more' });
+    }
   }
-  if (facts.length) lines.push(`Recent facts: ${facts.map((f) => cleanText(f.text, 120)).join(' | ')}`);
   if (frontier.next.length) {
     const first = frontier.next[0];
     const priorityNote = Number.isFinite(first.priorityScore)
       ? ` (priority score ${first.priorityScore.toFixed(1)}; reasons: ${(first.priorityReasons ?? []).slice(0, 3).join(', ')})`
       : '';
-    lines.push(`Frontier next${priorityNote}: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`);
+    lines.push({
+      text: `Frontier next${priorityNote}: ${frontier.next.map((c) => `${c.assetKey.replace(/^(host|endpoint):/, '')} [${c.riskFamily}/${c.actor}]`).join(' · ')}`,
+      priority: 90, key: 'frontier-next',
+    });
   }
-  try {
-    const logicLine = logicBriefLine(graph);
-    if (logicLine) lines.splice(1, 0, logicLine);
-  } catch { /* logic state is advisory in the brief */ }
-  try {
-    const browseLine = browseBriefLine(graph.browseFirst);
-    if (browseLine) lines.splice(1, 0, browseLine);
-  } catch { /* browse state is advisory in the brief */ }
-  try {
-    // Authz line rides right after the header so truncation never eats it.
-    const authzLine = authzBrief(graph);
-    if (authzLine) lines.splice(1, 0, authzLine);
-  } catch { /* matrix is advisory in the brief */ }
-  const text = lines.join('\n');
-  return text.length <= maxChars ? text : `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+  if (activePlan.length) {
+    lines.push({
+      text: `Active plan intents: ${activePlan.slice(0, 4).map((i) => `[${i.id}] ${i.kind}:${i.status}`).join(' · ')}${activePlan.length > 4 ? ` +${activePlan.length - 4} more` : ''}`,
+      priority: 86, key: 'plan-intents',
+    });
+  }
+  const topAssets = [...assets].sort((a, b) => (b.seenCount ?? 0) - (a.seenCount ?? 0)).slice(0, 8);
+  if (topAssets.length) {
+    lines.push({
+      text: `Assets: ${topAssets.map((a) => a.key.replace(/^(host|endpoint):/, '')).join(' · ')}${assets.length > topAssets.length ? ` (+${assets.length - topAssets.length} more)` : ''}`,
+      priority: 50, key: 'assets',
+    });
+  }
+  if (intents.length) {
+    lines.push({ text: `Open intents: ${intents.slice(0, 4).map((n) => cleanText(n.text, 100)).join(' | ')}`, priority: 60, key: 'intents' });
+  }
+  if (facts.length) {
+    // Dedup facts that merely repeat an open hypothesis line.
+    const hypTexts = new Set(open.map((h) => cleanText(h.text, 130).toLowerCase()));
+    const fresh = facts.filter((f) => !hypTexts.has(cleanText(f.text, 130).toLowerCase()));
+    if (fresh.length) {
+      lines.push({ text: `Recent facts: ${fresh.map((f) => cleanText(f.text, 100)).join(' | ')}`, priority: 30, key: 'facts' });
+    }
+  }
+  return budgetedLines(lines, {
+    maxChars,
+    label: 'graph brief',
+    retrievalHint: 'fetch full detail by id (list_leads / authz_matrix list / business_logic list)',
+  }).text;
 }
 
 /**

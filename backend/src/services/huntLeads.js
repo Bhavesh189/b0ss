@@ -23,6 +23,7 @@ import { userData } from '../storage/userData.js';
 import { readHuntLog } from './huntLog.js';
 import { hostOf } from './scope.js';
 import { scoreExtractedLead } from './huntPriority.js';
+import { budgetedLines } from './contextCost.js';
 
 export const LEAD_KINDS = ['endpoint', 'api-key', 'param', 'comment', 'url', 'hypothesis'];
 export const LEAD_STATUSES = ['open', 'followed', 'dropped'];
@@ -263,7 +264,7 @@ export async function markTestedLeads(userId, chatId, calls) {
 // Prompt blocks
 // ---------------------------------------------------------------------------
 
-export const LEADS_BLOCK_MAX_CHARS = 2000;
+export const LEADS_BLOCK_MAX_CHARS = 1600;
 
 /**
  * What the agent is told every phase: its open leads (with ids, so it can
@@ -274,15 +275,26 @@ export function leadsBlock(leads, hypotheses, { maxChars = LEADS_BLOCK_MAX_CHARS
   const open = sortOpenLeads(leads ?? [], priorityContext);
   const hyps = (hypotheses ?? []).filter((h) => h?.hypothesis);
   if (!open.length && !hyps.length) return '';
-  const short = (s) => (s.length > 200 ? `${s.slice(0, 197)}…` : s);
-  const lines = ['Your open leads for this hunt — follow each one up, or drop it with a reason (drop_lead). Never leave a lead open when you end a hunt:'];
-  for (const l of open) {
-    lines.push(`- [${l.id}] (${l.kind}) ${short(l.target)} — ${short(l.detail)}${l.source ? ` (found by ${l.source})` : ''}`);
-  }
+  const short = (s) => (s.length > 140 ? `${s.slice(0, 137)}…` : s);
+  // Cycle 24: priority-budgeted — header + top leads (blockers) survive,
+  // tail leads drop with a visible count + retrieval by id.
+  const lines = [{
+    text: 'Your open leads for this hunt — follow each one up, or drop it with a reason (drop_lead). Never leave a lead open when you end a hunt:',
+    required: true, priority: 100, key: 'leads-head',
+  }];
+  open.forEach((l, i) => lines.push({
+    text: `- [${l.id}] (${l.kind}) ${short(l.target)} — ${short(l.detail)}${l.source ? ` (found by ${l.source})` : ''}`,
+    required: i < 3, priority: 95 - Math.min(i, 40), key: `lead:${l.id}`,
+  }));
   if (hyps.length) {
-    lines.push('Your open hypotheses for this hunt:');
-    for (const h of hyps) lines.push(`- ${short(h.hypothesis)}${h.target ? ` (on ${short(h.target)})` : ''}`);
+    lines.push({ text: 'Your open hypotheses for this hunt:', priority: 70, key: 'hyps-head' });
+    hyps.forEach((h, i) => lines.push({
+      text: `- ${short(h.hypothesis)}${h.target ? ` (on ${short(h.target)})` : ''}`,
+      priority: 69 - Math.min(i, 30), key: `hyp:${i}`,
+    }));
   }
-  const block = lines.join('\n');
-  return block.length <= maxChars ? block : `${block.slice(0, maxChars - 20).replace(/\n[^\n]*$/, '')}\n…(trimmed)`;
+  return budgetedLines(lines, {
+    maxChars, label: 'leads block',
+    retrievalHint: 'full lead list by id via list_leads',
+  }).text;
 }

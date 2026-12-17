@@ -40,7 +40,7 @@ export const MAX_NOTE_BYTES = 32 * 1024;
 export const MAX_TARGET_BYTES = 32 * 1024;
 export const MAX_SKILL_BYTES = 16 * 1024;
 /** Prompt-block budget: the whole block the agent reads at hunt start. */
-export const READ_BLOCK_MAX_CHARS = 6000;
+export const READ_BLOCK_MAX_CHARS = 4000;
 export const MAX_SKILLS_IN_BLOCK = 8;
 
 /** Absolute path of the agent home for a user. */

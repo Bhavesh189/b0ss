@@ -46,6 +46,8 @@ export const PLAN_LOG_KINDS = Object.freeze([
   'worker-spawned', 'worker-retired',
   'stall-recovery', 'budget-pause',
   'hunt-control', 'hunt-entry', 'hunt-options',
+  // Cycle 24: governor deferrals/backoffs + prompt section accounting.
+  'governor-event', 'context-cost',
 ]);
 
 const SECRET_KEY = /token|password|passwd|secret|credential|api[_-]?key|authorization|cookie|session|private[_-]?key/i;

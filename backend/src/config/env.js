@@ -118,6 +118,14 @@ const schema = z.object({
   KEEP_HUNTING_MAX_NUDGES: int(5),
   // In-scope assets in the coverage checklist (first N, in scope order).
   COVERAGE_MAX_ASSETS: int(10),
+  // Noise governor tuning (Cycle 24): bounded in code (brakes
+  // GOVERNOR_CONFIG_RANGES) — env values outside the safe ranges clamp,
+  // they never disable the per-host brake. Defaults unchanged.
+  GOVERNOR_CAPACITY: int(30),
+  GOVERNOR_REFILL_PER_SEC: int(5),
+  GOVERNOR_BASE_BACKOFF_MS: int(5000),
+  GOVERNOR_MAX_BACKOFF_MS: int(300000),
+  GOVERNOR_WAIT_BUDGET_MS: int(3000),
 
   // --- Spending control (tokens are prompt + completion as reported by the provider) ---
   // Free tokens every account gets per calendar month (UTC), used before the purchased

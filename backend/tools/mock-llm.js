@@ -807,7 +807,11 @@ function decide(messages) {
     return { content: `Bugcrowd is linked. Programs: ${(results.match(/"name":"([^"]+)"/g) ?? []).length} found.`, toolCalls: [] };
   }
   if (/remember|recall/i.test(user)) {
-    const memLines = (system.match(/^- .+$/gm) ?? []).slice(0, 3);
+    // Cycle 24: static prefix (playbooks etc.) precedes the volatile
+    // memory block, so recall reads the memory section specifically —
+    // the first "- " lines in the prompt are no longer memories.
+    const memSection = system.split(/Things you remember about this user[^\n]*\n/)[1] ?? '';
+    const memLines = (memSection.match(/^- .+$/gm) ?? []).slice(0, 3);
     return { content: memLines.length ? `From memory: ${memLines.join('; ')}` : 'I do not remember anything about that yet.', toolCalls: [] };
   }
   // Non-stop hunt that delegates one checklist item to a sub-agent (gap 7):

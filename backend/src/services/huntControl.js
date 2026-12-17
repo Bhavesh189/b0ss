@@ -23,6 +23,7 @@ import { spendByRoleForChat, assertWithinBudget } from './metering.js';
 import { chatBusy, listJobs } from './jobs.js';
 import { appendHuntLog } from './huntLog.js';
 import { publishUserEvent } from './userEvents.js';
+import { governorStatusForHosts } from './tools.js';
 
 async function latestTurnJob(userId, chatId) {
   return Job.findOne({ userId, chatId, kind: 'turn' }).sort({ createdAt: -1 }).lean().catch(() => null);
@@ -44,17 +45,30 @@ export async function getSupervisorStatus(userId, chatId) {
     budgetCapTokens: sup.options?.budgetCapTokens ?? latest?.payload?.huntOptions?.budgetCapTokens ?? null,
     workerCap: sup.options?.workerCap ?? latest?.payload?.huntOptions?.workerCap ?? null,
   };
+  // Cycle 24: governor state for THIS hunt's hosts only (graph assets
+  // + recorded deferral hosts). The shared governor is aggregate per
+  // host; the owner sees wait/backoff for their own hunt's hosts,
+  // never another user's activity or identity.
+  const huntHosts = [...new Set([
+    ...Object.values(graph?.assets ?? {}).map((a) => String(a.key ?? '').replace(/^(host|endpoint):/, '').split('/')[0]),
+    ...(sup.governor?.hosts ?? []),
+  ].filter(Boolean))].slice(0, 40);
+  let governor = null;
+  try { governor = governorStatusForHosts(huntHosts); } catch { governor = sup.governorStatus ?? null; }
   return {
     chatId,
     nonStop: Boolean(latest?.payload?.nonStop),
     entrySource: latest?.payload?.entrySource ?? null,
     ...supervisorStatus({
       plan, browseFirst: graph?.browseFirst ?? null,
+      logic: graph?.logic ?? null,
       options,
       spendByRole,
       running: busy,
       jobs: jobs.items ?? jobs ?? [],
       outcome: sup.outcome ?? (latest?.payload?.pausedByUser ? null : null),
+      governor,
+      contextCost: sup.contextCost ?? null,
     }),
   };
 }

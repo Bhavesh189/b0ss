@@ -31,7 +31,10 @@ import { createApproval, createVaultRequest, resolveVaultRef } from './agentCore
 import { getStore, userData } from '../storage/userData.js';
 import { recordHypothesis, dropLead } from './reasoningLoop.js';
 import * as recon from './recon.js';
-import { NoiseGovernor, ToolCallCache, isCacheableCall, scopeCheckedFetch, parseRetryAfterMs } from './brakes.js';
+import { NoiseGovernor, ToolCallCache, isCacheableCall, scopeCheckedFetch, parseRetryAfterMs, clampGovernorConfig } from './brakes.js';
+import { compactToolSchema, schemaCostAudit } from './contextCost.js';
+import { governorConfig as adminGovernorConfig } from './platformState.js';
+import { appendHuntLog } from './huntLog.js';
 import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUrl, isEvidenceBoundVerified, verificationClass, findingFingerprint } from './evidence.js';
 import { runBlindCheck, blindGuidance, BLIND_CONTROLS } from './blindCheck.js';
 import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus, normalizeActor } from './huntGraph.js';
@@ -98,7 +101,43 @@ export async function listActivity(userId, { limit = 50 } = {}) {
 // the governor stops one user draining the shared refill stream.
 // ---------------------------------------------------------------------------
 
-export const GOVERNOR_DEFAULTS = Object.freeze({ capacity: 30, refillPerSec: 5, baseBackoffMs: 5000, maxBackoffMs: 300000 });
+export const GOVERNOR_DEFAULTS = Object.freeze({ capacity: 30, refillPerSec: 5, baseBackoffMs: 5000, maxBackoffMs: 300000, waitBudgetMs: 3000 });
+
+/** Effective governor config: admin setting > env > defaults, clamped. */
+export function effectiveGovernorConfig() {
+  const fromEnv = clampGovernorConfig({
+    capacity: config.GOVERNOR_CAPACITY,
+    refillPerSec: config.GOVERNOR_REFILL_PER_SEC,
+    baseBackoffMs: config.GOVERNOR_BASE_BACKOFF_MS,
+    maxBackoffMs: config.GOVERNOR_MAX_BACKOFF_MS,
+    waitBudgetMs: config.GOVERNOR_WAIT_BUDGET_MS,
+  }, GOVERNOR_DEFAULTS);
+  const admin = adminGovernorConfig();
+  return admin ? clampGovernorConfig(admin, fromEnv) : fromEnv;
+}
+
+/** Apply the effective (bounded) config to the shared governor live. */
+export function applyGovernorConfig() {
+  const effective = effectiveGovernorConfig();
+  const applied = sharedNoiseGovernor().configure(effective);
+  // Clamped = the raw admin/env request differed from what applied.
+  const raw = adminGovernorConfig() ?? {
+    capacity: config.GOVERNOR_CAPACITY, refillPerSec: config.GOVERNOR_REFILL_PER_SEC,
+    baseBackoffMs: config.GOVERNOR_BASE_BACKOFF_MS, maxBackoffMs: config.GOVERNOR_MAX_BACKOFF_MS,
+    waitBudgetMs: config.GOVERNOR_WAIT_BUDGET_MS,
+  };
+  const clamped = Object.keys(effective).some((k) => Number(raw[k]) !== effective[k]);
+  return { ...applied, clamped };
+}
+
+/**
+ * Owner-safe governor status for one hunt's hosts (Cycle 24): aggregate
+ * tokens/backoff/strikes/counts for those hosts only — no other
+ * tenant's activity, no owner list (admin flag adds activeOwners).
+ */
+export function governorStatusForHosts(hosts, { admin = false } = {}) {
+  return sharedNoiseGovernor().status({ hosts, admin });
+}
 const RUNTIME_MAX = 50;
 const huntRuntimes = new Map(); // `${userId}:${chatId}` -> { governor(view), cache, lastUsed }
 
@@ -151,7 +190,7 @@ export function sharedNoiseGovernor() {
   const file = governorStatePath();
   if (!sharedGovernor || sharedGovernorPath !== file) {
     sharedGovernor = new NoiseGovernor({
-      ...GOVERNOR_DEFAULTS,
+      ...effectiveGovernorConfig(),
       onChange: () => persistSharedGovernor(),
     });
     sharedGovernorPath = file;
@@ -195,6 +234,12 @@ export function resetSharedGovernor() {
 class GovernorView {
   constructor(owner) { this.owner = owner != null ? String(owner) : null; }
   acquire(host, cost = 1) { return sharedNoiseGovernor().acquire(host, cost, { owner: this.owner }); }
+  acquireWithWaitBudget(host, cost = 1, opts = {}) {
+    return sharedNoiseGovernor().acquireWithWaitBudget(host, cost, { owner: this.owner, ...opts });
+  }
+  recordWait(host, waitMs) { return sharedNoiseGovernor().recordWait(host, waitMs); }
+  status(opts = {}) { return sharedNoiseGovernor().status(opts); }
+  config() { return sharedNoiseGovernor().config(); }
   recordResponse(host, status, opts = {}) { return sharedNoiseGovernor().recordResponse(host, status, opts); }
   snapshot() { return sharedNoiseGovernor().snapshot(); }
   mergeSnapshot(snapshot) { return sharedNoiseGovernor().mergeSnapshot(snapshot); }
@@ -2780,11 +2825,19 @@ export function buildTools(ctx) {
     ),
     tool(
       'list_leads',
-      'List the hunter-team board leads for this hunt, ranked strongest first (each with a score). Call after specialists report, then escalate the strongest.',
-      obj({ status: { type: 'string', enum: ['open', 'escalated', 'chained', 'confirmed', 'refuted', 'dropped'], description: 'Filter by status (optional)' } }),
-      async ({ status }) => {
+      'List the hunter-team board leads for this hunt, ranked strongest first (each with a score). Pass id to fetch ONE lead/hypothesis full detail by id (briefs truncate by budget and reference ids — retrieve here instead of re-deriving). Call after specialists report, then escalate the strongest.',
+      obj({ status: { type: 'string', enum: ['open', 'escalated', 'chained', 'confirmed', 'refuted', 'dropped'], description: 'Filter by status (optional)' }, id: str('Fetch full detail for one lead or graph hypothesis id (optional)') }),
+      async ({ status, id }) => {
         try {
           const { listLeads, rankLeads } = await import('./huntBoard.js');
+          if (id) {
+            const all = await listLeads(userId, chatId, {});
+            const lead = all.find((l) => String(l.id) === String(id)) ?? null;
+            const graph = chatId ? await loadGraph(userId, chatId).catch(() => null) : null;
+            const node = graph?.nodes?.[id] ?? null;
+            if (!lead && !node) return { ok: false, code: 'not_found', error: `No lead or graph node with id ${id} in this hunt.` };
+            return { ok: true, id, lead, graphNode: node ? { id: node.id, kind: node.kind, text: node.text, anchors: node.anchors, status: node.status, severity: node.severity ?? null } : null };
+          }
           const leads = await listLeads(userId, chatId, { ...(status ? { status } : {}) });
           const ranked = rankLeads ? await rankLeads(leads) : leads;
           const graph = chatId ? await loadGraph(userId, chatId).catch(() => null) : null;
@@ -2906,9 +2959,16 @@ export function buildTools(ctx) {
   ];
 }
 
-/** OpenAI-style function definitions for the LLM. */
+/** OpenAI-style function definitions for the LLM. Cycle 24: descriptions
+ * trim to a budget (safety sentences preserved) — full schemas were
+ * ~75k chars on every parent call, ~30k per worker call. */
 export function toolSchemas(tools) {
-  return tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
+  return (tools ?? []).map((t) => compactToolSchema(t));
+}
+
+/** Schema cost audit (chars/est-tokens) for a toolset or family. */
+export function toolSchemaCostAudit(tools) {
+  return schemaCostAudit(tools ?? []);
 }
 
 /**
@@ -2962,19 +3022,30 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
       }
     }
     // Noise governor for target-facing tools (self-governed tools brake per
-    // redirect hop inside scopeCheckedFetch instead). Rate waits briefly;
-    // a 429 backoff window refuses with a retry hint, never hammers.
+    // redirect hop inside scopeCheckedFetch instead). Cycle 24 wait
+    // budget: a rate wait inside the per-hunt budget sleeps briefly;
+    // past the budget (or any backoff) the call DEFERS with a
+    // machine-readable deferral — the supervisor defers that host's
+    // intents (runAfter) and works other hosts instead of stalling.
+    // Governor events land in the hunt log sanitised (host is a
+    // free-text key stripped from the owner view by huntLog rules;
+    // counts/codes/epoch visible, no cross-tenant activity).
     const host = TARGET_FACING_TOOLS.has(name) ? targetHostForCall(name, args) : '';
     let gateEpoch = null;
     if (host && !SELF_GOVERNED_TOOLS.has(name)) {
-      let gate = runtime.governor.acquire(host);
+      const waitBudgetMs = ctx.governorWaitBudgetMs ?? undefined;
+      let gate = typeof runtime.governor.acquireWithWaitBudget === 'function'
+        ? runtime.governor.acquireWithWaitBudget(host, 1, { waitBudgetMs })
+        : runtime.governor.acquire(host);
       gateEpoch = gate.epoch ?? null;
-      if (!gate.allowed && gate.reason === 'rate' && gate.retryAfterMs <= 3000) {
-        await new Promise((r) => setTimeout(r, gate.retryAfterMs));
+      if (!gate.allowed && gate.action === 'wait' && gate.reason === 'rate') {
+        await new Promise((r) => setTimeout(r, gate.waitMs));
+        runtime.governor.recordWait?.(host, gate.waitMs);
         gate = runtime.governor.acquire(host);
         gateEpoch = gate.epoch ?? null;
       }
       if (!gate.allowed) {
+        const deferUntil = new Date(Date.now() + gate.retryAfterMs).toISOString();
         const result = {
           ok: false,
           code: 'noise_governor',
@@ -2983,7 +3054,16 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
             : `Noise governor: rate limit for ${host}; retry in about ${Math.ceil(gate.retryAfterMs / 1000)}s or work another asset meanwhile.`,
           retryAfterMs: gate.retryAfterMs,
           governorReason: gate.reason,
+          governorDefer: true,
+          deferUntil,
         };
+        if (ctx.chatId) {
+          await appendHuntLog(ctx.userId, ctx.chatId, {
+            kind: 'governor-event', event: 'deferral', tool: name,
+            host, reason: gate.reason, retryAfterMs: gate.retryAfterMs,
+            epoch: gate.epoch ?? null,
+          }).catch(() => {});
+        }
         await logToolCall(ctx.userId, { jobId: ctx.job?._id, chatId: ctx.chatId, tool: name, args, ok: false, ms: Date.now() - started, error: result.error });
         return result;
       }
@@ -2995,10 +3075,16 @@ export async function runTool(ctx, tools, { id, name, arguments: rawArgs }) {
     if (host && !SELF_GOVERNED_TOOLS.has(name) && result && typeof result === 'object') {
       const status = Number(result.status);
       if (status === 429 || status === 503) {
-        runtime.governor.recordResponse(host, status, {
+        const penalty = runtime.governor.recordResponse(host, status, {
           retryAfterMs: parseRetryAfterMs(result.headers?.['retry-after'] ?? result.headers?.['Retry-After']),
           epoch: gateEpoch,
         });
+        if (ctx.chatId && penalty?.backedOff) {
+          await appendHuntLog(ctx.userId, ctx.chatId, {
+            kind: 'governor-event', event: 'backoff', tool: name, host,
+            status, retryAfterMs: penalty.retryAfterMs, strikes: penalty.strikes,
+          }).catch(() => {});
+        }
       } else if (status >= 200 && status < 400) {
         runtime.governor.recordResponse(host, status, { epoch: gateEpoch });
       }
