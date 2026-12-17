@@ -3,6 +3,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
 import AvatarStage from '../avatarPanel/AvatarStage';
+import AvatarPicker from '../avatar/AvatarPicker';
 import VoicePicker from './VoicePicker';
 import VoiceSample from './VoiceSample';
 
@@ -15,7 +16,8 @@ export default function VoiceSection() {
 
       <SettingsGroup title={t('voice.avatar')} description={t('voice.avatarHint')}>
         {/* Same theme-matched stage as the side panel; it shrinks to fit any width */}
-        <AvatarStage size={180} name={settings.assistantName} className="avatar-preview" />
+        <AvatarStage size={180} name="B0SS" className="avatar-preview" />
+        <AvatarPicker />
       </SettingsGroup>
 
       <SettingsGroup title={t('voice.speakingStyle')} description={t('voice.speakingStyleHint')}>

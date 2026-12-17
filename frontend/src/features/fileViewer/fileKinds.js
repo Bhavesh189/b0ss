@@ -41,14 +41,16 @@ const CODE = {
 };
 const TEXT = { txt: 'Text', log: 'Log', csv: 'CSV', tsv: 'TSV', out: 'Text', conf: 'Text' };
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
+const VIDEO = new Set(['webm', 'mp4']); // elite report media recordings
 
-/** @returns {'markdown'|'code'|'text'|'image'|'pdf'|'binary'} */
+/** @returns {'markdown'|'code'|'text'|'image'|'pdf'|'video'|'binary'} */
 export function viewerKind(name, mimeType = '') {
   const ext = extOf(name);
   const mime = String(mimeType).toLowerCase();
   if (ext === 'md' || ext === 'markdown' || mime === 'text/markdown') return 'markdown';
   if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
   if (IMAGE.has(ext) || /^image\/(png|jpeg|gif|webp)$/.test(mime)) return 'image';
+  if (VIDEO.has(ext) || /^video\/(webm|mp4)$/.test(mime)) return 'video';
   if (CODE[ext]) return 'code';
   if (TEXT[ext] || mime.startsWith('text/')) return 'text';
   return 'binary';
@@ -67,6 +69,7 @@ export function typeLabel(name, mimeType = '') {
   if (kind === 'markdown') return 'Markdown';
   if (kind === 'pdf') return 'PDF';
   if (kind === 'image') return ext ? ext.toUpperCase().replace('JPEG', 'JPG') : 'Image';
+  if (kind === 'video') return 'Video';
   if (kind === 'code') return languageOf(name).label;
   if (kind === 'text') return TEXT[ext] ?? 'Text';
   return ext ? ext.toUpperCase().slice(0, 6) : 'File';

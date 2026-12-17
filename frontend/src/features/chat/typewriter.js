@@ -86,9 +86,17 @@ export function isRevealed({ key = null, text = null } = {}) {
  */
 export function useTypewriter(text, animate, key = null) {
   const full = String(text ?? '');
-  // Decided once per bubble: a message from history never starts typing later
+  // Decided per render, not latched at mount: a message that becomes
+  // revealed while it is still animating (its live-typed call line arrived,
+  // or the same reply was already typed live) stops at once and shows the
+  // full text — a latched decision kept typing a reply the user had
+  // already heard, then the saved copy typed it a second time.
+  const revealed = isRevealed({ key, text: full });
+  const shouldAnimate = Boolean(animate) && !prefersReducedMotion() && !revealed;
   const animated = useRef(null);
-  if (animated.current === null) animated.current = Boolean(animate) && !prefersReducedMotion() && !isRevealed({ key, text: full });
+  if (animated.current === null) animated.current = shouldAnimate;
+  if (!shouldAnimate && animated.current) animated.current = false;
+  if (shouldAnimate && !animated.current && !revealed) animated.current = true;
   const posRef = useRef(animated.current ? 0 : full.length);
   const [shown, setShown] = useState(posRef.current);
 
@@ -114,7 +122,7 @@ export function useTypewriter(text, animate, key = null) {
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [full]);
+  }, [full, shouldAnimate]);
 
   const visible = Math.min(shown, full.length);
   const done = visible >= full.length && full.length > 0;

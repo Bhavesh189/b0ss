@@ -37,6 +37,8 @@ import { goToSafeUrl } from '../../utils/url';
 import { setAvatarPanelOpen, useAvatarPanel } from '../avatarPanel/avatarPanelStore';
 import { asMarkdown, isTextKind, languageOf, libraryLink, previewPlan, typeLabel, viewerKind } from './fileKinds';
 import { VIEWER_DESKTOP_QUERY, closeFileViewer, useFileViewer } from './fileViewerStore';
+import { CHANGE_LANGUAGE_DRAFT, changeLanguageDraftFor, isReportFile, reportFileLanguage } from './reportLanguage';
+import { dropComposerDraft } from '../chat/composerDraftStore';
 import './FileViewer.css';
 
 const CLOSE_ANIMATION_MS = 240;
@@ -124,6 +126,28 @@ export default function FileViewer({ file, isFullScreen = false, onClose }) {
   const [mode, setMode] = useState('preview'); // Markdown only: 'preview' | 'raw'
   const [view, setView] = useState({ status: plan.load === 'none' ? 'none' : 'loading', text: '', url: null, truncated: false, error: null });
   const [attempt, setAttempt] = useState(0);
+  // Cycle 21 report language: status (active/available/stale) for the
+  // header option; the file's own suffix decides rendering direction.
+  const isReport = kind === 'markdown' && isReportFile(file.path);
+  const fileLang = reportFileLanguage(file.path);
+  const [langStatus, setLangStatus] = useState(null);
+  useEffect(() => {
+    if (!isReport) return undefined;
+    let live = true;
+    api.library.reportLanguage(file.path)
+      .then((status) => { if (live) setLangStatus(status); })
+      .catch(() => { /* option still works without status */ });
+    return () => { live = false; };
+  }, [file.path, isReport]);
+
+  // Bhavesh's flow: clicking drops "Change the language into " into the
+  // chat input (focused, caret at the end) — the user finishes the
+  // sentence and sends it; sending converts + sets the report language.
+  // Picking from the optional list only completes the draft sentence.
+  const dropLanguageDraft = (draftText) => {
+    if (isFullScreen) onClose();
+    dropComposerDraft(draftText);
+  };
 
   // Load the bytes (text or a local blob: URL)
   useEffect(() => {
@@ -210,6 +234,35 @@ export default function FileViewer({ file, isFullScreen = false, onClose }) {
           </h2>
           <span className="file-viewer__meta">{meta}</span>
         </div>
+        {isReport && (
+          <div className="file-viewer__lang">
+            <button
+              type="button"
+              className="file-viewer__lang-button"
+              onClick={() => dropLanguageDraft(CHANGE_LANGUAGE_DRAFT)}
+              title={langStatus ? t('fileViewer.reportLanguage', { name: langStatus.activeName }) : undefined}
+            >
+              {t('fileViewer.changeLanguage')}
+              {langStatus?.activeName ? <span className="file-viewer__lang-active">{langStatus.activeName}</span> : null}
+            </button>
+            {langStatus?.availableLanguages?.length > 0 && (
+              <select
+                className="file-viewer__lang-picker"
+                aria-label={t('fileViewer.changeLanguage')}
+                value=""
+                onChange={(event) => {
+                  const picked = langStatus.availableLanguages.find((l) => l.code === event.target.value);
+                  if (picked) dropLanguageDraft(changeLanguageDraftFor(picked.name));
+                }}
+              >
+                <option value="">{t('fileViewer.pickLanguage')}</option>
+                {langStatus.availableLanguages.map((l) => (
+                  <option key={l.code} value={l.code}>{l.name}</option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
         {kind === 'markdown' && view.status === 'ready' && (
           <div className="segmented file-viewer__mode" role="radiogroup" aria-label={t('fileViewer.mode')}>
             {['preview', 'raw'].map((m) => (
@@ -253,6 +306,9 @@ export default function FileViewer({ file, isFullScreen = false, onClose }) {
         )}
         {view.status === 'ready' && (
           <>
+            {isReport && langStatus?.stale && fileLang.code !== 'en' && (
+              <p className="file-viewer__note" role="status">{t('fileViewer.reportStale')}</p>
+            )}
             {view.truncated && (
               <p className="file-viewer__note">
                 {t('fileViewer.truncated', { size: formatBytes(plan.limit ?? view.text.length) })}{' '}
@@ -261,7 +317,7 @@ export default function FileViewer({ file, isFullScreen = false, onClose }) {
                 </button>
               </p>
             )}
-            <FileContent kind={kind} file={file} view={view} mode={mode} />
+            <FileContent kind={kind} file={file} view={view} mode={mode} lang={isReport ? fileLang : null} />
           </>
         )}
       </div>
@@ -269,12 +325,20 @@ export default function FileViewer({ file, isFullScreen = false, onClose }) {
   );
 }
 
-function FileContent({ kind, file, view, mode }) {
+function FileContent({ kind, file, view, mode, lang = null }) {
   if (kind === 'image') return <div className="file-viewer__image"><img src={view.url} alt={file.name} /></div>;
+  if (kind === 'video') {
+    return (
+      <div className="file-viewer__image">
+        {/* Elite report media: reproduction recording from the Library. */}
+        <video src={view.url} controls playsInline preload="metadata" aria-label={file.name} style={{ maxWidth: '100%', maxHeight: '100%' }} />
+      </div>
+    );
+  }
   if (kind === 'pdf') return <iframe className="file-viewer__pdf" src={view.url} title={file.name} />;
   if (kind === 'markdown' && mode === 'preview') {
     return (
-      <div className="file-viewer__markdown">
+      <div className="file-viewer__markdown" dir={lang?.dir} lang={lang?.code === 'hinglish' ? 'hi-Latn' : lang?.code}>
         <Markdown text={view.text} />
       </div>
     );

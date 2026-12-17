@@ -24,9 +24,12 @@ const typingPassMs = (text) => Math.min(3000, Math.max(600, String(text).length 
  * After a line's voice ends, the rest of the same reply may still be coming
  * (the server speaks the first sentence, then the rest): the line stays on
  * screen this long before it leaves for the transcript, or it would vanish
- * and come back again.
+ * and come back again. 12 s, not 1.5 s: Edge rest-audio latency is seconds,
+ * so the old grace unmounted the live line, the saved copy appeared, and
+ * caption 2 revived the line and re-typed it. While held the line shows
+ * its full text statically; a new turn's caption ends the hold at once.
  */
-const END_GRACE_MS = 1500;
+const END_GRACE_MS = 12000;
 
 export function useCallSession({ voiceId, chatId = null, language = 'en', ringId = null }) {
   const [phase, setPhase] = useState('connecting');
@@ -73,7 +76,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   const typedTrackerRef = useRef(null);
   if (typedTrackerRef.current === null) typedTrackerRef.current = createLiveTypedTracker();
   /** True when this saved text is the reply already typed live on this call. */
-  const wasLiveTyped = useCallback((text) => typedTrackerRef.current.wasTyped(text), []);
+  const wasLiveTyped = useCallback((text, lineId = null) => typedTrackerRef.current.wasTyped(text, lineId), []);
   // "listening…" that never got words, or a sent bubble never saved: let it go
   useEffect(() => {
     if (!liveTurn || liveTurn.status === 'speaking') return undefined;
@@ -106,18 +109,24 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
     const holdLine = (text, lineId = null) => {
       const now = performance.now();
       const current = speechRef.current;
+      // A caption with no lineId (older server) continues the live line
+      // instead of starting a fresh one at 0. Current servers give every
+      // line — opening, idle check-in, bye — its own unique lineId.
+      if (!lineId && current && !current.done) lineId = current.lineId;
       if (current && lineId && current.lineId === lineId) {
         const full = appendLineText(current.text, text);
         if (full === current.text) return; // duplicate caption: ignore, never re-type
         clearTimeout(endTimer.current); // more of this line is coming: it is not done
         if (current.sync.done) current.sync.revive(now);
         current.sync.extendText(full);
-        typedTrackerRef.current.note(full);
+        typedTrackerRef.current.note(full, lineId);
         updateSpeech({ ...current, text: full, done: false, ending: false, tick: current.tick + 1 });
         return;
       }
       if (current && current.text === text && !current.done) return;
-      typedTrackerRef.current.note(text);
+      // A new turn's caption ends the previous line's hold at once.
+      if (current && current.ending) clearTimeout(endTimer.current);
+      typedTrackerRef.current.note(text, lineId);
       updateSpeech({ text, lineId, startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
       clearTimeout(holdTimer.current);
       holdTimer.current = setTimeout(() => {
@@ -173,7 +182,10 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
           clearTimeout(holdTimer.current);
           clearTimeout(endTimer.current);
           const s = speechRef.current;
-          if (s && event.lineId && s.lineId === event.lineId) {
+          // A voice start with no lineId continues the held line (same text
+          // or an extension of it) instead of remounting a fresh line at 0.
+          const startLineId = event.lineId ?? (s && !s.done && (event.text === s.text || String(event.text ?? '').startsWith(s.text) || s.text.startsWith(String(event.text ?? ''))) ? s.lineId : null);
+          if (s && startLineId && s.lineId === startLineId) {
             // The held line (same turn) becomes the spoken line: same sync,
             // same words already shown — a late voice never re-types it.
             if (s.sync.done) s.sync.revive(now);
@@ -189,9 +201,9 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
             // held line is the same text and not done). The voice arrived
             // without a caption holding it: the line is still live-typed, so
             // its saved copy must never animate either.
-            typedTrackerRef.current.note(event.text);
+            typedTrackerRef.current.note(event.text, startLineId);
             const startedAt = s && s.text === event.text && !s.done ? s.startedAt : now;
-            updateSpeech({ text: event.text, lineId: event.lineId ?? null, startedAt, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
+            updateSpeech({ text: event.text, lineId: startLineId, startedAt, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
           }
         } else if (event.state === 'progress') {
           const s = speechRef.current;
@@ -240,8 +252,10 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         const code = event.error?.code ?? 'unknown';
         setErrorDetails(event.error?.details ?? null);
         setErrorCode(code);
-        // A blocked mic still lets you hear the assistant; anything else ends the call
-        if (code !== 'mic_blocked' && code !== 'no_speech_input') setPhase('failed');
+        // A blocked mic still lets you hear the assistant; anything else ends the call.
+        // recorder_unsupported is handled inside the call service (it falls
+        // back to device recognition) and must never fail/retry-loop the call.
+        if (code !== 'mic_blocked' && code !== 'no_speech_input' && code !== 'recorder_unsupported') setPhase('failed');
       }
     };
 

@@ -34,6 +34,7 @@ import { setCallNotice } from './callNotice';
 import Waveform from './Waveform';
 import CallVoicePicker from './CallVoicePicker';
 import { showLiveTurn } from './liveTurn';
+import { visibleCallLines } from './callLineVisibility';
 import { OutputPicker, ProximityShield, useCallDevice } from './CallDeviceControls';
 import './CallScreen.css';
 
@@ -50,6 +51,13 @@ export default function CallScreen() {
   const ringId = params.get('ring') || null; // answered B0SS's incoming call: it speaks first
   const { settings, isLoaded } = useSettings();
   const { user, needsRecharge, rechargeNotice } = useAuth();
+  // A failed connect retries by remounting ActiveCall (fresh socket) — the
+  // user never has to leave the call screen to try again. This hook MUST
+  // stay above the conditional returns below: isLoaded / blocked /
+  // needsRecharge flip while the screen is mounted (settings load, balance
+  // runs out mid-call), and a hook after those returns changes the hook
+  // count between renders and crashes the screen.
+  const [attempt, setAttempt] = useState(0);
 
   // Wait for settings so we connect with the user's chosen voice
   if (!isLoaded) {
@@ -94,7 +102,7 @@ export default function CallScreen() {
   // is recharged. Once it is, the gate flips and ActiveCall mounts (and connects) fresh.
   if (needsRecharge) return <RechargeCall assistantName={settings.assistantName} navigate={navigate} notice={rechargeNotice} chatId={chatId} />;
 
-  return <ActiveCall voiceId={settings.voiceId} language={settings.replyLanguage} assistantName={settings.assistantName} navigate={navigate} chatId={chatId} ringId={ringId} />;
+  return <ActiveCall key={attempt} voiceId={settings.voiceId} language={settings.replyLanguage} assistantName={settings.assistantName} navigate={navigate} chatId={chatId} ringId={ringId} onRetry={() => setAttempt((n) => n + 1)} />;
 }
 
 /** Back to the hunt the call came from (or wherever it was opened). */
@@ -186,7 +194,7 @@ function useCallMotion() {
   return { chatRef, stageRef, flyBack };
 }
 
-function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId }) {
+function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId, onRetry }) {
   const call = useCallSession({ voiceId, chatId, language, ringId });
   const voices = useVoices();
   // The voice this call speaks with (the user's pick, else B0SS's default male voice)
@@ -267,9 +275,27 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
               </div>
             )}
             {call.phase === 'failed' && (
-              <Button variant="secondary" onClick={leave}>
-                {t('call.back')}
-              </Button>
+              <>
+                <div className="call-screen__error" role="alert">
+                  <Icon name="alert" size={16} />
+                  <span>
+                    {t('call.failed')}
+                    {call.errorCode ? ` (${call.errorCode})` : ''}
+                  </span>
+                </div>
+                <Button variant="secondary" onClick={onRetry}>
+                  {t('call.retry')}
+                </Button>
+                <Button variant="secondary" onClick={leave}>
+                  {t('call.back')}
+                </Button>
+              </>
+            )}
+            {!call.isSpeakerOn && !['ended', 'failed'].includes(call.phase) && (
+              <div className="call-screen__error call-screen__speaker-off" role="status">
+                <Icon name="speakerOff" size={16} />
+                <span>{t('call.speakerOffNotice')}</span>
+              </div>
             )}
           </div>
 
@@ -312,29 +338,23 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
   );
 }
 
-const typingText = (call) => (call.speech && !call.speech.done ? call.speech.text : null);
+const typingLine = (call) => (call.speech && !call.speech.done ? { text: call.speech.text, lineId: call.speech.lineId ?? null } : null);
 
 /** The running hunt, live (same messages as the hunt screen), plus what is being said now. */
 function HuntOnCall({ chatId, call, assistantName }) {
   const chat = useChat(chatId);
-  const typing = typingText(call);
-  // The spoken reply is saved into the hunt at once; while it is still typing
-  // out it is shown once, by the typewriter line at the end. The saved copy
-  // is the full reply and the live line grows toward it, so either may be a
-  // prefix of the other while it types.
-  const messages = typing
-    ? chat.messages.filter((m, i, all) => !(m.role === 'assistant' && i >= all.length - 2 && (m.content === typing || typing.startsWith(m.content) || m.content.startsWith(typing))))
-    : chat.messages;
+  // While the current line types, only ITS saved copy is hidden (the live
+  // line at the end shows it). Earlier replies — live-typed or identical —
+  // stay visible; hiding every live-typed/prefix match made previous
+  // replies vanish for the whole next turn (see callLineVisibility.js).
+  const messages = visibleCallLines(chat.messages, typingLine(call));
   // A reply B0SS already typed live on this call never animates again from
   // its saved copy: the saved full reply is the same reply, not a new one
   // (the live line marked only its first sentence as revealed, so the
-  // typewriter would otherwise type the whole reply a second time). Only
-  // the last assistant message can be that copy — earlier ones decided
-  // their animation when they first rendered.
-  const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
-  const shownMessages = lastAssistant && call.wasLiveTyped?.(lastAssistant.content)
-    ? messages.map((m) => (m === lastAssistant ? { ...m, animate: false } : m))
-    : messages;
+  // typewriter would otherwise type the whole reply a second time). Any
+  // live-typed message is stilled, not only the last one — a saved copy can
+  // arrive after the next turn already started.
+  const shownMessages = messages.map((m) => (m.role === 'assistant' && call.wasLiveTyped?.(m.content, m.lineId) ? { ...m, animate: false } : m));
   const live = liveLines(call, assistantName, messages);
   const last = messages.at(-1);
   const { containerRef } = useStickToBottom(`${messages.length}:${last?.content?.length ?? 0}:${live.key}`);
@@ -361,11 +381,9 @@ function HuntOnCall({ chatId, call, assistantName }) {
 
 /** A call without a hunt: just this call's lines. */
 function CallLines({ lines, call, assistantName }) {
-  const typing = typingText(call);
-  const liveId = call.speech && !call.speech.done ? call.speech.lineId : null;
-  // The live line's own transcript copy stays hidden while it types (matched
-  // by line, not by text: the line grows as the rest of the reply arrives).
-  const shown = typing ? lines.filter((line, i) => !(line.role === 'assistant' && i === lines.length - 1 && (liveId && line.lineId ? line.lineId === liveId : line.text === typing))) : lines;
+  // The live line's own transcript copy stays hidden while it types;
+  // an identical earlier line is a different reply and stays visible.
+  const shown = visibleCallLines(lines, typingLine(call));
   const live = liveLines(call, assistantName, shown);
   const { containerRef } = useStickToBottom(`${shown.length}:${live.key}`);
   return (
@@ -404,7 +422,7 @@ function liveLines(call, assistantName, shown = []) {
           <UserBubble text={turn.text} status={turn.status} />
         </li>
       )}
-      {speech && <TypedLine key={speech.lineId ?? speech.startedAt} speech={speech} who={assistantName} />}
+      {speech && <TypedLine key={speech.lineId ?? 'live-line'} speech={speech} who={assistantName} />}
     </ol>
   );
   return { nodes, key: `${turn?.status ?? ''}:${turn?.text ?? ''}|${speech?.text ?? ''}|${speech?.tick ?? ''}` };

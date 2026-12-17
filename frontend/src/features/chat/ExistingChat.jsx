@@ -9,6 +9,7 @@ import { api } from '../../services';
 import { t } from '../../i18n';
 import ChatHeader from './ChatHeader';
 import ScopePanel from './ScopePanel';
+import HuntOptionsPanel from './HuntOptionsPanel';
 import DockedCards from './DockedCards';
 import Composer from './Composer';
 import HuntActivity from './HuntActivity';
@@ -18,6 +19,7 @@ import { useChat } from './useChat';
 import { splitCards, threadCards } from './threadCards';
 import { forgetChat, markSessionStarted, rememberChat } from './lastChat';
 import { quoteOf } from './replyTo';
+import { consumeComposerDraft, useComposerDraft } from './composerDraftStore';
 import './ChatPage.css';
 
 export default function ExistingChat({ chatId }) {
@@ -52,6 +54,9 @@ export default function ExistingChat({ chatId }) {
 
   // The message being replied to (shown above the input until sent or cancelled)
   const [replyTo, setReplyTo] = useState(null);
+  // Cycle 21: text dropped into the composer from elsewhere (report
+  // viewer's "Change language" -> "Change the language into ").
+  const composerDraft = useComposerDraft();
   const startReply = useCallback((message) => setReplyTo(quoteOf(message)), []);
   const cancelReply = useCallback(() => setReplyTo(null), []);
 
@@ -71,6 +76,9 @@ export default function ExistingChat({ chatId }) {
     api.chats.scope(chatId).then(setScope).catch(() => {});
   }, [chatId]);
   useEffect(() => {
+    // A different hunt's scope is unknown until it loads — never let
+    // the previous hunt's scope claim Non-stop would default ON.
+    setScope(null);
     if (chat.status === 'ready') refreshScope();
   }, [chat.status, refreshScope]);
   const wasReplying = useRef(false);
@@ -92,6 +100,7 @@ export default function ExistingChat({ chatId }) {
     <section className="chat-page">
       <ChatHeader chatId={chatId} title={chat.chat?.title || t('chat.untitled')} canManage={chat.status === 'ready'} spend={spend} />
       {chat.status === 'ready' && <ScopePanel scope={scope} />}
+      {chat.status === 'ready' && <HuntOptionsPanel chatId={chatId} />}
 
       <div className="chat-page__body" ref={containerRef}>
         {chat.status === 'loading' && (
@@ -143,6 +152,9 @@ export default function ExistingChat({ chatId }) {
           isBusy={chat.status !== 'ready'}
           replyTo={replyTo}
           onCancelReply={cancelReply}
+          draft={composerDraft}
+          onDraftApplied={consumeComposerDraft}
+          huntScope={scope}
           autoFocus
         />
       </div>

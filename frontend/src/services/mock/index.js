@@ -89,6 +89,16 @@ export function createMockApi() {
       ]),
     ),
     platform: { list: async () => ({ items: [] }), get: async () => null, refresh: async () => null, update: async () => null },
+    // Cycle 22/26: local dev has no avatar store — default bot, honest.
+    avatar: {
+      get: async () => ({ name: 'B0SS', active: null, options: [], generation: { configured: false } }),
+      optionsFromDescription: async () => { throw new ApiError({ code: 'not_configured', status: 503, message: 'Avatar generation is not available in local dev' }); },
+      regenerate: async () => { throw new ApiError({ code: 'not_configured', status: 503, message: 'Avatar generation is not available in local dev' }); },
+      optionsFromUpload: async () => { throw new ApiError({ code: 'not_configured', status: 503, message: 'Avatar upload is not available in local dev' }); },
+      pick: async () => { throw new ApiError({ code: 'not_configured', status: 503, message: 'Avatar pick is not available in local dev' }); },
+      reset: async () => ({ state: { name: 'B0SS', active: null, options: [] } }),
+      imageBlob: async () => { throw new ApiError({ code: 'not_found', status: 404, message: 'No custom avatar in local dev' }); },
+    },
     ...mockAgentApis,
   };
 }

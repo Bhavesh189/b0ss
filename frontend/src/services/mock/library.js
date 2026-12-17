@@ -67,4 +67,11 @@ export const mockLibraryApi = {
     await delay(150);
     db.files = db.files.filter((file) => file.id !== fileId);
   },
+  // Cycle 21/26: no report store in local dev — canonical English only.
+  async reportLanguage() {
+    return { activeLanguage: 'en', activeName: 'English', dir: 'ltr', stale: false, translations: [], availableLanguages: [] };
+  },
+  async setReportLanguage() {
+    return { activeLanguage: 'en', activeName: 'English', dir: 'ltr', stale: false, translations: [], availableLanguages: [] };
+  },
 };

@@ -245,17 +245,89 @@ test('real-call sequence: the reply types exactly once (Bhavesh, real call 2026-
   assert.equal(sync.shownAt(200000), full.length, 'the finished reply stays');
 });
 
-test('createLiveTypedTracker: only the latest line counts, and only inside the window', () => {
+test('createLiveTypedTracker: a short history, not latest-only, and only inside the window', () => {
   let now = 0;
   const tracker = createLiveTypedTracker({ now: () => now });
-  tracker.note('First reply here.');
-  tracker.note('Second reply here.');
-  assert.equal(tracker.wasTyped('First reply here.'), false, 'an earlier turn never silences a later reply');
-  assert.equal(tracker.wasTyped('Second reply here.'), true, 'the latest turn is the one that was typed');
+  tracker.note('First reply here.', 'turn-1');
+  tracker.note('Second reply here.', 'turn-2');
+  // A saved copy can arrive after the next turn already started typing:
+  // the earlier turn still matches (callfix-v2: history, not latest-only).
+  assert.equal(tracker.wasTyped('First reply here.'), true, 'an earlier turn still matches while inside the window');
+  assert.equal(tracker.wasTyped('Second reply here.'), true, 'the latest turn matches too');
+  assert.equal(tracker.wasTyped('Something else entirely.'), false, 'a different reply still animates');
+  // A lineId match beats text: a stream-break re-completion with different
+  // wording is still the same line.
+  assert.equal(tracker.wasTyped('First reply, reworded after a break.', 'turn-1'), true, 'lineId match, even with different text');
+  assert.equal(tracker.wasTyped('First reply here.', 'turn-9'), true, 'text match still works without a lineId');
   now = 5 * 60 * 1000 + 1;
   assert.equal(tracker.wasTyped('Second reply here.'), false, 'outside the window the saved copy animates again');
   // Empty notes never record a line.
   const fresh = createLiveTypedTracker({ now: () => 0 });
   fresh.note('   ');
   assert.equal(fresh.wasTyped('   '), false);
+});
+
+test('isSameSpokenLine: whitespace-joined re-completions match (no second typing pass)', () => {
+  // Stream-break re-completion: the live line said "S1. Rest", the saved
+  // copy joins the parts with a blank line.
+  assert.equal(isSameSpokenLine('First sentence. The rest here.', 'First sentence.\n\nThe rest here.'), true);
+  assert.equal(isSameSpokenLine('First sentence.\n\nThe rest here.', 'First sentence. The rest here.'), true);
+  assert.equal(isSameSpokenLine('First sentence.', 'First sentence. The rest here.'), true, 'a prefix still matches');
+  assert.equal(isSameSpokenLine('First sentence. The rest here.', 'Something else entirely.'), false);
+});
+
+test('no-caption-1 sequence: a short single-sentence reply types once (tracker + sync)', () => {
+  // The no-caption-1 path: a short Hinglish reply has no pre-speak, so the
+  // caption IS the full reply and the saved copy arrives right after it.
+  // The live line types it; the saved copy must match the tracker.
+  const reply = 'Haan, samajh gaya.';
+  let now = 0;
+  const tracker = createLiveTypedTracker({ now: () => now });
+  const sync = createSpeechSync(reply, { now: 0 });
+  tracker.note(reply, 'turn-1');
+  sync.onStart(0);
+  assert.ok(sync.shownAt(1500) > 0, 'the live line types with the voice');
+  sync.onEnd();
+  now = 1000;
+  assert.equal(tracker.wasTyped(reply, 'turn-1'), true, 'the saved copy is the same line: no second pass');
+  assert.equal(tracker.wasTyped('Haan, samajh gaya. Aur kuch?', 'turn-1'), true, 'lineId match even when the saved text grew');
+});
+
+test('no-start fallback: waits for onStart, but a voice that never reports start still reveals', () => {
+  const sync = createSpeechSync('Recon is the first look at a target.', { now: 0 });
+  assert.equal(sync.shownAt(1000), 0, 'inside the no-start window: nothing shown before the voice');
+  assert.equal(sync.shownAt(3499), 0, 'still waiting just before the fallback');
+  assert.ok(sync.shownAt(4000) > 0, 'past the window the estimate reveals instead of sitting invisible');
+  // A late real start never moves the reveal backwards.
+  const shown = sync.shownAt(4000);
+  sync.onStart(4000);
+  assert.ok(sync.shownAt(4000) >= shown, 'late onStart keeps shown words');
+});
+
+test('revive (device voice): the rest waits for its voice, then types on', () => {
+  const first = 'Recon is the first look';
+  const full = 'Recon is the first look at a target.';
+  const sync = createSpeechSync(first, { now: 0 });
+  sync.onStart(0);
+  sync.onEnd();
+  sync.revive(5000); // rest caption arrived; its device voice has not started
+  assert.equal(sync.extendText(full), true);
+  assert.equal(sync.shownAt(6000), first.length, 'no typing ahead of the rest voice');
+  sync.onStart(6000);
+  assert.equal(sync.shownAt(6000), first.length, 'start keeps shown words');
+  assert.equal(sync.shownAt(100000), full.length, 'the rest types on with the voice');
+});
+
+test('revive (server audio): the playback clock caps the reveal at audio actually played', () => {
+  const first = 'Recon is the first look';
+  const full = 'Recon is the first look at a target.';
+  let playedMs = 0;
+  const sync = createSpeechSync(first, { now: 0, progressMs: () => playedMs });
+  sync.onStart(0);
+  playedMs = 100000;
+  sync.onEnd();
+  sync.revive(5000);
+  assert.equal(sync.extendText(full), true);
+  playedMs = 0; // rest audio has not played a millisecond yet
+  assert.equal(sync.shownAt(60000), first.length, 'wall clock cannot type the rest ahead of its audio');
 });

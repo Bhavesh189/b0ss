@@ -15,6 +15,7 @@ import { createGoalsApi } from './goals';
 import { createLibraryApi } from './library';
 import { createPermissionsApi } from './permissions';
 import { createSettingsApi } from './settings';
+import { createAvatarApi } from './avatar';
 import { createWarRoomApi } from './warroom';
 import { createSupportApi } from './support';
 import { createVoicesApi } from './voices';
@@ -52,6 +53,7 @@ export function createRestApi({ onUnauthorized } = {}) {
     findings: createFindingsApi(http),
     onboarding: createOnboardingApi(http),
     settings: createSettingsApi(http),
+    avatar: createAvatarApi(http),
     connectors: createConnectorsApi(http),
     wallet: createWalletApi(http),
     adminUsage: createAdminUsageApi(http),

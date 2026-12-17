@@ -32,6 +32,22 @@
   inset: 0;
 }
 
+/* Cycle 22: per-user custom avatar image (square master, circle crop) */
+.b0ss-avatar__visual--custom {
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.b0ss-avatar__image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 /* ------------------------------------------------------------------ */
 /* Status line                                                        */
 /* ------------------------------------------------------------------ */

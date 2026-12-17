@@ -786,3 +786,38 @@
 .authz-cell--denied { color: var(--text-muted); }
 .authz-cell--leak { color: var(--danger, var(--text)); border-color: var(--danger, var(--border-strong)); font-weight: 700; }
 .authz-cell--suspected { color: var(--warning, var(--text)); border-color: var(--warning, var(--border-strong)); }
+
+/* ---------- Plan panel (Cycle 12 supervisor observability) ---------- */
+.warroom-plan { display: grid; gap: var(--space-4); align-content: start; }
+.warroom-plan__head { display: grid; gap: var(--space-3); padding: var(--space-4); }
+.warroom-plan__controls { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.warroom-plan__options { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: end; }
+.warroom-plan__options label { display: grid; gap: var(--space-1); font-size: var(--text-sm); color: var(--text-muted); }
+.warroom-plan__options input {
+  width: 160px; padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--surface); color: var(--text);
+}
+.warroom-plan__grid {
+  display: grid; gap: var(--space-4);
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+}
+.warroom-plan__card { padding: var(--space-4); display: grid; gap: var(--space-2); align-content: start; }
+.warroom-plan__card h2 { font-size: var(--text-base); margin: 0; }
+.warroom-plan__card h3 { font-size: var(--text-sm); margin: var(--space-2) 0 0; color: var(--text-muted); }
+.warroom-plan__list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); font-size: var(--text-sm); }
+.warroom-plan__list li { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: baseline; }
+.warroom-plan__kind {
+  font-family: var(--font-mono); font-size: var(--text-xs);
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  padding: 1px 8px; color: var(--text-muted); white-space: nowrap;
+}
+.warroom-plan__ladder { margin: 0; padding-left: var(--space-5); display: grid; gap: var(--space-1); font-size: var(--text-sm); color: var(--text-muted); }
+.warroom-plan__ladder .is-current { color: var(--text); font-weight: 700; }
+.warroom-plan__checklist { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); font-size: var(--text-sm); }
+.warroom-plan__checklist li { display: flex; gap: var(--space-2); align-items: baseline; }
+.warroom-plan__checklist .is-ok { color: var(--success, var(--text)); }
+.warroom-plan__checklist .is-blocked { color: var(--danger, var(--text)); }
+/* Cycle 26 depth cards: long host/path strings wrap, never overflow */
+.warroom-plan__wrap { overflow-wrap: anywhere; min-width: 0; }
+.warroom-plan__card { min-width: 0; }

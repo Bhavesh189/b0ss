@@ -9,6 +9,9 @@ test('viewerKind: extension first, then MIME type', () => {
   assert.equal(viewerKind('reports/xss.MD'), 'markdown');
   assert.equal(viewerKind('xss.pdf', 'application/octet-stream'), 'pdf');
   assert.equal(viewerKind('screenshots/home.png'), 'image');
+  assert.equal(viewerKind('evidence/chat/media/med_x/recording.webm'), 'video');
+  assert.equal(viewerKind('recording', 'video/mp4'), 'video');
+  assert.equal(typeLabel('recording.webm', 'video/webm'), 'Video');
   assert.equal(viewerKind('shot', 'image/webp'), 'image');
   assert.equal(viewerKind('exploit.py', 'application/octet-stream'), 'code');
   assert.equal(viewerKind('recon.json', 'application/json'), 'code');

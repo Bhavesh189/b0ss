@@ -81,6 +81,10 @@ export const mockWarRoomApi = {
     await delay();
     return [];
   },
+  async plan() {
+    await delay();
+    return null;
+  },
   async setChainStatus(chainId, status) {
     const c = db.warroom.chains.find((x) => x.id === chainId);
     c.status = status;

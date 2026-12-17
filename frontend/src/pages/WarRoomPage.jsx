@@ -16,6 +16,7 @@ import { formatShortDate, formatTime } from '../utils/date';
 import { errorMessage } from '../utils/errors';
 import { goToSafeUrl } from '../utils/url';
 import { layoutGraph } from '../features/warroom/layout';
+import PlanPanel from '../features/warroom/PlanPanel';
 import { CVSS_METRICS, looseParseVector, parsePartialVector, setMetricInVector, draftReportMarkdown } from '../features/findings/cvss';
 import './WarRoomPage.css';
 
@@ -29,7 +30,7 @@ import './WarRoomPage.css';
   All of it is written by the agent's tools (add_graph_node, link_findings,
   propose_chain); nothing here is sample data.
 */
-const TABS = ['graph', 'chains', 'recon', 'timeline', 'findings', 'authz'];
+const TABS = ['graph', 'plan', 'chains', 'recon', 'timeline', 'findings', 'authz'];
 
 export default function WarRoomPage() {
   const [target, setTarget] = useState(null);
@@ -67,7 +68,9 @@ export default function WarRoomPage() {
         ))}
       </div>
 
-      {tab === 'findings' ? (
+      {tab === 'plan' ? (
+        <PlanPanel nodes={data.nodes} />
+      ) : tab === 'findings' ? (
         <FindingsTab />
       ) : tab === 'authz' ? (
         <AuthzTab nodes={data.nodes} />

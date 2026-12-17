@@ -145,6 +145,21 @@ export const mockChatsApi = {
   // The local mock has no background jobs: nothing to replay or cancel
   async events() {},
   async cancel() {},
+  async supervisor() { return null; },
+  async huntLog() { return { entries: [] }; },
+  async pause() { return { ok: true, action: 'pause' }; },
+  async resume() { return { ok: true, action: 'resume' }; },
+  async stop() { return { ok: true, action: 'stop' }; },
+  async huntOptions(_chatId, options) { return { ok: true, options }; },
+  // Cycle 25/26: no hunt actions/recovery in local dev — honest empty.
+  async huntAction() { return { ok: false, reason: 'not available in local dev' }; },
+  async confirmToken() { return { ok: false, reason: 'not available in local dev' }; },
+  async recovery() { return { quarantined: 0, items: [] }; },
+  async recoveryAction() { return { ok: false, reason: 'not available in local dev' }; },
+  async huntLeads() { return { items: [] }; },
+  async huntFindings() { return { items: [] }; },
+  async scopeNext() { return null; },
+  async setScopeNext() { return { ok: false, reason: 'not available in local dev' }; },
   // Steps come live from the streamed `status` events; nothing stored here
   async steps() {
     return { items: [], running: false };

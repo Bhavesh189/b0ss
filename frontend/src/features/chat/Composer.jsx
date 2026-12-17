@@ -13,6 +13,7 @@ import { useAttachments } from './useAttachments';
 import './Composer.css';
 import { shouldTypeIntoComposer } from './typeAnywhere';
 import { ReplyPreview } from './ReplyQuote';
+import { effectiveNonStop } from './huntEntry';
 
 /*
   Message box. `draft` lets a parent drop text in (e.g. a home starter):
@@ -20,7 +21,7 @@ import { ReplyPreview } from './ReplyQuote';
   `replyTo` ({ messageId, role, snippet }) shows the "Replying to …" strip;
   × or Esc calls `onCancelReply`. The parent adds the quote to what it sends.
 */
-export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, placeholder: customPlaceholder, showHint = true, className = '', replyTo = null, onCancelReply }) {
+export default function Composer({ onSend, onStop, isReplying = false, isBusy = false, initialText = '', autoFocus = false, draft, onDraftApplied, placeholder: customPlaceholder, showHint = true, className = '', replyTo = null, onCancelReply, huntScope = null }) {
   const { settings } = useSettings();
 
   const callNotice = useCallNotice();
@@ -34,9 +35,14 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
     onText: (spoken) => setText((current) => (current ? `${current} ${spoken}` : spoken)),
   });
 
-  // Non-stop hunt: the turn keeps going after a final answer until Stop, the
-  // balance runs out, or the scope is exhausted. Per message, off by default.
-  const [nonStop, setNonStop] = useState(false);
+  // Non-stop hunt tri-state: null = untouched (the server defaults it
+  // ON only for a genuine hunt command with verified scope/target
+  // context, so the display mirrors that from the scope this client
+  // has loaded — unknown scope never shows ON for "hack kar de"
+  // alone); an explicit true/false from the toggle always wins,
+  // including explicit off.
+  const [nonStopChoice, setNonStopChoice] = useState(null);
+  const nonStop = effectiveNonStop(nonStopChoice, text, huntScope);
 
   const isTooLong = text.length > LIMITS.messageMaxLength;
   // Sending never waits for the reply: while B0SS is replying, a new message
@@ -72,7 +78,9 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
     textarea?.focus({ preventScroll: true });
     // Caret at the end so the user can finish the sentence
     requestAnimationFrame(() => textarea?.setSelectionRange(draft.text.length, draft.text.length));
-  }, [draft]);
+    // Consumed exactly once (Cycle 21): a remount never refills it.
+    onDraftApplied?.(draft.seq);
+  }, [draft, onDraftApplied]);
 
   // Starting a reply puts the caret in the box (not on touch screens: no surprise keyboard)
   useEffect(() => {
@@ -101,7 +109,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
 
   const submit = () => {
     if (!canSend) return;
-    onSend({ content: text.trim(), attachments: attachments.uploaded, nonStop });
+    onSend({ content: text.trim(), attachments: attachments.uploaded, ...(nonStopChoice !== null ? { nonStop: nonStopChoice } : {}) });
     setText('');
     attachments.clear();
     if (dictation.isListening) dictation.stop();
@@ -226,7 +234,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
           aria-checked={nonStop}
           aria-label={t('chat.nonStop')}
           className={`composer__switch${nonStop ? ' composer__switch--on' : ''}`}
-          onClick={() => setNonStop((value) => !value)}
+          onClick={() => setNonStopChoice(!nonStop)}
         >
           <span className="composer__switch-knob" />
         </button>

@@ -113,6 +113,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let audioFailedLineId = null; // the line that failed: only its audio is ignored, the next line plays
       let lastAudioLineId = null; // the line whose part 0 started speaking last (a later part 0 for it is a continuation, not a new line)
       const spokenLineIds = new Set(); // lineIds already spoken by the device voice: a re-sent caption never speaks twice
+      // The device voice for this call, decided ONCE (first fallback line):
+      // Kokoro readiness / the voice list must not flip it mid-call.
+      let pinnedDeviceMode = null; // 'model' | 'device'
       const spoken = []; // recent B0SS lines (echo check)
       let lastSpokeEndedAt = -Infinity; // when B0SS last stopped talking (echo trim)
       let segmentStartAt = null; // VAD: when the current utterance started
@@ -186,10 +189,11 @@ export function createCallApi(http, { voiceSocketUrl }) {
           } else if (message.type === 'end_call') {
             // B0SS hung up because the user asked it to ("call kaat de", "bye").
             // Same as the End button: stop the mic now, let the goodbye finish
-            // playing (max a few seconds), then leave the call.
+            // playing (a short capped wait, never the full playback idle),
+            // then leave the call.
             endedByAgent = true;
             stopListening();
-            Promise.all([player.whenIdle(5000), voice.whenIdle(8000), modelVoice.whenIdle(8000)]).then(() => {
+            Promise.all([player.whenIdle(1500), voice.whenIdle(1500), modelVoice.whenIdle(1500)]).then(() => {
               player.stop();
               voice.stop();
               modelVoice.stop();
@@ -242,11 +246,29 @@ export function createCallApi(http, { voiceSocketUrl }) {
         lang ??= language;
         // The voice never reads links, code or markdown; the caption keeps them
         say ??= speakable(text, lang);
-        // Kokoro (on-device) speaks English replies unless the user picked a voice
-        const useModel = lang === 'en' && !userPickedVoice && engine.speakReady() && !ttsGuard.tripped && !engine.lowMemory();
+        // Kokoro (on-device) speaks English replies unless the user picked a voice.
+        // Decided ONCE per call and pinned: Kokoro readiness must not flip
+        // the fallback voice mid-call (Andrew one turn, Kokoro the next).
+        // The pin is not absolute, though: a voice the user picks mid-call
+        // always wins (setVoice also resets the pin), and a tripped latency
+        // guard / low memory unpins 'model' for the rest of the call — a
+        // slow model must not keep speaking just because it was pinned
+        // while it was still fast.
+        if (pinnedDeviceMode === 'model' && (userPickedVoice || ttsGuard.tripped || engine.lowMemory())) pinnedDeviceMode = 'device';
+        if (pinnedDeviceMode === null) {
+          pinnedDeviceMode = lang === 'en' && !userPickedVoice && engine.speakReady() && !ttsGuard.tripped && !engine.lowMemory() ? 'model' : 'device';
+        }
+        const useModel = lang === 'en' && !userPickedVoice && pinnedDeviceMode === 'model'; // Kokoro is English-only: Hindi turns always use the browser voice
         (useModel ? modelVoice : voice).speak(say, lang, {
           onStart: () => progress('start'),
           onBoundary: ({ charIndex, charLength, name }) => progress(name === 'sentence' ? 'sentence' : 'word', charIndex, charLength),
+          // Kokoro too slow / failed and the browser voice took over: trip
+          // the guard and unpin, so later lines go straight to the device
+          // voice instead of paying the slow-model wait every turn.
+          onSlow: () => {
+            ttsGuard.trip();
+            if (pinnedDeviceMode === 'model') pinnedDeviceMode = 'device';
+          },
           onEnd: () => speaking?.kind === 'device' && finishSpeaking(false),
         });
       }
@@ -301,8 +323,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (!clean) return;
         if (isLikelyEcho(clean, spoken, Date.now())) return; // B0SS hearing itself
         if (speaking) {
-          // Real words over B0SS that are not its own: a barge-in too
-          if (clean.split(/\s+/).length >= 3) bargeIn();
+          // Real words over B0SS that are not its own: a barge-in too.
+          // Short interjections can barge in as well when they are command
+          // words ("ruko", "stop", "bas") — the old >= 3-word floor meant
+          // "ruko!" over B0SS was ignored.
+          const firstWord = clean.split(/\s+/)[0]?.toLowerCase().replace(/[^\p{L}]/gu, '');
+          if (['ruko', 'ruk', 'stop', 'bas', 'rukoji'].includes(firstWord)) bargeIn();
+          else if (clean.split(/\s+/).length >= 3) bargeIn();
           else return;
         }
         if (isFinal) {
@@ -401,7 +428,23 @@ export function createCallApi(http, { voiceSocketUrl }) {
       function startFallbackListening() {
         if (serverSttOn) {
           listenMode = 'server';
-          recorder = new MediaRecorder(micStream, { mimeType: 'audio/webm;codecs=opus' });
+          try {
+            recorder = new MediaRecorder(micStream, { mimeType: pickRecorderMimeType() });
+          } catch {
+            // No recorder format this browser accepts (older Safari): the
+            // mic works, the format doesn't. Fall back to on-device
+            // recognition for the rest of the call instead of failing it —
+            // a 'recorder_unsupported' error left the call in a
+            // failed/retry loop on a browser that could still listen.
+            recorder = null;
+            serverSttOn = false;
+            if (Recognition) {
+              startFallbackListening(); // device recognition branch
+            } else {
+              onEvent({ type: 'error', error: { code: 'no_speech_input' } });
+            }
+            return;
+          }
           // The server drops audio while B0SS speaks; don't even send it
           recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && !discardRecording && socket.sendBinary(event.data);
           recorder.start(AUDIO_CHUNK_MS);
@@ -409,6 +452,16 @@ export function createCallApi(http, { voiceSocketUrl }) {
         } else if (Recognition) {
           listenMode = 'device';
           recognizer = createRecognizer({ language: heardLang, onHeard, onRestart: () => turns.promoteTail(), isActive: () => !ended && !muted });
+          // The main recogniser's errors used to go nowhere: a dead
+          // recogniser now reports to the session (fatal classes only — a
+          // transient 'network'/'aborted' error must not end the call).
+          recognizer.onError = (error) => {
+            if (error === 'not-allowed' || error === 'service-not-allowed' || error === 'audio-capture') {
+              onEvent({ type: 'error', error: { code: 'mic_blocked' } });
+            } else {
+              console.warn('[call] speech recognition error', error);
+            }
+          };
           if (!muted) recognizer.start();
         } else {
           listenMode = null;
@@ -491,7 +544,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
         const rec = recorder;
         rec.onstop = () => {
           rec.onstop = null;
-          socket.send({ type: 'eot', uid, ...(live && { live, liveLang }) });
+          // The recorder's real format (Safari: audio/mp4, Chrome:
+          // audio/webm;codecs=opus): the server must hand Whisper the
+          // right container, not assume webm.
+          socket.send({ type: 'eot', uid, ...(rec.mimeType && { mimeType: rec.mimeType }), ...(live && { live, liveLang }) });
           if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
         rec.stop();
@@ -577,6 +633,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         /** Voice picked on the call screen: used from the next spoken reply on. */
         setVoice(nextId) {
           userPickedVoice = String(nextId ?? '').startsWith('device:');
+          pinnedDeviceMode = null; // the pick re-decides the device mode from the next line
           voice.setVoiceId(nextId);
           modelVoice.setVoice(kokoroName(nextId));
           socket.send({ type: 'voice', voiceId: nextId ?? null }); // the server voice follows too
@@ -711,10 +768,23 @@ function createRecognizer({ language, onHeard, onRestart, isActive }) {
 /* Mic level (RMS) for barge-in                                             */
 /* ------------------------------------------------------------------------ */
 
+/** First MediaRecorder mime the browser supports: Safari has no webm/opus. */
+export function pickRecorderMimeType() {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return undefined;
+  for (const mime of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']) {
+    if (MediaRecorder.isTypeSupported(mime)) return mime;
+  }
+  return undefined; // the browser picks its default
+}
+
 function createLevelMeter(stream, onLevel) {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return { stop() {} };
   const ctx = new Ctx();
+  // An AudioContext starts suspended until a gesture / explicit resume:
+  // without this the level meter (and the Kokoro player below) never runs.
+  ctx.resume().catch(() => {});
+  if (ctx.state === 'suspended') console.warn('[call] AudioContext still suspended after resume() — mic levels may not flow');
   const source = ctx.createMediaStreamSource(stream);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
@@ -775,6 +845,9 @@ function createDeviceVoice(voiceId) {
   let fallbackTimer = null;
   let watchdog = null;
   const idleWaiters = [];
+  // The browser voice for this call, pinned per language on first pick:
+  // the voice list can reload mid-call and must not flip the voice.
+  const pinnedByLang = {};
   const notifyIdle = () => {
     while (idleWaiters.length) idleWaiters.shift()();
   };
@@ -817,7 +890,11 @@ function createDeviceVoice(voiceId) {
       };
       loadVoices().then((voices) => {
         if (current !== line) return; // stopped meanwhile
-        const v = pickDeviceVoice(voices, language, preferredUri);
+        let v = pinnedByLang[language];
+        if (!v || !voices.some((voice) => voice.voiceURI === v.voiceURI)) {
+          v = pickDeviceVoice(voices, language, preferredUri);
+          if (v) pinnedByLang[language] = v;
+        }
         // Some browsers drop an utterance silently; never leave the call "speaking"
         watchdog = setTimeout(done, estimateSpeechMs(text) * 3 + 5000 + chunks.length * SENTENCE_PAUSE_MS);
         const sayChunk = (index) => {
@@ -859,6 +936,8 @@ function createDeviceVoice(voiceId) {
     },
     setVoiceId(nextId) {
       preferredUri = String(nextId ?? '').startsWith('device:') ? String(nextId).slice(7) : null;
+      // The user picked a new voice: the pin must follow, not keep the old one.
+      for (const key of Object.keys(pinnedByLang)) delete pinnedByLang[key];
     },
     stop() {
       const was = current;
@@ -896,6 +975,7 @@ function createModelVoice(initialVoice = null) {
       ctx = new (window.AudioContext || window.webkitAudioContext)();
       if (sinkId && ctx.setSinkId) ctx.setSinkId(sinkId).catch(() => {});
     }
+    ctx.resume().catch(() => {}); // a suspended context plays nothing
     const buffer = ctx.createBuffer(1, audio.length, sampleRate);
     buffer.copyToChannel(audio, 0);
     const src = ctx.createBufferSource();
@@ -932,6 +1012,7 @@ function createModelVoice(initialVoice = null) {
           } catch {
             if (current !== line) return;
             // Too slow / failed: the browser voice says the rest of this reply
+            cbs.onSlow?.();
             current = null;
             fallback.speak(chunks.slice(i).join(' '), language, { ...cbs, onStart: i === 0 ? cbs.onStart : undefined });
             return;

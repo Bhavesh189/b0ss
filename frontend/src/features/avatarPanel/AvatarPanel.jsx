@@ -33,6 +33,8 @@ import ScheduleMessageDialog from './ScheduleMessage';
 import ScheduledList from './ScheduledList';
 import { useCallPath } from '../call/callLink';
 import { setAvatarPanelOpen, useAvatarPanel } from './avatarPanelStore';
+import { dropComposerDraft } from '../chat/composerDraftStore';
+import { CHANGE_AVATAR_DRAFT } from '../avatar/avatarChangeLogic';
 import { useConnectionPhase } from '../../services/connectionStatus';
 import './AvatarPanel.css';
 
@@ -62,6 +64,14 @@ export default function AvatarPanel() {
             <span>{t('avatarPanel.call')}</span>
           </Link>
         )}
+        <button
+          type="button"
+          className="avatar-panel__action"
+          onClick={() => dropComposerDraft(CHANGE_AVATAR_DRAFT)}
+        >
+          <Icon name="palette" size={16} />
+          <span>{t('voice.avatarChange')}</span>
+        </button>
         <button type="button" className="avatar-panel__action" onClick={() => setScheduleOpen(true)}>
           <Icon name="calendarClock" size={16} />
           <span>{t('avatarPanel.schedule')}</span>

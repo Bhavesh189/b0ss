@@ -22,6 +22,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import BotFigure from './BotFigure';
 import { DEFAULT_LABELS, WORKING_STATES, normalizeState, useAvatarActivity } from './avatarStore';
+import { useB0ssAvatar } from './avatarImageStore';
 import useThemeColors from './useThemeColors';
 import './Avatar.css';
 
@@ -89,9 +90,22 @@ function useResolvedActivity(stateProp, labelProp, followWork = false) {
 function AvatarVisual({ px, state, streaming, action, variant }) {
   const reducedMotion = useReducedMotion();
   const colors = useThemeColors();
+  // Cycle 22: a per-user custom avatar image replaces the drawn bot on
+  // every surface (dock, panel, call-large scales the square master).
+  // It is a still (or the user's animated image) — the bot's action
+  // scenes do not exist for it and are not faked; the status line
+  // still shows the live step. No custom avatar = default bot.
+  const { activeUrl } = useB0ssAvatar();
   // Width is fixed in px; CSS may cap it (max-width) and the square follows.
   const style = useMemo(() => ({ width: px, '--avatar-glow': colors.glow }), [px, colors.glow]);
 
+  if (activeUrl) {
+    return (
+      <div className="b0ss-avatar__visual b0ss-avatar__visual--custom" style={style} data-state={state}>
+        <img className="b0ss-avatar__image" src={activeUrl} alt="B0SS" draggable={false} />
+      </div>
+    );
+  }
   return (
     <div className="b0ss-avatar__visual" style={style} data-state={state}>
       <BotFigure px={px} state={state} action={action} streaming={streaming} colors={colors} reducedMotion={reducedMotion} variant={variant} />

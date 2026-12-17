@@ -145,6 +145,53 @@
   font-variant-numeric: tabular-nums;
 }
 
+.file-viewer__lang {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.file-viewer__lang-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.file-viewer__lang-button:hover {
+  border-color: var(--accent);
+}
+
+.file-viewer__lang-active {
+  color: var(--text-muted);
+}
+
+.file-viewer__lang-picker {
+  height: 28px;
+  max-width: 130px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+}
+
+.file-viewer__markdown[dir='rtl'] {
+  text-align: right;
+}
+
 .file-viewer__mode .segmented__item {
   height: 26px;
   padding: 0 10px;

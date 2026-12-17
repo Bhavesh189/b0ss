@@ -62,3 +62,18 @@ test('r15: a reply typed once (or spoken live on a call) never types again', () 
   assert.equal(isRevealed({ key: 'msg_saved', text: 'Haan Bhavesh, scan shuru.' }), true, 'the saved copy of a spoken line');
   assert.equal(isRevealed({ key: 'msg_other', text: 'Something new' }), false);
 });
+
+test('callfix-v2: a bubble that becomes revealed mid-animation is revealed on re-check (no latched animate)', () => {
+  // The v1 bug: useTypewriter latched its animate decision at mount, so a
+  // bubble that started typing before its live line marked it revealed
+  // kept typing — then the saved copy typed it again. The hook now re-checks
+  // isRevealed on every render; this is the contract it re-checks against:
+  // a live line marks the full reply, and the saved copy (new id, same
+  // text) is revealed the moment it renders.
+  const liveText = 'Haan, samajh gaya. Hunt shuru kar raha hoon.';
+  assert.equal(isRevealed({ key: 'msg_callfix2', text: liveText }), false, 'not revealed before the live line marks it');
+  markRevealed({ text: liveText });
+  assert.equal(isRevealed({ key: 'msg_callfix2', text: liveText }), true, 'revealed once the live line marked it — the saved copy shows at once');
+  assert.equal(isRevealed({ key: 'msg_callfix2', text: 'Haan, samajh gaya. Hunt shuru kar raha hoon.  ' }), true, 'whitespace-normalised match');
+  assert.equal(isRevealed({ key: 'msg_other2', text: 'Something new entirely.' }), false, 'a different reply still animates');
+});

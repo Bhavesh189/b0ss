@@ -33,7 +33,19 @@ export function useCallDevice(isLive) {
 
 /** Phone at the ear (only where the browser reports it): black, no taps. */
 export function ProximityShield({ isNear }) {
-  if (!isNear) return null;
+  const [dismissed, setDismissed] = useState(false);
+  // Never a trap: the shield auto-dismisses after 10 s (the sensor can
+  // stick), and it never covers the control bar at the bottom — End/Mute
+  // stay tappable even while it is up.
+  useEffect(() => {
+    if (!isNear) {
+      setDismissed(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => setDismissed(true), 10000);
+    return () => clearTimeout(timer);
+  }, [isNear]);
+  if (!isNear || dismissed) return null;
   const swallow = (event) => {
     event.preventDefault();
     event.stopPropagation();

@@ -22,5 +22,9 @@ export function createLibraryApi(http) {
     // The in-chat file viewer: raw bytes of one workspace file -> Blob
     // (`limit` = first N bytes only, for big text files)
     getWorkspaceContent: (path, { limit, signal } = {}) => http.download('/workspace/content', { query: { path, limit }, signal }),
+    // Cycle 21 report language: status (available + active + stale) and
+    // triggering a translation for one of YOUR reports.
+    reportLanguage: (path) => http.get('/workspace/report-language', { query: { path } }),
+    setReportLanguage: (path, language) => http.post('/workspace/report-language', { path, language }),
   };
 }

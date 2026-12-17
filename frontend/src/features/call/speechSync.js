@@ -26,6 +26,7 @@ const COMMA_PAUSE_MS = 180;
 const SENTENCE_PAUSE_MS = 380;
 // With word boundaries flowing, the estimate only covers gaps (slower than real)
 const WORD_MODE_SLACK = 1.6;
+export const NO_START_FALLBACK_MS = 3500;
 
 /** Every word of `text` as { start, end } character offsets. */
 export function wordSpans(text) {
@@ -80,13 +81,14 @@ function wordAt(spans, charIndex) {
  * part cannot reveal words before they are spoken. Without it (device
  * voices) the wall clock + boundary events drive the reveal, as before.
  */
-export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null } = {}) {
+export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, noStartMs = NO_START_FALLBACK_MS } = {}) {
   let str = String(text ?? '');
   let spans = wordSpans(str);
   let starts = estimateWordStarts(str, { rate });
   const pace = Math.min(10, Math.max(0.1, Number(rate) || 1));
   // Where the reveal is counted from: word index + time + how it was learnt
   let anchor = { word: 0, at: now, mode: 'pending', capChar: null };
+  let pendingSince = now; // when the current wait-for-voice began (no-start fallback)
   let heardBoundary = false;
   let done = false;
   let shown = 0;
@@ -120,6 +122,7 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null } 
       // may have typed some): never back to the first word.
       const word = shown > 0 && spans.length ? wordAt(spans, shown - 1) : 0;
       anchor = { word, at, mode: 'start', capChar: null };
+      pendingSince = null;
     },
     /**
      * The line ended (its voice finished) but more of it is coming (the
@@ -130,7 +133,19 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null } 
       if (!done) return;
       done = false;
       const word = spans.length ? wordAt(spans, Math.max(0, shown - 1)) : 0;
-      anchor = { word, at, mode: 'start', capChar: null };
+      if (progressFn) {
+        // Server audio: the real playback clock drives the reveal, so the
+        // rest cannot type ahead of audio that has not played yet.
+        anchor = { word, at, mode: 'start', capChar: null };
+        pendingSince = null;
+      } else {
+        // Device voice: the rest's caption can arrive before its voice
+        // starts (voice-list wait). Wait for onStart/boundary — typing on
+        // a wall-clock guess here ran ahead of the voice — with the
+        // no-start fallback as the backstop.
+        anchor = { word, at, mode: 'pending', capChar: null };
+        pendingSince = at;
+      }
     },
     /**
      * A fallback voice takes over mid-line (server audio failed part-way):
@@ -144,6 +159,7 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null } 
       const word = wordAt(spans, index);
       shown = Math.max(shown, spans[word].start);
       anchor = { word, at, mode: 'start', capChar: null };
+      pendingSince = null;
     },
     /** The reveal never goes backwards: mark chars as shown (e.g. a fallback pass already typed them). */
     revealUpTo(chars, at) {
@@ -152,11 +168,13 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null } 
       shown = Math.max(shown, n);
       const word = n >= str.length ? spans.length - 1 : wordAt(spans, n);
       anchor = { word, at, mode: 'start', capChar: null };
+      pendingSince = null;
     },
     /** A speechSynthesis `boundary` event. */
     onBoundary({ charIndex = 0, charLength = 0, name = 'word' } = {}, at) {
       if (done || !spans.length) return;
       heardBoundary = true;
+      pendingSince = null;
       const index = Math.max(0, Math.min(str.length - 1, Number(charIndex) || 0));
       const word = wordAt(spans, index);
       if (name === 'sentence') {
@@ -192,8 +210,15 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null } 
     },
     shownAt(at) {
       if (done) return str.length;
-      // A voice that never fires `start` (rare): begin from creation time
-      if (anchor.mode === 'pending' && at - anchor.at > 1500) anchor = { word: 0, at, mode: 'start', capChar: null };
+      if (anchor.mode === 'pending') {
+        // Wait for the voice's start event — but not forever: past the
+        // no-start window the estimate runs from the window's end, so a
+        // voice that never reports start still reveals the line in step
+        // with roughly when it must be speaking, never all at `end`.
+        if (pendingSince === null || at - pendingSince < noStartMs) return shown;
+        anchor = { word: anchor.word, at: pendingSince + noStartMs, mode: 'start', capChar: null };
+        pendingSince = null;
+      }
       shown = Math.max(shown, Math.min(str.length, estimated(at)));
       return shown;
     },
@@ -222,10 +247,14 @@ export function appendLineText(prev, next) {
  * whole reply — same reply, so the saved copy must never animate again
  * (see useCallSession's wasLiveTyped). Either direction counts: a saved
  * copy can also be a prefix of the line still being typed.
+ * Whitespace is collapsed first, so a stream-break re-completion
+ * ("S1. Rest" vs saved "S1.\n\nRest") and a tool-call reply that rejoins
+ * its parts still match instead of typing twice.
  */
+const normLine = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
 export function isSameSpokenLine(a, b) {
-  const x = String(a ?? '').trim();
-  const y = String(b ?? '').trim();
+  const x = normLine(a);
+  const y = normLine(b);
   if (!x || !y) return false;
   return x === y || x.startsWith(y) || y.startsWith(x);
 }
@@ -234,23 +263,41 @@ export function isSameSpokenLine(a, b) {
  * The replies B0SS already typed live on this call (first sentence, then
  * the full reply): a saved copy of one must never animate again
  * (typewriter-once). Pure, no React, so the real-call sequence is
- * unit-testable (test/speechSync.test.mjs). Only the latest line is kept —
- * a new turn records its own line before its save arrives, so an earlier
- * turn's words can never silence a later reply. `now` is injectable for
- * tests; it defaults to the wall clock.
+ * unit-testable (test/speechSync.test.mjs). The last few turns are kept
+ * (with their lineIds), not just the latest: a saved copy can arrive after
+ * the next turn already started typing, and a lineId match beats text
+ * prefix matching (a stream-break re-completion or a rejoined tool-call
+ * reply is the same line even when the text no longer prefixes it).
+ * `now` is injectable for tests; it defaults to the wall clock.
  */
-export function createLiveTypedTracker({ windowMs = 5 * 60 * 1000, now = () => Date.now() } = {}) {
-  let latest = null; // { text, at }
+export function createLiveTypedTracker({ windowMs = 5 * 60 * 1000, now = () => Date.now(), maxLines = 5 } = {}) {
+  let lines = []; // [{ text, lineId, at }] newest last
   return {
     /** Record a line B0SS typed live (first sentence, then the full reply). */
-    note(text) {
+    note(text, lineId = null) {
       const t = String(text ?? '').trim();
-      if (t) latest = { text: t, at: now() };
+      if (!t) return;
+      // Same lineId: extend the recorded text, don't add a second entry.
+      const same = lineId ? lines.find((l) => l.lineId === lineId) : null;
+      if (same) {
+        same.text = normLine(t).length >= normLine(same.text).length ? t : same.text;
+        same.at = now();
+        return;
+      }
+      lines.push({ text: t, lineId: lineId ?? null, at: now() });
+      if (lines.length > maxLines) lines = lines.slice(-maxLines);
     },
-    /** True when this saved text is the reply already typed live on this call. */
-    wasTyped(text) {
-      if (!latest || now() - latest.at > windowMs) return false;
-      return isSameSpokenLine(text, latest.text);
+    /** True when this saved text is a reply already typed live on this call. */
+    wasTyped(text, lineId = null) {
+      const t = String(text ?? '').trim();
+      if (!t) return false;
+      const at = now();
+      lines = lines.filter((l) => at - l.at <= windowMs);
+      if (lineId) {
+        const byId = lines.find((l) => l.lineId === lineId);
+        if (byId) return true;
+      }
+      return lines.some((l) => isSameSpokenLine(t, l.text));
     },
   };
 }

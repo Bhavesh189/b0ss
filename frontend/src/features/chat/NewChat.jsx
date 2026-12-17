@@ -10,6 +10,7 @@ import Composer from './Composer';
 import HomeScreen from './HomeScreen';
 import { queueFirstMessage } from './outbox';
 import { resetAvatarSteps } from '../avatar';
+import { consumeComposerDraft, useComposerDraft } from './composerDraftStore';
 import { chatToRestore } from './lastChat';
 import './ChatPage.css';
 
@@ -21,6 +22,8 @@ export default function NewChat() {
   const toast = useToast();
   const [isCreating, setIsCreating] = useState(false);
   const [draft, setDraft] = useState(null);
+  // Cycle 22: "Change avatar" (Settings/panel) drops its draft here too.
+  const composerDraft = useComposerDraft();
 
   // A new hunt starts with an empty side panel: no steps carried over from
   // the hunt that was open before ("Finding bug bounty programs" etc.).
@@ -57,7 +60,8 @@ export default function NewChat() {
           onSend={start}
           isBusy={isCreating}
           initialText={location.state?.draft ?? ''}
-          draft={draft}
+          draft={composerDraft ?? draft}
+          onDraftApplied={consumeComposerDraft}
           placeholder={t('home.placeholder')}
           showHint={false}
           autoFocus

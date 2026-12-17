@@ -31,12 +31,12 @@ export default function GeneralSection({ isGuest }) {
             options={REPLY_LANGUAGES.map((language) => ({ value: language.id, label: t(language.labelKey) }))}
             onChange={(value) => updateSetting('replyLanguage', value)}
           />
-          <TextField
-            label={t('settings.assistantName')}
-            value={settings.assistantName}
-            maxLength={24}
-            onChange={(value) => updateSetting('assistantName', value)}
-          />
+          {/* Cycle 22: the name is always B0SS; only the avatar changes
+              (Settings -> Voice & Avatar). */}
+          <div className="settings-static-field">
+            <span className="settings-static-field__label">{t('settings.assistantName')}</span>
+            <span className="settings-static-field__value">B0SS</span>
+          </div>
         </div>
       </SettingsGroup>
 

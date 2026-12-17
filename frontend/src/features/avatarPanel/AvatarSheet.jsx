@@ -17,6 +17,8 @@ import ScheduleMessageDialog from './ScheduleMessage';
 import { setAvatarSheetOpen, useAvatarPanel } from './avatarPanelStore';
 import './AvatarSheet.css';
 import { useCallPath } from '../call/callLink';
+import { dropComposerDraft } from '../chat/composerDraftStore';
+import { CHANGE_AVATAR_DRAFT } from '../avatar/avatarChangeLogic';
 
 const CLOSE_DRAG_PX = 90;
 
@@ -92,6 +94,17 @@ export default function AvatarSheet() {
                 <span>{t('chat.call')}</span>
               </Link>
             )}
+            <button
+              type="button"
+              className="avatar-sheet__btn"
+              onClick={() => {
+                setAvatarSheetOpen(false);
+                dropComposerDraft(CHANGE_AVATAR_DRAFT);
+              }}
+            >
+              <Icon name="palette" size={16} />
+              <span>{t('voice.avatarChange')}</span>
+            </button>
             <button
               type="button"
               className="avatar-sheet__btn"

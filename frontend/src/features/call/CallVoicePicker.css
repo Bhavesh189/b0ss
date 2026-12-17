@@ -305,10 +305,11 @@
   animation: none;
 }
 
-/* Phone at the ear (only where the browser reports proximity): black, no taps */
+/* Phone at the ear (only where the browser reports proximity): black, no taps.
+   Leaves the control bar at the bottom uncovered, so End / Mute stay tappable. */
 .call-shield {
   position: fixed;
-  inset: 0;
+  inset: 0 0 132px 0;
   z-index: calc(var(--z-modal) + 1);
   background: #000;
   touch-action: none;
