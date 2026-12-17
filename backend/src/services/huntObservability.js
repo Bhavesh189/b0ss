@@ -342,6 +342,86 @@ export function contextCostView(contextCost = null) {
 }
 
 /**
+ * Hunt-depth projection (Cycle 26): frontier coverage, authz matrix,
+ * findings by verification class, report media and the hunt's report
+ * path — the depth state the War Room panel surfaces beside the plan.
+ * Pure sanitising projection over summaries the caller computed from
+ * recorded state: counts numeric, strings redacted/capped, lists
+ * bounded (frontier next <=8, authz next <=3). Unknown inputs stay
+ * null (honest empty state), never fabricated zeros-as-fact: a null
+ * section means "not recorded / unreadable", which the UI labels so.
+ * Leak/suspected authz cells and candidate/legacy findings keep their
+ * unverified labels — nothing here upgrades a claim.
+ */
+export function depthStatusView({ frontier = null, authz = null, findings = null, media = null, reportPath = null } = {}) {
+  const count = (v) => Math.max(0, Math.round(num(v)));
+  return {
+    frontier: frontier ? {
+      phase: frontier.phase ?? null,
+      frozen: frontier.frozen === true,
+      total: count(frontier.total),
+      tested: count(frontier.tested),
+      blocked: count(frontier.blocked),
+      skipped: count(frontier.skipped),
+      closedWithReason: count(frontier.closedWithReason),
+      closedWithoutReason: count(frontier.closedWithoutReason),
+      accounted: count(frontier.accounted),
+      unresolved: count(frontier.unresolved),
+      complete: frontier.complete === true,
+      truncatedAssets: count(frontier.truncatedAssets),
+      next: (Array.isArray(frontier.next) ? frontier.next : []).slice(0, 8).map((c) => ({
+        assetKey: cleanText(c.assetKey ?? c.key, 160),
+        riskFamily: cleanText(c.riskFamily, 60),
+        actor: cleanText(c.actor, 30),
+        status: cleanText(c.status, 30),
+      })),
+    } : null,
+    authz: authz ? {
+      resources: count(authz.resources),
+      cells: count(authz.cells),
+      unknown: count(authz.unknown),
+      allowed: count(authz.allowed),
+      denied: count(authz.denied),
+      leak: count(authz.leak),
+      suspected: count(authz.suspected),
+      stale: count(authz.stale),
+      closed: count(authz.closed),
+      next: (Array.isArray(authz.next) ? authz.next : []).slice(0, 3).map((n) => ({
+        method: cleanText(n.method, 12),
+        host: cleanText(n.host, 160),
+        pathTemplate: cleanText(n.pathTemplate, 200),
+        actor: cleanText(n.actor, 30),
+        state: cleanText(n.state, 30),
+        stale: n.stale === true,
+      })),
+    } : null,
+    findings: findings ? {
+      total: count(findings.total),
+      observations: count(findings.observations),
+      uniqueFindings: count(findings.uniqueFindings),
+      verificationClasses: {
+        evidenceVerified: count(findings.verificationClasses?.evidenceVerified),
+        evidenceCandidate: count(findings.verificationClasses?.evidenceCandidate),
+        legacyVerified: count(findings.verificationClasses?.legacyVerified),
+        suspected: count(findings.verificationClasses?.suspected),
+      },
+    } : null,
+    media: media ? {
+      recordings: count(media.recordings),
+      bytes: count(media.bytes),
+      bound: count(media.bound),
+      failed: count(media.failed),
+      maxRecordings: count(media.maxRecordings),
+      maxBytes: count(media.maxBytes),
+    } : null,
+    // Owner's own newest report for this hunt (language status itself
+    // is read via the report-language endpoint; registering/polling it
+    // from the 8s status refresh would mutate state on a read).
+    reportPath: reportPath ? cleanText(reportPath, 300) : null,
+  };
+}
+
+/**
  * The full supervisor/plan status for one hunt (API + War Room panel).
  * Pure over recorded state; the caller supplies predicate/envelope/
  * spend/jobs from the stores. No model text is consulted.
@@ -349,7 +429,7 @@ export function contextCostView(contextCost = null) {
 export function supervisorStatus({
   plan, predicate = null, envelope = null, options = {}, browseFirst = null, logic = null,
   spendByRole = null, jobs = [], running = false, outcome = null,
-  control = null, now = Date.now(), governor = null, contextCost = null,
+  control = null, now = Date.now(), governor = null, contextCost = null, depth = null,
 } = {}) {
   const p = ensurePlan(plan ?? {});
   const sup = ensureSupervisor(p);
@@ -413,6 +493,7 @@ export function supervisorStatus({
     supervisor: supervisorSummary(p),
     governor: governorStatusView(governor ?? sup.governorStatus ?? null),
     contextCost: contextCostView(contextCost ?? sup.contextCost ?? null),
+    depth: depthStatusView(depth ?? {}),
   };
   status.chat = chatStatusFromSupervisor(status);
   return status;

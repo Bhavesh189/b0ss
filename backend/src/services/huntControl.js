@@ -15,7 +15,7 @@
  */
 import { Job } from '../db/models/ops.js';
 import { getChatRecord } from './chats.js';
-import { loadGraph, withHuntGraph } from './huntGraph.js';
+import { loadGraph, withHuntGraph, frontierStatus } from './huntGraph.js';
 import { ensureSupervisor } from './huntSupervisor.js';
 import { supervisorStatus } from './huntObservability.js';
 import { normalizeHuntOptions } from './huntEntry.js';
@@ -25,6 +25,10 @@ import { appendHuntLog } from './huntLog.js';
 import { publishUserEvent } from './userEvents.js';
 import { governorStatusForHosts } from './tools.js';
 import { availableActionsFor } from './huntActions.js';
+import { authzSummary } from './authzMatrix.js';
+import { listFindings, countFindings } from './verification.js';
+import { mediaStorageStatus } from './huntMedia.js';
+import { findChatReport } from './reportLanguage.js';
 
 async function latestTurnJob(userId, chatId) {
   return Job.findOne({ userId, chatId, kind: 'turn' }).sort({ createdAt: -1 }).lean().catch(() => null);
@@ -61,6 +65,20 @@ export async function getSupervisorStatus(userId, chatId) {
   const actionsState = await availableActionsFor(userId, chatId, {
     graph, running: busy, outcome: sup.outcome ?? null,
   }).catch(() => ({ availableActions: [], recovery: { quarantined: 0, items: [] } }));
+  // Cycle 26 hunt-depth surfacing: frontier/authz from the loaded
+  // graph, findings classes + media from their stores, report path
+  // read-only. Every section fail-softs to null (honest unknown in
+  // the UI) — a corrupt store must not break the whole status, and
+  // recovery above still surfaces it. Latest frozen phase wins so
+  // the denominator matches the completion predicate's epoch.
+  const phases = Object.keys(graph?.phases ?? {}).map(Number).filter(Number.isFinite);
+  const depth = {
+    frontier: graph ? (() => { try { return frontierStatus(graph, { phase: phases.length ? Math.max(...phases) : null, nextLimit: 8 }); } catch { return null; } })() : null,
+    authz: graph ? (() => { try { const { actors, ...counts } = authzSummary(graph); return counts; } catch { return null; } })() : null,
+    findings: await listFindings(userId, chatId).then(countFindings).catch(() => null),
+    media: await mediaStorageStatus(userId, chatId).catch(() => null),
+    reportPath: await findChatReport(userId, chatId).catch(() => null),
+  };
   return {
     availableActions: actionsState.availableActions,
     recovery: actionsState.recovery,
@@ -77,6 +95,7 @@ export async function getSupervisorStatus(userId, chatId) {
       outcome: sup.outcome ?? (latest?.payload?.pausedByUser ? null : null),
       governor,
       contextCost: sup.contextCost ?? null,
+      depth,
     }),
   };
 }

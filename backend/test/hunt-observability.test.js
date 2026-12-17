@@ -23,7 +23,7 @@ const { emptyPlan, generateIntents, transitionIntent } = await import('../src/se
 const { ensureSupervisor, recordStall, budgetEnvelope } = await import('../src/services/huntSupervisor.js');
 const {
   supervisorStatus, chatStatusFromSupervisor, spendByRoleSummary,
-  reportAppendix, tickLogEvents, completionChecklist,
+  reportAppendix, tickLogEvents, completionChecklist, depthStatusView,
 } = await import('../src/services/huntObservability.js');
 const { detectHuntIntent, resolveHuntEntry, normalizeHuntOptions } = await import('../src/services/huntEntry.js');
 const {
@@ -465,4 +465,30 @@ test('entry via startTurn: hack kar de + verified scope enqueues non-stop; no co
 
 test('teardown', async () => {
   await t.teardown();
+});
+
+test('Cycle 26 depthStatusView: capped, sanitised, null stays unknown', () => {
+  const view = depthStatusView({
+    frontier: {
+      phase: 2, frozen: true, total: 10, tested: 4, accounted: 6, unresolved: 4,
+      next: Array.from({ length: 20 }, (_, i) => ({
+        assetKey: `host:app${i}.example.com`, riskFamily: 'authz', actor: 'A', status: 'untested',
+      })),
+    },
+    authz: { resources: 3, cells: 9, leak: 1, suspected: 2, next: [{ method: 'GET', host: 'app.example.com', pathTemplate: '/users/{id}', actor: 'B', state: 'leak' }] },
+    findings: { total: 5, verificationClasses: { evidenceVerified: 1, evidenceCandidate: 1, legacyVerified: 1, suspected: 2 } },
+    media: { recordings: 2, bytes: 100, bound: 1, failed: 1 },
+    reportPath: 'hunts/x/report.md',
+  });
+  assert.equal(view.frontier.next.length, 8, 'frontier next capped');
+  assert.equal(view.frontier.accounted, 6);
+  assert.equal(view.authz.leak, 1);
+  assert.equal(view.findings.verificationClasses.evidenceVerified, 1);
+  assert.equal(view.media.recordings, 2);
+  assert.equal(view.reportPath, 'hunts/x/report.md');
+  const empty = depthStatusView({});
+  assert.deepEqual(empty, { frontier: null, authz: null, findings: null, media: null, reportPath: null });
+  // supervisorStatus always carries a depth object (null sections).
+  const status = supervisorStatus({ plan: emptyPlan(), running: false });
+  assert.deepEqual(status.depth, empty);
 });
