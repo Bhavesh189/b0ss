@@ -88,6 +88,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
         },
       });
       const voice = createDeviceVoice(voiceId);
+      // Load the device voice list now, while the call connects: a fallback
+      // line later must never sit silent waiting for voiceschanged (up to
+      // VOICES_WAIT_MS) before its first word.
+      loadVoices().catch(() => {});
       // On-device models (voiceEngine.js) are only for calls without server
       // Whisper: with it (Groq whisper-large-v3) the server writes every turn,
       // which is far more accurate, and nothing heavy loads on the device.
@@ -112,7 +116,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let audioFailed = false; // this line's server audio could not play: the device voice speaks it, later audio frames for the line are ignored
       let audioFailedLineId = null; // the line that failed: only its audio is ignored, the next line plays
       let lastAudioLineId = null; // the line whose part 0 started speaking last (a later part 0 for it is a continuation, not a new line)
-      const spokenLineIds = new Set(); // lineIds already spoken by the device voice: a re-sent caption never speaks twice
+      const spokenLineTexts = new Map(); // lineId -> caption texts already spoken by the device voice: a re-sent caption never speaks twice, but the rest of a line (a different caption, same lineId) still speaks
+      const deviceLineChars = new Map(); // lineId -> chars of the line already handed to the device voice (boundary offset for the rest)
+      const deviceSpeechQueue = []; // rest-of-line device speech waiting for the first chunk to finish (pipelined captions arrive while it plays)
       // The device voice for this call, decided ONCE (first fallback line):
       // Kokoro readiness / the voice list must not flip it mid-call.
       let pinnedDeviceMode = null; // 'model' | 'device'
@@ -172,12 +178,19 @@ export function createCallApi(http, { voiceSocketUrl }) {
             onEvent(message);
             if (message.speak) {
               // One line, one voice: a re-sent caption never speaks twice.
+              // The rest of the same line is a different caption under the
+              // same lineId and MUST speak (it used to be dropped by the
+              // lineId dedup, silencing everything after the first chunk
+              // on the device-voice fallback).
               const lineId = message.lineId ?? null;
-              if (lineId && spokenLineIds.has(lineId)) {
+              const already = lineId ? spokenLineTexts.get(lineId) : null;
+              if (already?.includes(message.text)) {
                 // already spoken: the typewriter already has this line
               } else {
-                if (lineId) spokenLineIds.add(lineId);
-                speakViaDevice(message.text, message.lang, message.say, { lineId });
+                if (lineId) spokenLineTexts.set(lineId, [...(already ?? []), message.text]);
+                const charOffset = lineId ? deviceLineChars.get(lineId) ?? 0 : 0;
+                if (lineId) deviceLineChars.set(lineId, charOffset + String(message.text).length + 1);
+                speakViaDevice(message.text, message.lang, message.say, { lineId, charOffset });
               }
             } else {
               if (message.lineId !== audioFailedLineId) {
@@ -235,8 +248,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
         return { text: str.slice(at).trim(), charOffset: at };
       }
 
-      /** Speak a reply with a device voice (browser voice, or Kokoro for English). */
-      function speakViaDevice(text, lang = language, say = undefined, { lineId = null, charOffset = 0, fullText = null } = {}) {
+      /**
+       * Speak a reply with a device voice (browser voice, or Kokoro for
+       * English). The rest of a line now arrives while its first chunk is
+       * still playing (the server pipelines it): queue it behind the chunk
+       * instead of letting synth.cancel() cut the chunk off mid-word.
+       */
+      function speakViaDevice(text, lang = language, say = undefined, opts = {}) {
+        if (speaking?.kind === 'device' && opts.lineId && speaking.lineId === opts.lineId) {
+          deviceSpeechQueue.push([text, lang, say, opts]);
+          return;
+        }
+        speakViaDeviceNow(text, lang, say, opts);
+      }
+
+      function speakViaDeviceNow(text, lang = language, say = undefined, { lineId = null, charOffset = 0, fullText = null } = {}) {
         // `text` is what is spoken (the whole line, or only its unplayed
         // remainder after a server-audio failure); `fullText` is the line
         // the typewriter shows. Boundary offsets are in the full line.
@@ -292,6 +318,14 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       function finishSpeaking(interrupted) {
         if (!speaking) return;
+        if (interrupted) deviceSpeechQueue.length = 0;
+        else if (speaking.kind === 'device' && deviceSpeechQueue.length) {
+          // The rest of this line is queued: speak it now, without ending
+          // the line (no speech-end / playback-end until it really finishes).
+          const [text, lang, say, opts] = deviceSpeechQueue.shift();
+          speakViaDeviceNow(text, lang, say, opts);
+          return;
+        }
         const line = spoken.at(-1);
         if (line) line.endsAt = Date.now();
         const { text, lineId } = speaking;
@@ -358,7 +392,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         modelStarting = true; // the engine can report "ready" more than once: one VAD only
         try {
           const started = await engine.startVad(micStream, {
-            silenceMs: 1600,
+            silenceMs: 900, // was 1600: over a second of pure waiting after he stopped (2026-12-17 latency fix)
             onSpeechStart: () => {
               segmentStartAt = Date.now();
               if (!speaking && !muted) {

@@ -64,14 +64,6 @@ export default function AvatarPanel() {
             <span>{t('avatarPanel.call')}</span>
           </Link>
         )}
-        <button
-          type="button"
-          className="avatar-panel__action"
-          onClick={() => dropComposerDraft(CHANGE_AVATAR_DRAFT)}
-        >
-          <Icon name="palette" size={16} />
-          <span>{t('voice.avatarChange')}</span>
-        </button>
         <button type="button" className="avatar-panel__action" onClick={() => setScheduleOpen(true)}>
           <Icon name="calendarClock" size={16} />
           <span>{t('avatarPanel.schedule')}</span>
@@ -83,6 +75,16 @@ export default function AvatarPanel() {
       </div>
       <ScheduledList />
       <StepLog />
+      {/* Quiet footer action: changing the avatar is a settings-like tweak,
+          not a primary action under the portrait (Bhavesh, 2026-12-17). */}
+      <button
+        type="button"
+        className="avatar-panel__change-avatar"
+        onClick={() => dropComposerDraft(CHANGE_AVATAR_DRAFT)}
+      >
+        <Icon name="palette" size={15} />
+        <span>{t('voice.avatarChange')}</span>
+      </button>
       <ScheduleMessageDialog isOpen={scheduleOpen} onClose={() => setScheduleOpen(false)} />
     </aside>
   );

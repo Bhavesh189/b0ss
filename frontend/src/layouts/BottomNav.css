@@ -23,7 +23,7 @@
     align-items: center;
     justify-content: center;
     gap: 3px;
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-medium);
     color: var(--text-faint);
     transition: color var(--duration-fast) ease;

@@ -14,7 +14,7 @@ import SecureCard from '../cards/SecureCard';
 import { placeCards } from './threadCards';
 import './MessageList.css';
 
-export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onReply, onDelete, onCardResolved, onChoice }) {
+export default function MessageList({ messages, cards = [], isReplying, hasEarlier, onLoadEarlier, onEdit, onRegenerate, onFeedback, onReact, onReply, onDelete, onCardResolved, onChoice, showDaySeparators = true }) {
   const { settings } = useSettings();
   const speech = useSpeechSynthesis();
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
@@ -46,7 +46,7 @@ export default function MessageList({ messages, cards = [], isReplying, hasEarli
     [onDelete, toast],
   );
   // Connect / Secure Vault cards are part of the conversation, placed by time.
-  const rows = useMemo(() => placeCards(groupMessages(messages), cards), [messages, cards]);
+  const rows = useMemo(() => placeCards(groupMessages(messages), cards).filter((row) => showDaySeparators || row.type !== 'day'), [messages, cards, showDaySeparators]);
 
   const lastAssistantId = [...messages].reverse().find((message) => message.role === 'assistant')?.id;
   // Reply buttons ("Start hunt" / "Not now") only on the newest message, while nothing is running

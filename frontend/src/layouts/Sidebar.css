@@ -862,3 +862,73 @@
     height: 30px;
   }
 }
+
+/* ---------- Edge line: click toggles, hold + drag pulls ----------
+   A slim line on the sidebar's edge, like Muse's. The hit area is wider
+   than the line so it's easy to grab; the line itself stays quiet until
+   hovered, held, or dragged. */
+.sidebar-edge {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  z-index: calc(var(--z-drawer) + 1);
+  width: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: ew-resize;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: left var(--duration-slow) cubic-bezier(0.32, 0.72, 0, 1);
+}
+.sidebar-edge__line {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3px;
+  height: min(120px, 28dvh);
+  border-radius: 999px;
+  background: var(--border-strong, var(--border));
+  opacity: 0.55;
+  transform: translate(-50%, -50%);
+  transition: width 160ms ease, height 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 160ms ease, background-color 160ms ease;
+}
+.sidebar-edge:hover .sidebar-edge__line,
+.sidebar-edge:focus-visible .sidebar-edge__line {
+  opacity: 1;
+  height: min(160px, 36dvh);
+  background: var(--accent-bar, var(--accent));
+}
+.sidebar-edge:focus-visible {
+  outline: none;
+}
+.sidebar-edge:focus-visible .sidebar-edge__line {
+  width: 4px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+/* Held (long-press) or dragging: the line grows and takes the accent */
+.sidebar-edge--held .sidebar-edge__line,
+.sidebar-edge--dragging .sidebar-edge__line {
+  width: 5px;
+  height: min(220px, 52dvh);
+  opacity: 1;
+  background: var(--accent-bar, var(--accent));
+}
+.sidebar-edge--dragging {
+  transition: none;
+}
+
+/* Desktop: the line rides the rail edge, then the hunts-panel edge */
+@media (min-width: 761px) {
+  .sidebar-edge { left: calc(80px - 9px); z-index: 30; }
+  .sidebar-edge--open { left: calc(80px + 280px - 9px); }
+}
+/* Mobile: screen edge when shut, drawer edge when open */
+@media (max-width: 760px) {
+  .sidebar-edge { left: -9px; }
+  .sidebar-edge--open { left: calc(min(86vw, 320px) - 9px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-edge, .sidebar-edge__line { transition: none; }
+}

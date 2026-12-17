@@ -112,11 +112,13 @@ export default function AppLayout() {
       <Sidebar
         isOpen={isDrawerOpen}
         onClose={closeDrawer}
+        onOpenDrawer={() => setIsDrawerOpen(true)}
         onOpenPalette={openPalette}
         onOpenShortcuts={openShortcuts}
         isFlyoutOpen={isFlyoutOpen && !isMobile}
         onToggleFlyout={toggleFlyout}
         onCloseFlyout={closeFlyout}
+        onSetFlyout={setIsFlyoutOpen}
       />
       <div className={`app-layout__backdrop ${isDrawerOpen ? 'app-layout__backdrop--visible' : ''}`} onClick={closeDrawer} aria-hidden="true" />
 

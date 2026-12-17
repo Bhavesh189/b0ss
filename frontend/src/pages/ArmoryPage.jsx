@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import GuestNotice from '../components/GuestNotice';
 import PageHeader from '../components/PageHeader';
+import { EmptyState } from '../components/StateMessage';
 import { t } from '../i18n';
 import PlatformGrid from '../features/armory/PlatformGrid';
 import ProgramList from '../features/armory/ProgramList';
@@ -34,6 +35,7 @@ export default function ArmoryPage() {
       </section>
 
       <section className="armory-page__section">
+        {linked.length > 0 && (
         <div className="armory-toolbar">
           <div className="segmented segmented--tabs" role="tablist">
             {TABS.map((id) => (
@@ -53,9 +55,10 @@ export default function ArmoryPage() {
             </select>
           )}
         </div>
+        )}
         {/* Nothing to browse until a platform is linked */}
         {linked.length === 0 && !platforms.isLoading ? (
-          <p className="settings-note">{t('armory.emptyBody')}</p>
+          <EmptyState title={t('armory.emptyTitle')} description={t('armory.emptyBody')} />
         ) : tab === 'programs' ? (
           <ProgramList platform={platform} />
         ) : (

@@ -570,3 +570,34 @@
 @media (prefers-reduced-motion: reduce) {
   .avatar-panel[data-connection='connecting'] .avatar-panel__stage::after { animation: none; opacity: 0.4; }
 }
+
+/* Change avatar: quiet footer row at the panel's foot, away from the
+   portrait and the primary Call/Schedule/Hide actions. */
+.avatar-panel__change-avatar {
+  margin-top: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  align-self: center;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+.avatar-panel__change-avatar:hover,
+.avatar-panel__change-avatar:focus-visible {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.avatar-panel__change-avatar:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 2px;
+}

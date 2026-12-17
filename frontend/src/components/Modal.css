@@ -84,3 +84,8 @@
     opacity: 0;
   }
 }
+
+.modal__footer { flex-wrap: wrap; }
+@media (max-width: 480px) {
+  .modal__panel { padding: var(--space-4); }
+}

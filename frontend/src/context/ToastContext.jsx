@@ -38,6 +38,8 @@ export function ToastViewport() {
     <Toaster
       theme={mode}
       position="bottom-center"
+      offset={{ bottom: 'calc(var(--bottom-nav-height, 0px) + env(safe-area-inset-bottom) + 16px)' }}
+      mobileOffset={{ bottom: 'calc(var(--bottom-nav-height, 0px) + env(safe-area-inset-bottom) + 12px)', left: 12, right: 12 }}
       duration={LIMITS.toastDurationMs}
       visibleToasts={3}
       closeButton

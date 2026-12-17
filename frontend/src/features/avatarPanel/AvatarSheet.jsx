@@ -99,17 +99,6 @@ export default function AvatarSheet() {
               className="avatar-sheet__btn"
               onClick={() => {
                 setAvatarSheetOpen(false);
-                dropComposerDraft(CHANGE_AVATAR_DRAFT);
-              }}
-            >
-              <Icon name="palette" size={16} />
-              <span>{t('voice.avatarChange')}</span>
-            </button>
-            <button
-              type="button"
-              className="avatar-sheet__btn"
-              onClick={() => {
-                setAvatarSheetOpen(false);
                 setScheduleOpen(true);
               }}
             >
@@ -121,6 +110,18 @@ export default function AvatarSheet() {
               <span>{t('avatarPanel.closeShort')}</span>
             </button>
           </div>
+          {/* Quiet footer action, not squeezed into the action row */}
+          <button
+            type="button"
+            className="avatar-sheet__change-avatar"
+            onClick={() => {
+              setAvatarSheetOpen(false);
+              dropComposerDraft(CHANGE_AVATAR_DRAFT);
+            }}
+          >
+            <Icon name="palette" size={15} />
+            <span>{t('voice.avatarChange')}</span>
+          </button>
         </div>
       </div>
     </div>

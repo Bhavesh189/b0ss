@@ -14,6 +14,14 @@ import { t } from '../i18n';
 import { formatRelativeDate } from '../utils/date';
 import AccountMenu from './AccountMenu';
 import NotificationsBell from './NotificationsBell';
+import {
+  EDGE_DRAG_START_PX,
+  EDGE_HOLD_MS,
+  drawerRevealFromPointer,
+  edgeProgress,
+  panelWidthFromPointer,
+  snapOpen,
+} from './sidebarEdgeLogic';
 import './Sidebar.css';
 import './navIconMotion.css';
 
@@ -34,11 +42,12 @@ import './navIconMotion.css';
   labels and the hunt list. It follows the finger while you swipe left and
   closes past a threshold.
 */
-export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcuts, isFlyoutOpen, onToggleFlyout, onCloseFlyout }) {
+export default function Sidebar({ isOpen, onClose, onOpenDrawer, onOpenPalette, onOpenShortcuts, isFlyoutOpen, onToggleFlyout, onCloseFlyout, onSetFlyout }) {
   const { settings } = useSettings();
   const { user } = useAuth();
   const chats = useChats();
   const asideRef = useRef(null);
+  const panelRef = useRef(null);
   const flyoutRef = useRef(null);
   const toggleRef = useRef(null);
   // Desktop is always the rail; the mobile drawer (isOpen) always shows labels.
@@ -63,6 +72,23 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
   const swipe = useSwipeToClose(asideRef, onClose);
   const flyoutLabel = isFlyoutOpen ? t('nav.hideHunts') : t('nav.showHunts');
 
+  // Bhavesh: tapping the B0SS logo / brand row while the sidebar is open
+  // closes it (like Muse); when it's shut the logo is just Home.
+  const onLogoClick = (event) => {
+    if (isOpen) {
+      event.preventDefault();
+      onClose();
+    } else if (isFlyoutOpen) {
+      event.preventDefault();
+      onCloseFlyout();
+    }
+  };
+  const onBrandClick = (event) => {
+    if (event.target !== event.currentTarget) return;
+    if (isOpen) onClose();
+    else if (isFlyoutOpen) onCloseFlyout();
+  };
+
   return (
     <>
     <aside
@@ -72,8 +98,8 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
       aria-label={t('nav.main')}
       {...swipe}
     >
-      <div className="sidebar__brand">
-        <Link to={ROUTES.home} className="sidebar__logo" onClick={onClose} aria-label={settings.assistantName}>
+      <div className="sidebar__brand" onClick={onBrandClick}>
+        <Link to={ROUTES.home} className="sidebar__logo" onClick={onLogoClick} aria-label={settings.assistantName}>
           <BrandMark size={28} />
           {/* The drawn wordmark only fits the default name; a custom name falls back to text */}
           {settings.assistantName === APP.name ? (
@@ -154,7 +180,7 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
     </aside>
 
       {/* Desktop: previous hunts as a real sidebar beside the rail (in the layout, not over it) */}
-      <div className={`hunts-panel ${isFlyoutOpen ? 'hunts-panel--open' : ''}`} inert={!isFlyoutOpen}>
+      <div ref={panelRef} className={`hunts-panel ${isFlyoutOpen ? 'hunts-panel--open' : ''}`} inert={!isFlyoutOpen}>
         <section ref={flyoutRef} id="sidebar-hunts-flyout" className="hunts-panel__inner" aria-labelledby="sidebar-flyout-title" onKeyDown={onPanelKeyDown}>
           <div className="sidebar__flyout-head">
             <h2 id="sidebar-flyout-title" className="sidebar__flyout-title">
@@ -172,7 +198,192 @@ export default function Sidebar({ isOpen, onClose, onOpenPalette, onOpenShortcut
           <RecentHunts chats={chats} onClose={() => {}} searchable />
         </section>
       </div>
+
+      <SidebarEdge
+        isDrawerOpen={isOpen}
+        isFlyoutOpen={isFlyoutOpen}
+        asideRef={asideRef}
+        panelRef={panelRef}
+        onOpenDrawer={onOpenDrawer}
+        onCloseDrawer={onClose}
+        onSetFlyout={onSetFlyout}
+      />
     </>
+  );
+}
+
+const RAIL_WIDTH = 80;
+const HUNTS_WIDTH = 280;
+
+/*
+  The edge line (Bhavesh, like Muse's): a slim line on the sidebar's edge.
+  Click/tap it to open or close; hold it (it thickens) and drag to pull the
+  sidebar open or push it shut from anywhere along the edge. Desktop drives
+  the Previous Hunts panel width; mobile drives the drawer reveal, with the
+  backdrop following via a CSS variable. Keyboard: it's a real button.
+*/
+function SidebarEdge({ isDrawerOpen, isFlyoutOpen, asideRef, panelRef, onOpenDrawer, onCloseDrawer, onSetFlyout }) {
+  const drag = useRef(null);
+  const suppressClick = useRef(false);
+  const [held, setHeld] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const isMobile = () => window.matchMedia('(max-width: 760px)').matches;
+  const open = isDrawerOpen || isFlyoutOpen;
+
+  const clearInline = () => {
+    const panel = panelRef.current;
+    if (panel) {
+      panel.style.removeProperty('width');
+      panel.style.removeProperty('transition');
+      panel.style.removeProperty('border-right-color');
+      const inner = panel.querySelector('.hunts-panel__inner');
+      inner?.style.removeProperty('opacity');
+      inner?.style.removeProperty('transform');
+      inner?.style.removeProperty('transition');
+    }
+    const aside = asideRef.current;
+    if (aside) {
+      aside.style.removeProperty('transform');
+      aside.style.removeProperty('transition');
+      aside.style.removeProperty('visibility');
+    }
+    document.documentElement.style.removeProperty('--drawer-progress');
+  };
+
+  const applyDrag = (reveal) => {
+    const d = drag.current;
+    if (!d) return;
+    if (d.mobile) {
+      const aside = asideRef.current;
+      if (aside) {
+        aside.style.transition = 'none';
+        aside.style.visibility = 'visible';
+        aside.style.transform = `translateX(${reveal - d.full}px)`;
+      }
+      document.documentElement.style.setProperty('--drawer-progress', String(edgeProgress(reveal, d.full)));
+    } else {
+      const panel = panelRef.current;
+      if (panel) {
+        panel.style.transition = 'none';
+        panel.style.width = `${reveal}px`;
+        panel.style.borderRightColor = reveal > 0 ? 'var(--border)' : 'transparent';
+        const inner = panel.querySelector('.hunts-panel__inner');
+        if (inner) {
+          inner.style.transition = 'none';
+          inner.style.opacity = String(edgeProgress(reveal, d.full));
+          inner.style.transform = `translateX(${-14 * (1 - edgeProgress(reveal, d.full))}px)`;
+        }
+      }
+    }
+    d.handle.style.left = `${(d.mobile ? reveal : RAIL_WIDTH + reveal) - 9}px`;
+  };
+
+  const finish = (event, cancelled = false) => {
+    const d = drag.current;
+    if (!d) return;
+    drag.current = null;
+    clearTimeout(d.holdTimer);
+    setHeld(false);
+    setDragging(false);
+    d.handle.style.removeProperty('left');
+    if (!d.moved) {
+      clearInline();
+      return; // plain click: onClick toggles
+    }
+    suppressClick.current = true;
+    const velocity = d.lastT ? (event.clientX - d.lastX) / Math.max(1, event.timeStamp - d.lastT) : 0;
+    const shouldOpen = !cancelled && snapOpen(d.reveal, d.full, velocity);
+    // Animate from the dragged position to the snapped one, then hand
+    // control back to the stylesheet.
+    const target = shouldOpen ? d.full : 0;
+    const settle = () => {
+      clearInline();
+      if (d.mobile) (shouldOpen ? onOpenDrawer : onCloseDrawer)?.();
+      else onSetFlyout?.(shouldOpen);
+    };
+    if (d.mobile) {
+      const aside = asideRef.current;
+      if (aside) {
+        aside.style.transition = 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)';
+        aside.style.transform = `translateX(${target - d.full}px)`;
+      }
+      document.documentElement.style.setProperty('--drawer-progress', shouldOpen ? '1' : '0');
+    } else {
+      const panel = panelRef.current;
+      if (panel) {
+        panel.style.transition = 'width 280ms cubic-bezier(0.32, 0.72, 0, 1)';
+        panel.style.width = `${target}px`;
+      }
+    }
+    window.setTimeout(settle, 290);
+  };
+
+  const onPointerDown = (event) => {
+    if (event.button !== undefined && event.button !== 0) return;
+    const mobile = isMobile();
+    const full = mobile ? Math.min(window.innerWidth * 0.86, 320) : HUNTS_WIDTH;
+    const startReveal = mobile ? (isDrawerOpen ? full : 0) : isFlyoutOpen ? full : 0;
+    drag.current = {
+      mobile,
+      full,
+      startX: event.clientX,
+      startReveal,
+      reveal: startReveal,
+      moved: false,
+      lastX: event.clientX,
+      lastT: event.timeStamp,
+      handle: event.currentTarget,
+      holdTimer: window.setTimeout(() => setHeld(true), EDGE_HOLD_MS),
+    };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+
+  const onPointerMove = (event) => {
+    const d = drag.current;
+    if (!d) return;
+    const dx = event.clientX - d.startX;
+    if (!d.moved && Math.abs(dx) < EDGE_DRAG_START_PX) return;
+    if (!d.moved) {
+      d.moved = true;
+      setDragging(true);
+      setHeld(true);
+    }
+    d.lastX = event.clientX;
+    d.lastT = event.timeStamp;
+    // Reveal follows the pointer, anchored where the grab started so the
+    // line never jumps out from under the finger.
+    const pointerReveal = d.mobile
+      ? drawerRevealFromPointer(event.clientX, d.full)
+      : panelWidthFromPointer(event.clientX, RAIL_WIDTH, d.full);
+    const grabOffset = (d.mobile ? d.startX : d.startX - RAIL_WIDTH) - d.startReveal;
+    d.reveal = Math.min(d.full, Math.max(0, pointerReveal - grabOffset));
+    applyDrag(d.reveal);
+  };
+
+  const onClick = () => {
+    if (suppressClick.current) {
+      suppressClick.current = false;
+      return;
+    }
+    if (isMobile()) (isDrawerOpen ? onCloseDrawer : onOpenDrawer)?.();
+    else onSetFlyout?.(!isFlyoutOpen);
+  };
+
+  return (
+    <button
+      type="button"
+      className={`sidebar-edge ${open ? 'sidebar-edge--open' : ''} ${held ? 'sidebar-edge--held' : ''} ${dragging ? 'sidebar-edge--dragging' : ''}`}
+      aria-label={open ? t('nav.closeSidebar') : t('nav.openSidebar')}
+      aria-expanded={open}
+      title={open ? t('nav.closeSidebar') : t('nav.openSidebar')}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={(event) => finish(event)}
+      onPointerCancel={(event) => finish(event, true)}
+      onClick={onClick}
+    >
+      <span className="sidebar-edge__line" aria-hidden="true" />
+    </button>
   );
 }
 

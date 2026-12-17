@@ -348,13 +348,19 @@
   }
 }
 
-/* War Room tabs: a tidy 2 x 2 grid on narrow phones, so every tab stays visible */
-@media (max-width: 560px) {
+/* War Room tabs: one scrolling rail on phones (7 tabs must not eat the
+   screen as a 4-row grid); edge fade hints there is more to scroll. */
+@media (max-width: 760px) {
   :root .warroom-tabs {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
+    display: flex;
+    flex-wrap: nowrap;
     width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
+  :root .warroom-tabs::-webkit-scrollbar { display: none; }
+  :root .warroom-tabs > * { flex: none; }
 }
 
 /* --- avatar panel + sheet ------------------------------------------------- */

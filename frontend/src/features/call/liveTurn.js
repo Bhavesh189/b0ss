@@ -7,7 +7,14 @@
   message, and once the hunt has saved that message the saved one simply
   takes its place (no second bubble, no jump).
 
-  State: null, or { text, status: 'listening' | 'speaking' | 'sent', at }
+  State: null, or { text, status: 'listening' | 'speaking' | 'sent', at, seq? }
+    seq is the call-wide order of this turn (shared with B0SS's spoken
+    lines, assigned by useCallSession): the live area draws the user's
+    bubble and B0SS's line in seq order, so a new utterance after B0SS
+    replied lands BELOW that reply, never above it (Bhavesh, 2026-12-17:
+    his new message appeared above B0SS's previous reply because the live
+    area always drew the user bubble first while the finished line was
+    still in its end-grace hold).
     listening  the mic hears you but no words are written yet ("…")
     speaking   live words (browser recogniser, or Whisper's text just before
                it is sent)
@@ -36,18 +43,29 @@ export const NEW_TURN_GAP_MS = 2000;
  * @param {{ text?: string, final?: boolean }} caption
  * @param {number} now
  */
-export function nextLiveTurn(state, caption, now) {
+export function nextLiveTurn(state, caption, now, seq = null) {
   const text = String(caption?.text ?? '').trim();
+  // seq of the turn this caption belongs to: a caption that continues the
+  // turn on screen keeps its seq; one that starts a new turn takes the
+  // caller's next seq. Only carried when a seq was supplied, so older
+  // callers/tests see the exact same state shape as before.
+  const withSeq = (next, isNewTurn) => {
+    const value = isNewTurn ? seq : (state?.seq ?? seq);
+    return value == null ? next : { ...next, seq: value };
+  };
   if (caption?.final === false) {
     if (!text) return state?.status === 'sent' ? state : null; // heard nothing usable
     // A new turn after a pause: the previous turn's words are done, even
     // though its final caption has not arrived yet. Within one turn the
     // recogniser's updates arrive in quick succession (see NEW_TURN_GAP_MS).
-    const freshTurn = !state || now - state.at > NEW_TURN_GAP_MS;
+    // A turn already sent is finished: any interim after it is a new turn,
+    // however soon it comes (he answers B0SS the moment it stops talking).
+    const freshTurn = !state || state.status === 'sent' || now - state.at > NEW_TURN_GAP_MS;
     if (text === LISTENING) {
       // Words already on screen stay; a new turn starts as "listening…"
       if (state?.status === 'speaking' && !freshTurn) return state;
-      return { text: LISTENING, status: 'listening', at: now };
+      if (state?.status === 'listening' && !freshTurn) return state;
+      return withSeq({ text: LISTENING, status: 'listening', at: now }, true);
     }
     // Live words. A recogniser may revise its guess, but never drop to fewer
     // words than an earlier, longer guess that it simply extends - within
@@ -55,10 +73,29 @@ export function nextLiveTurn(state, caption, now) {
     // words, not a revision: show them, not the previous utterance.
     const previous = state?.status === 'speaking' && !freshTurn ? state.text : '';
     const grown = previous && text.length < previous.length && previous.startsWith(text) ? previous : text;
-    return { text: grown, status: 'speaking', at: now };
+    return withSeq({ text: grown, status: 'speaking', at: now }, freshTurn);
   }
   if (!text) return null;
-  return { text, status: 'sent', at: now };
+  // A final caption for the turn on screen keeps its seq; a final that
+  // arrives with no live turn (or after a different sent turn) is a new one.
+  const isNewTurn = !state || (state.status === 'sent' && state.text !== text);
+  return withSeq({ text, status: 'sent', at: now }, isNewTurn);
+}
+
+/**
+ * Display order of the two live lines (the user's bubble, B0SS's spoken
+ * line), oldest first: ['turn', 'speech'] or ['speech', 'turn'].
+ * Seq decides when both carry one. Without seqs, a sent bubble is the
+ * turn B0SS is answering (above its reply), while a listening/speaking
+ * bubble next to a spoken line is the user talking again (below it).
+ */
+export function liveLineOrder(turn, speech) {
+  if (!turn) return speech ? ['speech'] : [];
+  if (!speech) return ['turn'];
+  if (Number.isFinite(turn.seq) && Number.isFinite(speech.seq)) {
+    return turn.seq <= speech.seq ? ['turn', 'speech'] : ['speech', 'turn'];
+  }
+  return turn.status === 'sent' ? ['turn', 'speech'] : ['speech', 'turn'];
 }
 
 /** Drops bubbles that timed out. */

@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Link, Navigate, NavLink, useParams } from 'react-router-dom';
 import Icon from '../components/Icon';
 import { ROUTES, SETTINGS_SECTIONS } from '../config/app';
@@ -42,6 +43,12 @@ export default function SettingsPage() {
   if (section && !SECTION_COMPONENTS[section]) return <Navigate to={ROUTES.settings} replace />;
 
   const active = section ?? (isMobile ? null : 'general');
+
+  // Section change starts at the top (the scroll container persists
+  // across routes, so without this Wallet opened mid-page).
+  useEffect(() => {
+    document.querySelector('.app-layout__content')?.scrollTo({ top: 0 });
+  }, [active]);
   const Section = active ? SECTION_COMPONENTS[active] : null;
 
   return (

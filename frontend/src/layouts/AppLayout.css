@@ -88,3 +88,13 @@
 .app-layout--avatar-panel .chat-header__dock {
   display: none;
 }
+
+/* While the drawer is pulled by its edge line, the backdrop follows */
+@media (max-width: 760px) {
+  .app-layout__backdrop {
+    opacity: var(--drawer-progress, 0);
+  }
+  .app-layout__backdrop--visible {
+    opacity: var(--drawer-progress, 1);
+  }
+}

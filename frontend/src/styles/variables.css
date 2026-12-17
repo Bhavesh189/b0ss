@@ -115,6 +115,7 @@
   --bubble-user: #f4f4f5;
   --bubble-user-text: #0a0a0b;
   --danger: #dc2626;
+  --on-danger: #ffffff;
   /* Finding severity (chips, report lists) */
   --sev-critical: #be123c;
   --sev-high: #c2410c;
@@ -164,6 +165,7 @@
   --bubble-user: #1a1a1d;
   --bubble-user-text: #ededef;
   --danger: #f87171;
+  --on-danger: #450a0a;
   --sev-critical: #fb7185;
   --sev-high: #fb923c;
   --sev-medium: #facc15;

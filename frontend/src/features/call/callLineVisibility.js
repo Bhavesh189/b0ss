@@ -57,3 +57,21 @@ export function visibleCallLines(lines, current) {
   if (hide === -1) return lines;
   return lines.filter((_, i) => i !== hide);
 }
+
+
+/**
+ * Where the live spoken line sits among the saved lines, chronologically.
+ * The saved copy's position in the list is the reply's true slot: lines
+ * before it go above the live line, lines after it (the user's next
+ * message, saved while the reply is still in its end-grace hold) go
+ * BELOW it. Rendering every saved line above the live area put that next
+ * message above B0SS's previous reply (Bhavesh, 2026-12-17).
+ * Returns { before, after } with the copy itself removed (the live line
+ * is showing it); with no copy saved yet everything stays above.
+ */
+export function splitCallLines(lines, current) {
+  const list = Array.isArray(lines) ? lines : [];
+  const hide = currentLineCopyIndex(list, current);
+  if (hide === -1) return { before: list, after: [] };
+  return { before: list.slice(0, hide), after: list.slice(hide + 1) };
+}

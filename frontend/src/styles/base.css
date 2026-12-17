@@ -198,7 +198,7 @@ pre {
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(var(--grid-min, 280px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(var(--grid-min, 280px), 100%), 1fr));
   gap: var(--space-3);
 }
 
@@ -525,5 +525,44 @@ ol[class] {
     color: var(--text);
     font-size: calc(14px * var(--type-scale));
     border-color: var(--border-strong, var(--border));
+  }
+}
+
+/* ---------- Infinity polish pass (2026-12-17) ---------- */
+@media (max-width: 760px) {
+  .card { padding: var(--space-4); }
+  /* 16px form text stops iOS focus-zoom from breaking the fixed viewport */
+  input, select, textarea { font-size: 16px; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  html .library-chip,
+  html .warroom-target,
+  html .findings-chip,
+  html .feed-bug__toggle,
+  html .hunt-options__row button,
+  html .library-group__link,
+  html .goal-card__link {
+    min-height: 40px;
+  }
+  html .composer__chip button,
+  html .onboarding__dismiss {
+    width: 36px;
+    height: 36px;
+  }
+  /* Non-stop switch gets the same invisible tap pad as shared toggles */
+  html .composer__nonstop { position: relative; }
+  html .composer__nonstop::after {
+    content: '';
+    position: absolute;
+    inset: -12px -6px;
+  }
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  html .menu__item,
+  html .dropdown__item,
+  html .chip,
+  html .voice-row__preview {
+    min-height: 40px;
   }
 }

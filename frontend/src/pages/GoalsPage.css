@@ -54,6 +54,7 @@
 }
 
 .goal-card__title {
+  overflow-wrap: anywhere;
   font-size: var(--text-lg);
   letter-spacing: -0.015em;
 }

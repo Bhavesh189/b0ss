@@ -21,7 +21,8 @@
 
 .input {
   width: 100%;
-  height: 38px;
+  height: var(--control-height, 38px);
+  font-size: max(16px, var(--text-md));
   padding: 0 var(--space-3);
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
@@ -57,7 +58,7 @@
   padding-right: var(--space-6);
   background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
     linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
-  background-position: calc(100% - 18px) 16px, calc(100% - 13px) 16px;
+  background-position: calc(100% - 18px) calc(50% - 3px), calc(100% - 13px) calc(50% - 3px);
   background-size: 5px 5px;
   background-repeat: no-repeat;
 }

@@ -13,7 +13,8 @@
     as the user talking over it. Then B0SS stops and listens.
   - createTurnBuffer(): the recogniser reports a phrase at a time; people
     pause mid-thought. Phrases (and words still being recognised) are joined
-    and sent only after ~1.7 s of quiet, so B0SS lets the user finish.
+    and sent only after a short quiet gap, so B0SS lets the user finish
+    without sitting silent for over a second after they have.
   - recognitionLang() / scriptLanguage(): which language the browser
     recogniser listens in, and switching it when the user changes language.
   (The typewriter's sync with the voice is in speechSync.js; the device
@@ -187,7 +188,7 @@ export function createBargeInDetector({ minLevel = 0.06, ratio = 2.2, holdMs = 3
 }
 
 /** How long the user may pause before their turn counts as finished. */
-export const TURN_GAP_MS = 1400; // Bhavesh: sent ~1–1.5 s after he stops (1.7 s felt slow)
+export const TURN_GAP_MS = 800; // Bhavesh 2026-12-17: replies felt very late; 1.4 s of pure waiting was the first slice. A mid-thought pause under this stays one turn, and if he does continue after it the newer turn supersedes the old reply server-side.
 
 /**
  * Joins the user's sentences until a quiet gap, then flushes them as one turn.
@@ -260,6 +261,16 @@ export { pickDeviceVoice } from './voiceChoice.js';
 export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP_MS, minSpeechMs = 250 } = {}) {
   let speechStart = null;
   let lastLoud = null;
+  // Adaptive endpointing: a long utterance is almost certainly a finished
+  // thought, so it ends sooner; a very short one ("haan…") may be the start
+  // of a sentence, so it gets a little more room. Either way the wait is
+  // well under the old flat 1.4 s.
+  const requiredSilenceMs = () => {
+    const spokeMs = speechStart === null || lastLoud === null ? 0 : lastLoud - speechStart;
+    if (spokeMs >= 1800) return Math.max(600, silenceMs - 150);
+    if (spokeMs < 700) return silenceMs + 200;
+    return silenceMs;
+  };
   return {
     update(level, now) {
       const loud = (Number(level) || 0) > minLevel;
@@ -269,7 +280,7 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP
         return false;
       }
       if (speechStart === null) return false;
-      if (now - lastLoud < silenceMs) return false;
+      if (now - lastLoud < requiredSilenceMs()) return false;
       const spokeLongEnough = lastLoud - speechStart >= minSpeechMs;
       speechStart = null;
       lastLoud = null;
@@ -277,7 +288,7 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP
     },
     /** True while the user has been talking long enough to show a "listening" bubble. */
     isTalking(now) {
-      return speechStart !== null && lastLoud !== null && lastLoud - speechStart >= minSpeechMs && now - lastLoud < silenceMs;
+      return speechStart !== null && lastLoud !== null && lastLoud - speechStart >= minSpeechMs && now - lastLoud < requiredSilenceMs();
     },
     reset() {
       speechStart = null;

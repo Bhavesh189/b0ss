@@ -11,8 +11,10 @@ import { EmptyState, ErrorState } from './StateMessage';
   </AsyncContent>
 */
 export default function AsyncContent({ isLoading, error, onRetry, isEmpty, skeleton, empty, children }) {
-  if (isLoading) return <Skeleton {...skeleton} />;
-  if (error) return <ErrorState error={error} onRetry={onRetry} />;
+  // Refetch with data already on screen keeps the data (no skeleton flash,
+  // no scroll jump while typing in search); skeleton/error only when empty.
+  if (isLoading && isEmpty) return <Skeleton {...skeleton} />;
+  if (error && isEmpty) return <ErrorState error={error} onRetry={onRetry} />;
   if (isEmpty) return <EmptyState {...empty} />;
   return children;
 }

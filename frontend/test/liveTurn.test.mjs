@@ -2,7 +2,7 @@
 // replaced by its saved copy; never a second bubble.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { nextLiveTurn, expireLiveTurn, showLiveTurn, LISTENING, LISTENING_TIMEOUT_MS } from '../src/features/call/liveTurn.js';
+import { nextLiveTurn, expireLiveTurn, showLiveTurn, liveLineOrder, LISTENING, LISTENING_TIMEOUT_MS } from '../src/features/call/liveTurn.js';
 import { readRecognitionResults, createEndOfTurnDetector } from '../src/features/call/turnTaking.js';
 
 const interim = (text) => ({ role: 'user', text, final: false });
@@ -103,6 +103,46 @@ test('server STT: the level detector says when the user is talking (for the list
   assert.equal(d.isTalking(100), false);
   d.update(0.2, 300);
   assert.equal(d.isTalking(300), true);
-  d.update(0.0, 1400); // silence -> turn over
-  assert.equal(d.isTalking(1400), false);
+  // A 300 ms utterance gets a little extra room (adaptive endpointing:
+  // it may be a sentence starting), so the turn ends at ~1.2 s of silence.
+  d.update(0.0, 1400);
+  assert.equal(d.isTalking(1400), true, 'short utterance: still his turn at 1.1 s of silence');
+  d.update(0.0, 1600); // silence -> turn over
+  assert.equal(d.isTalking(1600), false);
+});
+
+
+test('message order: a new utterance after B0SS replied goes BELOW its reply, never above', () => {
+  // Regression (Bhavesh, 2026-12-17): B0SS's finished line stays on screen
+  // in its end-grace hold; the live area always drew the user bubble first,
+  // so his next message appeared above B0SS's previous reply.
+  let seq = 0;
+  const next = () => ++seq;
+  // Turn 1: he speaks (seq 1), it is sent, B0SS replies (speech seq 2).
+  let turn = nextLiveTurn(null, interim('pehla sawal'), 0, next());
+  turn = nextLiveTurn(turn, final('pehla sawal'), 500, next());
+  assert.equal(turn.seq, 1, 'the sent turn keeps the seq it started with');
+  const speech = { text: 'Jawab ye hai.', seq: next() };
+  assert.deepEqual(liveLineOrder(turn, speech), ['turn', 'speech'], 'the answered turn sits above the reply');
+  // He speaks again while the reply is still in its end-grace hold.
+  turn = nextLiveTurn(turn, interim(LISTENING), 4000, next());
+  assert.ok(turn.seq > speech.seq, 'a new turn after a sent one takes a fresh seq at once');
+  assert.deepEqual(liveLineOrder(turn, speech), ['speech', 'turn'], 'new message below the previous reply');
+  const turn2Seq = turn.seq;
+  turn = nextLiveTurn(turn, interim('dusra sawal'), 4500, next());
+  assert.equal(turn.seq, turn2Seq, 'live words continue the same turn seq');
+  assert.deepEqual(liveLineOrder(turn, speech), ['speech', 'turn']);
+  turn = nextLiveTurn(turn, final('dusra sawal'), 6000, next());
+  assert.equal(turn.seq, turn2Seq);
+  const speech2 = { text: 'Dusra jawab.', seq: next() };
+  assert.deepEqual(liveLineOrder(turn, speech2), ['turn', 'speech'], 'and its own reply goes below it');
+});
+
+test('liveLineOrder without seqs: sent bubble above the reply, speaking bubble below it', () => {
+  const speech = { text: 'Jawab.' };
+  assert.deepEqual(liveLineOrder({ text: 'sawal', status: 'sent', at: 0 }, speech), ['turn', 'speech']);
+  assert.deepEqual(liveLineOrder({ text: 'aur suno', status: 'speaking', at: 0 }, speech), ['speech', 'turn']);
+  assert.deepEqual(liveLineOrder({ text: LISTENING, status: 'listening', at: 0 }, speech), ['speech', 'turn']);
+  assert.deepEqual(liveLineOrder(null, speech), ['speech']);
+  assert.deepEqual(liveLineOrder({ text: 'sawal', status: 'sent', at: 0 }, null), ['turn']);
 });

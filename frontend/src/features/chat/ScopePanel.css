@@ -55,6 +55,9 @@
 }
 
 .scope-panel__details {
+  max-height: 40dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   max-width: var(--content-max);
   margin: 0 auto;
   padding: 0 var(--space-5) var(--space-3);

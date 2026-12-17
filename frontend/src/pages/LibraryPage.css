@@ -317,3 +317,12 @@ a.library-item__name:hover {
 .library-views {
   margin-bottom: var(--space-4);
 }
+
+/* Chip rail: fade the right edge so off-screen categories are discoverable */
+.library-chips {
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+@media (max-width: 760px) {
+  .library-item { gap: var(--space-3); }
+  .library-item__badge { width: 36px; height: 36px; }
+}

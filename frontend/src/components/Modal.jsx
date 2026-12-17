@@ -12,14 +12,16 @@ import './Modal.css';
 export default function Modal({ isOpen, onClose, title, description, children, footer, size = 'md' }) {
   const dialogRef = useRef(null);
   const titleId = useId();
+  const descriptionId = useId();
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog?.showModal) return;
     if (isOpen && !dialog.open) {
       dialog.showModal();
-      // showModal() focuses the first button (the close icon); prefer the first field
-      dialog.querySelector('input, textarea, select')?.focus();
+      // Focus the panel, not the first field: auto-focusing an input pops
+      // the phone keyboard over the dialog (e.g. over the UPI QR code).
+      dialog.querySelector('.modal__panel')?.focus();
     }
     if (!isOpen && dialog.open) dialog.close();
   }, [isOpen]);
@@ -40,13 +42,14 @@ export default function Modal({ isOpen, onClose, title, description, children, f
       }}
       onClick={handleClick}
       aria-labelledby={titleId}
+      aria-describedby={description ? descriptionId : undefined}
     >
       {isOpen && (
-        <div className="modal__panel">
+        <div className="modal__panel" tabIndex={-1}>
           <header className="modal__header">
             <div>
               <h2 id={titleId}>{title}</h2>
-              {description && <p className="modal__description">{description}</p>}
+              {description && <p id={descriptionId} className="modal__description">{description}</p>}
             </div>
             <IconButton icon="close" label={t('common.close')} onClick={onClose} />
           </header>

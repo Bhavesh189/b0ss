@@ -194,7 +194,28 @@ export function voiceSocketUrl() {
 }
 
 /** Short summary of the user's platform reports so "what's the status of my report?" works on a call. */
-async function reportsBrief(userId) {
+const briefCache = new Map(); // userId -> { at, promise }
+const BRIEF_CACHE_MS = 60_000;
+/** Tests: forget cached report briefs. */
+export function clearReportsBriefCache() {
+  briefCache.clear();
+}
+/**
+ * The reports brief, cached for a minute and shared while in flight: it
+ * used to be a fresh DB read awaited before EVERY reply's LLM call, pure
+ * serial latency on the critical path. Callers also start it early (at
+ * end-of-turn, while STT runs) so even a cold brief overlaps other work.
+ */
+function reportsBrief(userId) {
+  const hit = briefCache.get(userId);
+  if (hit && Date.now() - hit.at < BRIEF_CACHE_MS) return hit.promise;
+  const promise = fetchReportsBrief(userId);
+  briefCache.set(userId, { at: Date.now(), promise });
+  if (briefCache.size > 500) briefCache.delete(briefCache.keys().next().value);
+  return promise;
+}
+
+async function fetchReportsBrief(userId) {
   try {
     const { listSubmissions } = await import('./platform.js');
     const reports = await listSubmissions(userId, { limit: 8 });
@@ -352,7 +373,7 @@ export async function endCall(userId, callId) {
 // ---------------------------------------------------------------------------
 
 const VOICE_SYSTEM = [
-  'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational, like a person on the phone. Match the user\'s language and script exactly (English, Hindi in Devanagari, Hinglish in Latin letters, or any other language they speak).',
+  'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational, like a person on the phone. Begin with one short sentence (about 3-8 words) that already answers or acknowledges, then add the detail: your first sentence is spoken while you are still writing the rest, so a short opener means the user hears you sooner. Match the user\'s language and script exactly (English, Hindi in Devanagari, Hinglish in Latin letters, or any other language they speak).',
   'Everything you say is spoken aloud: no markdown, lists, headings, emojis or symbols. Never spell out a URL, email, command or code; if one is needed, put it in your reply as-is (it is shown in the chat, not read out) and just say it is in the chat.',
   'If the user wants to end the call (e.g. "call kaat de", "call cut karo", "call end karo", "phone rakh", "hang up", "bye", "that\'s all, bye"), call the end_call tool with a short goodbye in their language. Do not end the call for anything else.',
   'If the user asks you to mute them or turn their mic off ("mute me", "mera mic band karo", "mute kar do"), call mute_user with a short confirmation. They can unmute with the button.',
@@ -385,19 +406,66 @@ export function resolveVoiceToolCalls(toolCalls = []) {
 }
 
 /**
+ * The first piece of a streaming reply that is safe to speak NOW, or null
+ * to keep waiting for more tokens. The old gate needed a 20+ character
+ * sentence AND the first word of the next one, so a short opener
+ * ("Haan bhai.") or any single-sentence reply was only spoken after the
+ * whole reply had generated. Now, in order:
+ *   1. a finished sentence of 6+ chars, once whitespace after it proves
+ *      the sentence really ended (abbreviations like "Dr." are too short
+ *      to fire on their own);
+ *   2. a clause ending in , ; : or — of 30+ chars / 5+ words (the comma
+ *      gives the voice a natural pause; the rest continues the sentence);
+ *   3. a long run with no punctuation at all: cut at a word boundary
+ *      around 80 chars rather than wait for the full sentence.
+ * The chunk is always a prefix of the reply, so the rest is simply
+ * reply.slice(chunk.length) and the caption extends seamlessly.
+ */
+export function firstSpeakableChunk(seen) {
+  const text = String(seen ?? '');
+  const sentence = /^(.{6,220}?[.!?।]["')\]]?)\s/u.exec(text); // 6+: "हाँ भाई।" is 7 chars before the danda
+  if (sentence) return sentence[1];
+  const clause = /^(.{30,160}?[,;:—])\s/u.exec(text);
+  if (clause && clause[1].split(/\s+/).length >= 5) return clause[1];
+  if (text.length >= 90) {
+    const cut = text.lastIndexOf(' ', 90);
+    if (cut >= 60) return text.slice(0, cut);
+  }
+  return null;
+}
+
+/**
+ * Which tools a call turn needs. end_call / mute_user are always offered;
+ * the hunt/connect/vault tools (several hundred prompt tokens the model
+ * must read before its first token) only when the turn could plausibly
+ * need them. The trigger list is deliberately broad (English, Hinglish
+ * and Hindi words for hunting, links, logins and reports) so a real
+ * request never loses its tool; ordinary talk just starts faster.
+ */
+const CALL_TOOL_TRIGGER = /hunt|hack|scan|recon|program|target|scope|bug|report|submit|bounty|hackerone|bugcrowd|yeswehack|intigriti|connect|token|login|log in|password|api[ -]?key|vault|secret|account|website|domain|https?:|www\.|\.com|\.in\b|\.io|\.xyz|check kar|dekh|shuru|start kar|test|try kar|chalao|bhejo|kar de|karo|हंट|हैक|स्कैन|प्रोग्राम|रिपोर्ट|लिंक|लॉगिन|टोकन|शुरू|चेक|टेस्ट|कर दो|करो/i;
+export function voiceToolsFor(text, { withCallTools = true } = {}) {
+  if (!withCallTools) return VOICE_TOOLS;
+  return CALL_TOOL_TRIGGER.test(String(text ?? '')) ? [...VOICE_TOOLS, ...CALL_TOOLS] : VOICE_TOOLS;
+}
+
+/**
  * Produces the assistant's spoken reply for one user utterance on a call,
  * plus an optional action: 'end_call' (user asked to hang up) or 'mute'.
  * Only voice-call turns get these tools.
- * With `onSentence`, the reply streams and the first complete sentence is
- * handed out as soon as it exists, so the caller can speak it while the
- * model is still writing the rest (fast first audio). If the stream breaks
- * after a sentence was already handed out, the partial text is the reply —
- * never re-asked, so nothing is ever spoken twice.
+ * With `onSentence`, the reply streams and the first speakable chunk
+ * (firstSpeakableChunk: a short sentence, else a clause) is handed out as
+ * soon as it exists, so the caller can speak it while the model is still
+ * writing the rest (fast first audio). If the stream breaks after a chunk
+ * was already handed out, the partial text is the reply — never re-asked,
+ * so nothing is ever spoken twice.
+ * `brief` may be a string or a promise for one (started earlier, while
+ * STT / the gate ran); `chatId` may be a promise too (the hunt a home
+ * call creates on its first turn is saved in parallel with the reply).
  */
-export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, chatId = null, free = false, userName = '', onSentence = null }) {
+export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, chatId = null, free = false, userName = '', onSentence = null, brief: briefIn = null }) {
   const language = lang ?? detectLanguage(text) ?? { code: 'en', name: 'English' };
   try {
-    const brief = userId ? await reportsBrief(userId) : '';
+    const brief = briefIn != null ? await briefIn : userId ? await reportsBrief(userId) : '';
     const messages = [
       { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}${nameLine(userName)}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
       ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
@@ -407,8 +475,12 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       ...(userId && { meter: { userId, kind: 'voice', free } }),
       model: pickModel('fast'),
       messages,
-      tools: [...VOICE_TOOLS, ...(userId ? CALL_TOOLS : [])],
+      tools: voiceToolsFor(text, { withCallTools: Boolean(userId) }),
       temperature: 0.4,
+      // A spoken reply is 1-3 sentences; the 4096-token default only let
+      // the model ramble (and every extra token delays the rest of the
+      // reply). 320 tokens still leaves room for tool arguments.
+      maxTokens: 320,
     };
     let firstSentence = null;
     let seen = '';
@@ -417,9 +489,9 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       const onDelta = (delta) => {
         if (firstSentence) return;
         seen += delta;
-        const m = /^(.{20,220}?[.!?।]["')\]]?)\s+\S/u.exec(seen);
-        if (m) {
-          firstSentence = m[1];
+        const chunk = firstSpeakableChunk(seen);
+        if (chunk) {
+          firstSentence = chunk;
           onSentence(firstSentence);
         }
       };
@@ -453,7 +525,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       } catch {
         /* keep defaults */
       }
-      return { reply: await startHuntOnCall({ userId, chatId, url: String(args.url ?? ''), language }), action: null };
+      return { reply: await startHuntOnCall({ userId, chatId: await chatId, url: String(args.url ?? ''), language }), action: null };
     }
     if (call && userId && (call.name === 'request_platform_connect' || call.name === 'request_vault_secret')) {
       const out = await callCard(userId, callId, call).catch((err) => ({ error: err.message }));
@@ -597,13 +669,14 @@ export function attachVoiceServer(httpServer) {
     let chatContext = []; // that hunt's recent messages, for the model only
     let playbackAcks = false; // client reports when speech finished
     let eotCap = false; // client sends {type:'eot'} when the user finished a turn (server STT)
-    let speaking = null; // { done: () => void } while B0SS is talking
+    let speaking = null; // { waiters, done } while B0SS is talking; one line may have several speak() calls waiting on the same playback
     let turnSeq = 0; // newest user turn; older in-flight replies are dropped
     // One voice for the whole call: the first Edge voice that speaks locks
     // in (Andrew normally; Brian if Andrew hard-failed — see edgeVoice.js).
     // Without this, every speak() re-decided and the voice flipped per turn.
     const callEdgeState = { voice: null };
     const spokenLines = []; // recent B0SS lines, for echo detection
+    let briefPrefetch = null; // reports brief started early (auth / end-of-turn), consumed by respond()
     const history = [];
 
     const send = (obj) => {
@@ -620,7 +693,18 @@ export function attachVoiceServer(httpServer) {
      * a superseded reply is never saved (the ~1 ms window between the
      * caller's staleness check and the write is closed here, at the write).
      */
-    async function saveToChat(role, content, { isStale = null, lineId = null } = {}) {
+    // Hunt saves run one at a time, in the order they were queued: the
+    // user's turn now saves in parallel with the reply being made, and a
+    // parallel insert must never land after the reply it prompted (the
+    // hunt would show the answer above the question).
+    let saveChain = Promise.resolve();
+    function saveToChat(role, content, opts = {}) {
+      const run = saveChain.then(() => saveToChatNow(role, content, opts), () => saveToChatNow(role, content, opts));
+      saveChain = run.then(() => {}, () => {});
+      return run;
+    }
+
+    async function saveToChatNow(role, content, { isStale = null, lineId = null } = {}) {
       if (!content || !authed) return null;
       try {
         const { addMessage, touchChat, createChat } = await import('./chats.js');
@@ -743,6 +827,7 @@ export function attachVoiceServer(httpServer) {
           // when the user writes it (chat), see messageGate.rememberLanguage.
           userLanguage = user.language || prefs.replyLanguage || null;
           userName = user.name || '';
+          briefPrefetch = reportsBrief(authed.userId).catch(() => ''); // warm the cache while the call connects
           // The client's on-device recogniser listens in this language first
           send({ type: 'lang', code: userLanguage || lang.code });
           // Auto hang-up is always on, for every user: no setting or client
@@ -814,9 +899,12 @@ export function attachVoiceServer(httpServer) {
         const chunk = Buffer.concat(audioBuf);
         audioBuf = [];
         audioBytes = 0;
-        // Warm the Edge voice while STT runs, so the reply's first sentence
-        // does not pay the cold-start cost on top of the transcription.
-        warmEdgeVoice({ minGapMs: 0 });
+        // Start the reports brief while STT runs, so it overlaps the
+        // transcription instead of sitting serially before the LLM call.
+        // (The Edge voice is warmed once per turn, in respond(), while the
+        // model thinks; a second warm-up here only competed with the real
+        // synthesis for the sidecar.)
+        briefPrefetch = reportsBrief(authed.userId).catch(() => '');
         const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
         const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
         const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang, mimeType: typeof msg.mimeType === 'string' ? msg.mimeType.slice(0, 80) : null }).catch(() => null);
@@ -914,9 +1002,23 @@ export function attachVoiceServer(httpServer) {
      * client types one reply as one line (the first sentence and the rest
      * arrive as two captions for the same turn) and never re-types it.
      */
-    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null } = {}) {
+    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null, onSent = null } = {}) {
       const stale = () => isStale?.() ?? false;
-      if (stale()) return { interrupted: true, sent: false };
+      // onSent(sent) fires once, as soon as the first frame is out (or it is
+      // known none will be): the caller can then synthesize the rest of the
+      // reply while this part is still playing, instead of after it ends.
+      let sent = false; // any caption or audio frame went out for this line
+      let sentNotified = false;
+      const notifySent = () => {
+        if (sentNotified) return;
+        sentNotified = true;
+        onSent?.(sent);
+      };
+      const bail = () => {
+        notifySent();
+        return { interrupted: true, sent };
+      };
+      if (stale()) return bail();
       const lineUid = lineId ?? id('line');
       send({ type: 'state', state: 'speaking' });
       idle?.pause();
@@ -927,7 +1029,6 @@ export function attachVoiceServer(httpServer) {
       spokenLines.push(line);
       if (spokenLines.length > 4) spokenLines.shift();
       let sentAudio = false;
-      let sent = false; // any caption or audio frame went out for this line
       let ttsPath = null; // { provider, voice } of the voice that spoke this line (logged below, no text)
       try {
         // The turn's voice, decided ONCE by the caller (respond() pins it
@@ -948,7 +1049,8 @@ export function attachVoiceServer(httpServer) {
           // on its own so B0SS starts talking sooner; the rest follows while it
           // plays. Errors / no first audio within EDGE_TTS_TIMEOUT_MS: the client
           // voice speaks the reply instead.
-          const [first, rest] = splitFirstSentence(say);
+          const chunks = splitSpokenChunks(say);
+          const [first, ...restChunks] = chunks;
           // The first sentence gets the same floor as the rest and the /tts
           // preview (15 s): a cold Edge connection takes ~4.7 s to its first
           // byte and occasionally over 8 s (live, 2026-12-07: 8.0 s on a
@@ -970,43 +1072,53 @@ export function attachVoiceServer(httpServer) {
             // twice, so a failure past 12 s is not retried.
             audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), callState: callEdgeState, allowFallback: !userPickedEdge });
           }
-          if (stale()) return { interrupted: true, sent };
+          if (stale()) return bail();
           if (audio) {
             sent = true;
             audioBytesSent += audio.buffer.length;
             send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
-            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !rest, lineId: lineUid });
+            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !restChunks.length, lineId: lineUid });
             sentAudio = true;
             ttsPath = { provider: 'edge', voice: audio.voice || edge };
-            if (rest) {
-              // The rest of the line keeps the voice that spoke the first sentence.
-              const more = await edgeSpeech(rest, { voice: audio.voice || edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
+            notifySent();
+            // The rest, sentence by sentence, each sent as soon as it is
+            // synthesized: synthesis of chunk N+1 overlaps playback of
+            // chunk N, so a long reply has no silent gap mid-line. Every
+            // chunk keeps the voice that spoke the first one.
+            for (let i = 0; i < restChunks.length; i += 1) {
+              const more = await edgeSpeech(restChunks[i], { voice: audio.voice || edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) });
               if (more) audioBytesSent += more.buffer.length;
-              // The rest failed: still close the line so the client stops waiting
-              if (stale()) send({ type: 'audio_end', lineId: lineUid });
-              else send(more ? { type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: 1, last: true, lineId: lineUid } : { type: 'audio_end', lineId: lineUid });
+              // A chunk failed (or a newer turn took over): close the line
+              // so the client stops waiting for audio that will not come.
+              if (!more || stale()) {
+                send({ type: 'audio_end', lineId: lineUid });
+                break;
+              }
+              send({ type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: i + 1, last: i === restChunks.length - 1, lineId: lineUid });
             }
           }
         } else if (!groqSpoke && v && !v.startsWith('device:') && say) {
           const audio = await synthesize({ voiceId: v, text: say });
-          if (stale()) return { interrupted: true, sent };
+          if (stale()) return bail();
           sent = true;
           audioBytesSent += audio.buffer.length;
           send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
           sentAudio = true;
+          notifySent();
           ttsPath = { provider: v.split(':')[0], voice: v };
         } else if (!groqSpoke && serverTtsConfigured() && !String(voiceId ?? '').startsWith('device:') && say) {
           // Optional OpenAI-compatible server voice (off by default). A device
           // voice the user picked always wins.
           const audio = await serverSpeech(say);
-          if (stale()) return { interrupted: true, sent };
+          if (stale()) return bail();
           if (audio) {
             sent = true;
             audioBytesSent += audio.buffer.length;
             send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
             sentAudio = true;
+            notifySent();
             ttsPath = { provider: 'server-tts', voice: config.TTS_VOICE };
           }
         }
@@ -1014,25 +1126,39 @@ export function attachVoiceServer(httpServer) {
         /* no TTS: the client voices the caption itself */
       }
       if (!sentAudio) {
-        if (stale()) return { interrupted: true, sent };
+        if (stale()) return bail();
         sent = true;
         audioFallbacks += 1; // no server audio for this line: the client speaks the caption
         send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });
         ttsPath = { provider: 'browser', voice: null };
+        notifySent();
       }
       // Which voice spoke this line (provider + voice, never the text): the
       // live probe greps the api log for the groq-tts path.
       if (ttsPath) logger.info({ provider: ttsPath.provider, voice: ttsPath.voice, callId }, 'call tts path');
+      notifySent();
       if (!playbackAcks) return { interrupted: false, sent };
-      // Wait for the client to say it finished (or a generous safety timeout).
+      // Wait for the client to say it finished (or a generous safety
+      // timeout). Several speak() calls of one line (first chunk, then the
+      // rest, synthesized while the first plays) share one playback: the
+      // client's single playback-end frame resolves them all, and a
+      // barge-in interrupts them all. The old single `speaking.done` slot
+      // was overwritten by the second call, stranding the first until its
+      // safety timeout.
       const result = await new Promise((resolve) => {
+        if (!speaking) {
+          const waiters = new Set();
+          speaking = { waiters, done: (out) => [...waiters].forEach((finish) => finish(out)) };
+        }
+        const { waiters } = speaking;
         const timer = setTimeout(() => finish({ interrupted: false }), estimateSpeechMs(text) * 2 + 4000);
         function finish(out = { interrupted: false }) {
           clearTimeout(timer);
-          if (speaking?.done === finish) speaking = null;
+          waiters.delete(finish);
+          if (!waiters.size && speaking?.waiters === waiters) speaking = null;
           resolve({ ...out, sent });
         }
-        speaking = { done: finish };
+        waiters.add(finish);
       });
       if (!result.interrupted) line.endsAt = Date.now();
       audioBuf = [];
@@ -1107,7 +1233,7 @@ export function attachVoiceServer(httpServer) {
      * listening); false lets the LLM answer instead (e.g. no hunt to
      * schedule the callback into).
      */
-    async function runVoiceCommand(command, turnLang, isStale = null) {
+    async function runVoiceCommand(command, turnLang, isStale = null, beforeSave = null) {
       const code = turnLang.code;
       const turnVoiceId = voiceForLanguage(voiceId, code);
       const speakAndSave = async (line) => {
@@ -1116,12 +1242,14 @@ export function attachVoiceServer(httpServer) {
         const lineId = id('line');
         history.push({ role: 'assistant', text: line, at: new Date().toISOString() });
         await speak(line, { langCode: code, isStale, lineId, voiceId: turnVoiceId });
+        await beforeSave; // the user's turn lands in the hunt before its reply
         const saved = await saveToChat('assistant', line, { lineId });
         return saved;
       };
       if (command.kind === 'hangup') {
         const line = callLine('bye', code);
         const lineId = id('line');
+        await beforeSave; // the summary + goodbye save need the hunt this turn may have just created
         await hangUp('user_asked', line, code, { lineId });
         await saveToChat('assistant', line, { lineId });
         return true;
@@ -1154,6 +1282,7 @@ export function attachVoiceServer(httpServer) {
         return true;
       }
       if (command.kind === 'callback') {
+        await beforeSave; // a home call's hunt is created by this turn's save
         if (!chatId) return false;
         try {
           const { requestCall } = await import('./ringing.js');
@@ -1250,7 +1379,9 @@ export function attachVoiceServer(httpServer) {
         // in Urdu script) once turned a Hindi speaker into "ur". Chat does that.
         const spoken = detectUserLanguage(text);
         gate = await consumeMessage(authed.userId, { language: spoken });
-        await recordActivity(authed.userId, 'message_sent', { meta: { via: 'voice' } });
+        // Analytics never blocks the reply: two DB writes used to sit
+        // serially between the gate and the model on every turn.
+        recordActivity(authed.userId, 'message_sent', { meta: { via: 'voice' } }).catch(() => {});
       } catch (err) {
         if ((err?.code === RECHARGE_REQUIRED_CODE || err?.code === 'account_blocked') && String(text ?? '').trim()) {
           // Same as the chat gate (agent.js startTurn): the spoken turn and
@@ -1274,7 +1405,13 @@ export function attachVoiceServer(httpServer) {
         send({ type: 'state', state: 'listening' });
         return;
       }
-      await saveToChat('user', text);
+      // Save the user's turn in PARALLEL with making the reply (it used to
+      // be awaited serially before the model even started). The save chain
+      // keeps hunt order: the reply's save queues behind this one, and
+      // anything that needs the hunt id awaits userSaved first.
+      const userSaved = saveToChat('user', text);
+      const brief = briefPrefetch ?? reportsBrief(authed.userId).catch(() => '');
+      briefPrefetch = null;
       // Deterministic voice commands first: hang-up, mute, hold, callback,
       // status — no LLM call, so they work even when the model is slow or
       // down, and "call kaat de" never waits on a model reply.
@@ -1288,7 +1425,7 @@ export function attachVoiceServer(httpServer) {
       }
       if (command) {
         busy = true;
-        const handled = await runVoiceCommand(command, turnLang, isStale);
+        const handled = await runVoiceCommand(command, turnLang, isStale, userSaved);
         busy = false;
         if (handled) {
           if (isStale() || ws.readyState !== 1) return;
@@ -1313,7 +1450,8 @@ export function attachVoiceServer(httpServer) {
       // model time instead of after the whole reply.
       let firstSentence = '';
       let preSpeak = null;
-      // The turn's voice, decided ONCE here: both the first sentence and
+      let preSentPromise = null;
+      // The turn's voice, decided ONCE here: both the first chunk and
       // the rest speak with it — no re-decision per speak() call.
       const turnVoiceId = voiceForLanguage(voiceId, turnLang.code);
       const { reply, action, card } = await voiceReply({
@@ -1322,28 +1460,35 @@ export function attachVoiceServer(httpServer) {
         lang: turnLang,
         userId: authed.userId,
         callId,
-        chatId,
+        chatId: userSaved.then(() => chatId),
         free: Boolean(gate?.free),
         userName,
+        brief,
         onSentence: (sentence) => {
           if (!preSpeak && !isStale()) {
             firstSentence = sentence;
-            preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId });
+            preSentPromise = new Promise((resolve) => {
+              preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve });
+              preSpeak.catch(() => resolve(false)); // a failed speak must never hang the turn
+            });
           }
         },
       });
-      // The user said more while B0SS was thinking: that newer turn answers both.
-      if (isStale() || ws.readyState !== 1) return;
-      // Let the pre-spoken first sentence finish before anything else
-      // speaks, so the goodbye (or the rest of the reply) never overlaps it.
-      const pre = preSpeak ? await preSpeak : null;
-      if (isStale()) {
-        // Barge-in after the first sentence went out: the user heard part
+      // Wait only until the first chunk is SENT (synthesized), not until it
+      // finishes playing: the rest is synthesized while the first chunk
+      // plays, so there is no silent gap between them. (The old code
+      // awaited the whole first-sentence playback, then started making
+      // the rest's audio — a multi-second pause mid-reply.)
+      const preSent = preSpeak ? await preSentPromise : false;
+      const pre = preSpeak ? { sent: preSent } : null;
+      if (isStale() || ws.readyState !== 1) {
+        // Barge-in after the first chunk went out: the user heard part
         // of this reply, so it is saved (whole, as generated) and kept in
         // history — never silently dropped as if it was never said. Only
         // a reply with no frame sent is dropped for the newer turn.
-        if (pre?.sent) {
+        if (preSent) {
           history.push({ role: 'assistant', text: reply, at: new Date().toISOString() });
+          await userSaved;
           await saveToChat('assistant', reply, { lineId });
         }
         return;
@@ -1356,6 +1501,7 @@ export function attachVoiceServer(httpServer) {
         // types once in the bubble and again as the live line.
         const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
         await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply, lineId });
+        await userSaved;
         await saveToChat('assistant', reply, { lineId });
         return;
       }
@@ -1367,26 +1513,39 @@ export function attachVoiceServer(httpServer) {
       // the user heard (even partly) is saved, so the hunt keeps it.
       const entry = { role: 'assistant', text: reply, at: new Date().toISOString() };
       history.push(entry);
-      // The first sentence already went out: speak only the rest of the reply.
+      // The first chunk already went out: speak only the rest of the reply.
+      // Its synthesis overlaps the first chunk's playback (the client
+      // queues the audio), and the saves below overlap both.
       const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
-      const said = rest ? await speak(rest, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId }) : pre;
-      const anySent = Boolean(pre?.sent) || Boolean(said?.sent);
+      let restSpeak = null;
+      const restSent = rest
+        ? await new Promise((resolve) => {
+            restSpeak = speak(rest, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve });
+            restSpeak.catch(() => resolve(false));
+          })
+        : preSent;
+      const anySent = Boolean(preSent || restSent);
       if (isStale() && !anySent) {
         history.splice(history.indexOf(entry), 1);
+        await Promise.allSettled([preSpeak, restSpeak].filter(Boolean));
         return;
       }
       // A reply any frame of which was sent is heard (at least partly):
       // save it even if a newer turn arrived meanwhile. rollbackUnspoken
-      // is only for a reply that never went out at all.
+      // is only for a reply that never went out at all. Saving now (while
+      // the audio plays) also keeps it off the path back to listening.
+      await userSaved;
       const saved = await saveToChat('assistant', reply, { isStale: anySent ? null : isStale, lineId });
+      // Persist the transcript on the call record, with the audio proof for
+      // this call (bytes sent, fallbacks, client playback failures).
+      await userData(authed.userId).calls.patch(callId, { transcript: history, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
+      // Only now wait for playback to actually finish before listening again.
+      await Promise.allSettled([preSpeak, restSpeak].filter(Boolean));
       if (isStale() && !anySent) {
         await rollbackUnspoken(entry, saved);
         return;
       }
       if (isStale()) return; // heard + saved; the newer turn owns the screen now
-      // Persist the transcript on the call record, with the audio proof for
-      // this call (bytes sent, fallbacks, client playback failures).
-      await userData(authed.userId).calls.patch(callId, { transcript: history, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
       if (action === 'mute') {
         muted = true;
         audioBuf = [];
@@ -1410,6 +1569,47 @@ export function attachVoiceServer(httpServer) {
     });
   });
   return wss;
+}
+
+/**
+ * A spoken line as synthesis chunks: the first sentence on its own (so
+ * B0SS starts talking sooner), then the rest sentence by sentence, merged
+ * up to ~160 chars. Each chunk is synthesized and sent while the previous
+ * one plays, so a long reply never waits for its whole audio up front and
+ * has no silent gap between sentences. A single very long sentence is cut
+ * at word boundaries. Joining the chunks with spaces gives the line back.
+ */
+export function splitSpokenChunks(line) {
+  const text = String(line ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return [];
+  if (text.length < 90) return [text];
+  const sentences = text.match(/[^.!?।]+[.!?।]["')\]]?|[^.!?।]+$/gu)?.map((x) => x.trim()).filter(Boolean) ?? [text];
+  const chunks = [];
+  let current = '';
+  const push = () => {
+    if (current) chunks.push(current);
+    current = '';
+  };
+  for (const sentence of sentences) {
+    if (sentence.length > 220) {
+      push();
+      let rest = sentence;
+      while (rest.length > 160) {
+        const cut = rest.lastIndexOf(' ', 160);
+        const at = cut >= 80 ? cut : 160;
+        chunks.push(rest.slice(0, at).trim());
+        rest = rest.slice(at).trim();
+      }
+      current = rest;
+      continue;
+    }
+    // The first chunk is the first sentence alone; later chunks merge
+    // short sentences so synthesis calls stay few.
+    if (current && (chunks.length === 0 || current.length + sentence.length + 1 > 160)) push();
+    current = current ? `${current} ${sentence}` : sentence;
+  }
+  push();
+  return chunks.length ? chunks : [text];
 }
 
 /**

@@ -67,6 +67,11 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
   const [liveTurn, setLiveTurn] = useState(null);
+  // Call-wide order of live lines (user turns and B0SS's spoken lines share
+  // one counter): the screen draws them oldest-first by seq, so a new
+  // utterance never appears above B0SS's previous reply (liveTurn.js).
+  const lineSeqRef = useRef(0);
+  const nextSeq = () => { lineSeqRef.current += 1; return lineSeqRef.current; };
   // The replies B0SS already typed live on this call (first sentence, then
   // the full reply): a saved copy of one must never animate again
   // (typewriter-once; the tracker itself is pure — see speechSync.js).
@@ -127,7 +132,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
       // A new turn's caption ends the previous line's hold at once.
       if (current && current.ending) clearTimeout(endTimer.current);
       typedTrackerRef.current.note(text, lineId);
-      updateSpeech({ text, lineId, startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
+      updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
       clearTimeout(holdTimer.current);
       holdTimer.current = setTimeout(() => {
         if (!isActive) return;
@@ -158,7 +163,10 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         // up and then re-types. Words then appear only with the voice, once.
         if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text, event.lineId ?? null);
         // The user's own words: one live bubble, faded while talking, solid once sent
-        if (event.role === 'user') setLiveTurn((state) => nextLiveTurn(state, event, Date.now()));
+        if (event.role === 'user') {
+          const seq = nextSeq();
+          setLiveTurn((state) => nextLiveTurn(state, event, Date.now(), seq));
+        }
         if (event.final === false) setPartial({ role: event.role, text: event.text });
         else if (!event.text?.trim()) setPartial(null); // the turn was silence: its live line goes
         else if (event.text?.trim()) {
@@ -203,7 +211,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
             // its saved copy must never animate either.
             typedTrackerRef.current.note(event.text, startLineId);
             const startedAt = s && s.text === event.text && !s.done ? s.startedAt : now;
-            updateSpeech({ text: event.text, lineId: startLineId, startedAt, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
+            updateSpeech({ text: event.text, lineId: startLineId, seq: nextSeq(), startedAt, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
           }
         } else if (event.state === 'progress') {
           const s = speechRef.current;

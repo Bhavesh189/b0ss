@@ -33,8 +33,8 @@ import { useCallSession } from './useCallSession';
 import { setCallNotice } from './callNotice';
 import Waveform from './Waveform';
 import CallVoicePicker from './CallVoicePicker';
-import { showLiveTurn } from './liveTurn';
-import { visibleCallLines } from './callLineVisibility';
+import { liveLineOrder, showLiveTurn } from './liveTurn';
+import { splitCallLines } from './callLineVisibility';
 import { OutputPicker, ProximityShield, useCallDevice } from './CallDeviceControls';
 import './CallScreen.css';
 
@@ -347,34 +347,39 @@ function HuntOnCall({ chatId, call, assistantName }) {
   // line at the end shows it). Earlier replies — live-typed or identical —
   // stay visible; hiding every live-typed/prefix match made previous
   // replies vanish for the whole next turn (see callLineVisibility.js).
-  const messages = visibleCallLines(chat.messages, typingLine(call));
+  // Saved lines split around the live line's true slot: a next message
+  // saved while this reply is still held on screen goes below it, not
+  // above it (splitCallLines). `messages` (copy removed) still feeds the
+  // live-turn saved-copy check.
+  const { before, after } = splitCallLines(chat.messages, typingLine(call));
+  const messages = [...before, ...after];
   // A reply B0SS already typed live on this call never animates again from
   // its saved copy: the saved full reply is the same reply, not a new one
   // (the live line marked only its first sentence as revealed, so the
   // typewriter would otherwise type the whole reply a second time). Any
   // live-typed message is stilled, not only the last one — a saved copy can
   // arrive after the next turn already started.
-  const shownMessages = messages.map((m) => (m.role === 'assistant' && call.wasLiveTyped?.(m.content, m.lineId) ? { ...m, animate: false } : m));
+  const still = (list) => list.map((m) => (m.role === 'assistant' && call.wasLiveTyped?.(m.content, m.lineId) ? { ...m, animate: false } : m));
   const live = liveLines(call, assistantName, messages);
   const last = messages.at(-1);
   const { containerRef } = useStickToBottom(`${messages.length}:${last?.content?.length ?? 0}:${live.key}`);
+  const listProps = {
+    onEdit: chat.editAndResend,
+    onRegenerate: chat.regenerate,
+    onDelete: chat.deleteMessage,
+    onFeedback: chat.setFeedback,
+    onReact: chat.setReaction,
+  };
 
   return (
     <div className="call-chat__scroll" ref={containerRef}>
       {chat.status === 'ready' && (
-        <MessageList
-          messages={shownMessages}
-          isReplying={chat.isReplying}
-          hasEarlier={chat.hasEarlier}
-          onLoadEarlier={chat.loadEarlier}
-          onEdit={chat.editAndResend}
-          onRegenerate={chat.regenerate}
-          onDelete={chat.deleteMessage}
-          onFeedback={chat.setFeedback}
-          onReact={chat.setReaction}
-        />
+        <MessageList messages={still(before)} isReplying={after.length ? false : chat.isReplying} hasEarlier={chat.hasEarlier} onLoadEarlier={chat.loadEarlier} {...listProps} />
       )}
       {live.nodes}
+      {chat.status === 'ready' && after.length > 0 && (
+        <MessageList messages={still(after)} isReplying={chat.isReplying} showDaySeparators={false} {...listProps} />
+      )}
     </div>
   );
 }
@@ -383,46 +388,55 @@ function HuntOnCall({ chatId, call, assistantName }) {
 function CallLines({ lines, call, assistantName }) {
   // The live line's own transcript copy stays hidden while it types;
   // an identical earlier line is a different reply and stays visible.
-  const shown = visibleCallLines(lines, typingLine(call));
-  const live = liveLines(call, assistantName, shown);
-  const { containerRef } = useStickToBottom(`${shown.length}:${live.key}`);
+  const { before, after } = splitCallLines(lines, typingLine(call));
+  const live = liveLines(call, assistantName, [...before, ...after]);
+  const { containerRef } = useStickToBottom(`${before.length + after.length}:${live.key}`);
+  const renderLines = (list) =>
+    list.length > 0 && (
+      <ol className="call-lines">
+        {list.map((line) =>
+          line.role === 'user' ? (
+            <li key={line.id} className="call-lines__bubble">
+              <UserBubble text={line.text} status="sent" />
+            </li>
+          ) : (
+            <CallLine key={line.id} role={line.role} who={assistantName} text={line.text} />
+          ),
+        )}
+      </ol>
+    );
   return (
     <div className="call-chat__scroll" ref={containerRef}>
-      {shown.length > 0 && (
-        <ol className="call-lines">
-          {shown.map((line) =>
-            line.role === 'user' ? (
-              <li key={line.id} className="call-lines__bubble">
-                <UserBubble text={line.text} status="sent" />
-              </li>
-            ) : (
-              <CallLine key={line.id} role={line.role} who={assistantName} text={line.text} />
-            ),
-          )}
-        </ol>
-      )}
+      {renderLines(before)}
       {live.nodes}
+      {renderLines(after)}
     </div>
   );
 }
 
 /**
- * What is being said right now, at the end of the chat: the user's own words
- * as their message bubble (faded while talking, solid once sent, gone when the
- * saved copy is in the list), then B0SS's reply typing out with its voice.
+ * What is being said right now, at the end of the chat, in chronological
+ * order (liveLineOrder): the user's own words as their message bubble
+ * (faded while talking, solid once sent, gone when the saved copy is in
+ * the list) and B0SS's reply typing out with its voice.
  * @param shown  the messages / lines already drawn above (to spot the saved copy)
  */
 function liveLines(call, assistantName, shown = []) {
   const turn = showLiveTurn(call.liveTurn, shown) ? call.liveTurn : null;
   const speech = call.speech && !call.speech.done ? call.speech : null;
+  // Chronological, oldest at the top: the turn B0SS is answering sits above
+  // its reply, but a NEW utterance (while the previous reply is still in
+  // its end-grace hold) goes below that reply — never above it.
+  const turnNode = turn && (
+    <li key="live-turn" className="call-lines__bubble">
+      <UserBubble text={turn.text} status={turn.status} />
+    </li>
+  );
+  const speechNode = speech && <TypedLine key={speech.lineId ?? 'live-line'} speech={speech} who={assistantName} />;
+  const byKey = { turn: turnNode, speech: speechNode };
   const nodes = (turn || speech) && (
     <ol className="call-lines call-lines--live" aria-live="polite">
-      {turn && (
-        <li className="call-lines__bubble">
-          <UserBubble text={turn.text} status={turn.status} />
-        </li>
-      )}
-      {speech && <TypedLine key={speech.lineId ?? 'live-line'} speech={speech} who={assistantName} />}
+      {liveLineOrder(turn, speech).map((key) => byKey[key])}
     </ol>
   );
   return { nodes, key: `${turn?.status ?? ''}:${turn?.text ?? ''}|${speech?.text ?? ''}|${speech?.tick ?? ''}` };

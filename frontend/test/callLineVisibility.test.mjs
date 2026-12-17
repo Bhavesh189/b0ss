@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { visibleCallLines, currentLineCopyIndex } from '../src/features/call/callLineVisibility.js';
+import { visibleCallLines, currentLineCopyIndex, splitCallLines } from '../src/features/call/callLineVisibility.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const msg = (content, lineId = null) => ({ role: 'assistant', content, lineId });
@@ -66,4 +66,23 @@ test('CallScreen: attempt hook sits above every conditional return (flips cannot
   assert.equal(src.match(/useState\(0\)/g).length >= 1, true);
   // Exactly one attempt declaration (no second hook hiding below a return).
   assert.equal(src.split('const [attempt, setAttempt]').length - 1, 1);
+});
+
+
+test('message order: a next message saved during the end-grace hold goes below the live reply', () => {
+  // Bhavesh 2026-12-17: he speaks again, the new message is saved while
+  // B0SS's previous reply is still held on screen, and it appeared ABOVE
+  // that reply. The saved copy's slot splits the list around the live line.
+  const lines = [user('pehla sawal'), msg('Pehla jawab.', 'line-1'), user('dusra sawal')];
+  const { before, after } = splitCallLines(lines, { text: 'Pehla jawab.', lineId: 'line-1' });
+  assert.deepEqual(before.map((m) => m.content), ['pehla sawal']);
+  assert.deepEqual(after.map((m) => m.content), ['dusra sawal'], 'next message below the live reply');
+  // Copy is the last line: nothing after, as before.
+  const tail = splitCallLines(lines.slice(0, 2), { text: 'Pehla jawab.', lineId: 'line-1' });
+  assert.deepEqual(tail.before.map((m) => m.content), ['pehla sawal']);
+  assert.deepEqual(tail.after, []);
+  // No copy saved yet: everything stays above the live line.
+  const none = splitCallLines([user('pehla sawal')], { text: 'Pehla jawab.', lineId: 'line-1' });
+  assert.deepEqual(none.before.map((m) => m.content), ['pehla sawal']);
+  assert.deepEqual(none.after, []);
 });

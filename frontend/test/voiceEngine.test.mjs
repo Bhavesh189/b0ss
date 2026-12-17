@@ -20,19 +20,20 @@ function fakeTimers() {
   };
 }
 
-test('a turn waits ~1.7 s of quiet; short pauses mid-thought stay in the same turn', () => {
-  assert.ok(TURN_GAP_MS >= 1000 && TURN_GAP_MS <= 1500);
+test('a turn waits ~0.8 s of quiet; short pauses mid-thought stay in the same turn', () => {
+  // 2026-12-17 latency fix: was 1400 ms of pure waiting after he stopped.
+  assert.ok(TURN_GAP_MS >= 700 && TURN_GAP_MS <= 900, `TURN_GAP_MS=${TURN_GAP_MS}`);
   const clock = fakeTimers();
   const sent = [];
   const buf = createTurnBuffer({ onTurn: (x) => sent.push(x), ...clock });
   buf.add('mujhe ek');
-  clock.advance(1200); // breath
+  clock.advance(600); // breath, under the gap
   buf.stillTalking('report');
-  clock.advance(1200);
+  clock.advance(600);
   buf.add('report chahiye');
-  clock.advance(1000);
+  clock.advance(TURN_GAP_MS - 100);
   assert.deepEqual(sent, [], 'not sent mid-thought');
-  clock.advance(800);
+  clock.advance(200);
   assert.deepEqual(sent, ['mujhe ek report chahiye']);
 });
 
@@ -49,15 +50,31 @@ test('words never get lost when the recogniser restarts without a final result',
   assert.deepEqual(sent, ['example dot com pe scan chala do bhai'], 'the unfinished tail is sent, not dropped');
 });
 
-test('server-STT end-of-turn: sent ~1.4 s after he stops (a 1.2 s pause is the same turn)', () => {
-  const d = createEndOfTurnDetector();
+test('server-STT end-of-turn: adaptive — long utterance ends ~0.65 s after he stops, short one gets more room', () => {
+  // Long utterance (>=1.8 s of speech): a finished thought, ends fast.
+  const long = createEndOfTurnDetector();
   let t = 0;
-  for (; t < 1000; t += 50) d.update(0.2, t); // talking
+  for (; t < 3000; t += 50) long.update(0.2, t); // talking 3 s
+  let firedAt = null;
+  for (; t < 3000 + 2000; t += 50) if (long.update(0.0, t)) { firedAt = t; break; }
+  assert.ok(firedAt !== null && firedAt - 2950 <= 750, `long turn fired at +${firedAt - 2950} ms of silence`);
+  // A mid-thought pause under the gap is still the same turn.
+  const d = createEndOfTurnDetector();
+  t = 0;
+  for (; t < 1000; t += 50) d.update(0.2, t);
   let fired = false;
-  for (; t < 1000 + 1200; t += 50) fired = fired || d.update(0.0, t);
-  assert.equal(fired, false, 'a 1.2 s pause is still the same turn');
-  for (; t < 1000 + 1600; t += 50) fired = fired || d.update(0.0, t);
-  assert.equal(fired, true);
+  for (; t < 1000 + 500; t += 50) fired = fired || d.update(0.0, t);
+  assert.equal(fired, false, 'a 0.5 s pause is still the same turn');
+  d.update(0.2, t); // he continues
+  fired = false;
+  for (t += 50; t < 1000 + 500 + 2000; t += 50) if (d.update(0.0, t)) { fired = true; break; }
+  assert.equal(fired, true, 'and the turn ends after the real stop');
+  // Very short utterance ("haan…") may be a sentence starting: ~1 s room.
+  const short = createEndOfTurnDetector();
+  short.update(0.2, 0);
+  short.update(0.2, 300);
+  assert.equal(short.update(0.0, 300 + 800), false, 'short turn not cut at 0.8 s');
+  assert.equal(short.update(0.0, 300 + 1050), true, 'short turn ends by ~1 s');
 });
 
 test('recogniser language: Hindi and Hinglish listen in hi-IN, all languages mapped', () => {

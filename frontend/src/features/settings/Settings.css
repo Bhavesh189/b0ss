@@ -440,7 +440,7 @@
 
 .mode-card[aria-checked='true'] {
   border-color: var(--accent-bar);
-  box-shadow: 0 0 0 3px var(--ring);
+  box-shadow: var(--ring);
 }
 
 /* A tiny window sketch in the mode's colours */
@@ -519,7 +519,7 @@
 
 .theme-swatch[aria-checked='true'] {
   border-color: var(--accent-bar);
-  box-shadow: 0 0 0 3px var(--ring);
+  box-shadow: var(--ring);
 }
 
 .theme-swatch__chip {
@@ -681,7 +681,7 @@
 
 .topup__pack[aria-checked='true'] {
   border-color: var(--accent-bar);
-  box-shadow: 0 0 0 3px var(--ring);
+  box-shadow: var(--ring);
 }
 
 .topup__pack:disabled {

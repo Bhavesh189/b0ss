@@ -13,6 +13,10 @@
 }
 
 .feed-bug__program {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-muted);
   font-weight: 600;
 }
