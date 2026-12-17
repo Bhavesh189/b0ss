@@ -35,13 +35,24 @@ export function setEdgeFetch(fn) {
   fetchImpl = fn ?? ((...args) => fetch(...args));
 }
 
+// Circuit breaker: Edge down must not cost every turn a 12-22 s silence.
+// Three consecutive whole-line failures open it for 8 s; calls then caption at once
+// (still never a substitute voice) and the next turn after the window
+// probes again.
+let edgeFailures = 0;
+let edgeOpenUntil = 0;
+export function resetEdgeCircuit() { edgeFailures = 0; edgeOpenUntil = 0; }
+function edgeFailed() { edgeFailures += 1; if (edgeFailures >= 3) edgeOpenUntil = Date.now() + 8_000; }
+function edgeOk() { edgeFailures = 0; edgeOpenUntil = 0; }
+
 export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, signal = null } = {}) {
   if (!edgeConfigured()) return null;
+  if (Date.now() < edgeOpenUntil) return null;
   const say = pronounce(String(text ?? ''), lang).slice(0, 3000);
   if (!say.trim()) return null;
   const controller = new AbortController();
   const firstByte = setTimeout(() => controller.abort(), timeoutMs);
-  const total = setTimeout(() => controller.abort(), Math.max(timeoutMs * 5, 15000));
+  const total = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs * 2, 8000), 20000));
   try {
     const res = await fetchImpl(`${config.EDGE_TTS_URL.replace(/\/$/, '')}/speak`, {
       method: 'POST',
@@ -56,11 +67,31 @@ export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = '
       logger.debug({ status: res?.status, voice }, 'edge tts unavailable');
       return null;
     }
-    const buffer = Buffer.from(await res.arrayBuffer());
+    // Stream the body with a stall timer: headers arriving then silence
+    // used to hang up to 60 s. No byte for 3 s = dead, fail fast.
+    const chunks = [];
+    let bytes = 0;
+    if (res.body?.getReader) {
+      const reader = res.body.getReader();
+      for (;;) {
+        let stall;
+        const read = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => { stall = setTimeout(() => reject(new Error('edge tts body stall')), 3000); }),
+        ]).finally(() => clearTimeout(stall));
+        if (read.done) break;
+        chunks.push(Buffer.from(read.value)); bytes += read.value.length;
+      }
+    } else {
+      const buffer = Buffer.from(await res.arrayBuffer());
+      chunks.push(buffer); bytes = buffer.length;
+    }
+    const buffer = Buffer.concat(chunks, bytes);
     if (buffer.length < 200) {
       logger.debug({ bytes: buffer.length, voice }, 'edge tts returned no audio');
       return null; // not real audio
     }
+    edgeOk();
     return { buffer, mimeType: 'audio/mpeg' };
   } catch (err) {
     logger.debug({ err: err?.message, voice, timeoutMs }, 'edge tts failed');
@@ -94,7 +125,7 @@ export function resetEdgeFallback() {}
 /** @deprecated No fallback voice exists any more. Always false. */
 export const edgeFallbackActive = () => false;
 
-export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true, hedgeDelaysMs = [0, 1200, 3500] } = {}) {
+export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true, hedgeDelaysMs = [0, 700] } = {}) {
   void allowFallback; // kept for caller compat; nothing ever falls back
   if (callState) callState.voice = voice; // one voice, every call, every turn
   const controllers = hedgeDelaysMs.map(() => new AbortController());
@@ -111,5 +142,6 @@ export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, la
     for (const a of attempts) a.then((r) => { if (r) resolve(r); else if (--pending === 0) resolve(null); });
   });
   for (const c of controllers) c.abort();
+  if (winner) edgeOk(); else edgeFailed();
   return winner;
 }

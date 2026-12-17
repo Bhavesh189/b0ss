@@ -42,7 +42,7 @@ test('first chunk: a clause fires when the first sentence runs long', () => {
 test('first chunk: a long unpunctuated run is cut at a word boundary', () => {
   const seen = 'main abhi usi program ke saare subdomains aur open ports ek ek karke check kar raha hoon bhai';
   const chunk = firstSpeakableChunk(seen);
-  assert.ok(chunk && chunk.length >= 60 && chunk.length <= 90, `chunk ${chunk?.length} chars`);
+  assert.ok(chunk && chunk.length >= 32 && chunk.length <= 56, `chunk ${chunk?.length} chars`);
   assert.ok(seen.startsWith(chunk), 'chunk is a prefix: the rest is a plain slice');
 });
 

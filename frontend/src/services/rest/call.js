@@ -83,7 +83,11 @@ export function createCallApi(http, { voiceSocketUrl }) {
           }
           // How much of the line was already heard: speak only the rest.
           const rest = remainderAfter(text, info?.playedMs ?? 0);
-          if (rest.text) speakViaDevice(rest.text, scriptLanguage(text) ?? undefined, undefined, { lineId: info?.lineId ?? null, charOffset: rest.charOffset, fullText: text });
+          // ONE fixed voice: server audio failing must never substitute the
+          // device voice mid-call (Bhavesh: awaaz change ho ja rahi hai).
+          // Only a device voice the user explicitly picked may speak.
+          if (rest.text && userPickedVoice) speakViaDevice(rest.text, scriptLanguage(text) ?? undefined, undefined, { lineId: info?.lineId ?? null, charOffset: rest.charOffset, fullText: text });
+          else if (speaking?.kind === 'audio') finishSpeaking(true);
           player.stop(); // drop the rest of this line's queued chunks
         },
       });

@@ -429,13 +429,13 @@ export function resolveVoiceToolCalls(toolCalls = []) {
  */
 export function firstSpeakableChunk(seen) {
   const text = String(seen ?? '');
-  const sentence = /^(.{6,220}?[.!?।]["')\]]?)\s/u.exec(text); // 6+: "हाँ भाई।" is 7 chars before the danda
+  const sentence = /^(.{6,48}?[.!?।]["')\]]?)\s/u.exec(text); // 6+: "हाँ भाई।" is 7 chars before the danda
   if (sentence) return sentence[1];
-  const clause = /^(.{30,160}?[,;:—])\s/u.exec(text);
+  const clause = /^(.{24,64}?[,;:—])\s/u.exec(text);
   if (clause && clause[1].split(/\s+/).length >= 5) return clause[1];
-  if (text.length >= 90) {
-    const cut = text.lastIndexOf(' ', 90);
-    if (cut >= 60) return text.slice(0, cut);
+  if (text.length >= 56) {
+    const cut = text.lastIndexOf(' ', 56);
+    if (cut >= 32) return text.slice(0, cut);
   }
   return null;
 }
@@ -710,7 +710,7 @@ export function attachVoiceServer(httpServer) {
       return run;
     }
 
-    async function saveToChatNow(role, content, { isStale = null, lineId = null } = {}) {
+    async function saveToChatNow(role, content, { isStale = null, lineId = null, uid = null, kind = null } = {}) {
       if (!content || !authed) return null;
       try {
         const { addMessage, touchChat, createChat } = await import('./chats.js');
@@ -729,7 +729,7 @@ export function attachVoiceServer(httpServer) {
         if (isStale?.()) return null;
         // lineId: the spoken line this saved copy is, so the client matches
         // it to the line it already typed live (by id, not by text prefix).
-        const message = await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId, ...(lineId ? { lineId } : {}) } });
+        const message = await addMessage(authed.userId, chatId, { role, content, meta: { via: 'voice', callId, ...(lineId ? { lineId } : {}), ...(uid ? { uid } : {}), ...(kind ? { kind } : {}) } });
         if (role === 'assistant') await touchChat(authed.userId, chatId, { preview: content.replace(/\s+/g, ' ').trim().slice(0, 120) });
         return message;
       } catch (err) {
@@ -775,7 +775,7 @@ export function attachVoiceServer(httpServer) {
       lastUser = turn;
       if (speaking) stopSpeaking(); // talking over B0SS: it stops and listens
       history.push({ role: 'user', text, at: new Date().toISOString() });
-      send({ type: 'caption', role: 'user', text, final: true });
+      send({ type: 'caption', role: 'user', text, final: true, uid });
       try {
         await respond(text, { sttLang });
       } finally {
@@ -924,6 +924,7 @@ export function attachVoiceServer(httpServer) {
       if (msg.type === 'barge_in') {
         // The user started talking over B0SS: stop and listen.
         idle?.userSpoke();
+        turnSeq += 1; // supersede in-flight thinking/synthesis, not just playback
         if (speaking) stopSpeaking();
         return;
       }
@@ -945,6 +946,7 @@ export function attachVoiceServer(httpServer) {
         // output): it falls back to the device voice, and this is logged so
         // a silent call is diagnosable afterwards instead of a mystery.
         playbackFailures += 1;
+        speaking?.done({ interrupted: true }); // never sit out the safety timeout
         logger.warn({ callId, reason: String(msg.reason ?? '').slice(0, 120) }, 'call playback failed on client');
         return;
       }
@@ -1087,10 +1089,10 @@ export function attachVoiceServer(httpServer) {
             return { promise, resolve };
           });
           let restNext = 0;
-          const restWorkers = Array.from({ length: Math.min(4, restChunks.length) }, async () => {
+          const restWorkers = Array.from({ length: Math.min(1, restChunks.length) }, async () => {
             while (restNext < restChunks.length) {
               const i = restNext; restNext += 1;
-              restAudio[i].resolve(await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000) }).catch(() => null));
+              restAudio[i].resolve((await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) }).catch(() => null)) ?? (await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) }).catch(() => null)));
             }
           });
           void Promise.all(restWorkers);
@@ -1104,17 +1106,9 @@ export function attachVoiceServer(httpServer) {
           // An explicitly picked Edge voice (even Andrew himself) is never
           // swapped for Brian; only the platform default may fall back.
           const userPickedEdge = String(effVoiceId ?? '').startsWith(EDGE_VOICE_PREFIX);
-          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 12000), callState: callEdgeState, allowFallback: !userPickedEdge });
-          if (!audio && !stale() && Date.now() - startedAt < 12000) {
-            // The Edge service sometimes closes the connection before any
-            // audio (close 1006, live 2026-12-07): a fresh connection
-            // usually works, so one quick retry before falling back to the
-            // browser voice. The close can arrive slowly (11 s live), so
-            // the gate is 12 s, not 5 s - but after a slow timeout the
-            // service is slow, not flaky, and the user should not wait
-            // twice, so a failure past 12 s is not retried.
-            audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), callState: callEdgeState, allowFallback: !userPickedEdge });
-          }
+          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), callState: callEdgeState, allowFallback: !userPickedEdge });
+          // No second retry round: hedge + circuit breaker bound the wait;
+          // a silent caption after ~8 s beats 22 s of dead air.
           if (stale()) return bail();
           if (audio) {
             sent = true;
@@ -1252,7 +1246,7 @@ export function attachVoiceServer(httpServer) {
           : lang.code === 'hinglish'
             ? `Call summary — ${mm}:${ss}, aapne ${userTurns.length} baar bola. Aapne poocha: ${asked}`
             : `Call summary — ${mm}:${ss}, ${userTurns.length} turn${userTurns.length === 1 ? '' : 's'}. You asked: ${asked}`;
-      await saveToChat('assistant', line).catch(() => {});
+      await saveToChat('assistant', line, { kind: 'call_summary' }).catch(() => {});
     }
 
     /** Live hunt status, spoken: running hunts + latest report states. */
@@ -1386,9 +1380,11 @@ export function attachVoiceServer(httpServer) {
         // into a single client line and suppressed the second as a repeat.
         if (speakLine) await speak(speakLine, { langCode, lineId });
       }
-      await saveCallSummary().catch(() => {});
-      await userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
-      await endCall(authed.userId, callId).catch(() => {});
+      await Promise.allSettled([
+        saveCallSummary(),
+        userData(authed.userId).calls.patch(callId, { transcript: history, endReason: reason, audioBytesSent, audioFallbacks, playbackFailures }),
+        endCall(authed.userId, callId),
+      ]);
       // The client treats this frame exactly like its own End button.
       send({ type: 'end_call', reason });
       setTimeout(() => ws.close(1000, 'call ended'), 250);
@@ -1506,7 +1502,7 @@ export function attachVoiceServer(httpServer) {
       // and the 15 s gap used to skip this warm-up, so the first reply
       // went out cold and Microsoft closed the connection (live,
       // 2026-12-07, call_Vaw70d-ciu5HbvVk turn 1).
-      warmEdgeVoice({ minGapMs: 45_000 });
+      warmEdgeVoice({ minGapMs: 3_000 });
       // Stream the reply and speak its first sentence as soon as it exists,
       // while the model is still writing the rest: first audio in ~1 s of
       // model time instead of after the whole reply.

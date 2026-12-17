@@ -34,7 +34,7 @@ await new Promise((r) => sidecar.listen(0, '127.0.0.1', r));
 config.EDGE_TTS_URL = `http://127.0.0.1:${sidecar.address().port}`;
 config.EDGE_TTS_VOICE = ANDREW;
 config.EDGE_TTS_FALLBACK_VOICE = BRIAN;
-const reset = () => { asked.length = 0; failFirst = 0; behaviour = { delay: 10, ok: true }; };
+const reset = () => { asked.length = 0; failFirst = 0; behaviour = { delay: 10, ok: true }; E.resetEdgeCircuit?.(); };
 const FAST = { hedgeDelaysMs: [0, 100, 300] };
 
 test('healthy: Andrew speaks once, Brian never asked', async () => {
@@ -81,3 +81,17 @@ test('multi-call multi-turn: Andrew every time', async () => {
 });
 
 test('teardown', () => new Promise((r) => sidecar.close(r)));
+
+test('circuit breaker: Edge down fails fast instead of 22 s silence every turn', async () => {
+  reset(); behaviour = { delay: 10, ok: false };
+  await E.edgeSpeechHedged('Hello.', { voice: ANDREW, timeoutMs: 5000, hedgeDelaysMs: [0] });
+  await E.edgeSpeechHedged('Hello.', { voice: ANDREW, timeoutMs: 5000, hedgeDelaysMs: [0] });
+  await E.edgeSpeechHedged('Hello.', { voice: ANDREW, timeoutMs: 5000, hedgeDelaysMs: [0] });
+  const askedBefore = asked.length;
+  const t0 = Date.now();
+  const a = await E.edgeSpeech('Hello.', { voice: ANDREW, timeoutMs: 5000 });
+  assert.equal(a, null);
+  assert.equal(asked.length, askedBefore, 'open circuit does not even ask the sidecar');
+  assert.ok(Date.now() - t0 < 200, 'fails fast');
+  E.resetEdgeCircuit();
+});
