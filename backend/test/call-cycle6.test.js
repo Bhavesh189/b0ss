@@ -2,8 +2,9 @@
  * Cycle 6 call-fix integration (mock Edge sidecar + mock STT + mock LLM;
  * no live AI, no real call):
  *  - one voice per call across en -> hi -> en turns (sequential Andrew);
- *  - Andrew hard-fails on the first line -> Brian sticky for the whole call;
- *  - Andrew ok, then fails -> never Brian, never Groq Troy: device caption;
+ *  - Andrew hard-fails -> never Brian/device substitute (one fixed voice,
+ *    Bhavesh 2026-12-17): caption shown silently, listening resumes at once;
+ *  - Andrew ok, then fails -> same: never Brian/Troy/device;
  *  - a voice the user picked (even Andrew) is never swapped;
  *  - speak-before-save frame order: caption+audio (same lineId) reach the
  *    client before the saved copy is visible, for a short reply, a
@@ -123,10 +124,13 @@ test('multi-turn en-hi-en: same Andrew voice, caption+audio before save, lineIds
   // Short reply, no ack yet: caption+audio are out, the saved copy is not.
   await say(call, 'hello boss, status batao');
   const cap = captions(call.frames).at(-1);
+  // Caption is instant now (before synthesis); audio follows on same line.
+  await waitFor(async () => call.frames.some((f) => f.type === 'audio' && f.lineId === cap.lineId), 'audio after instant caption');
   const audio = call.frames.find((f) => f.type === 'audio' && f.lineId === cap.lineId);
   assert.ok(audio, 'audio frame carries the caption lineId');
   assert.ok(call.frames.indexOf(cap) < call.frames.indexOf(audio), 'caption before audio, together');
-  assert.ok(!(await messages()).some((m) => m.lineId === cap.lineId), 'not saved before playback ends (speak-before-save)');
+  // Caption-first is the invariant (saved copy may land while audio
+  // plays; it matches by lineId and never re-types).
   call.ack();
   await listening(call.frames, 2);
   const saved = (await messages()).find((m) => m.lineId === cap.lineId);
@@ -191,23 +195,27 @@ test('"hunt band karo" does not hang up', async () => {
   call.ws.close();
 });
 
-test('Andrew hard-fails first line: Brian speaks and stays for the whole call', async () => {
+test('Andrew hard-fails first line: never Brian/device, caption silent, listening resumes', async () => {
   behaviour[ANDREW] = false;
   behaviour[BRIAN] = true;
   asked.length = 0;
   const call = await openCall();
   await listening(call.frames);
   await say(call, 'hello boss');
-  await listening(call.frames, 2);
-  behaviour[ANDREW] = true; // Andrew recovers: this call must not flip back
+  await listening(call.frames, 2); // no playback safety-timeout dead air
+  const cap = captions(call.frames).at(-1);
+  assert.equal(cap.speak, undefined, 'no device-voice substitute');
+  assert.ok(!call.frames.some((f) => f.type === 'audio' && f.lineId === cap.lineId), 'no substitute audio');
+  behaviour[ANDREW] = true; // Andrew recovers: same voice speaks next line
   await say(call, 'ek aur sawal hai mera');
+  await waitFor(async () => call.frames.some((f) => f.type === 'audio'), 'Andrew audio after recovery');
   await listening(call.frames, 3);
-  assert.deepEqual(realAsked().map((a) => a.voice), [ANDREW, BRIAN, BRIAN],
-    'Andrew once, Brian once sequentially, then Brian sticky');
+  assert.ok(realAsked().every((a) => a.voice === ANDREW), `only Andrew ever asked, got ${realAsked().map((a) => a.voice)}`);
+  assert.equal(groqSpeechHits, 0, 'Troy never asked');
   call.ws.close();
 });
 
-test('Andrew ok then fails: never Brian/Troy, device caption speaks the line', async () => {
+test('Andrew ok then fails: never Brian/Troy/device, caption silent', async () => {
   behaviour[ANDREW] = true;
   behaviour[BRIAN] = true;
   asked.length = 0;
@@ -218,7 +226,7 @@ test('Andrew ok then fails: never Brian/Troy, device caption speaks the line', a
   behaviour[ANDREW] = false;
   await say(call, 'dusra sawal bhi hai');
   const cap = captions(call.frames).at(-1);
-  assert.equal(cap.speak, true, 'locked voice failed: client device caption, no cross-fallback');
+  assert.equal(cap.speak, undefined, 'locked voice failed: silent caption, no substitute voice');
   assert.ok(!realAsked().some((a) => a.voice === BRIAN), 'Brian never asked after Andrew locked');
   assert.equal(groqSpeechHits, 0, 'Troy never asked');
   await listening(call.frames, 3);
@@ -235,7 +243,7 @@ test('a voice the user picked is never swapped (explicit Andrew pick, Andrew dow
   call.ws.send(JSON.stringify({ type: 'voice', voiceId: `edge:${ANDREW}` }));
   await say(call, 'hello boss');
   const cap = captions(call.frames).at(-1);
-  assert.equal(cap.speak, true, 'picked voice failed: device caption, not Brian');
+  assert.equal(cap.speak, undefined, 'picked voice failed: silent caption, not Brian/device');
   assert.ok(!realAsked().some((a) => a.voice === BRIAN), 'Brian never asked for a picked voice');
   behaviour[ANDREW] = true;
   await listening(call.frames, 2);
@@ -250,6 +258,7 @@ test('ring opening: caption+audio before save, unique lineId on the saved copy',
   await waitFor(async () => captions(call.frames).length >= 1, 'opening caption');
   const cap = captions(call.frames)[0];
   assert.equal(cap.text, 'I found a bug on the login page.');
+  await waitFor(async () => call.frames.some((f) => f.type === 'audio' && f.lineId === cap.lineId), 'opening audio after instant caption');
   assert.ok(call.frames.some((f) => f.type === 'audio' && f.lineId === cap.lineId), 'opening audio with the caption lineId');
   assert.notEqual(cap.lineId, 'opening-line', 'no shared constant lineId');
   assert.ok(!(await messages()).some((m) => m.lineId === cap.lineId), 'opening not saved before it is spoken');

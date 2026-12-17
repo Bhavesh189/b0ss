@@ -1039,6 +1039,7 @@ export function attachVoiceServer(httpServer) {
       if (spokenLines.length > 4) spokenLines.shift();
       let sentAudio = false;
       let captionSent = false; // edge path sends it before TTS (instant reply); never twice
+      let expectPlayback = false; // audio sent, or device caption the client will speak+ack
       let ttsPath = null; // { provider, voice } of the voice that spoke this line (logged below, no text)
       try {
         // The turn's voice, decided ONCE by the caller (respond() pins it
@@ -1117,6 +1118,7 @@ export function attachVoiceServer(httpServer) {
             if (!captionSent) send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !restChunks.length, lineId: lineUid });
             sentAudio = true;
+          expectPlayback = true;
             ttsPath = { provider: 'edge', voice: audio.voice || edge };
             notifySent();
             // The rest, sentence by sentence, each sent as soon as it is
@@ -1143,6 +1145,7 @@ export function attachVoiceServer(httpServer) {
           send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
           send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
           sentAudio = true;
+          expectPlayback = true;
           notifySent();
           ttsPath = { provider: v.split(':')[0], voice: v };
         } else if (!groqSpoke && serverTtsConfigured() && !String(voiceId ?? '').startsWith('device:') && say) {
@@ -1156,6 +1159,7 @@ export function attachVoiceServer(httpServer) {
             send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
             send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
             sentAudio = true;
+          expectPlayback = true;
             notifySent();
             ttsPath = { provider: 'server-tts', voice: config.TTS_VOICE };
           }
@@ -1179,6 +1183,7 @@ export function attachVoiceServer(httpServer) {
           ttsPath = { provider: 'none', voice: null };
         } else {
           send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });
+          expectPlayback = true;
           ttsPath = { provider: 'browser', voice: null };
         }
         notifySent();
@@ -1187,7 +1192,10 @@ export function attachVoiceServer(httpServer) {
       // live probe greps the api log for the groq-tts path.
       if (ttsPath) logger.info({ provider: ttsPath.provider, voice: ttsPath.voice, callId }, 'call tts path');
       notifySent();
-      if (!playbackAcks) return { interrupted: false, sent };
+      // Nothing will play (fixed server voice failed, caption shown
+      // silently): do not sit out the playback safety timeout
+      // (estimate*2+4s of dead air before listening again).
+      if (!playbackAcks || !expectPlayback) return { interrupted: false, sent };
       // Wait for the client to say it finished (or a generous safety
       // timeout). Several speak() calls of one line (first chunk, then the
       // rest, synthesized while the first plays) share one playback: the
