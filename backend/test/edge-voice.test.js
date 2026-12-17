@@ -150,7 +150,7 @@ async function callOpening(token, userId, chatId, update) {
   return frames;
 }
 
-test('on a call: Andrew audio by default; sidecar down -> caption with speak:true (client voice), same rules', async () => {
+test('on a call: Andrew audio by default; sidecar down -> caption WITHOUT speak (one fixed voice, no browser substitute)', async () => {
   config.EDGE_TTS_URL = sidecarUrl;
   const u = await signup('Call Voice');
   await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
@@ -169,9 +169,8 @@ test('on a call: Andrew audio by default; sidecar down -> caption with speak:tru
   frames = await callOpening(u.token, u.user.id, chatId, 'B0SS again, 2026.');
   assert.ok(!frames.some((f) => f.type === 'audio'), 'no server audio');
   const fallback = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
-  assert.equal(fallback.speak, true, 'the client speaks it with its own voice');
+  assert.equal(fallback.speak, undefined, 'browser voice never substitutes the fixed server voice');
   assert.equal(fallback.text, 'B0SS again, 2026.');
-  assert.equal(fallback.say, 'Boss again, 2 zero 26.');
   mode = 'ok';
 
   // A device voice the user picked wins: no server audio
@@ -256,7 +255,7 @@ test('on a call: a slow Edge failure (502 after 6 s) still retries and plays And
   mode = 'ok';
 });
 
-test('on a call: the reply warms the voice again seconds after call start', async () => {
+test('on a call: user speaking warms the voice again seconds after call start', async () => {
   config.EDGE_TTS_URL = sidecarUrl;
   const u = await signup('Call Voice Rewarm');
   await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
@@ -283,13 +282,15 @@ test('on a call: the reply warms the voice again seconds after call start', asyn
   const openDeadline = Date.now() + 20000;
   while (!frames.some((f) => f.type === 'caption' && f.role === 'assistant') && Date.now() < openDeadline) await new Promise((r) => setTimeout(r, 100));
   const captionsBefore = frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length;
+  ws.send(JSON.stringify({ type: 'user_speaking' }));
+  await new Promise((r) => setTimeout(r, 200));
   ws.send(JSON.stringify({ type: 'text', text: 'hello there' }));
   const deadline = Date.now() + 20000;
   while (frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length <= captionsBefore && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
   await new Promise((r) => setTimeout(r, 300));
   ws.close();
   assert.ok(frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length > captionsBefore, 'assistant replied to the turn');
-  assert.ok(warmups.length >= 2, `call-start warm-up + reply warm-up (got ${warmups.length})`);
+  assert.ok(warmups.length >= 2, `call-start warm-up + user-speaking warm-up (got ${warmups.length})`);
   mode = 'ok';
 });
 

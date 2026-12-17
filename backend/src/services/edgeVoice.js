@@ -35,7 +35,7 @@ export function setEdgeFetch(fn) {
   fetchImpl = fn ?? ((...args) => fetch(...args));
 }
 
-export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS } = {}) {
+export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, signal = null } = {}) {
   if (!edgeConfigured()) return null;
   const say = pronounce(String(text ?? ''), lang).slice(0, 3000);
   if (!say.trim()) return null;
@@ -47,7 +47,7 @@ export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = '
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: say, voice }),
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
     });
     clearTimeout(firstByte);
     if (!res?.ok) {
@@ -72,53 +72,44 @@ export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = '
 }
 
 /**
- * Speak with the default voice, one voice per call (Bhavesh, 2026-12-07:
- * his fixed voice is Andrew Multilingual; the voice kept changing every
- * turn). The old parallel hedge race is gone: Andrew is tried ALONE with
- * the full timeout; only on a hard failure (null / 502 / timeout / empty)
- * is Brian tried ONCE, sequentially. The fallback is sticky PER CALL via
- * `callState` ({ voice: null } held by the caller for one call): once a
- * voice has spoken for a call, that call stays on it; Andrew is retried
- * only on the next call. There is no global hold window any more — the
- * old 10-minute fallbackUntil flipped the order back and forth and made
- * the voice oscillate. EDGE_TTS_HEDGE_MS is deprecated and ignored.
+ * Speak with ONE fixed voice, always (Bhavesh, 2026-12-17: "har baar
+ * awaaz change ho ja rahi hai"). Live logs proved why: Microsoft's Edge
+ * service intermittently closes the connection before audio (1006), the
+ * old code then fell back to Brian (locked for that call, Andrew again
+ * next call) or to the browser device voice mid-call — three different
+ * voices across calls/turns. Groq TTS cannot replace it: terms not
+ * accepted (400 model_terms_required, verified live 2026-12-17) and it
+ * speaks English/Arabic only, no Hindi.
  *
- * Only the platform default voice falls back; a voice the user picked
- * themselves is never swapped. Returns { buffer, mimeType, voice } or null.
+ * So: no other voice is EVER substituted. Instead the SAME voice is
+ * hedged — a second identical request starts if the first has not
+ * produced audio in 1.2 s, a third after 3.5 s; first success wins and
+ * the losers are aborted. Warm Edge answers in ~1 s; a cold/1006 attempt
+ * took 12-17 s live, so hedging the same voice cuts both the voice
+ * flips and the worst latency. EDGE_TTS_FALLBACK_VOICE is ignored.
  */
 export const EDGE_FALLBACK_HOLD_MS = 10 * 60 * 1000; // kept for compat; no longer used
-/** @deprecated The global fallback hold is gone (per-call stickiness replaced it). Always false. */
+/** @deprecated No fallback voice exists any more. */
 export function resetEdgeFallback() {}
-/** @deprecated The global fallback hold is gone. Always false. */
+/** @deprecated No fallback voice exists any more. Always false. */
 export const edgeFallbackActive = () => false;
 
-export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true } = {}) {
-  const primary = config.EDGE_TTS_VOICE;
-  const backup = config.EDGE_TTS_FALLBACK_VOICE;
-  // A voice the user picked is never swapped (allowFallback:false — even
-  // when the pick IS Andrew), and a call already locked to one voice stays
-  // on it: a later failure of the locked voice returns null (the client
-  // device caption speaks that line), never a cross-fallback to the other
-  // server voice mid-call.
-  if (!allowFallback || voice !== primary || !backup || backup === primary) {
-    const audio = await edgeSpeech(text, { voice, lang, timeoutMs });
-    return audio ? { ...audio, voice } : null;
-  }
-  if (callState?.voice) {
-    const audio = await edgeSpeech(text, { voice: callState.voice, lang, timeoutMs });
-    return audio ? { ...audio, voice: callState.voice } : null;
-  }
-  // Andrew alone, full timeout. Only a hard failure tries Brian once.
-  const first = await edgeSpeech(text, { voice: primary, lang, timeoutMs });
-  if (first) {
-    if (callState) callState.voice = primary;
-    return { ...first, voice: primary };
-  }
-  const second = await edgeSpeech(text, { voice: backup, lang, timeoutMs });
-  if (second) {
-    if (callState) callState.voice = backup;
-    logger.info({ primary, backup }, 'edge tts: default voice failed, backup voice spoke (locked for this call)');
-    return { ...second, voice: backup };
-  }
-  return null;
+export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true, hedgeDelaysMs = [0, 1200, 3500] } = {}) {
+  void allowFallback; // kept for caller compat; nothing ever falls back
+  if (callState) callState.voice = voice; // one voice, every call, every turn
+  const controllers = hedgeDelaysMs.map(() => new AbortController());
+  const attempts = hedgeDelaysMs.map((delay, i) => new Promise((resolve) => {
+    const timer = setTimeout(async () => {
+      const audio = await edgeSpeech(text, { voice, lang, timeoutMs, signal: controllers[i].signal }).catch(() => null);
+      resolve(audio ? { ...audio, voice } : null);
+    }, delay);
+    controllers[i].signal.addEventListener('abort', () => { clearTimeout(timer); resolve(null); }, { once: true });
+  }));
+  // First success wins; only when every attempt failed is it null.
+  const winner = await new Promise((resolve) => {
+    let pending = attempts.length;
+    for (const a of attempts) a.then((r) => { if (r) resolve(r); else if (--pending === 0) resolve(null); });
+  });
+  for (const c of controllers) c.abort();
+  return winner;
 }

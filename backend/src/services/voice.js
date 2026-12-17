@@ -923,6 +923,9 @@ export function attachVoiceServer(httpServer) {
       }
       if (msg.type === 'user_speaking') {
         // Speech in progress (not finished yet): it is not silence.
+        // Warm the voice NOW, while the user is still talking, so the
+        // reply lands on a warm connection (gap-throttled).
+        warmEdgeVoice({ minGapMs: 8_000 });
         idle?.userSpoke();
         if (!busy && !speaking) idle?.pause();
         return;
@@ -1061,7 +1064,7 @@ export function attachVoiceServer(httpServer) {
           // An explicitly picked Edge voice (even Andrew himself) is never
           // swapped for Brian; only the platform default may fall back.
           const userPickedEdge = String(effVoiceId ?? '').startsWith(EDGE_VOICE_PREFIX);
-          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 15000), callState: callEdgeState, allowFallback: !userPickedEdge });
+          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 12000), callState: callEdgeState, allowFallback: !userPickedEdge });
           if (!audio && !stale() && Date.now() - startedAt < 12000) {
             // The Edge service sometimes closes the connection before any
             // audio (close 1006, live 2026-12-07): a fresh connection
@@ -1128,9 +1131,21 @@ export function attachVoiceServer(httpServer) {
       if (!sentAudio) {
         if (stale()) return bail();
         sent = true;
-        audioFallbacks += 1; // no server audio for this line: the client speaks the caption
-        send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });
-        ttsPath = { provider: 'browser', voice: null };
+        audioFallbacks += 1;
+        // ONE fixed voice (Bhavesh 2026-12-17): when the server voice is
+        // configured but every same-voice attempt failed, the caption is
+        // shown WITHOUT speak:true — the browser device voice must never
+        // substitute a different voice mid-call. Only when no server TTS
+        // is configured at all (or the user picked a device voice) does
+        // the client speak the caption itself.
+        const serverVoiceExpected = edgeConfigured() && !String(voiceId ?? '').startsWith('device:');
+        if (serverVoiceExpected) {
+          send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
+          ttsPath = { provider: 'none', voice: null };
+        } else {
+          send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });
+          ttsPath = { provider: 'browser', voice: null };
+        }
         notifySent();
       }
       // Which voice spoke this line (provider + voice, never the text): the
@@ -1444,7 +1459,7 @@ export function attachVoiceServer(httpServer) {
       // and the 15 s gap used to skip this warm-up, so the first reply
       // went out cold and Microsoft closed the connection (live,
       // 2026-12-07, call_Vaw70d-ciu5HbvVk turn 1).
-      warmEdgeVoice({ minGapMs: 0 });
+      warmEdgeVoice({ minGapMs: 45_000 });
       // Stream the reply and speak its first sentence as soon as it exists,
       // while the model is still writing the rest: first audio in ~1 s of
       // model time instead of after the whole reply.
