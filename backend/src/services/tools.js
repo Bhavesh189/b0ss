@@ -330,7 +330,7 @@ const WORKER_BASE_TOOLS = [
 export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
   recon: [...WORKER_BASE_TOOLS,
     'dns_lookup', 'subdomain_enum', 'http_probe', 'tls_check', 'http_fetch', 'port_scan',
-    'analyze_js', 'github_recon', 'wayback_urls', 'discover_params', 'web_search'],
+    'analyze_js', 'github_recon', 'wayback_urls', 'discover_params', 'web_search', 'run_command'],
   auth: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'differential_test', 'browser_open',
     'analyze_js', 'discover_params'],
@@ -343,10 +343,10 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'http_fetch', 'http_probe', 'tls_check', 'dns_lookup', 'browser_open'],
   cloud: [...WORKER_BASE_TOOLS,
     'dns_lookup', 'subdomain_enum', 'http_probe', 'http_fetch', 'tls_check', 'port_scan',
-    'wayback_urls', 'github_recon', 'analyze_js'],
+    'wayback_urls', 'github_recon', 'analyze_js', 'run_command'],
   api: [...WORKER_BASE_TOOLS,
     'http_fetch', 'differential_test', 'discover_params', 'analyze_js',
-    'browser_open', 'http_probe'],
+    'browser_open', 'http_probe', 'run_command'],
   general: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open', 'port_scan',
     'analyze_js', 'discover_params', 'differential_test', 'wayback_urls'],
@@ -367,7 +367,7 @@ export function workerToolAllowlist({ family = 'general', kind = null } = {}) {
   if (kind === 'coverage') {
     // Coverage playbooks span families (e.g. subdomain-takeover needs
     // specialized recon tools whatever lane the intent landed in).
-    for (const t of ['dns_lookup', 'subdomain_enum', 'port_scan', 'tls_check', 'http_probe']) tools.add(t);
+    for (const t of ['dns_lookup', 'subdomain_enum', 'port_scan', 'tls_check', 'http_probe', 'run_command']) tools.add(t);
   }
   if (kind === 'chain') { tools.add('chain_leads'); tools.add('propose_chain'); tools.add('link_findings'); }
   if (kind === 'recon-widen' || kind === 'browse-first') {

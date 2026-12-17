@@ -176,7 +176,40 @@ export function validateSandboxArgs(command, args = [], opts = {}) {
   if (!installedOk && !scriptOk && !SANDBOX_ALLOWED_BINARIES.includes(command)) {
     return { ok: false, error: `Not a sandboxed tool: ${command}. Use one of: ${SANDBOX_ALLOWED_BINARIES.join(', ')}.` };
   }
-  return validateSandboxArgList(args);
+  const list = validateSandboxArgList(args);
+  if (!list.ok) return list;
+  return validateScannerRate(command, args);
+}
+
+/** Noise caps per scanner binary: one run_command must not fire thousands
+ * of requests at an LLM-chosen rate past the governor. Caps are code, not
+ * playbook prose; over-cap values are refused with the allowed maximum. */
+export const SCANNER_RATE_CAPS = Object.freeze({
+  ffuf: { '-rate': 10, '-t': 10, '-p': null },
+  nuclei: { '-rl': 10, '-rate-limit': 10, '-c': 10, '-concurrency': 10, '-bs': 10, '-bulk-size': 10 },
+  katana: { '-rl': 10, '-rate-limit': 10, '-c': 10, '-concurrency': 10, '-p': 5, '-parallelism': 5 },
+  httpx: { '-rl': 10, '-rate-limit': 10, '-t': 10, '-threads': 10 },
+  dalfox: { '--worker': 5 },
+  subfinder: { '-t': 10 },
+  nmap: { '--max-rate': 50, '--min-rate': 0 },
+});
+
+export function validateScannerRate(command, args = []) {
+  const caps = SCANNER_RATE_CAPS[command];
+  if (!caps) return { ok: true };
+  for (let i = 0; i < args.length; i += 1) {
+    const a = String(args[i]);
+    const [flag, inline] = a.includes('=') ? a.split(/=(.*)/s).slice(0, 2) : [a, null];
+    if (!(flag in caps)) continue;
+    const cap = caps[flag];
+    if (cap == null) continue;
+    const raw = inline ?? args[i + 1];
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n > cap) {
+      return { ok: false, error: `Refused ${command} ${flag} ${raw ?? ''}: noise cap is ${cap} (governor-safe rate). Use ${flag} ${cap} or lower.` };
+    }
+  }
+  return { ok: true };
 }
 
 function validateSandboxArgList(args = []) {
