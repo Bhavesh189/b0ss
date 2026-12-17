@@ -120,6 +120,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let audioFailed = false; // this line's server audio could not play: the device voice speaks it, later audio frames for the line are ignored
       let audioFailedLineId = null; // the line that failed: only its audio is ignored, the next line plays
       let lastAudioLineId = null;
+      let audioStream = null; // { lineId, session } streamed first chunk in flight
       const deadLineIds = new Set(); // barged-in lines: later parts never play again // the line whose part 0 started speaking last (a later part 0 for it is a continuation, not a new line)
       const spokenLineTexts = new Map(); // lineId -> caption texts already spoken by the device voice: a re-sent caption never speaks twice, but the rest of a line (a different caption, same lineId) still speaks
       const deviceLineChars = new Map(); // lineId -> chars of the line already handed to the device voice (boundary offset for the rest)
@@ -131,6 +132,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let lastSpokeEndedAt = -Infinity; // when B0SS last stopped talking (echo trim)
       let segmentStartAt = null; // VAD: when the current utterance started
       let serverListeningShown = false; // server STT: the "listening…" bubble is up
+      let specPaused = false; // speculative endpointing: recorder paused at first quiet pause
       let discardRecording = false; // server STT: dropping a recording that held B0SS's voice
       let modelStarting = false; // on-device VAD is starting (never two at once)
       let liveWords = null; // server STT: a display-only browser recogniser for the live bubble
@@ -161,7 +163,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
               audioFailed = false; // a new line: its audio is tried again
               audioFailedLineId = null;
             }
-            if (audioFailed || deadLineIds.has(lineId)) return; // failed/interrupted line: never resurrect
+            if (audioFailed || deadLineIds.has(lineId)) {
+              if (audioStream?.lineId === lineId) { audioStream.session.abort(); audioStream = null; }
+              return; // failed/interrupted line: never resurrect
+            }
             if (isFirst && lineId !== lastAudioLineId) {
               const { text, lineId: awaited } = awaitingAudio ?? {};
               awaitingAudio = null;
@@ -170,9 +175,24 @@ export function createCallApi(http, { voiceSocketUrl }) {
               // Server audio has no word events: the typewriter estimates from now
               onEvent({ type: 'speech', state: 'progress', text: text ?? '', boundary: 'start', charIndex: 0, charLength: 0, lineId: awaited ?? lineId });
             }
+            if (message.stream) {
+              // Streamed first chunk: bytes play as they arrive (MSE) or
+              // are joined and played whole where MSE is unavailable.
+              if (!audioStream || audioStream.lineId !== lineId) {
+                audioStream = { lineId, session: player.enqueueStream(lineId, message.mimeType) };
+              }
+              if (message.data) audioStream.session.append(message.data);
+              if (message.streamEnd) {
+                audioStream.session.end();
+                audioStream = null;
+                if (isLast) endAudioLineWhenPlayed();
+              }
+              return;
+            }
             player.enqueue(message.data, message.mimeType, lineId);
             if (isLast) endAudioLineWhenPlayed();
           } else if (message.type === 'audio_end') {
+            if (audioStream) { audioStream.session.end(); audioStream = null; }
             endAudioLineWhenPlayed();
           } else if (message.type === 'stt_fallback') {
             // The server's Whisper is down or out of free requests: listen on the device,
@@ -347,6 +367,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       /** The user talks over B0SS: silence it at once and listen. */
       function bargeIn() {
+        if (audioStream) { audioStream.session.abort(); audioStream = null; }
         if (speaking?.lineId) deadLineIds.add(speaking.lineId);
         if (!speaking) { socket.send({ type: 'barge_in' }); return; }
         player.stop();
@@ -580,7 +601,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         const liveLang = heardLang || null;
         liveText = { finals: '', interim: '' }; // the next turn's live words start fresh
         liveWords?.restart(); // late words of this turn never start a second bubble
-        if (!recorder || recorder.state !== 'recording') return;
+        if (!recorder || recorder.state === 'inactive') return; // 'paused' = speculative snapshot, stop() still closes it
         const uid = newUid();
         const rec = recorder;
         rec.onstop = () => {
@@ -634,7 +655,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
           // Server STT: tell the server the user finished, so it transcribes the whole turn
           if (listenMode === 'server' && !muted && !speaking) {
             const now = Date.now();
-            if (endOfTurn.update(level, now)) endServerTurn();
+            // Speculative endpointing: long utterance + first quiet pause —
+            // pause the recorder (snapshot stops growing) and let the server
+            // transcribe while the real endpoint wait runs. Loud again =
+            // he resumed: cancel the snapshot and keep recording.
+            if (specPaused && level > 0.035) {
+              specPaused = false;
+              socket.send({ type: 'spec_cancel' });
+              if (recorder?.state === 'paused') recorder.resume();
+            } else if (!specPaused && endOfTurn.speculative(now) && recorder?.state === 'recording') {
+              specPaused = true;
+              const live = `${liveText.finals} ${liveText.interim}`.trim().slice(0, 2000);
+              socket.send({ type: 'spec_eot', ...(recorder.mimeType && { mimeType: recorder.mimeType }), ...(live && { live, liveLang: heardLang || null }) });
+              recorder.pause();
+            }
+            if (endOfTurn.update(level, now)) { specPaused = false; endServerTurn(); }
             // The server writes the words after the turn: a "listening…" bubble meanwhile
             else if (!serverListeningShown && !liveText.finals && !liveText.interim && endOfTurn.isTalking(now)) {
               serverListeningShown = true;

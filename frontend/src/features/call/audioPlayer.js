@@ -12,7 +12,27 @@
 // the ms of that line's audio heard so far (finished chunks + the chunk
 // playing now), so the call screen's typewriter follows the audio that is
 // actually playing instead of a wall-clock guess.
-export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed } = {}) {
+const b64ToBytes = (b64) => {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+};
+const bytesToB64 = (bytes) => {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+/** MSE can play MP3 as it arrives on this browser (Chrome/Android, Safari 17+ managed). */
+export function streamPlaybackSupported(MediaSourceImpl = globalThis.MediaSource ?? globalThis.ManagedMediaSource) {
+  try {
+    return Boolean(MediaSourceImpl?.isTypeSupported?.('audio/mpeg'));
+  } catch {
+    return false;
+  }
+}
+
+export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed, MediaSourceImpl = globalThis.MediaSource ?? globalThis.ManagedMediaSource, createObjectUrl = globalThis.URL?.createObjectURL?.bind(globalThis.URL) } = {}) {
   const queue = [];
   let current = null;
   let currentLineId = null;
@@ -25,11 +45,14 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed }
   /** Ms of this line heard so far (finished chunks + the one playing now). */
   const positionMs = (lineId) => (completedMs.get(lineId) ?? 0) + (currentLineId === lineId && current ? currentMs(current) : 0);
 
+  let currentItem = null;
   const playNext = () => {
     if (current || queue.length === 0) return;
     const item = queue.shift();
+    if (item.aborted) return playNext();
     const el = new AudioImpl(item.src);
     current = el;
+    currentItem = item;
     currentLineId = item.lineId ?? null;
     el.muted = muted;
     if (sinkId && el.setSinkId) el.setSinkId(sinkId).catch(() => {});
@@ -37,6 +60,7 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed }
       if (current !== el) return; // already failed / stopped
       completedMs.set(currentLineId, (completedMs.get(currentLineId) ?? 0) + durationMs(el));
       current = null;
+      currentItem = null;
       currentLineId = null;
       playNext();
       notifyIdle();
@@ -45,11 +69,63 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed }
       if (current !== el) return;
       failCurrent('audio_error');
     };
+    if (item.stream) {
+      item.el = el;
+      if (item.useMse) {
+        // Play MP3 bytes as they arrive: first sound at first byte, not
+        // after the whole chunk downloaded.
+        try {
+          const ms = new MediaSourceImpl();
+          item.mediaSource = ms;
+          el.src = createObjectUrl(ms);
+          ms.addEventListener('sourceopen', () => {
+            try {
+              item.sourceBuffer = ms.addSourceBuffer(item.mimeType);
+              item.sourceBuffer.addEventListener('updateend', () => drainStream(item));
+              drainStream(item);
+            } catch {
+              if (current === el) failCurrent('audio_error');
+            }
+          }, { once: true });
+        } catch {
+          item.useMse = false; // fall through to buffered playback on end()
+        }
+      }
+      if (item.useMse) {
+        const played = el.play();
+        played?.catch?.(() => {
+          if (current !== el) return;
+          failCurrent('play_rejected');
+        });
+        return;
+      }
+      if (!item.ended) return; // buffered fallback: play the joined chunk on end()
+      el.src = item.joinedSrc();
+    }
     const played = el.play();
     played?.catch?.(() => {
       if (current !== el) return;
       failCurrent('play_rejected');
     });
+  };
+
+  const drainStream = (item) => {
+    const sb = item.sourceBuffer;
+    if (!sb || sb.updating) return;
+    const next = item.pending.shift();
+    if (next) {
+      try {
+        sb.appendBuffer(next);
+      } catch {
+        if (currentItem === item) failCurrent('audio_error');
+      }
+      return;
+    }
+    if (item.ended && item.mediaSource?.readyState === 'open') {
+      try {
+        item.mediaSource.endOfStream();
+      } catch { /* already ended */ }
+    }
   };
 
   // Drop the failed chunk: the failure callback runs first, so the caller
@@ -58,6 +134,7 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed }
     const lineId = currentLineId;
     const playedMs = positionMs(lineId);
     current = null;
+    currentItem = null;
     currentLineId = null;
     onPlayFailed?.(reason, { lineId, playedMs });
     playNext();
@@ -83,6 +160,57 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed }
       queue.push({ src: `data:${mimeType};base64,${base64}`, lineId });
       playNext();
     },
+    /**
+     * One streamed chunk: append(base64) as frames arrive, end() at
+     * streamEnd, abort() when the line dies. With MSE the audio plays
+     * while it downloads; without it the frames are joined and played
+     * whole on end() (the pre-streaming behaviour).
+     */
+    enqueueStream(lineId = null, mimeType = 'audio/mpeg') {
+      const item = {
+        stream: true, lineId, mimeType, pending: [], buffered: [], ended: false, aborted: false,
+        useMse: streamPlaybackSupported(MediaSourceImpl) && Boolean(createObjectUrl),
+        el: null, mediaSource: null, sourceBuffer: null,
+        joinedSrc() {
+          const total = this.buffered.reduce((n, c) => n + c.length, 0);
+          const all = new Uint8Array(total);
+          let at = 0;
+          for (const c of this.buffered) { all.set(c, at); at += c.length; }
+          return `data:${mimeType};base64,${bytesToB64(all)}`;
+        },
+      };
+      queue.push(item);
+      playNext();
+      return {
+        append(base64) {
+          if (item.aborted || item.ended || !base64) return;
+          const bytes = b64ToBytes(base64);
+          if (item.useMse) {
+            item.pending.push(bytes);
+            drainStream(item);
+          } else item.buffered.push(bytes);
+        },
+        end() {
+          if (item.aborted || item.ended) return;
+          item.ended = true;
+          if (item.useMse) {
+            drainStream(item);
+          } else if (currentItem === item && item.el) {
+            item.el.src = item.joinedSrc();
+            const played = item.el.play();
+            played?.catch?.(() => {
+              if (current === item.el) failCurrent('play_rejected');
+            });
+          }
+          // Still queued behind an earlier chunk: playNext plays it whole.
+        },
+        abort() {
+          item.aborted = true;
+          item.pending.length = 0;
+          item.buffered.length = 0;
+        },
+      };
+    },
     setMuted(value) {
       muted = value;
       if (current) current.muted = value;
@@ -95,6 +223,7 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed }
       queue.length = 0;
       current?.pause();
       current = null;
+      currentItem = null;
       currentLineId = null;
       completedMs.clear();
       notifyIdle();

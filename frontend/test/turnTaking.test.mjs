@@ -79,3 +79,20 @@ test('createEndOfTurnDetector: fires once after speech then silence, never mid-s
   assert.equal(feed(0.2, 100), 0, 'a tiny blip...');
   assert.equal(feed(0.001, 1200), 0, '...is not a turn');
 });
+
+test('speculative endpointing: long utterance + 350ms quiet fires once, short never', async () => {
+  const { createEndOfTurnDetector } = await import('../src/features/call/turnTaking.js');
+  const d = createEndOfTurnDetector({ minLevel: 0.03, silenceMs: 800, minSpeechMs: 250 });
+  let now = 0;
+  const feed = (level, ms) => { for (let t = 0; t < ms; t += 50) { now += 50; d.update(level, now); } };
+  feed(0.2, 600); // short utterance
+  feed(0.001, 400);
+  assert.equal(d.speculative(now), false, 'short utterance: no speculation');
+  feed(0.2, 1600); // now a long utterance (speechStart kept)
+  assert.equal(d.speculative(now), false, 'still talking');
+  feed(0.001, 300);
+  assert.equal(d.speculative(now), false, 'quiet not long enough yet');
+  feed(0.001, 100);
+  assert.equal(d.speculative(now), true, 'fires at the first real pause');
+  assert.equal(d.speculative(now), false, 'once per utterance');
+});

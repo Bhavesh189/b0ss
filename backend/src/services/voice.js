@@ -11,7 +11,7 @@
  */
 import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
-import { edgeConfigured, edgeSpeech, edgeSpeechHedged, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
+import { edgeConfigured, edgeSpeech, edgeSpeechHedgedStream, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -663,6 +663,7 @@ export function attachVoiceServer(httpServer) {
     let busy = false;
     let audioBuf = [];
     let audioBytes = 0;
+    let specStt = null; // speculative transcription { bytes, promise } started at first quiet pause
     // Call observability (a silent call must be diagnosable afterwards):
     // server audio actually sent, times the client had to speak the caption
     // itself, and playback failures the client reported.
@@ -895,6 +896,25 @@ export function attachVoiceServer(httpServer) {
         await onUserText(msg.text, { uid: typeof msg.uid === 'string' ? msg.uid.slice(0, 64) : null });
         return;
       }
+      if (msg.type === 'spec_eot') {
+        // Speculative endpointing: the client paused the recorder at the
+        // first quiet pause of a long utterance. Transcribe the snapshot
+        // NOW; if the real eot arrives with the same byte count, Whisper's
+        // wait is already paid. Resuming speech sends spec_cancel.
+        if (muted || !sttConfigured() || !audioBuf.length || specStt) return;
+        const chunk = Buffer.concat(audioBuf);
+        const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
+        const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
+        specStt = {
+          bytes: chunk.length,
+          promise: transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang, mimeType: typeof msg.mimeType === 'string' ? msg.mimeType.slice(0, 80) : null }).catch(() => null),
+        };
+        return;
+      }
+      if (msg.type === 'spec_cancel') {
+        specStt = null; // user resumed: snapshot is stale, discard
+        return;
+      }
       if (msg.type === 'eot') {
         // The user finished speaking: transcribe the whole utterance, then answer.
         const uid = typeof msg.uid === 'string' ? msg.uid.slice(0, 64) : null;
@@ -913,7 +933,13 @@ export function attachVoiceServer(httpServer) {
         briefPrefetch = reportsBrief(authed.userId).catch(() => '');
         const live = typeof msg.live === 'string' ? msg.live.slice(0, 2000) : '';
         const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
-        const heard = await transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang, mimeType: typeof msg.mimeType === 'string' ? msg.mimeType.slice(0, 80) : null }).catch(() => null);
+        // Speculative snapshot with the same byte count = same audio:
+        // its transcription has been running since the first pause.
+        const spec = specStt;
+        specStt = null;
+        const heard = spec && spec.bytes === chunk.length
+          ? await spec.promise
+          : await transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang, mimeType: typeof msg.mimeType === 'string' ? msg.mimeType.slice(0, 80) : null }).catch(() => null);
         // Whisper's text in another language than the live bubble showed: keep the live words
         const heardText = heard?.text || null;
         const text = heardText || live ? pickFinalText({ final: heardText, live }) : null;
@@ -1105,20 +1131,38 @@ export function attachVoiceServer(httpServer) {
           // voice (Brian) answers instead (Bhavesh, 2026-12-07 16:03 IST).
           // An explicitly picked Edge voice (even Andrew himself) is never
           // swapped for Brian; only the platform default may fall back.
-          const userPickedEdge = String(effVoiceId ?? '').startsWith(EDGE_VOICE_PREFIX);
-          let audio = await edgeSpeechHedged(first, { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), callState: callEdgeState, allowFallback: !userPickedEdge });
+          void String(effVoiceId ?? '').startsWith(EDGE_VOICE_PREFIX); // user-picked Edge voice: same fixed-voice path, never swapped
+          // Streaming passthrough (2026-12-17 latency): MP3 bytes are
+          // forwarded as the sidecar produces them, so playback starts at
+          // first byte instead of after the whole first chunk downloaded.
+          // Same hedged fixed voice; frames carry stream+seq, a final
+          // streamEnd frame closes part 0. Clients without MSE buffer the
+          // frames and play the joined chunk (old behaviour).
+          let streamSeq = 0;
+          let streamStarted = false;
+          const audio = await edgeSpeechHedgedStream(first, {
+            voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 12000), callState: callEdgeState,
+            onChunk: (chunk) => {
+              if (stale()) return; // superseded mid-stream: stop forwarding
+              if (!streamStarted) {
+                streamStarted = true;
+                sent = true;
+                sentAudio = true;
+                expectPlayback = true;
+                send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid }); // confirms the pending caption
+                notifySent();
+              }
+              audioBytesSent += chunk.length;
+              send({ type: 'audio', stream: true, seq: streamSeq, data: chunk.toString('base64'), mimeType: 'audio/mpeg', part: 0, last: false, lineId: lineUid });
+              streamSeq += 1;
+            },
+          });
           // No second retry round: hedge + circuit breaker bound the wait;
           // a silent caption after ~8 s beats 22 s of dead air.
-          if (stale()) return bail();
-          if (audio) {
-            sent = true;
-            audioBytesSent += audio.buffer.length;
-            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid }); // confirms the pending caption
-            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: !restChunks.length, lineId: lineUid });
-            sentAudio = true;
-          expectPlayback = true;
+          if (audio && streamStarted) {
+            send({ type: 'audio', stream: true, streamEnd: true, seq: streamSeq, data: '', mimeType: 'audio/mpeg', part: 0, last: !restChunks.length, lineId: lineUid });
             ttsPath = { provider: 'edge', voice: audio.voice || edge };
-            notifySent();
+            if (stale()) return bail();
             // The rest, sentence by sentence, each sent as soon as it is
             // synthesized: synthesis of chunk N+1 overlaps playback of
             // chunk N, so a long reply has no silent gap mid-line. Every

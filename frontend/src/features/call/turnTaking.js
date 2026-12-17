@@ -258,9 +258,13 @@ export { pickDeviceVoice } from './voiceChoice.js';
  * {type:'eot'} and the server transcribes the whole utterance at once, so
  * B0SS never answers half a sentence.
  */
+/** Silence after a long utterance at which speculative transcription starts. */
+export const SPECULATIVE_SILENCE_MS = 350;
+
 export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP_MS, minSpeechMs = 250 } = {}) {
   let speechStart = null;
   let lastLoud = null;
+  let specFired = false;
   // Adaptive endpointing: a long utterance is almost certainly a finished
   // thought, so it ends sooner; a very short one ("haan…") may be the start
   // of a sentence, so it gets a little more room. Either way the wait is
@@ -284,7 +288,23 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP
       const spokeLongEnough = lastLoud - speechStart >= minSpeechMs;
       speechStart = null;
       lastLoud = null;
+      specFired = false;
       return spokeLongEnough;
+    },
+    /**
+     * Speculative endpointing: a long utterance (>=1.8 s) quiet for
+     * SPECULATIVE_SILENCE_MS is probably finished — start transcribing the
+     * snapshot now, while the real endpoint wait runs. Fires once per
+     * utterance; if the user resumes, the caller cancels and the snapshot
+     * is discarded server-side. Saves most of the Whisper wait on the
+     * common case (he really had finished).
+     */
+    speculative(now) {
+      if (specFired || speechStart === null || lastLoud === null) return false;
+      if (lastLoud - speechStart < 1800) return false;
+      if (now - lastLoud < SPECULATIVE_SILENCE_MS) return false;
+      specFired = true;
+      return true;
     },
     /** True while the user has been talking long enough to show a "listening" bubble. */
     isTalking(now) {
@@ -293,6 +313,7 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP
     reset() {
       speechStart = null;
       lastLoud = null;
+      specFired = false;
     },
   };
 }

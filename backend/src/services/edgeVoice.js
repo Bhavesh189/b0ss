@@ -125,6 +125,126 @@ export function resetEdgeFallback() {}
 /** @deprecated No fallback voice exists any more. Always false. */
 export const edgeFallbackActive = () => false;
 
+/**
+ * Streaming variant: onChunk(Buffer) fires as MP3 bytes arrive from the
+ * sidecar, so the caller can forward them to the client and playback starts
+ * at first byte instead of after the whole chunk downloaded (the sidecar
+ * already streams; buffering here was pure added silence). Returns
+ * { bytes, firstByteMs, truncated } or null when no audio arrived at all.
+ * A mid-stream stall/failure after real audio returns truncated:true with
+ * what arrived — the client plays the partial line, caption already shown.
+ */
+export async function edgeSpeechStream(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, signal = null, onChunk = null } = {}) {
+  if (!edgeConfigured()) return null;
+  if (Date.now() < edgeOpenUntil) return null;
+  const say = pronounce(String(text ?? ''), lang).slice(0, 3000);
+  if (!say.trim()) return null;
+  const controller = new AbortController();
+  const firstByte = setTimeout(() => controller.abort(), timeoutMs);
+  const total = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs * 2, 8000), 20000));
+  const startedAt = Date.now();
+  let bytes = 0;
+  let firstByteMs = null;
+  try {
+    const res = await fetchImpl(`${config.EDGE_TTS_URL.replace(/\/$/, '')}/speak`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: say, voice }),
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+    });
+    clearTimeout(firstByte);
+    if (!res?.ok || !res.body?.getReader) {
+      logger.debug({ status: res?.status, voice }, 'edge tts stream unavailable');
+      return null;
+    }
+    const reader = res.body.getReader();
+    for (;;) {
+      let stall;
+      const read = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => { stall = setTimeout(() => reject(new Error('edge tts body stall')), 3000); }),
+      ]).finally(() => clearTimeout(stall));
+      if (read.done) break;
+      if (!read.value?.length) continue;
+      if (firstByteMs === null) firstByteMs = Date.now() - startedAt;
+      bytes += read.value.length;
+      onChunk?.(Buffer.from(read.value));
+    }
+    if (bytes < 200) return null;
+    edgeOk();
+    return { bytes, firstByteMs, truncated: false };
+  } catch (err) {
+    if (bytes >= 200) {
+      logger.debug({ err: err?.message, voice, bytes }, 'edge tts stream truncated');
+      return { bytes, firstByteMs, truncated: true };
+    }
+    logger.debug({ err: err?.message, voice, timeoutMs }, 'edge tts stream failed');
+    return null;
+  } finally {
+    clearTimeout(firstByte);
+    clearTimeout(total);
+  }
+}
+
+/**
+ * Hedged streaming, same one fixed voice: attempts start at hedgeDelaysMs,
+ * the first to produce a byte wins and streams through onChunk; losers are
+ * aborted and their buffered bytes discarded, so the client only ever hears
+ * one continuous stream. Returns { bytes, voice, firstByteMs, truncated }
+ * or null when every attempt failed before any audio.
+ */
+export async function edgeSpeechHedgedStream(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, hedgeDelaysMs = [0, 700], onChunk = null } = {}) {
+  if (callState) callState.voice = voice;
+  const attempts = hedgeDelaysMs.map((delay) => {
+    const controller = new AbortController();
+    const state = { controller, buffered: [], won: false, firstByteResolve: null, result: null };
+    state.firstByte = new Promise((resolve) => { state.firstByteResolve = resolve; });
+    state.done = new Promise((resolve) => {
+      state.timer = setTimeout(async () => {
+        const out = await edgeSpeechStream(text, {
+          voice, lang, timeoutMs, signal: controller.signal,
+          onChunk: (chunk) => {
+            if (state.won) onChunk?.(chunk);
+            else {
+              state.buffered.push(chunk);
+              state.bufferedBytes = (state.bufferedBytes ?? 0) + chunk.length;
+              // Win only on real audio (>=200 bytes): a dying attempt's
+              // first tiny bytes must never reach the client.
+              if (state.bufferedBytes >= 200) state.firstByteResolve(true);
+            }
+          },
+        }).catch(() => null);
+        state.result = out;
+        state.firstByteResolve(Boolean(out));
+        resolve(out);
+      }, delay);
+      controller.signal.addEventListener('abort', () => { clearTimeout(state.timer); state.firstByteResolve(false); resolve(null); }, { once: true });
+    });
+    return state;
+  });
+  // Winner = first attempt to produce a byte; all failing = null.
+  const winner = await new Promise((resolve) => {
+    let pending = attempts.length;
+    for (const a of attempts) {
+      a.firstByte.then((ok) => {
+        if (ok && !attempts.some((x) => x.won)) { a.won = true; resolve(a); }
+        else if (!ok && --pending === 0) resolve(null);
+      });
+    }
+  });
+  if (!winner) {
+    for (const a of attempts) a.controller.abort();
+    edgeFailed();
+    return null;
+  }
+  for (const a of attempts) if (a !== winner) a.controller.abort();
+  for (const chunk of winner.buffered) onChunk?.(chunk);
+  winner.buffered = [];
+  const out = await winner.done;
+  if (out) edgeOk(); else edgeFailed();
+  return out ? { ...out, voice } : null;
+}
+
 export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true, hedgeDelaysMs = [0, 700] } = {}) {
   void allowFallback; // kept for caller compat; nothing ever falls back
   if (callState) callState.voice = voice; // one voice, every call, every turn

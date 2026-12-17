@@ -158,3 +158,31 @@ test('play_rejected reports playedMs from the current position', async () => {
   await tick();
   assert.deepEqual(failed, [{ reason: 'play_rejected', lineId: 'line-2', playedMs: 800 }]);
 });
+
+test('stream without MSE: frames join and play whole on end(), in queue order', async () => {
+  FakeAudio.reset();
+  const player = createAudioPlayer({ AudioImpl: FakeAudio, MediaSourceImpl: null, createObjectUrl: null });
+  const session = player.enqueueStream('line-s');
+  session.append(Buffer.from('hello ').toString('base64'));
+  session.append(Buffer.from('world').toString('base64'));
+  assert.equal(FakeAudio.created.length, 1, 'stream item holds its queue slot');
+  session.end();
+  const el = FakeAudio.created[0];
+  assert.equal(el.src, `data:audio/mpeg;base64,${Buffer.from('hello world').toString('base64')}`);
+  const idle = player.whenIdle(1000);
+  el.end();
+  await idle;
+});
+
+test('stream abort: queued stream never plays', async () => {
+  FakeAudio.reset();
+  const player = createAudioPlayer({ AudioImpl: FakeAudio, MediaSourceImpl: null, createObjectUrl: null });
+  player.enqueue('AAA');
+  const session = player.enqueueStream('line-x');
+  session.append(Buffer.from('nope').toString('base64'));
+  session.abort();
+  session.end();
+  FakeAudio.created[0].end();
+  await player.whenIdle(1000);
+  assert.equal(FakeAudio.created.length, 1, 'aborted stream created no element');
+});
