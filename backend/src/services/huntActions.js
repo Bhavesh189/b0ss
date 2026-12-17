@@ -128,7 +128,7 @@ const confirmTokens = new Map(); // tokenHash -> {userId, chatId, action, target
 const tokenHash = (token) => sha256(Buffer.from(String(token), 'utf8'));
 
 /** Issue a single-use confirm token for a destructive action. */
-export async function issueConfirmToken(userId, chatId, { action, targetId = null, adminActor = false } = {}) {
+export async function issueConfirmToken(userId, chatId, { action, targetId = null, adminActor = false, targetUserId = null } = {}) {
   // Owner tokens require owning the hunt; admin tokens are minted only
   // behind the admin route's isAdminUser check (adminActor) and stay
   // bound to the admin's own userId + the target hunt.
@@ -139,6 +139,10 @@ export async function issueConfirmToken(userId, chatId, { action, targetId = nul
   const token = crypto.randomBytes(24).toString('hex');
   confirmTokens.set(tokenHash(token), {
     userId: String(userId), chatId: String(chatId), action,
+    // Admin tokens bind the TARGET user too (Cycle 27): a token minted
+    // for one user's hunt must not discard another user's artefact
+    // that happens to share a chatId.
+    targetUserId: targetUserId ? String(targetUserId) : String(userId),
     targetId: targetId ? String(targetId) : null,
     expiresAt: Date.now() + ACTION_CAPS.confirmTokenTtlMs,
   });
@@ -150,7 +154,7 @@ export async function issueConfirmToken(userId, chatId, { action, targetId = nul
   return { confirmToken: token, action, targetId: targetId ?? null, expiresInSeconds: ACTION_CAPS.confirmTokenTtlMs / 1000 };
 }
 
-function consumeConfirmToken(userId, chatId, { action, targetId = null, confirmToken }) {
+function consumeConfirmToken(userId, chatId, { action, targetId = null, confirmToken, targetUserId = null }) {
   if (!confirmToken) {
     throw errors.conflict(
       'This destructive action needs a confirm token: POST /chats/:id/actions/confirm-token first, then retry with it.',
@@ -162,6 +166,7 @@ function consumeConfirmToken(userId, chatId, { action, targetId = null, confirmT
   confirmTokens.delete(key); // single-use even on mismatch
   if (!record || record.expiresAt < Date.now()
     || record.userId !== String(userId) || record.chatId !== String(chatId)
+    || (record.targetUserId ?? record.userId) !== String(targetUserId ?? userId)
     || record.action !== action
     || (record.targetId ?? null) !== (targetId ? String(targetId) : null)) {
     throw errors.conflict('That confirm token is invalid, expired, or for a different action. Request a fresh one.', 'confirm_invalid');
@@ -469,6 +474,7 @@ export async function recoverArtefact(userId, chatId, artefactId, {
   } else {
     consumeConfirmToken(actorUserId ?? userId, chatId, {
       action: 'recovery-discard', targetId: artefactId, confirmToken,
+      targetUserId: userId,
     });
   }
   const resolved = await getStore().recoverQuarantine(artefact.file, { action });

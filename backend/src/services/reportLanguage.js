@@ -638,6 +638,13 @@ export async function setReportLanguage(userId, relPath, languageInput, {
       );
     }
     assertUserRate(userId, now);
+    // Reserve the paid attempt BEFORE any LLM call (Cycle 27): a
+    // translation that fails preservation after up to 240 chunk calls
+    // still consumed provider spend, so it counts toward both caps —
+    // otherwise untranslatable reports burn tokens unboundedly.
+    state.paidTranslations = (state.paidTranslations ?? 0) + 1;
+    noteUserPaid(userId, now);
+    await userData(userId).files.patch(meta.id, { reportLanguage: state });
 
     const chunks = chunkReportMarkdown(markdown);
     if (chunks.length > REPORT_LANGUAGE_CAPS.maxChunks) {
@@ -692,8 +699,6 @@ export async function setReportLanguage(userId, relPath, languageInput, {
       translatedAt: manifest.translatedAt, translatorVersion: TRANSLATOR_VERSION, stale: false,
     };
     state.active = lang.code;
-    state.paidTranslations = (state.paidTranslations ?? 0) + 1;
-    noteUserPaid(userId, now);
     await persist();
     return finish(siblingPath, { translated: true });
   });

@@ -208,6 +208,10 @@ export function emptyBrowseFirst() {
     status: 'not-required', // pending|in-progress|complete|waived|blocked|not-required|grandfathered
     hosts: {}, // hostKey -> host entry
     hostOrder: [],
+    // Cycle 27: hosts beyond the cap are recorded, never silently
+    // dropped; accounted hosts archive so overflow rotates in.
+    overflowHosts: [], // [{key, asset, assetType}] waiting for a slot
+    archivedHosts: [], // [{key, asset, status}] accounted + rotated out
     userSkip: false,
     budget: {
       minToolPages: BROWSE_CAPS.minToolPages,
@@ -263,6 +267,14 @@ export function ensureBrowseFirst(state) {
   }
   if (!s.budget || typeof s.budget !== 'object') s.budget = emptyBrowseFirst().budget;
   s.userSkip = s.userSkip === true;
+  s.overflowHosts = asArray(s.overflowHosts)
+    .filter((h) => h && h.key && !s.hosts[h.key])
+    .slice(0, 64)
+    .map((h) => ({ key: clean(h.key, 320), asset: clean(h.asset, 300), assetType: clean(h.assetType, 40) || 'url' }));
+  s.archivedHosts = asArray(s.archivedHosts)
+    .filter((h) => h && h.key)
+    .slice(-64)
+    .map((h) => ({ key: clean(h.key, 320), asset: clean(h.asset, 300), status: clean(h.status, 30) || 'complete' }));
   recomputeBrowseStatus(s);
   return s;
 }
@@ -305,6 +317,7 @@ export function ensureBrowseFirstIn(graph, {
     if (state.required && !legacyActivity) {
       addBrowseHosts(state, targets, ts);
     }
+    archiveOverflowAsWaived(state);
     recomputeBrowseStatus(state, ts);
     return state;
   }
@@ -325,6 +338,7 @@ export function ensureBrowseFirstIn(graph, {
   }
   state.required = true;
   addBrowseHosts(state, targets, ts);
+  archiveOverflowAsWaived(state);
   if (!state.hostOrder.length) {
     // Target not known yet: required, waiting for scope. The planner
     // emits no browse intent until a host exists; completion blocks
@@ -336,13 +350,49 @@ export function ensureBrowseFirstIn(graph, {
   return state;
 }
 
+function archiveOverflowAsWaived(state) {
+  if (!state.userSkip) return;
+  for (const h of asArray(state.overflowHosts)) {
+    state.archivedHosts.push({ key: h.key, asset: h.asset, status: 'waived' });
+  }
+  state.archivedHosts = asArray(state.archivedHosts).slice(-64);
+  state.overflowHosts = [];
+}
+
 function addBrowseHosts(state, targets, ts) {
+  state.overflowHosts = asArray(state.overflowHosts);
+  state.archivedHosts = asArray(state.archivedHosts);
+  const archivedKeys = new Set(state.archivedHosts.map((h) => h.key));
+  const wanted = [];
   for (const target of asArray(targets)) {
     const assetType = clean(target?.assetType ?? 'url', 40) || 'url';
     if (!['url', 'wildcard', 'api'].includes(assetType)) continue;
     const parsed = hostKeyForTarget(target);
-    if (!parsed || state.hosts[parsed.key]) continue;
-    if (state.hostOrder.length >= BROWSE_CAPS.hosts) break;
+    if (!parsed || state.hosts[parsed.key] || archivedKeys.has(parsed.key)) continue;
+    if (!wanted.some((w) => w.parsed.key === parsed.key)) wanted.push({ parsed, assetType });
+  }
+  // Rotation: a full window of accounted hosts archives (summary kept)
+  // so overflow hosts enter instead of being silently dropped — the
+  // browse analogue of the frontier rotation (Cycle 15/27).
+  if (wanted.length && state.hostOrder.length >= BROWSE_CAPS.hosts
+    && state.hostOrder.every((k) => browseHostAccounted(state.hosts[k], state.budget))) {
+    for (const key of state.hostOrder) {
+      const host = state.hosts[key];
+      state.archivedHosts.push({ key, asset: host.asset, status: host.status });
+      delete state.hosts[key];
+    }
+    state.archivedHosts = state.archivedHosts.slice(-64);
+    state.hostOrder = [];
+  }
+  for (const { parsed, assetType } of wanted) {
+    if (state.hostOrder.length >= BROWSE_CAPS.hosts) {
+      if (!state.overflowHosts.some((h) => h.key === parsed.key)
+        && state.overflowHosts.length < 64) {
+        state.overflowHosts.push({ key: parsed.key, asset: parsed.identifier, assetType });
+      }
+      continue;
+    }
+    state.overflowHosts = state.overflowHosts.filter((h) => h.key !== parsed.key);
     state.hosts[parsed.key] = emptyHostEntry({
       key: parsed.key,
       asset: parsed.identifier,
@@ -431,7 +481,8 @@ export function recomputeBrowseStatus(state, at = null) {
     if (!['grandfathered', 'not-required'].includes(state.status)) state.status = 'not-required';
   } else if (!hosts.length) {
     state.status = 'pending';
-  } else if (hosts.every((h) => browseHostAccounted(h, state.budget))) {
+  } else if (hosts.every((h) => browseHostAccounted(h, state.budget))
+    && !asArray(state.overflowHosts).length) {
     state.status = hosts.every((h) => h.status === 'waived') ? 'waived'
       : hosts.some((h) => h.status === 'blocked') && !hosts.some((h) => h.status === 'complete')
         ? 'blocked' : 'complete';
@@ -457,13 +508,19 @@ export function browseGate(state) {
     required: s.required === true,
     // No hosts known yet = target unknown; vacuous-scope rules own that
     // case, browse does not trap a hunt before scope exists.
-    accounted: !s.required || hosts.length === 0 || unaccounted.length === 0,
+    // Overflow hosts are unaccounted work: never report accounted
+    // while scope hosts wait outside the browse window.
+    accounted: !s.required
+      || (hosts.length > 0 && unaccounted.length === 0 && asArray(s.overflowHosts).length === 0)
+      || (hosts.length === 0 && asArray(s.overflowHosts).length === 0),
     legacy: s.status === 'grandfathered',
     status: s.status,
     hosts,
     unaccounted,
-    totalHosts: hosts.length,
-    accountedHosts: hosts.length - unaccounted.length,
+    totalHosts: hosts.length + asArray(s.overflowHosts).length + asArray(s.archivedHosts).length,
+    accountedHosts: hosts.length - unaccounted.length + asArray(s.archivedHosts).length,
+    overflowHosts: asArray(s.overflowHosts).length,
+    archivedHosts: asArray(s.archivedHosts).length,
   };
 }
 
@@ -495,6 +552,8 @@ export function browseSummary(state) {
     totalHosts: gate.totalHosts,
     accountedHosts: gate.accountedHosts,
     unaccountedHosts: gate.unaccounted.map((h) => h.key),
+    overflowHosts: gate.overflowHosts ?? 0,
+    archivedHosts: gate.archivedHosts ?? 0,
     toolPages: hosts.reduce((n, h) => n + h.toolPages, 0),
     toolFlows: hosts.reduce((n, h) => n + h.toolFlows, 0),
     blockedCount: hosts.reduce((n, h) => n + h.blocked.length, 0),

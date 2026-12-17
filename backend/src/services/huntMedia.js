@@ -516,7 +516,9 @@ export async function recordReproductionMedia(userId, chatId, {
         }
       }
     }
-    if (mine.length >= MEDIA_CAPS.attemptsPerFinding && !force) {
+    // force bypasses dedup only — never the attempt cap (Cycle 27:
+    // a model looping force=true must not burn browser/storage).
+    if (mine.length >= MEDIA_CAPS.attemptsPerFinding) {
       throw errors.validation(
         `This finding already has ${mine.length} recordings (cap ${MEDIA_CAPS.attemptsPerFinding}); review them in the Library instead of recording again`,
       );

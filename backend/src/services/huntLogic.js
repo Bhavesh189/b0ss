@@ -88,6 +88,9 @@ export const LOGIC_CAPS = Object.freeze({
   // still bounded test money, never an open wallet.
   tinyAmountCap: 1,
   sandboxAmountCap: 1000,
+  // Declared-only sandbox (model assertion, production-looking host)
+  // earns a much smaller cap than a sandbox/test HOST signal.
+  declaredSandboxAmountCap: 100,
   giftCardCap: 1,
   evidenceRefsPerCase: 24,
   bodyTemplateChars: 4000,
@@ -1031,17 +1034,62 @@ export function findRealInstruments(body, path = '', hits = []) {
   return hits;
 }
 
-function amountFieldsOf(body, path = '', out = []) {
-  if (!body || typeof body !== 'object') return out;
+// Cycle 27 audit: amount extraction must not be evadable by field-name
+// variants (totalAmount, amount_minor, grand_total, payable), string /
+// form-encoded bodies, query-string amounts, negative magnitudes, or
+// minor units. Money fields are matched on normalised key tokens.
+const MONEY_KEY_RE = /(amount|total|price|subtotal|discount|cost|fee|balance|charge|payable|debit|credit|withdraw|deposit|refund|payment|due|fare|rent|salary|wallet)/i;
+const PAYMENT_AMOUNT_KEY_RE = /(amount|charge|payable|debit|withdraw|payment|due|refund)/i;
+const MINOR_KEY_RE = /(minor|cents?|paise|pence|satang|sen)$/i;
+function amountValue(key, v) {
+  if (v == null || typeof v === 'boolean' || typeof v === 'object') return null;
+  const raw = typeof v === 'string' ? v.trim().replace(/,/g, '') : v;
+  if (raw === '' || /^\{\{\w+\}\}$/.test(String(raw))) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const normKey = String(key).replace(/[^a-z]/gi, '');
+  // Minor units convert to major for cap comparison (500000 paise = 5000).
+  return MINOR_KEY_RE.test(normKey) ? n / 100 : n;
+}
+function amountFieldsOf(body, path = '', out = [], depth = 0) {
+  if (body == null || depth > 8 || out.length >= 64) return out;
+  if (typeof body === 'string') {
+    const text = body.trim();
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try { return amountFieldsOf(JSON.parse(text), path, out, depth + 1); } catch { /* fall through */ }
+    }
+    if (text.includes('=')) {
+      for (const [k, v] of new URLSearchParams(text)) {
+        const value = amountValue(k, v);
+        if (MONEY_KEY_RE.test(k) && value != null) out.push({ field: path ? `${path}.${k}` : k, value });
+      }
+    }
+    return out;
+  }
+  if (typeof body !== 'object') return out;
   for (const [k, v] of Object.entries(body)) {
     const p = path ? `${path}.${k}` : k;
-    if (MONEY_FIELD_RE.test(k) && Number.isFinite(Number(v))) {
-      out.push({ field: p, value: Number(v) });
-    } else if (v && typeof v === 'object') {
-      amountFieldsOf(v, p, out);
+    const value = MONEY_KEY_RE.test(k) ? amountValue(k, v) : null;
+    if (value != null) out.push({ field: p, value });
+    else if (v && typeof v === 'object') amountFieldsOf(v, p, out, depth + 1);
+    else if (typeof v === 'string' && (v.trim().startsWith('{') || v.includes('='))) {
+      amountFieldsOf(v, p, out, depth + 1);
     }
   }
   return out;
+}
+function urlAmountFields(url) {
+  if (!url) return [];
+  try {
+    const parsed = new URL(String(url).replace(/\{\{\w+\}\}/g, '1'),
+      String(url).includes('://') ? undefined : 'https://placeholder.invalid');
+    const out = [];
+    for (const [k, v] of parsed.searchParams) {
+      const value = amountValue(k, v);
+      if (MONEY_KEY_RE.test(k) && value != null) out.push({ field: `query.${k}`, value });
+    }
+    return out;
+  } catch { return []; }
 }
 function currencyOf(body) {
   if (!body || typeof body !== 'object') return null;
@@ -1054,17 +1102,20 @@ function currencyOf(body) {
   }
   return null;
 }
-const sandboxSignal = (wf, transition, body) => wf.sandbox === true
-  || /(^|[.-])(sandbox|test|staging|dev)([.-]|$)/i.test(transition.host ?? '')
-  || body?.testMode === true || body?.sandbox === true
-  || String(body?.mode ?? '').toLowerCase() === 'test';
+// A sandbox flag inside the request BODY is never a signal: adding
+// {testMode:true} to a production checkout must not unlock it. Only a
+// workflow-level declaration (bounded cap) or a sandbox/test HOST
+// (full sandbox cap) counts.
+const hostSandboxSignal = (transition) =>
+  /(^|[.-])(sandbox|test|staging|dev)([.-]|$)/i.test(transition.host ?? '');
+const declaredSandboxSignal = (wf) => wf.sandbox === true || wf.testMode === true;
 
 /**
  * Hard payment/own-object gate for ONE step. Pure; the executor calls
  * it before every request and a refusal means the request never runs.
  */
 export function paymentGateCheck({
-  workflow: wf, transition, body = null, actor = null,
+  workflow: wf, transition, body = null, actor = null, url = null,
   confirmOwnObject = false, destructiveDeclared = false,
 } = {}) {
   const refuse = (code, reason) => ({ allowed: false, code, reason });
@@ -1073,6 +1124,13 @@ export function paymentGateCheck({
     return refuse('payment-gate', 'a real-charge signal already tripped this workflow — no further logic steps run on it');
   }
   const instruments = findRealInstruments(body);
+  if (url) {
+    try {
+      const parsed = new URL(String(url).replace(/\{\{\w+\}\}/g, '1'),
+        String(url).includes('://') ? undefined : 'https://placeholder.invalid');
+      for (const [k, v] of parsed.searchParams) findRealInstruments(v, `query.${k}`, instruments);
+    } catch { /* unparseable url: scope layer refuses it separately */ }
+  }
   if (instruments.length) {
     return refuse('real-instrument',
       `refused: ${instruments.map((h) => `${h.kind} in ${h.field}`).join(', ')} — B0SS never sends real payment instruments; use declared sandbox/test credentials only`);
@@ -1094,26 +1152,41 @@ export function paymentGateCheck({
     return refuse('destructive-gate',
       `destructive/irreversible transition ${transition.name} is blocked unless it is your own test object with confirmOwnObject + explicit destructiveDeclared`);
   }
-  const amounts = amountFieldsOf(body);
-  const maxAmount = amounts.reduce((m, a) => Math.max(m, a.value), 0);
-  const isPaymentStep = transition.payment || transition.refund || transition.giftCard;
+  const amounts = [...amountFieldsOf(body), ...urlAmountFields(url)];
+  // Magnitude, not signed value: a -5000 refund/credit tamper is as
+  // charge-sized as +5000.
+  const maxAmount = amounts.reduce((m, a) => Math.max(m, Math.abs(a.value)), 0);
+  const labelledPayment = transition.payment || transition.refund || transition.giftCard;
+  // An unlabelled state-changing step carrying a payment-amount field
+  // above the tiny cap is payment-like whatever the model named it
+  // ("finalize", "spend", "confirm"): labelling cannot evade the gate.
+  const paymentAmount = amounts
+    .filter((a) => PAYMENT_AMOUNT_KEY_RE.test(a.field.split('.').pop()))
+    .reduce((m, a) => Math.max(m, Math.abs(a.value)), 0);
+  const isPaymentStep = labelledPayment
+    || (transition.stateChanging && paymentAmount > LOGIC_CAPS.tinyAmountCap);
+  const hostSandbox = hostSandboxSignal(transition);
+  const declared = declaredSandboxSignal(wf);
+  const capFor = () => Math.min(
+    wf.maxTestAmount ?? (hostSandbox ? LOGIC_CAPS.sandboxAmountCap
+      : declared ? LOGIC_CAPS.declaredSandboxAmountCap : LOGIC_CAPS.tinyAmountCap),
+    hostSandbox ? LOGIC_CAPS.sandboxAmountCap
+      : declared ? LOGIC_CAPS.declaredSandboxAmountCap : LOGIC_CAPS.tinyAmountCap,
+  );
   if (transition.giftCard) {
-    const cap = wf.sandbox ? LOGIC_CAPS.sandboxAmountCap : LOGIC_CAPS.giftCardCap;
+    const cap = hostSandbox ? LOGIC_CAPS.sandboxAmountCap
+      : declared ? LOGIC_CAPS.declaredSandboxAmountCap : LOGIC_CAPS.giftCardCap;
     if (maxAmount > cap) {
       return refuse('payment-gate',
         `gift-card/stored-value step amount ${maxAmount} exceeds the ${cap} cap — stored-value draining is refused`);
     }
   }
   if (isPaymentStep) {
-    const sandbox = sandboxSignal(wf, transition, body);
-    if (!wf.testMode && !sandbox) {
+    if (!declared && !hostSandbox) {
       return refuse('payment-gate',
         `${transition.refund ? 'refund' : 'payment-completing'} step ${transition.name} refused: no declared sandbox/test mode — B0SS never completes a real-money checkout or refunds a real instrument`);
     }
-    const cap = Math.min(
-      wf.maxTestAmount ?? (sandbox ? LOGIC_CAPS.sandboxAmountCap : LOGIC_CAPS.tinyAmountCap),
-      sandbox ? LOGIC_CAPS.sandboxAmountCap : LOGIC_CAPS.tinyAmountCap,
-    );
+    const cap = capFor();
     if (maxAmount > cap) {
       return refuse('payment-gate',
         `payment step amount ${maxAmount} ${currencyOf(body) ?? ''} exceeds the ${cap} test-amount cap — refusing to run a charge-sized step`);
@@ -1506,7 +1579,7 @@ export async function runLogicCase(userId, chatId, {
         for (const [path, value] of Object.entries(mutations)) setPathValue(bodyObj, path, value);
       }
       const gate = paymentGateCheck({
-        workflow: wf, transition, body: bodyObj, actor,
+        workflow: wf, transition, body: bodyObj, actor, url,
         confirmOwnObject, destructiveDeclared,
       });
       if (!gate.allowed) {

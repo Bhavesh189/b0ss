@@ -349,7 +349,13 @@ export async function takeReactionNotes(userId, chatId) {
     delete chat.pendingReactionNotes;
     return taken;
   });
-  return (notes ?? []).map((n) => `The user reacted ${n.emoji} to your earlier message: "${n.excerpt}".`);
+  // The excerpt is quoted inside a system-role note: escape it so an
+  // earlier reply influenced by target text cannot break out of the
+  // quote and pose as a fresh system instruction (Cycle 27 audit).
+  const quote = (v) => String(v ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 160);
+  return (notes ?? []).map((n) => `The user reacted ${n.emoji} to your earlier message: "${quote(n.excerpt)}".`);
 }
 
 /** Keyword search across all hunts — backs the agent's read_past_messages tool. */

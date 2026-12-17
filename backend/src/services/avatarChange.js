@@ -67,6 +67,7 @@ export const AVATAR_CAPS = Object.freeze({
   quotaBytes: 8 * 1024 * 1024, // active + pending options together
   descriptionChars: 500,
   historyCap: 60,
+  providerResponseBytes: 24 * 1024 * 1024, // hard cap before JSON parse (1GB VM)
 });
 
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -145,10 +146,35 @@ async function callImageProvider(description, count) {
   if (!res.ok) {
     throw new AppError(502, 'image_gen_failed', `The image provider refused the request (HTTP ${res.status})`);
   }
-  const body = await res.json().catch(() => null);
-  const items = Array.isArray(body?.data) ? body.data : [];
+  // Bounded read (Cycle 27): a misbehaving/compromised provider must
+  // not OOM the 1GB VM with an unbounded JSON/b64 payload.
+  const declared = Number(res.headers?.get?.('content-length') ?? 0);
+  if (declared > AVATAR_CAPS.providerResponseBytes) {
+    throw new AppError(502, 'image_gen_failed', 'The image provider returned an oversized response');
+  }
+  let body = null;
+  if (res.body?.getReader) {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > AVATAR_CAPS.providerResponseBytes) {
+        await reader.cancel().catch(() => {});
+        throw new AppError(502, 'image_gen_failed', 'The image provider returned an oversized response');
+      }
+      chunks.push(Buffer.from(value));
+    }
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+  } else {
+    body = await res.json().catch(() => null);
+  }
+  const items = (Array.isArray(body?.data) ? body.data : []).slice(0, count);
   const buffers = items
-    .filter((item) => typeof item?.b64_json === 'string')
+    .filter((item) => typeof item?.b64_json === 'string'
+      && item.b64_json.length <= AVATAR_CAPS.providerResponseBytes)
     .map((item) => Buffer.from(item.b64_json, 'base64'));
   if (!buffers.length) {
     // URL-only answers are not fetched: a provider-supplied URL is an
@@ -296,7 +322,7 @@ function assertSetRate(state, now = Date.now()) {
   }
 }
 
-async function storeOptionSet(userId, state, { source, description, variants }) {
+async function storeOptionSet(userId, state, { source, description, variants, skipHistory = false }) {
   const setId = newId('avset');
   const createdAt = nowIso();
   const expiresAt = new Date(Date.now() + AVATAR_CAPS.optionTtlMs).toISOString();
@@ -337,7 +363,7 @@ async function storeOptionSet(userId, state, { source, description, variants }) 
   }
   state.options.push(...options);
   state.sets.push({ id: setId, source, description: description ?? null, createdAt, optionIds: options.map((o) => o.id) });
-  state.history.push({ at: createdAt, kind: 'options', source });
+  if (!skipHistory) state.history.push({ at: createdAt, kind: 'options', source });
   return { setId, options };
 }
 
@@ -348,6 +374,11 @@ async function storeOptionSet(userId, state, { source, description, variants }) 
  */
 export async function createAvatarOptionsFromUpload(userId, buffer, { description = null } = {}) {
   const cleanDescription = description ? sanitizeAvatarDescription(description) : null;
+  // Rate-check before image processing CPU (ffmpeg) is spent.
+  await withAvatarLock(userId, async () => {
+    const state = await pruneExpired(userId, await readState(userId));
+    assertSetRate(state);
+  });
   const processed = await processAvatarImage(buffer, { variants: true });
   const variants = processed.variants.map((v) => ({ ...v, animated: processed.animated }));
   return withAvatarLock(userId, async () => {
@@ -388,10 +419,16 @@ export async function createAvatarOptionsFromDescription(userId, rawDescription,
       );
     }
   }
-  // Rate check before spending provider money.
+  // Reserve the rate slot before spending provider money (Cycle 27):
+  // concurrent requests must not all pass the hourly check while the
+  // provider call runs outside the lock. A failed attempt still
+  // counts — provider spend happened either way.
   await withAvatarLock(userId, async () => {
     const state = await pruneExpired(userId, await readState(userId));
     assertSetRate(state);
+    state.history.push({ at: nowIso(), kind: 'options', source: 'generated' });
+    state.history = state.history.slice(-AVATAR_CAPS.historyCap);
+    await writeState(userId, state);
   });
   const buffers = await callImageProvider(description, count);
   const variants = [];
@@ -412,7 +449,7 @@ export async function createAvatarOptionsFromDescription(userId, rawDescription,
   return withAvatarLock(userId, async () => {
     const state = await pruneExpired(userId, await readState(userId));
     const { setId, options } = await storeOptionSet(userId, state, {
-      source: 'generated', description, variants,
+      source: 'generated', description, variants, skipHistory: true,
     });
     await writeState(userId, state);
     await publishState(userId, state);

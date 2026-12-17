@@ -161,7 +161,7 @@ export function huntActionRoutes() {
     }).strict(),
   }), asyncHandler(async (req, res) => {
     // Token is bound to the ADMIN as actor + the target hunt.
-    res.json(await issueConfirmToken(req.userId, req.params.chatId, { ...req.body, adminActor: true }));
+    res.json(await issueConfirmToken(req.userId, req.params.chatId, { ...req.body, adminActor: true, targetUserId: req.params.userId }));
   }));
   for (const action of ['restore', 'discard']) {
     r.post(`/admin/recovery/:userId/:chatId/:artefactId/${action}`, adminOnly, limits.sensitive(), validate({

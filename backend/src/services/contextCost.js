@@ -187,7 +187,7 @@ export function budgetedLines(lines, { maxChars = 2000, retrievalHint = null, la
       ? `[${label} truncated: omitted ${omitted.length} line(s)]`
       : `[${label} truncated: omitted ${omitted.length} line(s)/${omittedChars} chars`
         + `${duplicates ? `, folded ${duplicates} duplicate(s)` : ''}`
-        + ` — open blockers/intents above are complete; ${retrievalHint ?? 'fetch full detail by id with the list/read tools'}]`);
+        + ` — required lines above are complete; ${retrievalHint ?? 'fetch full detail by id with the list/read tools'}]`);
   }
   const text = kept.join('\n');
   return {
@@ -243,7 +243,7 @@ function collectRefs(value, refs, depth = 0) {
   }
 }
 
-function compactValue(value, budget, path, truncated) {
+function compactValue(value, budget, path, truncated, depth = 0) {
   if (typeof value === 'string') {
     const cap = Math.max(240, Math.min(1600, budget));
     if (value.length > cap) {
@@ -252,17 +252,24 @@ function compactValue(value, budget, path, truncated) {
     }
     return value;
   }
+  if (depth > 12) {
+    truncated.push({ field: path, deepNesting: true });
+    return '[deep nesting truncated; full artefact by evidenceRef/id]';
+  }
   if (Array.isArray(value)) {
     const cap = value.length > 24 ? 24 : value.length;
     if (value.length > cap) truncated.push({ field: path, omittedItems: value.length - cap });
-    return value.slice(0, cap).map((v, i) => compactValue(v, budget, `${path}[${i}]`, truncated));
+    return value.slice(0, cap).map((v, i) => compactValue(v, budget, `${path}[${i}]`, truncated, depth + 1));
   }
   if (value && typeof value === 'object') {
     const out = {};
-    for (const [k, v] of Object.entries(value)) {
+    for (const [k, v] of Object.entries(value).slice(0, 64)) {
       out[k] = PRESERVE_KEYS.test(k) && (typeof v !== 'object' || v == null)
         ? v
-        : compactValue(v, budget, path ? `${path}.${k}` : k, truncated);
+        : compactValue(v, budget, path ? `${path}.${k}` : k, truncated, depth + 1);
+    }
+    if (Object.keys(value).length > 64) {
+      truncated.push({ field: path, omittedKeys: Object.keys(value).length - 64 });
     }
     return out;
   }

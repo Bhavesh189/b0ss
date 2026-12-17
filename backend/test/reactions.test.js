@@ -138,9 +138,14 @@ test('the reaction note reaches the next turn exactly once', async () => {
   const [, emoji, excerpt] = notes[0].content.match(NOTE);
   assert.equal(emoji, '❤️'); // the cleared 🔥 is gone, only the latest reaction is told
   assert.equal(excerpt, reply.content.slice(0, 80));
-  // It sits right before the new user message.
+  // Cycle 18 ordering invariant: history, then the reaction note, then
+  // the per-message LANGUAGE directive as the newest system instruction
+  // immediately before the user message it governs. The note must not
+  // displace LANGUAGE (its quoted excerpt may be in another language),
+  // and LANGUAGE must not swallow/duplicate the note.
   const i = turnRequests[0].messages.indexOf(notes[0]);
-  assert.equal(turnRequests[0].messages[i + 1].content, 'next question');
+  assert.match(String(turnRequests[0].messages[i + 1].content), /^\[system\] LANGUAGE for this reply:/);
+  assert.equal(turnRequests[0].messages[i + 2].content, 'next question');
 
   // The turn after that does not get it again.
   await resetMock();

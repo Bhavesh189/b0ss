@@ -326,7 +326,7 @@ test('executor: held cases on a correct target; inconclusive without observation
 
 test('executor: race double-spend needs repeated demonstrations', async () => {
   const declareWallet = (graph) => declareWorkflowIn(graph, {
-    kind: 'wallet', host: HOST, ownerActor: 'A',
+    kind: 'wallet', host: HOST, ownerActor: 'A', testMode: true, sandbox: true,
     transitions: [
       {
         id: 'setup-wallet', name: 'create wallet', role: 'setup', method: 'POST',
