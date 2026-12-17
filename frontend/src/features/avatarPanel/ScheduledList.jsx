@@ -12,6 +12,7 @@ import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
+import { pollWhenVisible } from '../../utils/polling';
 
 export const SCHEDULED_CHANGED = 'b0ss:scheduled-messages-changed';
 const REFRESH_MS = 60_000;
@@ -40,10 +41,10 @@ export default function ScheduledList() {
 
   useEffect(() => {
     load();
-    const timer = setInterval(load, REFRESH_MS);
+    const stopPolling = pollWhenVisible(load, REFRESH_MS);
     window.addEventListener(SCHEDULED_CHANGED, load);
     return () => {
-      clearInterval(timer);
+      stopPolling();
       window.removeEventListener(SCHEDULED_CHANGED, load);
     };
   }, [load]);

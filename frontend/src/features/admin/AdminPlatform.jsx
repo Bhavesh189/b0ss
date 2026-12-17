@@ -21,6 +21,7 @@ import Icon from '../../components/Icon';
 import { api } from '../../services';
 import { useAuth } from '../../context/AuthContext';
 import { formatRelativeDate } from '../../utils/date';
+import { pollWhenVisible } from '../../utils/polling';
 import { ErrorLine } from './AdminAnalytics';
 import './AdminPlatform.css';
 
@@ -319,10 +320,10 @@ export function HealthTab({ initialData = null } = {}) {
         .then((d) => active && (setData(d), setError(null)))
         .catch((err) => active && setError(err));
     load();
-    const id = setInterval(load, 15000);
+    const stopPolling = pollWhenVisible(load, 15000);
     return () => {
       active = false;
-      clearInterval(id);
+      stopPolling();
     };
   }, []);
 

@@ -9,6 +9,7 @@ import { useAsync } from '../../hooks/useAsync';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
+import { pollWhenVisible } from '../../utils/polling';
 import {
   controlAvailability, spendRoleRows, verdictRows, formatTokens,
   browseRows, frontierRows, authzRows, logicRows, findingsRows,
@@ -41,8 +42,7 @@ export default function PlanPanel({ nodes = [] }) {
 
   useEffect(() => {
     if (!status?.running) return undefined;
-    const timer = setInterval(() => plan.reload(), 8000);
-    return () => clearInterval(timer);
+    return pollWhenVisible(() => plan.reload(), 8000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status?.running, active]);
 

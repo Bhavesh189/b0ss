@@ -11,17 +11,38 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 export function useAsync(loader, deps = []) {
   const [state, setState] = useState({ data: null, isLoading: true, error: null });
   const requestId = useRef(0);
+  // Which loader produced the current data. A reload of the SAME loader
+  // keeps showing its data if the refresh fails (a transient poll error
+  // must not blank a panel); data from a PREVIOUS loader (deps changed,
+  // e.g. another hunt) is never shown for the new one.
+  const dataOwner = useRef(null);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const load = useCallback(loader, deps);
 
   const run = useCallback(() => {
     const id = ++requestId.current;
-    setState((current) => ({ ...current, isLoading: true, error: null }));
+    const sameLoader = dataOwner.current === load;
+    setState((current) => ({
+      data: sameLoader ? current.data : null,
+      isLoading: true,
+      error: null,
+    }));
 
     load()
-      .then((data) => id === requestId.current && setState({ data, isLoading: false, error: null }))
-      .catch((error) => id === requestId.current && setState({ data: null, isLoading: false, error }));
+      .then((data) => {
+        if (id !== requestId.current) return;
+        dataOwner.current = load;
+        setState({ data, isLoading: false, error: null });
+      })
+      .catch((error) => {
+        if (id !== requestId.current) return;
+        setState((current) => ({
+          data: dataOwner.current === load ? current.data : null,
+          isLoading: false,
+          error,
+        }));
+      });
   }, [load]);
 
   useEffect(() => {
