@@ -48,10 +48,10 @@ export default function GoalsPage() {
         error={goals.error}
         onRetry={goals.reload}
         isEmpty={goals.data?.length === 0}
-        skeleton={{ count: 3, height: 168, layout: 'grid', minWidth: 300 }}
+        skeleton={{ count: 3, height: 120 }}
         empty={{ icon: 'goal', title: t('goals.emptyTitle'), description: t('goals.emptyBody'), action: newGoalButton }}
       >
-        <div className="grid stagger" style={{ '--grid-min': '300px' }}>
+        <div className="goal-list stagger">
           {goals.data?.map((goal) => (
             <GoalCard
               key={goal.id}
@@ -99,7 +99,7 @@ function GoalCard({ goal, onChange, onRemove }) {
   });
 
   return (
-    <article className={`card goal-card goal-card--${goal.status}`}>
+    <article className={`goal-card goal-card--${goal.status}`}>
       <div className="goal-card__top">
         <span className={`goal-card__status goal-card__status--${goal.status}`}>{t(`goals.status.${goal.status}`)}</span>
         <span className="goal-card__by">{creatorText}</span>

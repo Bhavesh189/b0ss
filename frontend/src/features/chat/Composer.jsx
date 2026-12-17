@@ -226,7 +226,9 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
         </div>
       </div>
 
-      {/* Below the box on purpose: the input row (attach / mic / send) is untouched on PC and phone */}
+      {/* One quiet footer row below the box: non-stop left, disclaimer right.
+          The input row (attach / mic / send) is untouched on PC and phone. */}
+      <div className="composer__footer">
       <div className="composer__nonstop">
         <button
           type="button"
@@ -238,10 +240,8 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
         >
           <span className="composer__switch-knob" />
         </button>
-        <span className="composer__nonstop-label">{t('chat.nonStop')}</span>
-        <span className="composer__nonstop-hint">{t('chat.nonStopHint')}</span>
+        <span className="composer__nonstop-label" title={t('chat.nonStopHint')}>{t('chat.nonStop')}</span>
       </div>
-
       {showHint && (
       <p className="composer__hint">
         {t('chat.disclaimer', { name: settings.assistantName })}
@@ -250,6 +250,7 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
         </span>
       </p>
       )}
+      </div>
     </div>
   );
 }

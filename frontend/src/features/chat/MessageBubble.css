@@ -102,42 +102,22 @@
 }
 
 /*
-  Every B0SS message sits in its own box (several messages in a row stay
-  separate). Surface + 1px border + soft shadow, from the theme variables, so
-  it reads in every colour theme in light and dark — and stays clearly unlike
-  the user's filled bubble on the right.
+  B0SS replies are plain text on the page — no box, border or tint. The
+  user's filled bubble on the right is the only boxed message, so who said
+  what reads at a glance and long reports get the full column width.
 */
 .message--assistant .message__content {
-  width: fit-content;
+  width: auto;
   max-width: 100%;
   min-width: 0;
-  padding: 10px 14px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  /* a faint tint of the theme accent: visible on any background, never the user grey */
-  background: var(--bubble-assistant, color-mix(in srgb, var(--accent) 6%, var(--surface)));
+  padding: 2px 0 0;
   color: var(--text);
-  box-shadow: var(--shadow-sm);
-}
-
-/* Tighter corners between B0SS messages in the same group (mirrors the user side) */
-.message--assistant:not(.message--last) .message__content {
-  border-bottom-left-radius: 4px;
-}
-
-.message--assistant:not(.message--first) .message__content {
-  border-top-left-radius: 4px;
+  line-height: 1.65;
 }
 
 /* Code blocks inside a bubble keep their own box; let them use the bubble's full width */
 .message--assistant .message__content .code-block {
   max-width: 100%;
-}
-
-@media (max-width: 480px) {
-  .message--assistant .message__content {
-    padding: 9px 12px;
-  }
 }
 
 /* A swipe-to-reply drag never makes the chat scroll sideways (only while dragging,

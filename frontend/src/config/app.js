@@ -60,9 +60,7 @@ export const HOME_STARTERS = Object.freeze([
   { id: 'hunt', icon: 'radar', titleKey: 'starters.hunt.title', promptKey: 'starters.hunt.prompt' },
   { id: 'recon', icon: 'globe', titleKey: 'starters.recon.title', promptKey: 'starters.recon.prompt' },
   { id: 'programs', icon: 'armory', titleKey: 'starters.programs.title', promptKey: 'starters.programs.prompt' },
-  { id: 'scope', icon: 'scope', titleKey: 'starters.scope.title', promptKey: 'starters.scope.prompt' },
   { id: 'report', icon: 'file', titleKey: 'starters.report.title', promptKey: 'starters.report.prompt' },
-  { id: 'submissions', icon: 'bug', titleKey: 'starters.submissions.title', promptKey: 'starters.submissions.prompt' },
 ]);
 
 export const LIMITS = Object.freeze({

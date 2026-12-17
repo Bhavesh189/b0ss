@@ -42,7 +42,7 @@ export default function FeedPage() {
         skeleton={{ count: 2, height: 200 }}
         empty={{ title: t('feed.emptyTitle'), description: feed.data?.awaitingDisclosure ? `${t('feed.emptyBody')} ${t('feed.awaiting', { count: feed.data.awaitingDisclosure })}` : t('feed.emptyBody') }}
       >
-        <div className="stack stagger">
+        <div className="feed-list stagger">
           {items.map((item) => (
             <FeedItem key={item.id} item={item} />
           ))}
@@ -58,7 +58,7 @@ function FeedItem({ item }) {
   const [open, setOpen] = useState(false);
   const steps = item.timeline ?? [];
   return (
-    <article className="card feed-bug">
+    <article className="feed-bug">
       <div className="feed-bug__meta">
         <span className={`feed-bug__sev feed-bug__sev--${item.severity}`}>{item.priority}</span>
         <span className="feed-bug__program">{item.program || item.platformName}</span>

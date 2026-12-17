@@ -1,7 +1,7 @@
 /* Right-side avatar panel (desktop only; see AppLayout for the breakpoint) */
 
 .avatar-panel {
-  --avatar-panel-w: clamp(280px, 23vw, 336px);
+  --avatar-panel-w: clamp(264px, 22vw, 320px);
   flex: none;
   /* Stays mounted at width 0 when shut so the edge line can drag it open;
      the inner keeps the full width and is clipped by the panel. */

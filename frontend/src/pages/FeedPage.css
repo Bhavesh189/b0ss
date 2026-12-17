@@ -1,3 +1,18 @@
+/* Disclosed bugs as a hairline list: the severity chip carries the colour,
+   the row itself stays plain text on the page. */
+.feed-list {
+  display: grid;
+}
+
+.feed-list > .feed-bug {
+  padding: var(--space-5) 4px;
+  border-top: 1px solid var(--border);
+}
+
+.feed-list > .feed-bug:last-child {
+  border-bottom: 1px solid var(--border);
+}
+
 .feed-bug {
   display: grid;
   gap: var(--space-3);
@@ -146,17 +161,15 @@
   margin: var(--space-4) 0 0;
   padding: 0;
   display: grid;
-  gap: var(--space-2);
+  border-bottom: 1px solid var(--border);
 }
 
 .feed-mine__row {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
+  padding: var(--space-3) 4px;
+  border-top: 1px solid var(--border);
 }
 
 .feed-mine__main {

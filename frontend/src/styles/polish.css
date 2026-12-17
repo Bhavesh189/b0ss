@@ -158,15 +158,7 @@
 
 /* --- composer -------------------------------------------------------------- */
 
-:root .composer__box {
-  border-radius: var(--radius-xl);
-  box-shadow: var(--lift), var(--edge-hi);
-  transition: border-color var(--duration-base) ease, box-shadow var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
-}
-
-:root .composer__box:focus-within {
-  box-shadow: var(--lift), var(--edge-hi), var(--ring);
-}
+/* Composer stays flat (Composer.css owns it): no lift, no glass. */
 
 @media (max-width: 760px) {
   :root .composer__box {
@@ -189,39 +181,13 @@
   box-shadow: var(--lift), var(--edge-hi);
 }
 
-/* --- home starters + recent ----------------------------------------------- */
-
-:root .starter {
-  border-radius: var(--radius-lg);
-  box-shadow: var(--edge-hi);
-  transition:
-    border-color var(--duration-fast) ease,
-    background-color var(--duration-fast) ease,
-    transform 220ms var(--ease-out),
-    box-shadow 220ms var(--ease-out);
-}
-
-:root .starter:hover {
-  box-shadow: var(--lift), var(--edge-hi);
-}
-
-:root .recent-hunt {
-  border-radius: var(--radius-md);
-  padding-inline: 8px;
-  transition: background-color var(--duration-fast) ease;
-}
-
-:root .recent-hunt:hover {
-  background: var(--surface-muted);
-}
+/* Home starters are a hairline list (HomeScreen.css owns them). */
 
 /* --- cards: settings, connectors, Armory, goals, War Room, feed, admin ------- */
 
 :root .settings-group,
 :root .connector-card,
 :root .platform-card,
-:root .goal-card,
-:root .feed-bug,
 :root .warroom-chain,
 :root .warroom-graph,
 :root .warroom-detail,
@@ -238,8 +204,6 @@
 
 :root .connector-card,
 :root .platform-card,
-:root .goal-card,
-:root .feed-bug,
 :root .warroom-chain,
 :root .topup__pack,
 :root .mode-card,
@@ -253,8 +217,6 @@
 @media (hover: hover) {
   :root .connector-card:hover,
   :root .platform-card:hover,
-  :root .goal-card:hover,
-  :root .feed-bug:hover,
   :root .topup__pack:hover {
     transform: translateY(-2px);
     box-shadow: var(--lift), var(--edge-hi);

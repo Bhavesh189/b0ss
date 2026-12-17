@@ -8,7 +8,7 @@ import OnboardingChecklist from '../onboarding/OnboardingChecklist';
 import './HomeScreen.css';
 
 /*
-  The calm start screen: greeting and six starters. Past hunts live only in
+  The calm start screen: greeting, one next setup step, four starters. Past hunts live only in
   the Previous Hunts sidebar (desktop) and the drawer (mobile), not here.
   The composer is pinned to the bottom by NewChat (like the hunt view). The avatar is
   never in the middle or over the input: it lives on the right, as the side
@@ -34,10 +34,7 @@ export default function HomeScreen({ onStarter }) {
 
       <OnboardingChecklist />
 
-      <section className="home__section home__section--starters" aria-labelledby="home-starters">
-        <h2 id="home-starters" className="home__label">
-          {t('home.starters')}
-        </h2>
+      <section className="home__section home__section--starters" aria-label={t('home.starters')}>
         <div className="home__starters">
           {HOME_STARTERS.map((starter) => (
             <button key={starter.id} type="button" className="starter" onClick={() => onStarter(t(starter.promptKey))}>

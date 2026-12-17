@@ -1,11 +1,11 @@
-/* First-run checklist: the same plain bordered card as the starters, quiet. */
+/* First-run setup: one next step, unboxed — a hairline row in the page,
+   not another card competing with the starters. */
 .onboarding {
   display: grid;
-  gap: var(--space-3);
-  padding: var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
+  gap: var(--space-1);
+  padding: var(--space-3) 8px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .onboarding__head {
@@ -57,8 +57,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  min-height: 52px;
-  padding: var(--space-2) 0;
+  min-height: 44px;
+  padding: var(--space-1) 0;
 }
 
 .onboarding__step + .onboarding__step {
@@ -109,12 +109,12 @@
   align-items: center;
   gap: 4px;
   padding: 6px 10px;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: transparent;
+  color: var(--accent);
   font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
-  color: var(--text);
+  font-weight: var(--weight-semibold);
   white-space: nowrap;
   cursor: pointer;
 }

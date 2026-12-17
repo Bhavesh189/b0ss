@@ -14,19 +14,19 @@
   border-radius: var(--radius-xl);
   background: var(--surface);
   border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow-sm);
   transition: border-color var(--duration-base) ease, box-shadow var(--duration-base) ease;
 }
 
 .composer__box:focus-within {
   border-color: color-mix(in srgb, var(--focus) 55%, var(--border-strong));
-  box-shadow: var(--shadow), var(--ring);
+  box-shadow: var(--shadow-sm), var(--ring);
 }
 
 /* Signal-coloured ring while dictating */
 .composer__box--dictating {
   border-color: var(--focus);
-  box-shadow: var(--shadow), var(--ring);
+  box-shadow: var(--shadow-sm), var(--ring);
 }
 
 .composer__attachments {
@@ -161,13 +161,23 @@
   animation: pulse-ring 1.6s ease-out infinite;
 }
 
-.composer__hint {
+.composer__footer {
   display: flex;
-  justify-content: center;
+  align-items: center;
+  justify-content: space-between;
   gap: var(--space-4);
   margin-top: var(--space-2);
+  min-height: 20px;
+}
+
+.composer__hint {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-4);
+  margin: 0;
   font-size: var(--text-2xs);
   color: var(--text-faint);
+  text-align: right;
 }
 
 .composer__shortcut {
@@ -196,6 +206,10 @@
 
   .composer__hint {
     display: none;
+  }
+
+  .composer__footer {
+    justify-content: flex-start;
   }
 }
 
@@ -264,20 +278,15 @@
     row-gap: 0;
     /* Same space above and below the 34px buttons (Bhavesh 2026-12-03) */
     padding: 8px;
-    border-radius: 26px;
-    border-color: color-mix(in srgb, var(--border-strong) 80%, transparent);
-    background: color-mix(in srgb, var(--surface) 86%, transparent);
-    -webkit-backdrop-filter: saturate(1.4) blur(14px);
-    backdrop-filter: saturate(1.4) blur(14px);
-    box-shadow: var(--edge-hi), 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 30px -12px rgba(0, 0, 0, 0.22);
+    border-radius: 20px;
+    border-color: var(--border-strong);
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
   }
 
   :root .composer__box:focus-within {
     border-color: color-mix(in srgb, var(--focus) 60%, var(--border-strong));
-    box-shadow:
-      var(--edge-hi),
-      0 0 0 4px color-mix(in srgb, var(--focus) 16%, transparent),
-      0 10px 34px -12px color-mix(in srgb, var(--focus) 30%, rgba(0, 0, 0, 0.25));
+    box-shadow: var(--shadow-sm), 0 0 0 3px color-mix(in srgb, var(--focus) 14%, transparent);
   }
 
   :root .composer__box--dictating {
@@ -351,7 +360,6 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  margin-top: var(--space-2);
   font-size: var(--text-xs);
   color: var(--text-muted);
 }
@@ -394,22 +402,10 @@
   white-space: nowrap;
 }
 
-.composer__nonstop-hint {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
-/* Phones: the hint is a full sentence, not a label — let it wrap to a
-   second line instead of cutting off mid-sentence. */
-@media (max-width: 640px) {
-  .composer__nonstop {
-    align-items: flex-start;
-  }
-
-  .composer__nonstop-hint {
-    overflow: visible;
-    white-space: normal;
-    line-height: 1.4;
+/* Squeezed centre column: the shortcut note goes first, disclaimer stays. */
+@media (max-width: 1280px) {
+  .composer__shortcut {
+    display: none;
   }
 }

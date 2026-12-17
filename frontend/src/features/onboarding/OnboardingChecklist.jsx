@@ -10,10 +10,10 @@ import { ONBOARDING_STEP_ICONS, stepDestination } from './steps';
 import './OnboardingChecklist.css';
 
 /*
-  First-run "Get set up" checklist, above the starters on Home. Each step's
-  done-state comes from the server (real account data, never hardcoded), and
-  the list hides itself once everything is done. Dismissing it is per user
-  and reversible with the small link that takes its place.
+  First-run setup on Home: one next step at a time (ek-action), not the whole
+  checklist. Done-state comes from the server (real account data, never
+  hardcoded); it hides itself once everything is done. Dismissing it is per
+  user and reversible with the small link that takes its place.
 */
 export default function OnboardingChecklist() {
   const { user } = useAuth();
@@ -61,7 +61,7 @@ export default function OnboardingChecklist() {
         </button>
       </div>
       <ul className="onboarding__steps">
-        {data.steps.map((step) => {
+        {data.steps.filter((step) => !step.done).slice(0, 1).map((step) => {
           const keys = `onboarding.${step.id}`;
           const destination = step.done ? null : stepDestination(step.id, { isGuest: Boolean(user?.isGuest) });
           return (

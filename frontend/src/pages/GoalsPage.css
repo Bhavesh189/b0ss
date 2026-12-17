@@ -1,7 +1,22 @@
+/* Goals read as a hairline list, not a card grid: one column, divider
+   between goals, no boxes competing with the progress bar. */
+.goal-list {
+  display: grid;
+}
+
+.goal-list > .goal-card {
+  padding: var(--space-5) 4px;
+  border-top: 1px solid var(--border);
+}
+
+.goal-list > .goal-card:last-child {
+  border-bottom: 1px solid var(--border);
+}
+
 .goal-card {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: var(--space-3);
 }
 
 .goal-card__top {
