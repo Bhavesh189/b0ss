@@ -40,7 +40,7 @@ export default function CommandPalette({ isOpen, onClose, onOpenShortcuts }) {
           <Command label={t('palette.label')} className="palette__panel" loop>
             <div className="palette__search">
               <Icon name="search" size={18} />
-              <Command.Input className="palette__input" placeholder={t('palette.placeholder')} autoFocus />
+              <Command.Input className="palette__input" placeholder={t('palette.placeholder')} ref={(el) => { if (el && !el.dataset.autofocused) { el.dataset.autofocused = '1'; el.focus({ preventScroll: true }); } }} />
               <Kbd>Esc</Kbd>
             </div>
 

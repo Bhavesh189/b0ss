@@ -151,7 +151,7 @@ function WorkspaceFileRow({ item, isHighlighted = false, onPreview, onDownload }
   // The file a chat chip linked to: scrolled into view and marked once
   const rowRef = useRef(null);
   useEffect(() => {
-    if (isHighlighted) rowRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (isHighlighted) rowRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [isHighlighted]);
   // Uploads are stored under an id; show the name the user gave them
   const title = item.label || item.name;

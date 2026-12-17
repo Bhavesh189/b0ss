@@ -96,7 +96,7 @@ function UserMessage({ message, groupClass, canEdit, canChange, onEdit, onDelete
               if (event.key === 'Escape') setIsEditing(false);
             }}
             rows={3}
-            autoFocus
+            ref={(el) => { if (el && !el.dataset.autofocused) { el.dataset.autofocused = '1'; el.focus({ preventScroll: true }); } }}
           />
           <div className="message__editor-actions">
             <Button size="sm" variant="ghost" onClick={() => setIsEditing(false)}>

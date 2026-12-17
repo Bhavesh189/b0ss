@@ -17,7 +17,7 @@ import * as warroom from '../services/warroom.js';
 import { getSupervisorStatus } from '../services/huntControl.js';
 
 const oid = z.string().regex(/^[a-f0-9]{24}$/i);
-const feedQuery = z.object({ limit: z.string().regex(/^\d{1,3}$/).optional(), before: z.string().datetime({ offset: true }).optional() });
+const feedQuery = z.object({ limit: z.string().regex(/^\d{1,3}$/).optional(), before: z.string().regex(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:?\d{2})(\|[a-f0-9]{24})?$/i).optional() });
 
 export function publicFeedRoutes() {
   const r = Router();

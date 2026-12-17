@@ -164,11 +164,37 @@ export async function verifyBugcrowdDisclosure(userId, submissionId, url) {
 
 const visible = { optedOut: false, hiddenByAdmin: false };
 
+/**
+ * Feed cursor: `<disclosedAt ISO>|<_id>`. The old cursor was the
+ * timestamp alone with a strict $lt, so every item sharing the last
+ * row's disclosedAt was skipped forever on the next page. A bare
+ * timestamp cursor (old clients) keeps its old meaning.
+ */
+export function encodeFeedCursor(row) {
+  return `${new Date(row.disclosedAt).toISOString()}|${row._id}`;
+}
+export function feedCursorFilter(before) {
+  if (!before) return {};
+  const [at, id] = String(before).split('|');
+  const when = new Date(at);
+  if (Number.isNaN(when.getTime())) return { disclosedAt: { $lt: when } };
+  if (id && /^[a-f0-9]{24}$/i.test(id)) {
+    return { $or: [{ disclosedAt: { $lt: when } }, { disclosedAt: when, _id: { $lt: id } }] };
+  }
+  return { disclosedAt: { $lt: when } };
+}
+
 export async function listPublicFeed({ limit = 30, before } = {}) {
-  const q = { ...visible, ...(before && { disclosedAt: { $lt: new Date(before) } }) };
-  const rows = await DisclosedFinding.find(q).sort({ disclosedAt: -1 }).limit(Math.min(Number(limit) || 30, 100)).lean();
-  const items = rows.map(toPublicItem);
-  return { items, nextCursor: rows.length === Math.min(Number(limit) || 30, 100) ? rows[rows.length - 1].disclosedAt.toISOString() : null };
+  const size = Math.min(Math.max(1, Math.floor(Number(limit)) || 30), 100);
+  const q = { ...visible, ...feedCursorFilter(before) };
+  // One extra row tells us whether a next page exists, so an exactly-
+  // full final page no longer hands out a cursor to an empty page.
+  const rows = await DisclosedFinding.find(q).sort({ disclosedAt: -1, _id: -1 }).limit(size + 1).lean();
+  const page = rows.slice(0, size);
+  return {
+    items: page.map(toPublicItem),
+    nextCursor: rows.length > size ? encodeFeedCursor(page[page.length - 1]) : null,
+  };
 }
 
 /** The signed-in user's view: the public feed plus their own disclosed reports with the opt-out switch. */

@@ -172,7 +172,7 @@ export default function IncomingCall() {
               <span className="ring__btn-icon"><Icon name="chat" size={22} /></span>
               <span>{t('ring.message')}</span>
             </button>
-            <button type="button" className="ring__btn ring__btn--answer" onClick={answer} disabled={isBusy} autoFocus>
+            <button type="button" className="ring__btn ring__btn--answer" onClick={answer} disabled={isBusy} ref={(el) => { if (el && !el.dataset.autofocused) { el.dataset.autofocused = '1'; el.focus({ preventScroll: true }); } }}>
               <span className="ring__btn-icon"><Icon name="phone" size={24} /></span>
               <span>{t('ring.answer')}</span>
             </button>

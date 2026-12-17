@@ -451,6 +451,19 @@ async function resolveArtefact(userId, chatId, artefactId) {
 }
 
 /**
+ * Fail-closed idle gate: scope changes and quarantine recovery must
+ * never race a running hunt. A chatBusy storage error used to read as
+ * "idle" (catch -> false), so a DB hiccup could change scope mid-hunt
+ * or restore artefacts under hunt writes. Unknown = refuse, retry.
+ */
+export async function assertChatIdle(userId, chatId, message, busyFn = chatBusy) {
+  let busy;
+  try { busy = await busyFn(userId, chatId); }
+  catch { throw errors.conflict('Could not confirm the hunt is idle — try again in a moment.', 'hunt_state_unknown'); }
+  if (busy) throw errors.conflict(message, 'hunt_running');
+}
+
+/**
  * Restore or discard one quarantined artefact. `actor` is 'owner' or
  * 'admin' (admin route checks isAdminUser before calling). Restore is
  * validation-gated; discard needs a confirm token (owner-issued, or
@@ -462,9 +475,8 @@ export async function recoverArtefact(userId, chatId, artefactId, {
   if (!['restore', 'discard'].includes(action)) {
     throw errors.validation('Recovery action must be restore or discard');
   }
-  if (await chatBusy(userId, chatId).catch(() => false)) {
-    throw errors.conflict('The hunt is running — pause or stop it before recovery, so recovery cannot race hunt writes.', 'hunt_running');
-  }
+  await assertChatIdle(userId, chatId,
+    'The hunt is running — pause or stop it before recovery, so recovery cannot race hunt writes.');
   const { artefact, marker } = await resolveArtefact(userId, chatId, artefactId);
   const item = await previewArtefact(artefact, marker);
   if (action === 'restore') {
@@ -898,12 +910,14 @@ export async function setScopeNext(userId, chatId, input = {}) {
 
 export async function applyScopeNext(userId, chatId) {
   return ownerAction(userId, chatId, 'apply-scope-next', async () => {
-    if (await chatBusy(userId, chatId).catch(() => false)) {
-      throw errors.conflict('The hunt is running — scope never changes mid-hunt. Pause/stop first, or keep it for the next hunt.', 'hunt_running');
-    }
+    const runningMsg = 'The hunt is running — scope never changes mid-hunt. Pause/stop first, or keep it for the next hunt.';
+    await assertChatIdle(userId, chatId, runningMsg);
     const pending = await userData(userId).huntBindings.get(pendingScopeId(chatId)).catch(() => null);
     if (!pending) return { ok: false, reason: 'no-pending-scope' };
     const { id, savedAt, name, ...binding } = pending;
+    // Re-check immediately before binding: a hunt that started while
+    // the pending scope was read must not get its scope swapped.
+    await assertChatIdle(userId, chatId, runningMsg);
     await bindHuntScope(userId, chatId, binding);
     await userData(userId).huntBindings.remove(pendingScopeId(chatId)).catch(() => false);
     const scope = await resolveScope(userId, { chatId }).catch(() => null);

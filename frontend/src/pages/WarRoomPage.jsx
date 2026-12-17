@@ -503,7 +503,7 @@ function FindingsTab() {
   const useInCalculator = (value) => {
     setVector(value);
     calcInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    calcInputRef.current?.focus();
+    calcInputRef.current?.focus({ preventScroll: true });
   };
 
   return (

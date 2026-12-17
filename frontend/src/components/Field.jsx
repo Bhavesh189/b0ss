@@ -28,12 +28,15 @@ export function Field({ label, hint, error, children, id: givenId }) {
   );
 }
 
-export function TextField({ label, hint, error, onChange, multiline = false, ...inputProps }) {
+export function TextField({ label, hint, error, onChange, multiline = false, autoFocus = false, ...inputProps }) {
   const Control = multiline ? 'textarea' : 'input';
   return (
     <Field label={label} hint={hint} error={error}>
       {(a11y) => (
         <Control
+          // DOM autoFocus scrolls the page/panel to the field on mount;
+          // focus without scrolling instead (Bhavesh: nothing moves by itself).
+          ref={autoFocus ? (el) => { if (el && !el.dataset.autofocused) { el.dataset.autofocused = '1'; el.focus({ preventScroll: true }); } } : undefined}
           className={`input ${multiline ? 'input--multiline' : ''}`}
           onChange={(event) => onChange(event.target.value)}
           {...a11y}
