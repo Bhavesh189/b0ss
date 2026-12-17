@@ -59,7 +59,7 @@ export async function getSupervisorStatus(userId, chatId) {
     ...(sup.governor?.hosts ?? []),
   ].filter(Boolean))].slice(0, 40);
   let governor = null;
-  try { governor = governorStatusForHosts(huntHosts); } catch { governor = sup.governorStatus ?? null; }
+  try { governor = governorStatusForHosts(huntHosts, { owner: userId }); } catch { governor = sup.governorStatus ?? null; }
   // Cycle 25: code-derived availableActions + recovery state. Fail-soft:
   // a corrupt graph (loadGraph caught above) must still surface recovery.
   const actionsState = await availableActionsFor(userId, chatId, {

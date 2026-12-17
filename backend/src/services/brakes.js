@@ -162,6 +162,22 @@ export class NoiseGovernor {
     return state.owners.size;
   }
 
+  /** Bump aggregate + (when known) the acting owner's own counters.
+   * Status for a non-admin owner shows ONLY their counters: aggregate
+   * stats on a shared host would leak another tenant's activity. */
+  #bump(state, owner, field, amount = 1) {
+    state.stats[field] += amount;
+    state.stats.lastEventAt = this.now();
+    if (owner != null && String(owner) !== '') {
+      const mine = state.owners.get(String(owner));
+      if (mine) {
+        if (!mine.stats) mine.stats = emptyGovernorStats();
+        mine.stats[field] += amount;
+        mine.stats.lastEventAt = this.now();
+      }
+    }
+  }
+
   #event(host, kind, detail = {}) {
     if (!this.onEvent) return;
     try { this.onEvent({ host, kind, at: this.now(), ...detail }); } catch { /* observability never breaks a hunt */ }
@@ -201,7 +217,7 @@ export class NoiseGovernor {
    * no owner list, and activeOwners only for admin callers. Hosts with
    * no state read as a full bucket, never as another hunt's activity.
    */
-  status({ hosts = [], admin = false } = {}) {
+  status({ hosts = [], admin = false, owner = null } = {}) {
     const now = this.now();
     const wanted = [...new Set((Array.isArray(hosts) ? hosts : [])
       .map((h) => canonicalHost(h) || String(h ?? '').toLowerCase()).filter(Boolean))].slice(0, 40);
@@ -225,7 +241,11 @@ export class NoiseGovernor {
         backoffUntil: remaining > 0 ? new Date(state.blockedUntil).toISOString() : null,
         backoffRemainingMs: remaining,
         braked: remaining > 0,
-        stats: { ...emptyGovernorStats(), ...state.stats },
+        // Non-admin owner sees only their own counters on a shared
+        // host; braked/backoff/tokens stay (they bind this hunt too).
+        stats: (!admin && owner != null && String(owner) !== '')
+          ? { ...emptyGovernorStats(), ...(state.owners.get(String(owner))?.stats ?? {}) }
+          : { ...emptyGovernorStats(), ...state.stats },
         ...(admin ? { activeOwners: this.#activeOwners(state, now) } : {}),
       };
     });
@@ -261,19 +281,20 @@ export class NoiseGovernor {
       return { ...gate, action: 'wait', waitMs: gate.retryAfterMs, waitBudgetMs: budget };
     }
     const { key, state } = this.#state(host);
-    state.stats.deferrals += 1;
-    state.stats.lastEventAt = this.now();
+    this.#bump(state, owner, 'deferrals');
     this.#event(key, 'deferral', { reason: gate.reason, retryAfterMs: gate.retryAfterMs, strikes: state.strikes, epoch: state.epoch });
     return { ...gate, action: 'defer', defer: true, waitBudgetMs: budget };
   }
 
   /** Record an actual queue wait the caller slept through. */
-  recordWait(host, waitMs) {
+  recordWait(host, waitMs, { owner = null } = {}) {
     const { state } = this.#state(host);
     const ms = Math.max(0, Math.min(60000, Math.round(Number(waitMs) || 0)));
-    state.stats.waits += 1;
-    state.stats.queueWaitMs += ms;
+    this.#bump(state, owner, 'waits');
+    this.#bump(state, owner, 'queueWaitMs', ms);
     state.stats.queueWaitMaxMs = Math.max(state.stats.queueWaitMaxMs, ms);
+    const mine = owner != null ? state.owners.get(String(owner)) : null;
+    if (mine?.stats) mine.stats.queueWaitMaxMs = Math.max(mine.stats.queueWaitMaxMs, ms);
     return { ...state.stats };
   }
 
@@ -283,13 +304,11 @@ export class NoiseGovernor {
     const now = this.now();
     const epoch = state.epoch;
     if (state.blockedUntil > now) {
-      state.stats.deniedBackoff += 1;
-      state.stats.lastEventAt = now;
+      this.#bump(state, owner, 'deniedBackoff');
       return { allowed: false, reason: 'backoff', retryAfterMs: state.blockedUntil - now, tokens: state.tokens, epoch };
     }
     if (state.tokens < cost) {
-      state.stats.deniedRate += 1;
-      state.stats.lastEventAt = now;
+      this.#bump(state, owner, 'deniedRate');
       const retryAfterMs = Math.ceil(((cost - state.tokens) / this.refillPerSec) * 1000);
       return { allowed: false, reason: 'rate', retryAfterMs, tokens: state.tokens, epoch };
     }
@@ -302,7 +321,7 @@ export class NoiseGovernor {
           const oldest = [...state.owners.entries()].sort((a, b) => a[1].lastSeen - b[1].lastSeen)[0];
           if (oldest) state.owners.delete(oldest[0]);
         }
-        mine = { tokens: this.capacity, updatedAt: now, lastSeen: now };
+        mine = { tokens: this.capacity, updatedAt: now, lastSeen: now, stats: emptyGovernorStats() };
         state.owners.set(ownerKey, mine);
       }
       mine.lastSeen = now;
@@ -313,8 +332,7 @@ export class NoiseGovernor {
       mine.tokens = Math.min(shareCap, mine.tokens + elapsedSec * shareRefill);
       mine.updatedAt = now;
       if (mine.tokens < cost) {
-        state.stats.deniedRate += 1;
-        state.stats.lastEventAt = now;
+        this.#bump(state, owner, 'deniedRate');
         const retryAfterMs = Math.ceil(((cost - mine.tokens) / shareRefill) * 1000);
         return {
           allowed: false, reason: 'rate', retryAfterMs, tokens: state.tokens,
@@ -324,7 +342,7 @@ export class NoiseGovernor {
       mine.tokens -= cost;
     }
     state.tokens -= cost;
-    state.stats.acquired += 1;
+    this.#bump(state, owner, 'acquired');
     return { allowed: true, reason: null, retryAfterMs: 0, tokens: state.tokens, epoch };
   }
 
@@ -334,7 +352,7 @@ export class NoiseGovernor {
    * current epoch and no backoff is active (see class note). Returns the
    * penalty applied.
    */
-  recordResponse(host, status, { retryAfterMs = null, epoch = null } = {}) {
+  recordResponse(host, status, { retryAfterMs = null, epoch = null, owner = null } = {}) {
     const { key, state } = this.#state(host);
     const now = this.now();
     const stale = epoch != null && Number(epoch) < state.epoch;
@@ -346,12 +364,11 @@ export class NoiseGovernor {
       : Math.min(this.maxBackoffMs, Math.max(0, Number(retryAfterMs) || 0));
     if (status === 429 || status === 403 || (status === 503 && cappedRetryAfterMs)) {
       state.stats.lastStatus = status;
-      state.stats.lastEventAt = now;
-      if (status === 429) state.stats.responses429 += 1;
-      if (status === 403) state.stats.responses403 += 1;
-      if (status === 503) state.stats.responses503 += 1;
+      if (status === 429) this.#bump(state, owner, 'responses429');
+      if (status === 403) this.#bump(state, owner, 'responses403');
+      if (status === 503) this.#bump(state, owner, 'responses503');
       if (stale) {
-        state.stats.coalesced += 1;
+        this.#bump(state, owner, 'coalesced');
         // A parallel request from the pre-strike epoch also got braked:
         // the strike already counted; never exponentiate one burst, and
         // never shorten the window a fresher strike set.

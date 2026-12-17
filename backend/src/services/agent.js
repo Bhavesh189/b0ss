@@ -2901,7 +2901,7 @@ export async function runTurn(job) {
           ...Object.keys(brakedHosts ?? {}),
           ...(sup.governor?.hosts ?? []),
         ].filter(Boolean))].slice(0, 40);
-        if (huntHosts.length) sup.governorStatus = governorStatusForHosts(huntHosts);
+        if (huntHosts.length) sup.governorStatus = governorStatusForHosts(huntHosts, { owner: userId });
       } catch { /* observability never breaks a tick */ }
       base.statusSnapshot = supervisorStatus({
         plan, predicate, envelope, options: huntOptions, running: true,

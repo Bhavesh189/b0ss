@@ -135,8 +135,8 @@ export function applyGovernorConfig() {
  * tokens/backoff/strikes/counts for those hosts only — no other
  * tenant's activity, no owner list (admin flag adds activeOwners).
  */
-export function governorStatusForHosts(hosts, { admin = false } = {}) {
-  return sharedNoiseGovernor().status({ hosts, admin });
+export function governorStatusForHosts(hosts, { admin = false, owner = null } = {}) {
+  return sharedNoiseGovernor().status({ hosts, admin, owner });
 }
 const RUNTIME_MAX = 50;
 const huntRuntimes = new Map(); // `${userId}:${chatId}` -> { governor(view), cache, lastUsed }
@@ -237,10 +237,10 @@ class GovernorView {
   acquireWithWaitBudget(host, cost = 1, opts = {}) {
     return sharedNoiseGovernor().acquireWithWaitBudget(host, cost, { owner: this.owner, ...opts });
   }
-  recordWait(host, waitMs) { return sharedNoiseGovernor().recordWait(host, waitMs); }
-  status(opts = {}) { return sharedNoiseGovernor().status(opts); }
+  recordWait(host, waitMs) { return sharedNoiseGovernor().recordWait(host, waitMs, { owner: this.owner }); }
+  status(opts = {}) { return sharedNoiseGovernor().status({ owner: this.owner, ...opts }); }
   config() { return sharedNoiseGovernor().config(); }
-  recordResponse(host, status, opts = {}) { return sharedNoiseGovernor().recordResponse(host, status, opts); }
+  recordResponse(host, status, opts = {}) { return sharedNoiseGovernor().recordResponse(host, status, { owner: this.owner, ...opts }); }
   snapshot() { return sharedNoiseGovernor().snapshot(); }
   mergeSnapshot(snapshot) { return sharedNoiseGovernor().mergeSnapshot(snapshot); }
   get hosts() { return sharedNoiseGovernor().hosts; }

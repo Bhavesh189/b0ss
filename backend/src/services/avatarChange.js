@@ -110,6 +110,10 @@ const BLOCKED_DESCRIPTION = /\b(child|kid|minor|underage|teenager|schoolgirl|sch
 export function sanitizeAvatarDescription(raw) {
   const text = String(raw ?? '')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    // Quote/backtick framing: description sits inside quotes in the
+    // provider prompt, so it must not be able to close them and
+    // inject instructions.
+    .replace(/["'`“”‘’]/g, "'")
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, AVATAR_CAPS.descriptionChars)
