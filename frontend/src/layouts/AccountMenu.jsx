@@ -169,10 +169,10 @@ function PhoneAccountSheet({ trigger, collapsed, header, groups }) {
       if (event.key !== 'Escape') return;
       event.stopPropagation(); // Escape closes the sheet, not the drawer under it
       setOpen(false);
-      buttonRef.current?.focus();
+      buttonRef.current?.focus({ preventScroll: true });
     };
     window.addEventListener('keydown', onKey, true);
-    sheetRef.current?.querySelector('button')?.focus();
+    sheetRef.current?.querySelector('button')?.focus({ preventScroll: true });
     return () => window.removeEventListener('keydown', onKey, true);
   }, [open]);
 

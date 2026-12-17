@@ -16,6 +16,7 @@ import { AvatarDock } from '../avatar';
 import { setAvatarPanelOpen, setAvatarSheetOpen } from '../avatarPanel/avatarPanelStore';
 import './ChatHeader.css';
 import { callPath } from '../call/callLink';
+import { displayChatTitle } from './chatTitle';
 
 // Wide screens: the DP reopens the side panel; smaller screens: the bottom sheet.
 const openAvatar = () => {
@@ -65,7 +66,7 @@ export default function ChatHeader({ chatId, title, canManage = false, spend = n
 
   return (
     <header className="chat-header">
-      {chatId ? <h1 className="chat-header__title">{title}</h1> : <h1 className="visually-hidden">{title}</h1>}
+      {chatId ? <h1 className="chat-header__title">{displayChatTitle(title)}</h1> : <h1 className="visually-hidden">{displayChatTitle(title)}</h1>}
 
       <div className="chat-header__actions">
         {/* This hunt's spend so far (tokens + $), from the provider's usage events; only once a hunt has spent something */}

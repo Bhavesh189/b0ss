@@ -6,12 +6,13 @@
   Escape to close. Desktop uses <AvatarPanel> instead.
 */
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useMatch } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import { FEATURES, ROUTES } from '../../config/app';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { AgentTitle, StepLog } from './AvatarPanel';
+import HuntTools from './HuntTools';
 import AvatarStage from './AvatarStage';
 import ScheduleMessageDialog from './ScheduleMessage';
 import { setAvatarSheetOpen, useAvatarPanel } from './avatarPanelStore';
@@ -24,6 +25,7 @@ const CLOSE_DRAG_PX = 90;
 
 export default function AvatarSheet() {
   const callTo = useCallPath(); // a call from a hunt continues that hunt
+  const chatId = useMatch('/chat/:chatId')?.params.chatId ?? null;
   const { sheetOpen } = useAvatarPanel();
   const { settings } = useSettings();
   const sheetRef = useRef(null);
@@ -34,7 +36,7 @@ export default function AvatarSheet() {
     if (!sheetOpen) return undefined;
     const onKey = (event) => event.key === 'Escape' && setAvatarSheetOpen(false);
     window.addEventListener('keydown', onKey);
-    sheetRef.current?.focus();
+    sheetRef.current?.focus({ preventScroll: true });
     return () => window.removeEventListener('keydown', onKey);
   }, [sheetOpen]);
 
@@ -78,6 +80,8 @@ export default function AvatarSheet() {
           <>
             <AvatarStage shape="circle" size={184} name={settings.assistantName} showStatus={false} followWork />
             <AgentTitle name={settings.assistantName} />
+            {/* Scope + hunt options tucked in here, not on top of the chat */}
+            <HuntTools chatId={chatId} />
             <StepLog />
           </>
         )}

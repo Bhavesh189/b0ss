@@ -86,7 +86,9 @@ export function metaForPath(pathname = '/') {
   return {
     title: prefix ? titled(PRIVATE_TITLES[prefix]) : DEFAULT_META.title,
     description: DEFAULT_META.description,
-    canonical,
+    // Private screens canonicalise to just the site — never a /chat/<id>
+    // link in the page head (Bhavesh, 2026-12-17).
+    canonical: `${SITE_URL}/`,
     robots: ROBOTS_PRIVATE,
   };
 }

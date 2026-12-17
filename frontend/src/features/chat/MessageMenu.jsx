@@ -70,7 +70,7 @@ export default function MessageMenu({ items, point, variant = 'popover', reactio
     if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = options.length - 1;
     else next = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? index + 1 : index - 1;
-    options[(next + options.length) % options.length]?.focus();
+    options[(next + options.length) % options.length]?.focus({ preventScroll: true });
   };
 
   const pick = (id) => {

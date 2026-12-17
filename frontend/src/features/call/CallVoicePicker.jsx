@@ -100,7 +100,7 @@ export default function CallVoicePicker({ items, liveVoice, language, onHoldList
     event.preventDefault();
     const index = rows.indexOf(document.activeElement);
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1 : event.key === 'ArrowDown' ? index + 1 : index - 1;
-    rows[(next + rows.length) % rows.length]?.focus();
+    rows[(next + rows.length) % rows.length]?.focus({ preventScroll: true });
   };
 
   const list = (

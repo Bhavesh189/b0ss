@@ -21,7 +21,7 @@ export default function Menu({ label, icon = 'more', items }) {
     };
     document.addEventListener('pointerdown', close);
     document.addEventListener('keydown', close);
-    rootRef.current?.querySelector('[role="menuitem"]')?.focus();
+    rootRef.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });
     return () => {
       document.removeEventListener('pointerdown', close);
       document.removeEventListener('keydown', close);
@@ -35,7 +35,7 @@ export default function Menu({ label, icon = 'more', items }) {
     const options = [...rootRef.current.querySelectorAll('[role="menuitem"]')];
     const index = options.indexOf(document.activeElement);
     const next = event.key === 'ArrowDown' ? index + 1 : index - 1;
-    options[(next + options.length) % options.length]?.focus();
+    options[(next + options.length) % options.length]?.focus({ preventScroll: true });
   };
 
   return (

@@ -56,7 +56,7 @@ export default function Sidebar({ isOpen, onClose, onOpenDrawer, onOpenPalette, 
   // Mobile drawer: Escape closes it and focus moves inside while it's open
   useEffect(() => {
     if (!isOpen) return undefined;
-    asideRef.current?.querySelector('a, button')?.focus();
+    asideRef.current?.querySelector('a, button')?.focus({ preventScroll: true });
     const handleKey = (event) => event.key === 'Escape' && onClose();
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
@@ -66,7 +66,7 @@ export default function Sidebar({ isOpen, onClose, onOpenDrawer, onOpenPalette, 
   const onPanelKeyDown = (event) => {
     if (event.key !== 'Escape') return;
     onCloseFlyout();
-    toggleRef.current?.focus();
+    toggleRef.current?.focus({ preventScroll: true });
   };
 
   const swipe = useSwipeToClose(asideRef, onClose);

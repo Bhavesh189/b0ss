@@ -1,0 +1,28 @@
+/* Scope + hunt options inside the B0SS panel/sheet: quiet bordered rows,
+   not full-width strips across the top of the chat. */
+.hunt-tools {
+  display: grid;
+  gap: 8px;
+}
+.hunt-tools:empty {
+  display: none;
+}
+.hunt-tools .scope-panel,
+.hunt-tools .hunt-options {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.hunt-tools .scope-panel__strip,
+.hunt-tools .hunt-options__strip {
+  max-width: none;
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+}
+.hunt-tools .scope-panel__details,
+.hunt-tools .hunt-options__body {
+  max-width: none;
+  margin: 0;
+  padding: 0 var(--space-3) var(--space-3);
+}

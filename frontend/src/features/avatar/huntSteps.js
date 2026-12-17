@@ -20,6 +20,19 @@
     a step repeating an earlier finished one moves to the end (no duplicates)
 */
 
+/**
+ * Should the step list scroll to follow a new step? Never on load /
+ * refresh / return (the restored history must leave the panel fixed at
+ * the top — Bhavesh, 2026-12-17), never on a status change alone, and
+ * never while the user is reading higher up. Only a genuinely new step
+ * while the user is already near the bottom is followed.
+ */
+export function shouldFollowSteps({ seen, previousCount, count, distanceFromBottom }) {
+  if (!seen) return false;
+  if (count <= previousCount) return false;
+  return distanceFromBottom < 160;
+}
+
 export const REPLY_STEP = 'Writing the reply';
 export const MAX_STEPS = 200;
 

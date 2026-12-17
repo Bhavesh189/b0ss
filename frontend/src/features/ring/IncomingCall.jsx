@@ -87,7 +87,7 @@ export default function IncomingCall() {
   }, [ringId]);
 
   useEffect(() => {
-    if (mode === 'message') inputRef.current?.focus();
+    if (mode === 'message') inputRef.current?.focus({ preventScroll: true });
   }, [mode]);
 
   const drop = useCallback((id) => setRings((list) => list.filter((item) => item.id !== id)), []);

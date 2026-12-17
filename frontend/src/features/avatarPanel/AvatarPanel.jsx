@@ -20,7 +20,7 @@
   the panel is not rendered; the header DP opens <AvatarSheet> instead.
 */
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useMatch } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import Wordmark from '../../components/brand/Wordmark';
 import { APP, FEATURES } from '../../config/app';
@@ -28,7 +28,8 @@ import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { StatusLabel, useAvatarActivity, useAvatarSteps } from '../avatar';
 import { DEFAULT_LABELS } from '../avatar/avatarStore';
-import { visibleSteps } from '../avatar/huntSteps';
+import { shouldFollowSteps, visibleSteps } from '../avatar/huntSteps';
+import HuntTools from './HuntTools';
 import AvatarStage from './AvatarStage';
 import ScheduleMessageDialog from './ScheduleMessage';
 import ScheduledList from './ScheduledList';
@@ -49,6 +50,7 @@ export default function AvatarPanel() {
   const { panelOpen } = useAvatarPanel();
   const { settings } = useSettings();
   const callTo = useCallPath(); // a call from a hunt continues that hunt
+  const chatId = useMatch('/chat/:chatId')?.params.chatId ?? null;
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const connection = useConnectionPhase();
   const panelRef = useRef(null);
@@ -85,6 +87,9 @@ export default function AvatarPanel() {
               <span>{t('avatarPanel.closeShort')}</span>
             </button>
           </div>
+          {/* Scope + hunt options live here, inside the panel — the top
+              of the chat stays simple (Bhavesh, 2026-12-17). */}
+          <HuntTools chatId={chatId} />
           <ScheduledList />
           <StepLog />
           {/* Quiet footer action: changing the avatar is a settings-like tweak,
@@ -288,14 +293,27 @@ export function StepLog() {
   const steps = visibleSteps(useAvatarSteps());
   const endRef = useRef(null);
   const last = steps.at(-1);
+  const seenRef = useRef(false);
+  const previousCountRef = useRef(0);
 
-  // Follow the newest step as it is added (or finishes). Scroll ONLY the step
-  // list itself: scrollIntoView also scrolled the panel and the whole page
-  // (the page slid up and showed blank space under the app).
+  // The panel must stay fixed on load/refresh/return: restored steps never
+  // scroll it (that was the auto-scroll Bhavesh reported, 2026-12-17 — this
+  // effect used to smooth-scroll the whole panel to the bottom on mount).
+  // Only a new step arriving while the user is already near the bottom is
+  // followed, and only the panel/list itself scrolls, never the page.
   useEffect(() => {
-    // desktop: the whole panel scrolls; phone sheet: the list scrolls itself
     const list = endRef.current?.closest('.avatar-panel__inner') ?? endRef.current?.closest('.step-log');
-    if (list && list.scrollHeight > list.clientHeight) list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+    const distanceFromBottom = list ? list.scrollHeight - list.scrollTop - list.clientHeight : Infinity;
+    if (list && shouldFollowSteps({
+      seen: seenRef.current,
+      previousCount: previousCountRef.current,
+      count: steps.length,
+      distanceFromBottom,
+    })) {
+      list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+    }
+    seenRef.current = true;
+    previousCountRef.current = steps.length;
   }, [steps.length, last?.status]);
 
   if (steps.length === 0) return null;

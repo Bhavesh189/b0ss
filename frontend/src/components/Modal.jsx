@@ -21,7 +21,7 @@ export default function Modal({ isOpen, onClose, title, description, children, f
       dialog.showModal();
       // Focus the panel, not the first field: auto-focusing an input pops
       // the phone keyboard over the dialog (e.g. over the UPI QR code).
-      dialog.querySelector('.modal__panel')?.focus();
+      dialog.querySelector('.modal__panel')?.focus({ preventScroll: true });
     }
     if (!isOpen && dialog.open) dialog.close();
   }, [isOpen]);

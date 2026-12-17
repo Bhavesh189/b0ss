@@ -8,8 +8,6 @@ import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { api } from '../../services';
 import { t } from '../../i18n';
 import ChatHeader from './ChatHeader';
-import ScopePanel from './ScopePanel';
-import HuntOptionsPanel from './HuntOptionsPanel';
 import DockedCards from './DockedCards';
 import Composer from './Composer';
 import HuntActivity from './HuntActivity';
@@ -98,9 +96,9 @@ export default function ExistingChat({ chatId }) {
 
   return (
     <section className="chat-page">
+      {/* Top stays simple: title + actions only. Scope and hunt options
+          live inside the B0SS panel/sheet (HuntTools), not piled here. */}
       <ChatHeader chatId={chatId} title={chat.chat?.title || t('chat.untitled')} canManage={chat.status === 'ready'} spend={spend} />
-      {chat.status === 'ready' && <ScopePanel scope={scope} />}
-      {chat.status === 'ready' && <HuntOptionsPanel chatId={chatId} />}
 
       <div className="chat-page__body" ref={containerRef}>
         {chat.status === 'loading' && (
