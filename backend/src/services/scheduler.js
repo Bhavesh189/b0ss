@@ -288,7 +288,14 @@ async function fire(row, ownerId, now) {
   // balance (admins are exempt). Otherwise pause and say why.
   try {
     await assertCanReply(userId);
-  } catch {
+  } catch (err) {
+    // Only a real gate refusal pauses the schedule. A transient DB error
+    // must not permanently stop it with a misleading recharge notice:
+    // release the lease and retry in a few minutes.
+    if (!['recharge_required', 'account_blocked'].includes(err?.code)) {
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { nextRunAt: new Date(now.getTime() + 5 * 60000), lastError: 'transient_retry', ...release } });
+      return { fired: false, skipped: 'transient_retry' };
+    }
     await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'paused', lastError: 'recharge_required', ...release } });
     if (row.kind === 'goal' && row.goalId) {
       const { userData } = await import('../storage/userData.js');
