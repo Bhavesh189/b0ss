@@ -66,3 +66,29 @@ test('useAsync keeps same-loader data on reload error, drops previous-loader dat
   assert.match(text, /data: dataOwner\.current === load \? current\.data : null/);
   assert.doesNotMatch(text, /setState\(\{ data: null, isLoading: false, error \}\)/);
 });
+
+// Cycle W: held shortcut keys auto-repeated toggles; Ctrl+Alt / IME
+// composition could trigger shortcuts meant for text input.
+import { matchesHotkey } from '../src/hooks/useHotkeys.js';
+
+test('matchesHotkey: once per press, no Alt/IME/other-modifier matches', () => {
+  const palette = { key: 'k', mod: true };
+  assert.equal(matchesHotkey({ key: 'k', ctrlKey: true }, palette, false), true);
+  assert.equal(matchesHotkey({ key: 'K', metaKey: true }, palette, true), true);
+  assert.equal(matchesHotkey({ key: 'k', ctrlKey: true, repeat: true }, palette, false), false);
+  assert.equal(matchesHotkey({ key: 'k', ctrlKey: true, altKey: true }, palette, false), false);
+  assert.equal(matchesHotkey({ key: 'k', ctrlKey: true, isComposing: true }, palette, false), false);
+  assert.equal(matchesHotkey({ key: 'k', ctrlKey: true, metaKey: true }, palette, false), false);
+  assert.equal(matchesHotkey({ key: 'k' }, palette, false), false);
+  assert.equal(matchesHotkey({ key: 'k', ctrlKey: true, shiftKey: true }, palette, false), false);
+  assert.equal(matchesHotkey({}, palette, false), false);
+  assert.equal(matchesHotkey(null, palette, false), false);
+});
+
+test('remaining pollers also refresh on return to the tab', () => {
+  for (const f of ['features/admin/AdminAnalytics.jsx', 'layouts/NotificationsBell.jsx']) {
+    const text = read(f);
+    assert.match(text, /pollWhenVisible\(/, f);
+    assert.doesNotMatch(text, /setInterval\(/, f);
+  }
+});

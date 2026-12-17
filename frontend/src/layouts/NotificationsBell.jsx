@@ -6,6 +6,7 @@ import { ROUTES } from '../config/app';
 import { t } from '../i18n';
 import { api } from '../services';
 import { formatRelativeDate } from '../utils/date';
+import { pollWhenVisible } from '../utils/polling';
 import './NotificationsBell.css';
 
 // Light polling keeps the badge honest without a socket; the list itself reloads on open
@@ -28,8 +29,7 @@ export default function NotificationsBell({ className = '' }) {
 
   useEffect(() => {
     load();
-    const timer = setInterval(() => document.visibilityState === 'visible' && load(), POLL_MS);
-    return () => clearInterval(timer);
+    return pollWhenVisible(load, POLL_MS);
   }, [load]);
 
   const markRead = (ids) => {

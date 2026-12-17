@@ -4,6 +4,7 @@ import Button from '../../components/Button';
 import Icon from '../../components/Icon';
 import { api } from '../../services';
 import AdminUsage from './AdminUsage';
+import { pollWhenVisible } from '../../utils/polling';
 import './AdminAnalytics.css';
 
 /*
@@ -309,8 +310,7 @@ export function UsersTab() {
   // "Live": refresh every 30 s while the tab is visible, so Last login /
   // Last active stay in sync with what users are actually doing.
   useEffect(() => {
-    const id = setInterval(() => document.visibilityState === 'visible' && reload(), 30000);
-    return () => clearInterval(id);
+    return pollWhenVisible(reload, 30000);
   }, [reload]);
 
   async function exportCsv() {
@@ -692,8 +692,7 @@ export function ActivityTab() {
   // "Live": refresh the first page every few seconds while the tab is visible.
   useEffect(() => {
     if (page !== 1) return undefined;
-    const id = setInterval(() => document.visibilityState === 'visible' && reload(), LIVE_REFRESH_MS);
-    return () => clearInterval(id);
+    return pollWhenVisible(reload, LIVE_REFRESH_MS);
   }, [page, reload]);
 
   const reset = (fn) => (event) => {
