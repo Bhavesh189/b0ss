@@ -915,8 +915,11 @@ export async function shareStatus(userId, chatId) {
     listSubmissions(userId, { limit: 50 }).catch(() => []),
     listFeedForUser(userId, {}).catch(() => ({ items: [] })),
   ]);
+  // THIS hunt only: unlinked/other-hunt submissions used to leak into
+  // every hunt's share status (toSubmission dropped chatId, so the old
+  // `!s.chatId ||` filter matched everything).
   const mine = (Array.isArray(submissions) ? submissions : submissions.items ?? [])
-    .filter((s) => !s.chatId || s.chatId === chatId)
+    .filter((s) => s.chatId === chatId)
     .slice(0, 20)
     .map((s) => ({
       id: s.id, platform: s.platform, status: s.status,
@@ -927,9 +930,15 @@ export async function shareStatus(userId, chatId) {
             : s.status === 'disclosed' ? 'disclosed — eligible for Feed'
               : s.status,
     }));
-  const feedItems = (feed.items ?? []).slice(0, 20).map((f) => ({
-    id: f.id, optedOut: Boolean(f.optedOut), hidden: Boolean(f.hidden),
-  }));
+  // Own Feed entries for THIS hunt's submissions only — feed.items is
+  // the PUBLIC feed (everyone's), which used to be reported as this
+  // hunt's share state.
+  const mySubmissionIds = new Set(mine.map((s) => String(s.id)));
+  const feedItems = (feed.mine ?? [])
+    .filter((f) => mySubmissionIds.has(String(f.submissionId)))
+    .slice(0, 20).map((f) => ({
+      id: f.id, optedOut: Boolean(f.optedOut), hidden: Boolean(f.hiddenByAdmin ?? f.hidden),
+    }));
   return { submissions: mine, feed: feedItems };
 }
 
@@ -959,11 +968,11 @@ export async function availableActionsFor(userId, chatId, {
     graph?.assets?.[c.assetKey]?.host
     ?? String(c.assetKey ?? '').replace(/^host:/, '').split('/')[0]).filter(Boolean))];
   const findings = records.filter((r) => r.kind === 'finding');
-  const connectable = [];
-  for (const platform of availablePlatformIds()) {
-    const { isPlatformConnected } = await import('./connectCards.js');
-    if (!(await isPlatformConnected(userId, platform).catch(() => true))) connectable.push(platform);
-  }
+  const { isPlatformConnected } = await import('./connectCards.js');
+  const platformIds = availablePlatformIds();
+  const connected = await Promise.all(platformIds.map((platform) =>
+    isPlatformConnected(userId, platform).catch(() => true)));
+  const connectable = platformIds.filter((_, i) => !connected[i]);
   const mine = approvals.filter((a) => a.chatId === chatId && a.status === 'pending');
   const snapshot = {
     chatId, running, outcome,

@@ -272,6 +272,22 @@ test('share-status summarises submit flow states', async () => {
   assert.ok(Array.isArray(res.body.feed));
 });
 
+test('share-status is THIS hunt only (no other-hunt/unlinked/public-feed leak)', async () => {
+  const { PlatformSubmission } = await import('../src/db/models/billing.js');
+  const { DisclosedFinding } = await import('../src/db/models/ops.js');
+  const mineSub = await PlatformSubmission.create({ userId: alice.user.id, chatId, platform: 'bugcrowd', programName: 'Example', title: 'Mine', severity: 'medium', body: 'x', status: 'draft' });
+  await PlatformSubmission.create({ userId: alice.user.id, chatId: chat2, platform: 'bugcrowd', programName: 'Example', title: 'Other hunt', severity: 'medium', body: 'x', status: 'draft' });
+  await PlatformSubmission.create({ userId: alice.user.id, platform: 'bugcrowd', programName: 'Example', title: 'Unlinked', severity: 'medium', body: 'x', status: 'draft' });
+  // A public Feed entry (someone else's disclosed bug) + mine for this hunt
+  const otherSub = await PlatformSubmission.create({ userId: bob.user.id, platform: 'hackerone', programName: 'Example', title: 'Public', severity: 'high', body: 'x', status: 'disclosed' });
+  await DisclosedFinding.create({ submissionId: otherSub._id, userId: bob.user.id, platform: 'hackerone', programName: 'Example', title: 'Public', severity: 'high', priority: 'P2', disclosedAt: new Date(), publicUrl: 'https://hackerone.com/reports/1', verifiedVia: 'hackerone_api' });
+  const myFeed = await DisclosedFinding.create({ submissionId: mineSub._id, userId: alice.user.id, platform: 'bugcrowd', programName: 'Example', title: 'Mine', severity: 'medium', priority: 'P3', disclosedAt: new Date(), publicUrl: 'https://bugcrowd.com/disclosures/x', verifiedVia: 'bugcrowd_public_page' });
+  const res = await request.get(`/v1/chats/${chatId}/actions/share-status`).set(auth(alice.token));
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.submissions.map((x) => x.id), [String(mineSub._id)]);
+  assert.deepEqual(res.body.feed.map((x) => x.id), [String(myFeed._id)]);
+});
+
 test('chat intent: Bhavesh pattern, negation/discussion guards', () => {
   assert.equal(detectHuntActionIntent('blocked host retry karo').action, 'retry-blocked');
   assert.equal(detectHuntActionIntent('report export karo').action, 'export-report');

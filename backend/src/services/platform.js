@@ -42,6 +42,7 @@ function toSubmission(s) {
     cvssVector: s.cvssVector || null,
     asset: s.asset || null,
     findingId: s.findingId || null,
+    chatId: s.chatId || null, // which hunt made it (shareStatus filters on this)
     findingFingerprint: s.findingFingerprint || null,
     status: s.status,
     platformReportId: s.platformReportId,

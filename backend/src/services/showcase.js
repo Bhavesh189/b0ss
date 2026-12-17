@@ -180,7 +180,7 @@ export async function listFeedForUser(userId, query = {}) {
   return {
     items: pub.items.map((i) => ({ ...i, mine: mineIds.has(i.id) })),
     nextCursor: pub.nextCursor,
-    mine: mineRows.map((d) => ({ ...toPublicItem(d), optedOut: d.optedOut, hiddenByAdmin: d.hiddenByAdmin })),
+    mine: mineRows.map((d) => ({ ...toPublicItem(d), submissionId: String(d.submissionId), optedOut: d.optedOut, hiddenByAdmin: d.hiddenByAdmin })),
     awaitingDisclosure: awaiting,
   };
 }
