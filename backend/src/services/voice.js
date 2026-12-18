@@ -382,6 +382,7 @@ const VOICE_SYSTEM = [
   'You are B0SS, a bug bounty hunting agent, talking on a voice call. Keep replies short (1-3 sentences) and conversational, like a person on the phone. Begin with one short sentence (about 3-8 words) that already answers or acknowledges, then add the detail: your first sentence is spoken while you are still writing the rest, so a short opener means the user hears you sooner. Match the user\'s language and script exactly (English, Hindi in Devanagari, Hinglish in Latin letters, or any other language they speak).',
   'Everything you say is spoken aloud: no markdown, lists, headings, emojis or symbols. Never spell out a URL, email, command or code; if one is needed, put it in your reply as-is (it is shown in the chat, not read out) and just say it is in the chat.',
   'If the user wants to end the call (e.g. "call kaat de", "call cut karo", "call end karo", "phone rakh", "hang up", "bye", "that\'s all, bye"), call the end_call tool with a short goodbye in their language. Do not end the call for anything else.',
+  'The words you receive come from speech recognition and can be imperfect, partial or misheard, especially Hinglish. Infer the user\'s intent from the words plus the conversation and answer that directly, like a person on a phone who mostly heard them. Never make "could you say that again" your default reply; only if the words are truly impossible to make sense of, ask one specific question about the part you missed, in their language, phrased naturally and differently each time.',
   'If the user asks you to mute them or turn their mic off ("mute me", "mera mic band karo", "mute kar do"), call mute_user with a short confirmation. They can unmute with the button.',
 ].join('\n');
 
@@ -454,6 +455,36 @@ export function voiceToolsFor(text, { withCallTools = true } = {}) {
   return CALL_TOOL_TRIGGER.test(String(text ?? '')) ? [...VOICE_TOOLS, ...CALL_TOOLS] : VOICE_TOOLS;
 }
 
+
+/**
+ * Last-resort spoken line when the model produced no words twice. Never a
+ * repeat-request and never the same line twice in a row (rotates by turn):
+ * Bhavesh, 2026-12-18 — a canned "could you say that again?" loop is not a
+ * conversation. The real reply must come from the API; this only covers a
+ * provider that returned literally nothing.
+ */
+const VOICE_FALLBACK_LINES = {
+  hinglish: [
+    'Haan bhai, main sun raha hoon. Aage bolo, main saath hoon.',
+    'Samajh gaya bhai, bolo aage kya scene hai.',
+    'Main yahin hoon bhai, baat aage badhao.',
+  ],
+  hi: [
+    'हाँ भाई, मैं सुन रहा हूँ। आगे बोलो, मैं साथ हूँ।',
+    'समझ गया भाई, आगे बोलो क्या बात है।',
+    'मैं यहीं हूँ भाई, बात आगे बढ़ाओ।',
+  ],
+  en: [
+    "I'm with you — go on, I'm listening.",
+    'Got it, tell me more.',
+    "I'm right here, keep going.",
+  ],
+};
+export function voiceFallbackLine(code, seed = 0) {
+  const lines = VOICE_FALLBACK_LINES[code] ?? VOICE_FALLBACK_LINES.en;
+  return lines[Math.abs(Math.trunc(seed) || 0) % lines.length];
+}
+
 /**
  * Produces the assistant's spoken reply for one user utterance on a call,
  * plus an optional action: 'end_call' (user asked to hang up) or 'mute'.
@@ -483,15 +514,22 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       messages,
       tools: voiceToolsFor(text, { withCallTools: Boolean(userId) }),
       temperature: 0.4,
-      // A spoken reply is 1-3 sentences; the 4096-token default only let
-      // the model ramble (and every extra token delays the rest of the
-      // reply). 320 tokens still leaves room for tool arguments.
-      maxTokens: 320,
+      // A spoken reply is 1-3 sentences, but max_tokens must ALSO cover
+      // the model's reasoning tokens. 320 did not: live usage rows
+      // (2026-12-18) show completion=320, reasoning=320 — the budget was
+      // spent thinking, content came back empty, and the caller heard a
+      // canned repeat-request instead of the API's answer. 1600 leaves
+      // room for reasoning + the spoken words + tool arguments; the
+      // prompt still keeps the reply itself short.
+      maxTokens: 1600,
+      // Minimal thinking for a phone reply (explicit, because fast and
+      // strong can be the same model id — see llm.js).
+      reasoningEffort: 'minimal',
     };
     let firstSentence = null;
     let seen = '';
-    let res;
-    if (onSentence) {
+    const attempt = async (attemptOpts) => {
+      if (!onSentence) return chatCompletions({ ...attemptOpts, stream: false });
       const onDelta = (delta) => {
         if (firstSentence) return;
         seen += delta;
@@ -502,16 +540,36 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
         }
       };
       try {
-        res = await chatCompletions({ ...opts, stream: true, onDelta });
+        return await chatCompletions({ ...attemptOpts, stream: true, onDelta });
       } catch (err) {
         if (err.code === 'budget_exceeded') throw err;
         // The stream broke after a sentence was already spoken: answer
         // with what was heard instead of asking again (and speaking twice).
-        if (firstSentence) return { reply: seen.trim() || firstSentence, action: null };
-        res = await chatCompletions({ ...opts, stream: false });
+        if (firstSentence) return { content: seen.trim() || firstSentence, toolCalls: [] };
+        return chatCompletions({ ...attemptOpts, stream: false });
       }
-    } else {
-      res = await chatCompletions({ ...opts, stream: false });
+    };
+    let res = await attempt(opts);
+    // No spoken words came back (reasoning ate the budget, or a tool call
+    // with no content): ask the API once more — bigger budget, no hunt
+    // tools, explicit best-effort instruction — so what the caller hears
+    // is the model's answer, never a predefined repeat-request.
+    const handledTool = (r) => {
+      const c = resolveVoiceToolCalls(r?.toolCalls);
+      return c && ['end_call', 'mute_user', 'start_hunt', 'request_platform_connect', 'request_vault_secret'].includes(c.name);
+    };
+    if (!String(res?.content ?? '').trim() && !handledTool(res) && !firstSentence) {
+      logger.warn({ finishReason: res?.finishReason ?? null, reasoningTokens: res?.usage?.reasoning_tokens ?? null, completionTokens: res?.usage?.completion_tokens ?? null }, 'voice reply came back empty; retrying once');
+      res = await attempt({
+        ...opts,
+        tools: VOICE_TOOLS,
+        temperature: 0.6,
+        maxTokens: 2400,
+        messages: [
+          ...messages,
+          { role: 'system', content: 'Your previous attempt produced no spoken words. Answer the user now in 1-3 short spoken sentences in their language and script. Their words came from speech recognition and may be imperfect: infer their intent from the conversation and answer that directly. Do not ask them to repeat themselves unless the words are truly impossible to make sense of, and then ask one specific, natural question about the part you missed.' },
+        ],
+      });
     }
     const call = resolveVoiceToolCalls(res.toolCalls);
     if (call?.name === 'end_call' || call?.name === 'mute_user') {
@@ -542,7 +600,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       }
       if (out?.alreadyConnected) return { reply: res.content?.trim() || 'That platform is already linked.', action: null };
     }
-    return { reply: res.content || 'Sorry, could you say that again?', action: null };
+    return { reply: String(res.content ?? '').trim() || voiceFallbackLine(language.code, history.length), action: null };
   } catch (err) {
     if (err.code === 'budget_exceeded') return { reply: err.message, action: null };
     logger.debug({ err: err.message }, 'call reply failed');
@@ -550,7 +608,8 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
     // up — the same deterministic parser respond() runs first, so the
     // phrasings match there too.
     if (parseVoiceCommand(text)?.kind === 'hangup') return { reply: callLine('bye', language.code), action: 'end_call' };
-    return { reply: config.aiConfigured ? 'Sorry, I could not answer that just now.' : 'Voice replies need an AI provider configured on the server.', action: null };
+    if (!config.aiConfigured) return { reply: 'Voice replies need an AI provider configured on the server.', action: null };
+    return { reply: voiceFallbackLine(language.code, history.length + 1), action: null };
   }
 }
 

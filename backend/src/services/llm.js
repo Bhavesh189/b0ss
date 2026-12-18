@@ -136,7 +136,7 @@ function parseSseChunk(text, onEvent) {
  * - `tools` is an array of OpenAI-style function definitions.
  * Returns `{ content, toolCalls: [{id, name, arguments}], usage, model, finishReason }`.
  */
-export async function chatCompletions({ messages, tools = null, model, stream = false, onDelta = null, signal = null, maxTokens = config.AI_MAX_OUTPUT_TOKENS, temperature = 0.2, useCache = false, meter = null }) {
+export async function chatCompletions({ messages, tools = null, model, stream = false, onDelta = null, signal = null, maxTokens = config.AI_MAX_OUTPUT_TOKENS, temperature = 0.2, useCache = false, meter = null, reasoningEffort = null }) {
   requireLlm();
   const chosen = model || pickModel('strong');
   // Contributor-tier models let the provider train on the traffic: never with user data.
@@ -164,7 +164,7 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
     ...(stream ? { stream_options: { include_usage: true } } : {}),
     ...(tools?.length ? { tools, tool_choice: 'auto' } : {}),
   };
-  applyReasoningEffort(body);
+  applyReasoningEffort(body, reasoningEffort);
 
   /*
     Providers (Gemini especially) sometimes answer 503 "high demand" or 5xx for a few
@@ -199,7 +199,7 @@ export async function chatCompletions({ messages, tools = null, model, stream = 
   // 2) Direct key (Render's own), with retry + model fallback.
   if (!res) outer: for (const candidate of candidates) {
     body.model = candidate;
-    applyReasoningEffort(body);
+    applyReasoningEffort(body, reasoningEffort);
     if (isTrainingTierModel(candidate) && config.AI_ALLOW_TRAINING_TIER !== 'true') continue;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (attempt > 0) await sleep(800 * 2 ** (attempt - 1), signal);
@@ -351,8 +351,13 @@ export function reasoningEffortFor(model) {
 }
 
 /** Sets or removes reasoning_effort on a request body for the model it is about to use. */
-function applyReasoningEffort(body) {
-  const effort = reasoningEffortFor(body.model);
+function applyReasoningEffort(body, override = null) {
+  // An explicit per-call effort wins: a voice turn must think minimally
+  // even when the fast and strong models are the same model id (the
+  // model-based rule below cannot tell those two calls apart, and a
+  // 'low' voice turn spent its whole token budget reasoning and spoke
+  // nothing — live, 2026-12-18).
+  const effort = override || reasoningEffortFor(body.model);
   if (effort) body.reasoning_effort = effort;
   else delete body.reasoning_effort;
 }
