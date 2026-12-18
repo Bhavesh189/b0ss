@@ -32,7 +32,7 @@ export function streamPlaybackSupported(MediaSourceImpl = globalThis.MediaSource
   }
 }
 
-export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed, MediaSourceImpl = globalThis.MediaSource ?? globalThis.ManagedMediaSource, createObjectUrl = globalThis.URL?.createObjectURL?.bind(globalThis.URL) } = {}) {
+export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed, onGap, MediaSourceImpl = globalThis.MediaSource ?? globalThis.ManagedMediaSource, createObjectUrl = globalThis.URL?.createObjectURL?.bind(globalThis.URL) } = {}) {
   const queue = [];
   let current = null;
   let currentLineId = null;
@@ -46,10 +46,20 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed, 
   const positionMs = (lineId) => (completedMs.get(lineId) ?? 0) + (currentLineId === lineId && current ? currentMs(current) : 0);
 
   let currentItem = null;
+  let lastEndedAt = 0; // when the previous chunk finished (gap measurement)
+  let lastEndedLineId = null;
   const playNext = () => {
     if (current || queue.length === 0) return;
     const item = queue.shift();
     if (item.aborted) return playNext();
+    // Mid-line silence between chunks, measured on the device and reported
+    // to the server log (target: inaudible, <~80 ms). Only same-line gaps
+    // count; the pause between turns is conversation, not a defect.
+    if (lastEndedAt && item.lineId && item.lineId === lastEndedLineId) {
+      const gapMs = Math.round(performance.now() - lastEndedAt);
+      if (gapMs > 80) onGap?.(gapMs);
+    }
+    lastEndedAt = 0;
     const el = new AudioImpl(item.src);
     current = el;
     currentItem = item;
@@ -58,6 +68,8 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed, 
     if (sinkId && el.setSinkId) el.setSinkId(sinkId).catch(() => {});
     el.onended = () => {
       if (current !== el) return; // already failed / stopped
+      lastEndedAt = performance.now();
+      lastEndedLineId = currentLineId;
       completedMs.set(currentLineId, (completedMs.get(currentLineId) ?? 0) + durationMs(el));
       current = null;
       currentItem = null;

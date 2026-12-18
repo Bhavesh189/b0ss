@@ -43,13 +43,71 @@ let edgeFailures = 0;
 let edgeOpenUntil = 0;
 export function resetEdgeCircuit() { edgeFailures = 0; edgeOpenUntil = 0; }
 function edgeFailed() { edgeFailures += 1; if (edgeFailures >= 3) edgeOpenUntil = Date.now() + 8_000; }
-function edgeOk() { edgeFailures = 0; edgeOpenUntil = 0; }
+let lastEdgeOkAt = 0;
+function edgeOk() { edgeFailures = 0; edgeOpenUntil = 0; lastEdgeOkAt = Date.now(); }
+/** True when a synthesis succeeded recently: the connection path is warm, a warm-up would only add load. */
+export const edgeRecentlyOk = (withinMs = 45_000) => Date.now() - lastEdgeOkAt < withinMs;
 
-export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, signal = null } = {}) {
+/*
+  ONE synthesis at a time to Microsoft (Bhavesh, 2026-12-18: "aadhi line
+  bolta hai, ruk jata hai" + 13-25 s first audio in the live timing log).
+  Root cause measured on Oracle: every /speak opens a fresh connection to
+  Microsoft, and a call turn used to fire several at once — warm-up +
+  parallel hedge (2) + rest chunks + the rest-of-reply hedge (2) — from
+  the same VM IP. Microsoft throttles that burst: connections close with
+  1006 (ConnectionClosedBeforeAudio, "rate limiting or blocking of your
+  IP") after ~11.5 s, or first byte lands at 6-15 s. A single warm
+  request answered in 0.89 s. So all Edge synthesis serializes through
+  this queue (priority: 0 = first audio of a reply, 1 = rest chunks,
+  2 = warm-up), and hedging no longer runs parallel connections: a later
+  hedge attempt aborts the still-silent earlier one instead.
+*/
+const edgeQueue = []; // { priority, resolve, signal, onAbort }
+let edgeBusy = false;
+export const edgeQueueBusy = () => edgeBusy || edgeQueue.length > 0;
+function pumpEdgeQueue() {
+  if (edgeBusy) return;
+  edgeQueue.sort((a, b) => a.priority - b.priority);
+  const next = edgeQueue.shift();
+  if (!next) return;
+  edgeBusy = true;
+  next.signal?.removeEventListener?.('abort', next.onAbort);
+  next.resolve(() => {
+    edgeBusy = false;
+    pumpEdgeQueue();
+  });
+}
+/** Waits for the single synthesis slot; resolves null when aborted while queued. */
+function acquireEdgeSlot(priority, signal) {
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const entry = { priority, resolve, signal, onAbort: null };
+    entry.onAbort = () => {
+      const i = edgeQueue.indexOf(entry);
+      if (i !== -1) edgeQueue.splice(i, 1);
+      resolve(null);
+    };
+    signal?.addEventListener?.('abort', entry.onAbort, { once: true });
+    edgeQueue.push(entry);
+    pumpEdgeQueue();
+  });
+}
+
+export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, signal = null, priority = 1 } = {}) {
   if (!edgeConfigured()) return null;
   if (Date.now() < edgeOpenUntil) return null;
   const say = pronounce(String(text ?? ''), lang).slice(0, 3000);
   if (!say.trim()) return null;
+  const release = await acquireEdgeSlot(priority, signal);
+  if (!release) return null;
+  try {
+    return await edgeSpeechNow(say, { voice, timeoutMs, signal });
+  } finally {
+    release();
+  }
+}
+
+async function edgeSpeechNow(say, { voice, timeoutMs, signal }) {
   const controller = new AbortController();
   const firstByte = setTimeout(() => controller.abort(), timeoutMs);
   const total = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs * 2, 8000), 20000));
@@ -134,11 +192,21 @@ export const edgeFallbackActive = () => false;
  * A mid-stream stall/failure after real audio returns truncated:true with
  * what arrived — the client plays the partial line, caption already shown.
  */
-export async function edgeSpeechStream(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, signal = null, onChunk = null } = {}) {
+export async function edgeSpeechStream(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, signal = null, onChunk = null, priority = 0 } = {}) {
   if (!edgeConfigured()) return null;
   if (Date.now() < edgeOpenUntil) return null;
   const say = pronounce(String(text ?? ''), lang).slice(0, 3000);
   if (!say.trim()) return null;
+  const release = await acquireEdgeSlot(priority, signal);
+  if (!release) return null;
+  try {
+    return await edgeSpeechStreamNow(say, { voice, timeoutMs, signal, onChunk });
+  } finally {
+    release();
+  }
+}
+
+async function edgeSpeechStreamNow(say, { voice, timeoutMs, signal, onChunk }) {
   const controller = new AbortController();
   const firstByte = setTimeout(() => controller.abort(), timeoutMs);
   const total = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs * 2, 8000), 20000));
@@ -153,9 +221,20 @@ export async function edgeSpeechStream(text, { voice = config.EDGE_TTS_VOICE, la
       signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
     });
     clearTimeout(firstByte);
-    if (!res?.ok || !res.body?.getReader) {
+    if (!res?.ok) {
       logger.debug({ status: res?.status, voice }, 'edge tts stream unavailable');
       return null;
+    }
+    if (!res.body?.getReader) {
+      // No readable stream (stub/proxy): buffered read, forwarded as one
+      // chunk — audio still plays, just not incrementally.
+      const buffer = Buffer.from(await res.arrayBuffer());
+      if (buffer.length < 200) return null;
+      firstByteMs = Date.now() - startedAt;
+      bytes = buffer.length;
+      onChunk?.(buffer);
+      edgeOk();
+      return { bytes, firstByteMs, truncated: false };
     }
     const reader = res.body.getReader();
     for (;;) {
@@ -193,14 +272,19 @@ export async function edgeSpeechStream(text, { voice = config.EDGE_TTS_VOICE, la
  * one continuous stream. Returns { bytes, voice, firstByteMs, truncated }
  * or null when every attempt failed before any audio.
  */
-export async function edgeSpeechHedgedStream(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, hedgeDelaysMs = [0, 700], onChunk = null } = {}) {
+export async function edgeSpeechHedgedStream(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, hedgeDelaysMs = [0], onChunk = null, _retry = true } = {}) {
   if (callState) callState.voice = voice;
+  const startedAt = Date.now();
   const attempts = hedgeDelaysMs.map((delay) => {
     const controller = new AbortController();
     const state = { controller, buffered: [], won: false, firstByteResolve: null, result: null };
     state.firstByte = new Promise((resolve) => { state.firstByteResolve = resolve; });
     state.done = new Promise((resolve) => {
       state.timer = setTimeout(async () => {
+        // Never two live connections to Microsoft (IP throttling, see the
+        // queue note above): a hedge attempt replaces a still-silent
+        // earlier attempt instead of running beside it.
+        for (const other of attempts) if (other !== state && !other.won) other.controller.abort();
         const out = await edgeSpeechStream(text, {
           voice, lang, timeoutMs, signal: controller.signal,
           onChunk: (chunk) => {
@@ -234,6 +318,13 @@ export async function edgeSpeechHedgedStream(text, { voice = config.EDGE_TTS_VOI
   });
   if (!winner) {
     for (const a of attempts) a.controller.abort();
+    // A fast failure (immediate 502 / instant 1006) is worth ONE sequential
+    // retry — a fresh connection often lands. A slow failure means
+    // Microsoft is throttling this IP; retrying at once only deepens it
+    // and doubles the silence, so that turn captions silently instead.
+    if (_retry && Date.now() - startedAt < 4000) {
+      return edgeSpeechHedgedStream(text, { voice, lang, timeoutMs, callState, hedgeDelaysMs: [0], onChunk, _retry: false });
+    }
     edgeFailed();
     return null;
   }
@@ -245,12 +336,13 @@ export async function edgeSpeechHedgedStream(text, { voice = config.EDGE_TTS_VOI
   return out ? { ...out, voice } : null;
 }
 
-export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true, hedgeDelaysMs = [0, 700] } = {}) {
+export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, lang = 'en', timeoutMs = config.EDGE_TTS_TIMEOUT_MS, callState = null, allowFallback = true, hedgeDelaysMs = [0] } = {}) {
   void allowFallback; // kept for caller compat; nothing ever falls back
   if (callState) callState.voice = voice; // one voice, every call, every turn
   const controllers = hedgeDelaysMs.map(() => new AbortController());
   const attempts = hedgeDelaysMs.map((delay, i) => new Promise((resolve) => {
     const timer = setTimeout(async () => {
+      for (let j = 0; j < i; j += 1) controllers[j].abort(); // replace, never parallel (IP throttling)
       const audio = await edgeSpeech(text, { voice, lang, timeoutMs, signal: controllers[i].signal }).catch(() => null);
       resolve(audio ? { ...audio, voice } : null);
     }, delay);

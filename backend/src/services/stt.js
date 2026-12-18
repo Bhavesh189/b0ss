@@ -24,10 +24,20 @@ import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { detectLanguage } from './language.js';
 
+/*
+  Style prompt = script/style hint ONLY, never a command the user might
+  plausibly say. The old Hinglish prompt contained "Ye bug report check
+  karo aur batao kya scene hai" — and on a live call (Bhavesh,
+  2026-12-18) Whisper handed back "report check karo" as if he had said
+  it: on silence/echo/noise Whisper hallucinates its own prompt. Groq
+  Whisper was running all along (api.groq.com, whisper-large-v3); the
+  phantom words came from this prompt, not from a missing provider.
+  Keep these lines declarative, everyday, and free of B0SS commands.
+*/
 const STYLE_PROMPT = {
-  hinglish: 'Haan bhai, main theek hoon. Mera naam hai. Ye bug report check karo aur batao kya scene hai.',
-  hi: 'हाँ भाई, मैं ठीक हूँ। मेरा नाम है। ये बग रिपोर्ट चेक करो और बताओ।',
-  en: 'Okay, my name is. Check this bug report and tell me what is going on.',
+  hinglish: 'Haan bhai, main theek hoon. Kal subah baat karte hain, abhi thoda kaam hai.',
+  hi: 'हाँ भाई, मैं ठीक हूँ। कल सुबह बात करते हैं, अभी थोड़ा काम है।',
+  en: 'Yes, I am fine. We will talk tomorrow morning, I have some work right now.',
 };
 /** Words Whisper should spell right on a B0SS call (prompt hint, never forced). */
 const VOCAB = 'B0SS, HackerOne, Bugcrowd, bug bounty, recon, subdomain, XSS, IDOR, SSRF, API, scope, report';
@@ -44,6 +54,30 @@ const VOCAB_WORDS = new Set(VOCAB.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').spli
  * "bug bounty program check karo"). So: 4+ words, >=80% vocab words and
  * 3+ distinct vocab words -> the prompt echo, not the user.
  */
+const PROMPT_WORDS = new Set(
+  [...Object.values(STYLE_PROMPT), VOCAB].join(' ').toLowerCase().replace(/[^a-z0-9\u0900-\u097f ]/g, ' ').split(/\s+/).filter(Boolean),
+);
+const PROMPT_PHRASES = [...Object.values(STYLE_PROMPT), VOCAB].map((t) =>
+  t.toLowerCase().replace(/[^a-z0-9\u0900-\u097f ]/g, ' ').replace(/\s+/g, ' ').trim(),
+);
+
+/**
+ * A transcript that is (nearly) only words from the Whisper prompt itself
+ * is the prompt hallucinating on silence/echo/noise, not the user:
+ * an exact 3+ word phrase lifted from the prompt, or 4+ words of which
+ * >=80% are prompt words. A real sentence always carries words of its
+ * own ("bhai mera report ka status batao" — mera/status/batao are not
+ * prompt words, so it passes).
+ */
+export function isStylePromptEcho(text) {
+  const norm = String(text ?? '').toLowerCase().replace(/[^a-z0-9\u0900-\u097f ]/g, ' ').replace(/\s+/g, ' ').trim();
+  const words = norm.split(' ').filter(Boolean);
+  if (words.length >= 3 && PROMPT_PHRASES.some((phrase) => ` ${phrase} `.includes(` ${norm} `))) return true;
+  if (words.length < 4) return false;
+  const hits = words.filter((w) => PROMPT_WORDS.has(w)).length;
+  return hits / words.length >= 0.8;
+}
+
 export function isPromptEcho(text) {
   const words = String(text ?? '')
     .toLowerCase()
@@ -91,7 +125,7 @@ export const sttConfigured = () => Boolean(sttProvider());
 export function cleanTranscript(text, { audioBytes = Infinity } = {}) {
   const t = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (!t) return '';
-  if (isPromptEcho(t)) return '';
+  if (isPromptEcho(t) || isStylePromptEcho(t)) return '';
   // Only tiny clips are suspicious; a long utterance that ends in "thank you" is real.
   if (audioBytes < 60_000 && HALLUCINATIONS.some((re) => re.test(t))) return '';
   return t;
@@ -187,7 +221,9 @@ async function openaiOnce(buffer, { mimeType, language, prompt, model }) {
   const segments = Array.isArray(data.segments) ? data.segments : [];
   const probs = segments.map((s) => Number(s?.no_speech_prob)).filter((n) => Number.isFinite(n));
   const noSpeechProb = probs.length ? probs.reduce((a, b) => a + b, 0) / probs.length : null;
-  return { text: String(data.text ?? ''), language: data.language ? String(data.language).toLowerCase() : null, noSpeechProb };
+  const logprobs = segments.map((s) => Number(s?.avg_logprob)).filter((n) => Number.isFinite(n));
+  const avgLogprob = logprobs.length ? logprobs.reduce((a, b) => a + b, 0) / logprobs.length : null;
+  return { text: String(data.text ?? ''), language: data.language ? String(data.language).toLowerCase() : null, noSpeechProb, avgLogprob };
 }
 
 /** Tries each awake model in order; the first real answer wins. */
@@ -333,7 +369,12 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
   // must never be saved as a user message.
   let text = cleanTranscript(out.text, { audioBytes: buffer.length });
   if (!text) return { text: '', language: out.language };
-  if (out.noSpeechProb != null && out.noSpeechProb > 0.9 && text.length < 120) {
+  // Whisper's own silence signals: high no_speech_prob, or a middling one
+  // with very low token confidence, on a short clip = noise/echo, not a
+  // turn. (The old gate needed >0.9, so phantom phrases on quiet clips
+  // sailed through.) Long real utterances are never dropped by this.
+  if (text.length < 120 && out.noSpeechProb != null
+    && (out.noSpeechProb > 0.85 || (out.noSpeechProb > 0.55 && out.avgLogprob != null && out.avgLogprob < -1.0))) {
     return { text: '', language: out.language };
   }
   if (language) {

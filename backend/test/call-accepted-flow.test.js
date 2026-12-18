@@ -43,8 +43,10 @@ test('turn timing: barge-in mark lands in the summary', () => {
 });
 
 test('first clause gate: short natural opener speaks before the tool/rest', () => {
-  assert.equal(firstSpeakableChunk('Haan bhai. '), 'Haan bhai.');
-  assert.equal(firstSpeakableChunk('Theek hai bhai, kar raha hoon abhi'), 'Theek hai bhai,');
+  // Tiny opener waits for the words behind it (2026-12-18 gap fix: a
+  // 0.7 s first chunk guaranteed a mid-line stop).
+  assert.equal(firstSpeakableChunk('Haan bhai. '), null);
+  assert.equal(firstSpeakableChunk('Theek hai bhai, main kar raha hoon abhi, '), 'Theek hai bhai, main kar raha hoon abhi,');
   assert.equal(firstSpeakableChunk('Haan'), null, 'no partial word is ever spoken');
 });
 

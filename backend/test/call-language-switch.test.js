@@ -47,7 +47,7 @@ const stt = http.createServer((req, res) => {
     const out = answers?.length
       ? answers.shift()
       : isTurn2
-        ? prompt?.includes('Okay, my name is')
+        ? prompt?.includes('Yes, I am fine')
           ? { text: 'hello there', language: 'english' }
           : { text: 'हेलो देयर, हाउ आर यू', language: 'english' } // Hindi prompt corrupted English audio into Devanagari
         : { text: 'मेरी रिपोर्ट का स्टेटस बताओ', language: 'hindi' };
@@ -127,7 +127,7 @@ test('transcribeAudio repairs a transcript whose script contradicts Whisper\'s d
   assert.equal(out.language, 'english');
   assert.equal(sttRequests.length, 2, 'one repair transcription, then done');
   assert.equal(sttRequests[1].language, 'en');
-  assert.match(sttRequests[1].prompt, /Okay, my name is/, 'the repair is prompted in the detected language');
+  assert.match(sttRequests[1].prompt, /Yes, I am fine/, 'the repair is prompted in the detected language');
   assert.equal(sttRequests[1].path, '/openai/v1/audio/transcriptions', 'a transcription, never a translation');
 
   // Mirror: Hindi audio, English prompt: Whisper detected Hindi but wrote English.
@@ -271,7 +271,7 @@ test('call: Hindi turn, then an English turn the live bubble already shows, prom
   await new Promise((r) => setTimeout(r, 200));
   ws.send(JSON.stringify({ type: 'eot', uid: 'u-live-2', live: 'hello there', liveLang: 'en' }));
   await waitFor(() => sttRequests.length > before, 'second transcription');
-  assert.match(sttRequests[before].prompt, /Okay, my name is/, 'turn 2 prompted in English, not the previous Hindi');
+  assert.match(sttRequests[before].prompt, /Yes, I am fine/, 'turn 2 prompted in English, not the previous Hindi');
   assert.equal(sttRequests[before].language, null, 'English live words never force Hindi');
   const englishReply = await waitFor(() => assistantReplies().find((f) => f.text === 'Sure, I am on it.'), 'English reply to turn 2');
   assert.ok(englishReply);

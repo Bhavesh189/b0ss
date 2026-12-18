@@ -140,7 +140,7 @@ test('the style prompt follows the forced language, not the account language', a
   const out = await transcribeAudio(Buffer.alloc(80_000, 1), { userLanguage: 'en', language: 'hi' });
   assert.equal(out.text, 'मेरा नाम भावेश है');
   assert.match(sttRequests[0].prompt, /हाँ भाई/);
-  assert.doesNotMatch(sttRequests[0].prompt, /Okay, my name is/);
+  assert.doesNotMatch(sttRequests[0].prompt, /Yes, I am fine/);
 });
 
 test('call: after a Hindi turn, the next turn is prompted in Hindi (call language, not account)', async () => {

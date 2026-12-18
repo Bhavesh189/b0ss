@@ -90,6 +90,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
           else if (speaking?.kind === 'audio') finishSpeaking(true);
           player.stop(); // drop the rest of this line's queued chunks
         },
+        // Mid-line chunk gap measured on this device -> server log, so a
+        // "ruk ruk ke bolta hai" report comes with a number attached.
+        onGap: (gapMs) => { try { socket.send({ type: 'call_timing', audioGapMs: gapMs }); } catch { /* socket not up yet */ } },
       });
       const voice = createDeviceVoice(voiceId);
       // Load the device voice list now, while the call connects: a fallback

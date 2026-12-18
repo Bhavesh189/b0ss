@@ -16,13 +16,15 @@ import assert from 'node:assert/strict';
 
 const { firstSpeakableChunk, splitSpokenChunks, voiceToolsFor } = await import('../src/services/voice.js');
 
-test('first chunk: a short opener is speakable as soon as its sentence ends', () => {
-  // Old gate: "Haan bhai." is 10 chars (< 20) — never fired; the reply was
-  // spoken only after the full generation finished.
-  assert.equal(firstSpeakableChunk('Haan bhai. '), 'Haan bhai.');
-  assert.equal(firstSpeakableChunk('Haan bhai. Main check karta hoon.'), 'Haan bhai.');
-  assert.equal(firstSpeakableChunk('Theek hai, samajh gaya. '), 'Theek hai, samajh gaya.');
-  assert.equal(firstSpeakableChunk('हाँ भाई। '), 'हाँ भाई।');
+test('first chunk: a real sentence fires at once; a tiny opener waits for its words', () => {
+  // 2026-12-18 gap fix: "Haan bhai." alone plays ~0.7 s, less than any
+  // synthesis of the rest — the line stopped mid-reply ("aadhi line,
+  // ruk jata hai"). A short opener now waits for the words behind it;
+  // a reply that really is only the opener speaks whole at stream end.
+  assert.equal(firstSpeakableChunk('Haan bhai. '), null);
+  assert.equal(firstSpeakableChunk('Haan bhai. Main abhi check karta hoon, '), 'Haan bhai. Main abhi check karta hoon,');
+  assert.equal(firstSpeakableChunk('Theek hai, samajh gaya bhai. '), 'Theek hai, samajh gaya bhai.');
+  assert.equal(firstSpeakableChunk('हाँ भाई, मैं अभी चेक करता हूँ। '), 'हाँ भाई, मैं अभी चेक करता हूँ।');
 });
 
 test('first chunk: waits while the sentence may still grow', () => {
@@ -56,13 +58,14 @@ test('timing: first audio can start after ~1 short sentence of tokens, not the w
     seen = seen ? `${seen} ${word}` : word;
     if (firstSpeakableChunk(`${seen} `)) { firedAt = seen.length; break; }
   }
-  assert.ok(firedAt !== null && firedAt <= 12, `fired after ${firedAt} chars of ${reply.length}`);
+  // Fires on the first ~3 s of speech, long before the whole reply.
+  assert.ok(firedAt !== null && firedAt <= 48 && firedAt < reply.length, `fired after ${firedAt} chars of ${reply.length}`);
 });
 
-test('splitSpokenChunks: first sentence alone, rest merged, line reassembles', () => {
-  const line = 'Theek hai Bhavesh, main abhi scan shuru karta hoon. Pehle subdomains dekhunga. Phir open ports check karunga. Aur login pages bhi dekhunga, phir report dunga.';
+test('splitSpokenChunks: first chunk long enough to cover next synthesis, line reassembles', () => {
+  const line = 'Theek hai Bhavesh, main abhi scan shuru karta hoon. Pehle subdomains dekhunga aur phir open ports check karunga. Aur login pages bhi dekhunga, phir report dunga.';
   const chunks = splitSpokenChunks(line);
-  assert.equal(chunks[0], 'Theek hai Bhavesh, main abhi scan shuru karta hoon.');
+  assert.ok(chunks[0].length >= 60, `first chunk ${chunks[0].length} chars`);
   assert.ok(chunks.length >= 2);
   assert.equal(chunks.join(' '), line);
   assert.deepEqual(splitSpokenChunks('Haan bhai.'), ['Haan bhai.'], 'short line is one chunk');

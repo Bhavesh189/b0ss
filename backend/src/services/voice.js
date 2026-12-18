@@ -11,7 +11,7 @@
  */
 import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
-import { edgeConfigured, edgeSpeech, edgeSpeechHedgedStream, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
+import { edgeConfigured, edgeSpeech, edgeSpeechHedgedStream, edgeVoiceFor, edgeRecentlyOk, edgeQueueBusy, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -355,13 +355,20 @@ export function resetWarmEdgeVoice() {
  * byte 4.7 s, 8 aborted streams in 10 minutes).
  */
 export function warmEdgeVoice({ minGapMs = 120_000 } = {}) {
+  // A warm-up is a real connection to Microsoft: firing one while the user
+  // talks / the model thinks used to run BESIDE the reply's own synthesis,
+  // and parallel connections from this IP get throttled (1006 after
+  // ~11.5 s, measured on Oracle 2026-12-18) — the warm-up caused the very
+  // cold-start silence it meant to prevent. Only warm when idle and when
+  // no synthesis succeeded recently.
   if (!edgeConfigured() || Date.now() - lastWarmAt < minGapMs) return;
+  if (edgeQueueBusy() || edgeRecentlyOk(45_000)) return;
   const stamp = Date.now();
   lastWarmAt = stamp;
   // A failed warm-up must not block the next one for the whole gap: the
   // connection is still cold, so the next user_speaking / reply retries
   // at once instead of paying the cold first byte on the real sentence.
-  edgeSpeech('Hi.', { timeoutMs: 10000 })
+  edgeSpeech('Hi.', { timeoutMs: 10000, priority: 2 })
     .then((audio) => { if (!audio && lastWarmAt === stamp) lastWarmAt = 0; })
     .catch(() => { if (lastWarmAt === stamp) lastWarmAt = 0; });
 }
@@ -432,13 +439,26 @@ export function resolveVoiceToolCalls(toolCalls = []) {
  */
 export function firstSpeakableChunk(seen) {
   const text = String(seen ?? '');
-  const sentence = /^(.{6,48}?[.!?।]["')\]]?)\s/u.exec(text); // 6+: "हाँ भाई।" is 7 chars before the danda
-  if (sentence) return sentence[1];
-  const clause = /^(.{14,64}?[,;:—])\s/u.exec(text);
-  if (clause && clause[1].split(/\s+/).length >= 3) return clause[1];
-  if (text.length >= 44) {
-    const cut = text.lastIndexOf(' ', 44);
-    if (cut >= 24) return text.slice(0, cut);
+  // The first chunk must PLAY longer than the next chunk takes to
+  // synthesize, or the line audibly stops mid-reply (Bhavesh, 2026-12-18:
+  // "aadhi line bolta hai, ruk jata hai, phir aadhi line"). A 10-char
+  // opener ("Haan bhai.") plays ~0.7 s; even a warm synthesis needs ~1 s
+  // to first byte plus download — a guaranteed gap. So a short opener
+  // waits for the words behind it (the token stream delivers them in
+  // well under a second) until the chunk is ~3 s of speech; a reply that
+  // really is only the opener is spoken whole when generation ends.
+  const sentence = /^(.{6,80}?[.!?।]["')\]]?)\s/u.exec(text);
+  if (sentence && sentence[1].length >= 20) return sentence[1];
+  const clause = /^(.{30,80}?[,;:—])\s/u.exec(text);
+  if (clause && clause[1].split(/\s+/).length >= 5) return clause[1];
+  if (text.length >= 56) {
+    // Short opener + more words, or a long unpunctuated run: cut at a
+    // sentence/clause boundary inside the window, else a word boundary.
+    const window = text.slice(0, 72);
+    const boundary = Math.max(window.lastIndexOf('. '), window.lastIndexOf('। '), window.lastIndexOf(', '));
+    if (boundary >= 36) return text.slice(0, boundary + 1).trim();
+    const cut = text.lastIndexOf(' ', 56);
+    if (cut >= 36) return text.slice(0, cut);
   }
   return null;
 }
@@ -1073,7 +1093,7 @@ export function attachVoiceServer(httpServer) {
         // Client-measured timings (endpoint->first audio on the device,
         // barge-in stop). Numbers only, clamped; never text.
         const clamp = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(60000, Math.round(v))) : undefined);
-        logger.info({ callId, endpointToFirstAudioMs: clamp(msg.endpointToFirstAudioMs), bargeInStopMs: clamp(msg.bargeInStopMs) }, 'call client timing');
+        logger.info({ callId, endpointToFirstAudioMs: clamp(msg.endpointToFirstAudioMs), bargeInStopMs: clamp(msg.bargeInStopMs), audioGapMs: clamp(msg.audioGapMs) }, 'call client timing');
         return;
       }
       if (msg.type === 'barge_in') {
@@ -1249,7 +1269,14 @@ export function attachVoiceServer(httpServer) {
           const restWorkers = Array.from({ length: Math.min(1, restChunks.length) }, async () => {
             while (restNext < restChunks.length) {
               const i = restNext; restNext += 1;
-              restAudio[i].resolve((await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) }).catch(() => null)) ?? (await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000) }).catch(() => null)));
+              const t0 = Date.now();
+              let audio = await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), priority: 1 }).catch(() => null);
+              // One sequential retry on a FAST failure only; a slow failure
+              // is IP throttling and an immediate second connection deepens it.
+              if (!audio && Date.now() - t0 < 4000) {
+                audio = await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), priority: 1 }).catch(() => null);
+              }
+              restAudio[i].resolve(audio);
             }
           });
           void Promise.all(restWorkers);
@@ -1277,6 +1304,13 @@ export function attachVoiceServer(httpServer) {
               if (stale()) return; // superseded mid-stream: stop forwarding
               if (!streamStarted) {
                 streamStarted = true;
+                // Echo window from when audio actually starts playing, not
+                // from synthesis start: with a slow synthesis the estimated
+                // window had already expired before B0SS said a word, so
+                // its own voice coming back through the mic was not
+                // recognised as echo.
+                line.startedAt = Date.now();
+                line.endsAt = line.startedAt + estimateSpeechMs(text);
                 onFirstAudio?.(); // TTS first byte = first audio frame out
                 sent = true;
                 sentAudio = true;
@@ -1827,7 +1861,7 @@ export function attachVoiceServer(httpServer) {
 export function splitSpokenChunks(line) {
   const text = String(line ?? '').replace(/\s+/g, ' ').trim();
   if (!text) return [];
-  if (text.length < 90) return [text];
+  if (text.length < 160) return [text]; // one synthesis, no gap possible
   const sentences = text.match(/[^.!?।]+[.!?।]["')\]]?|[^.!?।]+$/gu)?.map((x) => x.trim()).filter(Boolean) ?? [text];
   const chunks = [];
   let current = '';
@@ -1848,9 +1882,14 @@ export function splitSpokenChunks(line) {
       current = rest;
       continue;
     }
-    // The first chunk is the first sentence alone; later chunks merge
-    // short sentences so synthesis calls stay few.
-    if (current && (chunks.length === 0 || current.length + sentence.length + 1 > 160)) push();
+    // The first chunk merges sentences until it is ~60 chars (~4 s of
+    // speech) so the next synthesis finishes while it plays — a lone
+    // short first sentence guaranteed a mid-line silence. Later chunks
+    // merge up to ~280 chars: every chunk is a fresh connection to
+    // Microsoft, and connection bursts from this IP get throttled.
+    const limit = chunks.length === 0 ? 60 : 280;
+    if (current && current.length >= limit) push();
+    else if (current && chunks.length > 0 && current.length + sentence.length + 1 > 280) push();
     current = current ? `${current} ${sentence}` : sentence;
   }
   push();

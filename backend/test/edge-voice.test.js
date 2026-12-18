@@ -71,7 +71,7 @@ test('which voice the server speaks with: Andrew for everyone by default; a user
   assert.equal(edgeVoiceFor('kokoro:am_michael'), null);
 });
 
-test('warm-up: throttled at call start, but a reply warms again (short gap)', async () => {
+test('warm-up: fires when cold, never beside/after a recent success', async () => {
   config.EDGE_TTS_URL = sidecarUrl;
   mode = 'ok';
   resetWarmEdgeVoice();
@@ -82,15 +82,17 @@ test('warm-up: throttled at call start, but a reply warms again (short gap)', as
   warmEdgeVoice(); // within the 2-minute call-start gap: no second warm-up
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(warmups.length, 1, 'throttled');
-  // A reply warms again with its own short gap (production: 15 s, so a reply
-  // minutes into the call re-warms; 0 here proves the gap, not the clock,
-  // is what gates it).
+  // 2026-12-18: a warm-up is a real connection to Microsoft. Firing one
+  // during a call ran beside the reply's own synthesis and the parallel
+  // burst from this IP got throttled (1006 after ~11.5 s; live first
+  // audio 13-25 s). After a recent success the path is warm: no warm-up,
+  // whatever the gap says.
   warmEdgeVoice({ minGapMs: 0 });
   await new Promise((r) => setTimeout(r, 300));
-  assert.equal(warmups.length, 2, 'reply-time warm-up fires');
-  warmEdgeVoice({ minGapMs: 15_000 }); // just warmed: the gap is honoured
+  assert.equal(warmups.length, 1, 'no warm-up after a recent success');
+  warmEdgeVoice({ minGapMs: 15_000 });
   await new Promise((r) => setTimeout(r, 300));
-  assert.equal(warmups.length, 2, 'reply-time gap honoured');
+  assert.equal(warmups.length, 1, 'still no warm-up');
 });
 
 test('edgeSpeech: mp3 on success; null on error or when slower than the timeout (fallback)', async () => {
@@ -242,25 +244,28 @@ test('on a call: a fast Edge failure (502 / connection closed) retries once and 
   mode = 'ok';
 });
 
-test('on a call: a slow Edge failure (502 after 6 s) still retries and plays Andrew', async () => {
+test('on a call: a slow Edge failure captions silently, no throttling retry', async () => {
   config.EDGE_TTS_URL = sidecarUrl;
   const u = await signup('Call Voice Slow Fail');
   await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
   const chatId = (await request.post('/v1/chats').set(auth(u.token)).send({})).body.id;
 
-  // Live (2026-12-07, call_Vaw70d-ciu5HbvVk turn 1): Microsoft closed
-  // the connection after ~11 s, so the 5 s retry gate blocked the retry
-  // and the reply fell back. A slow failure must still be retried.
+  // 2026-12-18: a slow failure is Microsoft throttling this IP (1006
+  // after ~11.5 s, measured on Oracle; sequential retries failed the
+  // same way). Retrying at once doubles the silence and deepens the
+  // throttle, so the turn captions silently (word-by-word, one fixed
+  // voice never substituted) and the next turn tries fresh.
   mode = 'slowfail';
   heard.length = 0;
   const frames = await callOpening(u.token, u.user.id, chatId, 'B0SS here: the hunt is slow today.');
-  assert.ok(frames.some((f) => f.type === 'audio' && f.mimeType === 'audio/mpeg'), 'server audio sent after the retry of a slow failure');
-  const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant');
+  const cap = frames.find((f) => f.type === 'caption' && f.role === 'assistant' && !f.pending);
+  assert.ok(cap, 'caption still arrives');
+  assert.equal(cap.silent, true, 'silent caption, no substitute voice');
   assert.equal(cap.speak, undefined, 'no browser-voice fallback');
   mode = 'ok';
 });
 
-test('on a call: user speaking warms the voice again seconds after call start', async () => {
+test('on a call: user speaking does not warm beside a recent success', async () => {
   config.EDGE_TTS_URL = sidecarUrl;
   const u = await signup('Call Voice Rewarm');
   await User.updateOne({ _id: u.user.id }, { $set: { credits: 100000 } });
@@ -299,7 +304,10 @@ test('on a call: user speaking warms the voice again seconds after call start', 
   await new Promise((r) => setTimeout(r, 300));
   ws.close();
   assert.ok(frames.filter((f) => f.type === 'caption' && f.role === 'assistant').length > captionsBefore, 'assistant replied to the turn');
-  assert.ok(warmups.length >= 2, `call-start warm-up + user-speaking warm-up (got ${warmups.length})`);
+  // The opening just synthesized successfully, so the path is warm; a
+  // user-speaking warm-up would only add a parallel connection and risk
+  // IP throttling mid-call (2026-12-18).
+  assert.ok(warmups.length <= 1, `no extra warm-up during the call (got ${warmups.length})`);
   mode = 'ok';
 });
 

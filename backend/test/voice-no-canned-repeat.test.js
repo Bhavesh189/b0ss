@@ -121,11 +121,13 @@ test('tool-call-only answer with no words also retries for a spoken reply', asyn
 test('streaming turn: empty stream retries and first sentence is spoken from the retry', async () => {
   await withMockLlm((body, n) => (n === 1
     ? { content: '', finish: 'length' }
-    : { content: 'Haan bhai. Main yahin hoon, bolo kya scene hai.' }), async () => {
+    : { content: 'Haan bhai. Main yahin hoon, bolo kya scene hai, main sun raha hoon.' }), async () => {
     const spoken = [];
     const out = await voiceReply({ text: 'bhai sun raha hai kya', history: [], onSentence: (s) => spoken.push(s) });
     assert.match(out.reply, /Main yahin hoon/);
-    assert.deepEqual(spoken, ['Haan bhai.']);
+    // First chunk is ~3 s of speech, not the 0.7 s opener alone
+    // (2026-12-18: a tiny first chunk guaranteed a mid-line stop).
+    assert.deepEqual(spoken, ['Haan bhai. Main yahin hoon, bolo kya scene hai,']);
   });
 });
 
