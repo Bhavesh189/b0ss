@@ -50,7 +50,7 @@ export default function PlatformCard({ platform, onConnect, onDisconnect, onUpda
   };
 
   return (
-    <article className={`card platform-card ${isLinked ? 'platform-card--linked' : ''} ${isComingSoon ? 'platform-card--soon' : ''}`}>
+    <article className={`platform-card ${isLinked ? 'platform-card--linked' : ''} ${isComingSoon ? 'platform-card--soon' : ''}`}>
       <div className="platform-card__top">
         <PlatformLogo platform={platform} />
         <div className="platform-card__title">

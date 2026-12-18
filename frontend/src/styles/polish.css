@@ -183,11 +183,10 @@
 
 /* Home starters are a hairline list (HomeScreen.css owns them). */
 
-/* --- cards: settings, connectors, Armory, goals, War Room, feed, admin ------- */
+/* --- cards: settings, connectors, War Room, admin (Armory/goals/feed are hairline lists) --- */
 
 :root .settings-group,
 :root .connector-card,
-:root .platform-card,
 :root .warroom-chain,
 :root .warroom-graph,
 :root .warroom-detail,
@@ -196,14 +195,12 @@
 :root .aa-stat,
 :root .admin-usage__kpi,
 :root .usage-view__summary,
-:root .trust-notice,
 :root .help-center {
   border-radius: var(--radius-xl);
   box-shadow: var(--edge-hi);
 }
 
 :root .connector-card,
-:root .platform-card,
 :root .warroom-chain,
 :root .topup__pack,
 :root .mode-card,
@@ -216,7 +213,6 @@
 
 @media (hover: hover) {
   :root .connector-card:hover,
-  :root .platform-card:hover,
   :root .topup__pack:hover {
     transform: translateY(-2px);
     box-shadow: var(--lift), var(--edge-hi);

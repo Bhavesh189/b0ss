@@ -1,12 +1,12 @@
 /* ===================== Trust notice ===================== */
+/* Plain hairline strip, not a tinted box: the words carry it. */
 
 .trust-notice {
   display: flex;
   gap: var(--space-4);
-  padding: var(--space-4) var(--space-5);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface-muted);
+  padding: var(--space-4) 4px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .trust-notice__icon {
@@ -32,21 +32,26 @@
   max-width: 75ch;
 }
 
-/* ===================== Platform cards ===================== */
+/* ===================== Platform rows ===================== */
+/* Hairline list like Goals/Feed: one column, divider between
+   platforms, no card boxes competing with the connect action. */
 
-.platform-grid {
-  align-items: stretch;
+.platform-list {
+  display: grid;
+}
+
+.platform-list > .platform-card {
+  padding: var(--space-5) 4px;
+  border-top: 1px solid var(--border);
+}
+
+.platform-list > .platform-card:last-child {
+  border-bottom: 1px solid var(--border);
 }
 
 .platform-card {
   display: grid;
-  grid-template-rows: auto auto 1fr auto;
   gap: var(--space-3);
-}
-
-.platform-card--soon {
-  background: var(--surface-muted);
-  box-shadow: none;
 }
 
 .platform-card--soon .platform-logo {
@@ -104,9 +109,6 @@
   display: grid;
   gap: 6px;
   margin: 0;
-  padding: var(--space-3);
-  border-radius: var(--radius-md);
-  background: var(--surface-muted);
   font-size: var(--text-xs);
 }
 
@@ -284,10 +286,8 @@
 
 .armory-list {
   display: grid;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  overflow: hidden;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .armory-list > li + li {
@@ -393,9 +393,8 @@ button.armory-row:hover {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
 }
 .platform-card__login-text {
   display: flex;
