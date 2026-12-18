@@ -265,6 +265,18 @@ const schema = z.object({
   // turn. edgeSpeechHedged now tries Andrew alone with the full timeout
   // and only then Brian once. Kept so old env files still parse.
   EDGE_TTS_HEDGE_MS: int(4000),
+  // Call TTS provider plug-in (ttsProvider.js). Default '' = Edge (the
+  // current fixed Andrew voice). 'azure' / 'google' only take effect
+  // when explicitly set AND their key below is present — adding a key
+  // alone never switches the voice. Azure Speech F0 (free tier) and
+  // Google Cloud TTS (free tier) are the recommended replacements for
+  // the unofficial Edge endpoint; both need Bhavesh's own account/key.
+  CALL_TTS_PROVIDER: z.enum(['', 'edge', 'azure', 'google']).default(''),
+  AZURE_SPEECH_KEY: str(''),
+  AZURE_SPEECH_REGION: str(''),
+  AZURE_SPEECH_VOICE: str('en-US-AndrewMultilingualNeural'),
+  GOOGLE_TTS_API_KEY: str(''),
+  GOOGLE_TTS_VOICE: str('en-IN-Neural2-B'),
 
   // --- Avatar image generation (Cycle 22, optional, off by default) ---
   // B0SS's chat AI (Meta Muse Spark) cannot draw images. Only when an

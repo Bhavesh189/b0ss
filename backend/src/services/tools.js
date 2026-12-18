@@ -2987,7 +2987,7 @@ export function buildTools(ctx) {
       }, ['action']),
       async (args) => {
         const { executeAccountAction } = await import('./accountActions.js');
-        return executeAccountAction(userId, args, { chatId, source: 'chat' });
+        return executeAccountAction(userId, args, { chatId, source: 'chat', turnKey: job?.payload?.userMessageId ?? job?._id ?? null });
       },
       { action: true },
     ),

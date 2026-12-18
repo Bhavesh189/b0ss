@@ -92,7 +92,9 @@ async function openCall({ ringId = null, autoAck = true } = {}) {
     if (isBinary) return;
     const msg = JSON.parse(raw.toString());
     frames.push(msg);
-    if (autoAck && ((msg.type === 'audio' && msg.last !== false) || (msg.type === 'caption' && msg.speak))) {
+    // Real client acks when the line ends (audio_end + drain); parts
+    // never ack. (Harness updated to the audio_end protocol.)
+    if (autoAck && (msg.type === 'audio_end' || (msg.type === 'caption' && msg.speak))) {
       ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
     }
   });

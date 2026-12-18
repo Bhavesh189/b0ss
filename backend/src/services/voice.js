@@ -9,9 +9,9 @@
  * Piper voices are enumerated from the sidecar when it is configured.
  * Piper voice models carry their own licences — see docs/VOICES.md.
  */
-import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive } from './stt.js';
+import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive, isPhantomTranscript } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
-import { edgeConfigured, edgeSpeech, edgeSpeechHedgedStream, edgeVoiceFor, edgeRecentlyOk, edgeQueueBusy, EDGE_VOICE_PREFIX } from './edgeVoice.js';
+import { edgeConfigured, edgeSpeech, edgeVoiceFor, edgeRecentlyOk, edgeQueueBusy, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -28,7 +28,9 @@ import { detectUserLanguage } from './rechargeText.js';
 import { User } from '../db/models/account.js';
 import { recordActivity } from './activity.js';
 import { detectLanguage, callLine, turnLanguageFor } from './language.js';
-import { isLikelyEcho, isDuplicateTurn, estimateSpeechMs, createTurnTiming } from './voiceTurns.js';
+import { isLikelyEcho, isDuplicateTurn, estimateSpeechMs, createTurnTiming, stripEcho } from './voiceTurns.js';
+import { deliverLineParts, spokenSoFar, synthPartWithRetry } from './voiceLine.js';
+import { activeTtsProvider } from './ttsProvider.js';
 import { parseVoiceCommand, callbackConfirmLine } from './voiceCommands.js';
 import { frameUntrusted, untrustedFramingRule } from '../lib/untrusted.js';
 import { capabilityPromptBlock } from './capabilities.js';
@@ -267,7 +269,7 @@ const CALL_TOOLS = [
 ];
 
 /** start_hunt on a call: verify the public program, save it as this hunt's scope, queue the hunt. */
-async function startHuntOnCall({ userId, chatId, url, language }) {
+async function startHuntOnCall({ userId, chatId, url, language, isStale = null }) {
   const hi = language?.code === 'hi';
   const hinglish = language?.code === 'hinglish';
   if (!chatId) return hi ? 'माफ़ कीजिए, अभी हंट शुरू नहीं हो पाया। एक बार फिर बोलिए।' : hinglish ? 'Sorry, hunt abhi start nahi ho paaya. Ek baar phir boliye.' : 'Sorry, I could not start the hunt just now. Please say it once more.';
@@ -277,6 +279,7 @@ async function startHuntOnCall({ userId, chatId, url, language }) {
     const why = String(out.reason ?? '').slice(0, 200);
     return hi ? `मैं इस प्रोग्राम को वेरिफ़ाई नहीं कर पाया, इसलिए हंट नहीं करूँगा। ${why}` : hinglish ? `Ye program verify nahi ho paaya, isliye hunt nahi karunga. ${why}` : `I couldn't verify that program, so I won't hunt it. ${why}`;
   }
+  if (isStale?.()) return ''; // barged in during verification: hunt never starts
   await saveHuntScope(userId, chatId, out.program);
   const { startHuntFromCall } = await import('./agent.js');
   const started = await startHuntFromCall(userId, chatId, `Hunt this program now, strictly in its scope: ${out.program.url}`).catch(() => ({ queued: false }));
@@ -342,6 +345,12 @@ export async function createCall(userId, { voiceId = null, chatId = null, ringId
 }
 
 let lastWarmAt = 0;
+let warmController = null;
+/** A real synthesis preempts a running warm-up at once. */
+export function preemptWarmEdgeVoice() {
+  warmController?.abort();
+  warmController = null;
+}
 /** Tests: forget the last warm-up, so the throttle can be exercised. */
 export function resetWarmEdgeVoice() {
   lastWarmAt = 0;
@@ -368,7 +377,8 @@ export function warmEdgeVoice({ minGapMs = 120_000 } = {}) {
   // A failed warm-up must not block the next one for the whole gap: the
   // connection is still cold, so the next user_speaking / reply retries
   // at once instead of paying the cold first byte on the real sentence.
-  edgeSpeech('Hi.', { timeoutMs: 10000, priority: 2 })
+  warmController = new AbortController();
+  edgeSpeech('Hi.', { timeoutMs: 10000, priority: 2, scope: 'warmup', deadlineMs: 2500, signal: warmController.signal })
     .then((audio) => { if (!audio && lastWarmAt === stamp) lastWarmAt = 0; })
     .catch(() => { if (lastWarmAt === stamp) lastWarmAt = 0; });
 }
@@ -547,7 +557,8 @@ export function voiceFallbackLine(code, seed = 0) {
  * STT / the gate ran); `chatId` may be a promise too (the hunt a home
  * call creates on its first turn is saved in parallel with the reply).
  */
-export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, chatId = null, free = false, userName = '', onSentence = null, brief: briefIn = null }) {
+export async function voiceReply({ history = [], text, lang = null, userId = null, callId = null, chatId = null, free = false, userName = '', onSentence = null, brief: briefIn = null, isStale = null, turnKey = null }) {
+  const stale = () => isStale?.() ?? false;
   const language = lang ?? detectLanguage(text) ?? { code: 'en', name: 'English' };
   try {
     const brief = briefIn != null ? await briefIn : userId ? await reportsBrief(userId) : '';
@@ -606,8 +617,10 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       const c = resolveVoiceToolCalls(r?.toolCalls);
       return c && ['end_call', 'mute_user', 'start_hunt', 'request_platform_connect', 'request_vault_secret', 'account_action'].includes(c.name);
     };
-    if (!String(res?.content ?? '').trim() && !handledTool(res) && !firstSentence) {
-      logger.warn({ finishReason: res?.finishReason ?? null, reasoningTokens: res?.usage?.reasoning_tokens ?? null, completionTokens: res?.usage?.completion_tokens ?? null }, 'voice reply came back empty; retrying once');
+    // Canned lines are the LAST resort: the API gets two retries
+    // (bigger budget, no hunt tools) before any predefined line.
+    for (let retry = 0; retry < 2 && !String(res?.content ?? '').trim() && !handledTool(res) && !firstSentence && !stale(); retry += 1) {
+      logger.warn({ finishReason: res?.finishReason ?? null, reasoningTokens: res?.usage?.reasoning_tokens ?? null, completionTokens: res?.usage?.completion_tokens ?? null, retry }, 'voice reply came back empty; retrying');
       res = await attempt({
         ...opts,
         tools: VOICE_TOOLS,
@@ -620,6 +633,10 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       });
     }
     const call = resolveVoiceToolCalls(res.toolCalls);
+    // Barge-in / supersession while the model was thinking: NO tool
+    // executes for a stale turn — not start_hunt, not account_action,
+    // not a card, not even end_call/mute. The newer turn owns the call.
+    if (call && stale()) return { reply: firstSentence ?? '', action: null, stale: true };
     if (call?.name === 'end_call' || call?.name === 'mute_user') {
       let args = {};
       try {
@@ -637,13 +654,15 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       } catch {
         /* keep defaults */
       }
-      return { reply: await startHuntOnCall({ userId, chatId: await chatId, url: String(args.url ?? ''), language }), action: null };
+      if (stale()) return { reply: firstSentence ?? '', action: null, stale: true };
+      return { reply: await startHuntOnCall({ userId, chatId: await chatId, url: String(args.url ?? ''), language, isStale: stale }), action: null };
     }
     if (call && userId && call.name === 'account_action') {
       let args = {};
       try { args = JSON.parse(call.arguments || '{}'); } catch { /* empty */ }
       const { executeAccountAction } = await import('./accountActions.js');
-      const result = await executeAccountAction(userId, args, { chatId: await chatId, source: 'voice' });
+      if (stale()) return { reply: firstSentence ?? '', action: null, stale: true };
+      const result = await executeAccountAction(userId, args, { chatId: await chatId, source: 'voice', turnKey, userText: text });
       // Speak the API's own phrasing of the real result, not a canned line.
       // Streamed like the main reply: the first clause is spoken while the
       // rest is still being written (no serial wait after the tool ran).
@@ -668,6 +687,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       return { reply: said.slice(0, 600), action: null, accountAction: { action: args.action, ok: result.ok } };
     }
     if (call && userId && (call.name === 'request_platform_connect' || call.name === 'request_vault_secret')) {
+      if (stale()) return { reply: firstSentence ?? '', action: null, stale: true };
       const out = await callCard(userId, callId, call).catch((err) => ({ error: err.message }));
       if (out?.card) {
         const c = out.card;
@@ -813,6 +833,20 @@ export function attachVoiceServer(httpServer) {
     let eotCap = false; // client sends {type:'eot'} when the user finished a turn (server STT)
     let speaking = null; // { waiters, done } while B0SS is talking; one line may have several speak() calls waiting on the same playback
     let turnSeq = 0; // newest user turn; older in-flight replies are dropped
+    // Generation epoch: one AbortController per generation. Barge-in,
+    // a newer user turn, hang-up and socket close abort it, which
+    // evicts queued TTS and kills the running synthesis fetch — orphan
+    // work from a dead line can never hold the single TTS slot while
+    // the next reply waits (first-audio 21.1 s live).
+    let epochController = new AbortController();
+    const bumpEpoch = () => {
+      epochController.abort();
+      epochController = new AbortController();
+      return epochController.signal;
+    };
+    let preRollBuf = []; // mic chunks captured while B0SS speaks (interruption pre-roll)
+    let preRollBytes = 0;
+    let lastPlayback = null; // { lineId, playedMs } from the client's ack, for spoken-so-far commit
     // One voice for the whole call: the first Edge voice that speaks locks
     // in (Andrew normally; Brian if Andrew hard-failed — see edgeVoice.js).
     // Without this, every speak() re-decided and the voice flipped per turn.
@@ -896,7 +930,17 @@ export function attachVoiceServer(httpServer) {
 
     /** One finished user utterance (typed, on-device recognised or server STT). */
     async function onUserText(rawText, { uid = null, sttLang = null } = {}) {
-      const text = String(rawText ?? '').trim().slice(0, 2000);
+      const raw = String(rawText ?? '').trim().slice(0, 2000);
+      if (!raw) return;
+      // Phantom gates apply to every source: browser-recogniser text
+      // frames used to bypass them and could answer the STT prompt.
+      if (isPhantomTranscript(raw)) {
+        logger.debug('ignored phantom transcript on a call');
+        return;
+      }
+      // Pre-roll audio holds B0SS's echo tail + the interrupting words:
+      // cut the echo prefix, keep the user's part.
+      const text = stripEcho(raw, spokenLines, Date.now());
       if (!text) return;
       if (isLikelyEcho(text, spokenLines)) {
         logger.debug('ignored echo of B0SS on a call');
@@ -912,7 +956,9 @@ export function attachVoiceServer(httpServer) {
       lastUser = turn;
       if (speaking) stopSpeaking(); // talking over B0SS: it stops and listens
       history.push({ role: 'user', text, at: new Date().toISOString() });
-      send({ type: 'caption', role: 'user', text, final: true, uid });
+      // turn = the generation respond() is about to claim: the client
+      // orders lines by turn start, not by caption arrival.
+      send({ type: 'caption', role: 'user', text, final: true, uid, turn: turnSeq + 1 });
       try {
         await respond(text, { sttLang });
       } finally {
@@ -923,8 +969,17 @@ export function attachVoiceServer(httpServer) {
     ws.on('message', async (raw, isBinary) => {
       if (isBinary) {
         if (!authed || muted) return;
-        // B0SS's own voice would come back through the mic: drop audio while it talks
-        if (speaking) return;
+        // While B0SS talks, mic audio is kept as interruption pre-roll
+        // (bounded): if the user barges in, their first words — spoken
+        // before the detector fired — are already here instead of
+        // discarded. If no barge-in comes, it is thrown away when the
+        // line ends. Echo in it is stripped at transcript time.
+        if (speaking) {
+          preRollBuf.push(raw);
+          preRollBytes += raw.length;
+          while (preRollBytes > 512_000 && preRollBuf.length > 1) preRollBytes -= preRollBuf.shift().length;
+          return;
+        }
         if (audioBytes > 4_000_000) {
           audioBuf = []; // runaway stream: drop it rather than hold it in memory
           audioBytes = 0;
@@ -1046,6 +1101,7 @@ export function attachVoiceServer(httpServer) {
         const liveLang = typeof msg.liveLang === 'string' ? msg.liveLang.slice(0, 16) : null;
         specStt = {
           bytes: chunk.length,
+          chunk,
           promise: transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang, mimeType: typeof msg.mimeType === 'string' ? msg.mimeType.slice(0, 80) : null }).catch(() => null),
         };
         return;
@@ -1078,7 +1134,13 @@ export function attachVoiceServer(httpServer) {
         // its transcription has been running since the first pause.
         const spec = specStt;
         specStt = null;
-        const heard = spec && spec.bytes === chunk.length
+        // Same audio, or the spec snapshot is a prefix of the final
+        // chunk with only a silence tail added: reuse the transcription
+        // instead of paying Whisper twice for a byte-count mismatch.
+        const specMatches = spec && spec.bytes <= chunk.length
+          && chunk.length - spec.bytes < 16_384
+          && (spec.bytes === chunk.length || chunk.subarray(0, spec.bytes).equals(spec.chunk));
+        const heard = specMatches
           ? await spec.promise
           : await transcribe(chunk, { language: languageFromLive(live, liveLang), live, liveLang, mimeType: typeof msg.mimeType === 'string' ? msg.mimeType.slice(0, 80) : null }).catch(() => null);
         // Whisper's text in another language than the live bubble showed: keep the live words
@@ -1102,6 +1164,15 @@ export function attachVoiceServer(httpServer) {
         logger.info({ callId, ...(turnTiming?.summary() ?? {}), clientStopMs: Number.isFinite(msg.stopMs) ? Math.round(msg.stopMs) : undefined }, 'call barge-in');
         idle?.userSpoke();
         turnSeq += 1; // supersede in-flight thinking/synthesis, not just playback
+        bumpEpoch(); // kill queued + running TTS of the dead generation
+        // The interrupting words spoken before detection are the start
+        // of the next utterance, not garbage.
+        if (preRollBuf.length) {
+          audioBuf = [...preRollBuf, ...audioBuf];
+          audioBytes = audioBuf.reduce((n, c) => n + c.length, 0);
+          preRollBuf = [];
+          preRollBytes = 0;
+        }
         if (speaking) stopSpeaking();
         return;
       }
@@ -1115,7 +1186,14 @@ export function attachVoiceServer(httpServer) {
         return;
       }
       if (msg.type === 'playback' && msg.state === 'end') {
-        speaking?.done();
+        // Ack frames are line-scoped: which line finished and how much
+        // of it was actually heard (spoken-so-far commit on interrupt).
+        lastPlayback = {
+          lineId: typeof msg.lineId === 'string' ? msg.lineId.slice(0, 80) : null,
+          playedMs: Number.isFinite(msg.playedMs) ? Math.max(0, Math.min(300_000, Math.round(msg.playedMs))) : null,
+          interrupted: Boolean(msg.interrupted),
+        };
+        speaking?.done(msg.interrupted ? { interrupted: true } : undefined);
         return;
       }
       if (msg.type === 'playback_failed') {
@@ -1128,6 +1206,9 @@ export function attachVoiceServer(httpServer) {
         return;
       }
       if (msg.type === 'end') {
+        turnSeq += 1;
+        bumpEpoch();
+        if (speaking) stopSpeaking();
         await saveCallSummary().catch(() => {});
         await endCall(authed.userId, callId).catch(() => {});
         send({ type: 'state', state: 'ended' });
@@ -1190,273 +1271,235 @@ export function attachVoiceServer(httpServer) {
      * client types one reply as one line (the first sentence and the rest
      * arrive as two captions for the same turn) and never re-types it.
      */
-    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null, onSent = null, onFirstAudio = null, finalPart = true } = {}) {
+    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null, onSent = null, onFirstAudio = null, finalPart = true, turn = null, silentOnly = false, continuationOfSpoken = false } = {}) {
       const stale = () => isStale?.() ?? false;
-      // onSent(sent) fires once, as soon as the first frame is out (or it is
-      // known none will be): the caller can then synthesize the rest of the
-      // reply while this part is still playing, instead of after it ends.
-      let sent = false; // any caption or audio frame went out for this line
+      let sent = false; // any confirmed caption or audio frame went out
       let sentNotified = false;
       const notifySent = () => {
         if (sentNotified) return;
         sentNotified = true;
         onSent?.(sent);
       };
+      const lineUid = lineId ?? id('line');
+      // audio_end is GUARANTEED for a final part on every path —
+      // success, silent fallback, incomplete, stale bail, provider
+      // throw. A missing end left the client stuck in "speaking".
+      let endSent = false;
+      const sendAudioEnd = (extra = {}) => {
+        if (!finalPart || endSent) return;
+        endSent = true;
+        send({ type: 'audio_end', lineId: lineUid, ...extra });
+      };
       const bail = () => {
+        sendAudioEnd({ cancelled: true });
         notifySent();
-        return { interrupted: true, sent };
+        return { interrupted: true, sent, complete: false, incomplete: false, deliveredParts: 0, totalParts: 0 };
       };
       if (stale()) return bail();
-      const lineUid = lineId ?? id('line');
-      send({ type: 'state', state: 'speaking' });
       idle?.pause();
-      audioBuf = []; // nothing heard before or during this line is the user
+      audioBuf = []; // nothing heard before this line is the user
       audioBytes = 0;
+      preRollBuf = [];
+      preRollBytes = 0;
       const startedAt = Date.now();
       const line = { text, startedAt, endsAt: startedAt + estimateSpeechMs(text) };
       spokenLines.push(line);
       if (spokenLines.length > 4) spokenLines.shift();
+      // This generation's epoch signal: barge-in/supersede/hang-up
+      // aborts it, evicting queued TTS and killing the running fetch.
+      preemptWarmEdgeVoice(); // real line preempts any warm-up holding the slot
+      const signal = epochController.signal;
+      const generation = turnSeq;
       let sentAudio = false;
-      let captionSent = false; // edge path sends it before TTS (instant reply); never twice
-      let expectPlayback = false; // audio sent, or device caption the client will speak+ack
-      let ttsPath = null; // { provider, voice } of the voice that spoke this line (logged below, no text)
+      let expectPlayback = false;
+      let ttsPath = null;
+      let deliveredParts = 0;
+      let totalParts = 0;
+      let complete = false;
       try {
-        // The turn's voice, decided ONCE by the caller (respond() pins it
-        // after the turn's language is fixed): both the first sentence and
-        // the rest use it, never a fresh pick per speak() call.
         const effVoiceId = turnVoiceId ?? voiceId;
         const v = voiceForLanguage(effVoiceId, langCode);
-        // Only the spoken version drops links, code and symbols; the caption keeps all.
         const say = speakable(text, langCode).slice(0, LIMITS.ttsChars);
-        const edge = edgeVoiceFor(effVoiceId);
-        // Groq Troy is DISABLED on calls (callfix-v2): Bhavesh's fixed voice
-        // is Andrew, and Troy only fired on English turns via per-turn
-        // language detection, flipping the voice mid-conversation. The
-        // groqTts module itself stays intact for any future use.
-        let groqSpoke = false;
-        if (!groqSpoke && edge && say) {
-          // B0SS's default voice (Andrew Multilingual). The first sentence is made
-          // on its own so B0SS starts talking sooner; the rest follows while it
-          // plays. Errors / no first audio within EDGE_TTS_TIMEOUT_MS: the client
-          // voice speaks the reply instead.
+        const provider = activeTtsProvider();
+        // The server provider speaks unless the user picked a device /
+        // Kokoro / Piper voice (that pick wins). Edge voice names are
+        // allowlisted in edgeVoiceFor; azure/google speak their fixed
+        // configured voice for the default pick only.
+        const serverVoice = provider.id === 'edge'
+          ? edgeVoiceFor(effVoiceId)
+          : (!effVoiceId || String(effVoiceId).startsWith(EDGE_VOICE_PREFIX) ? provider.voice : null);
+        if (!silentOnly && serverVoice && provider.configured() && say) {
           const chunks = splitSpokenChunks(say);
-          const [first, ...restChunks] = chunks;
-          // Instant reply (Bhavesh, 2026-12-17: reply latency): the caption
-          // goes out NOW, before synthesis — the client holds the line for
-          // the voice (no flash, no re-type; a duplicate caption for the
-          // same lineId is ignored there, and captionSent stops a second
-          // frame here). The user sees B0SS answering at once instead of
-          // staring at silence for the whole TTS round-trip.
+          totalParts = chunks.length;
+          // Pending caption: client holds the line (dots, no text)
+          // until the voice actually starts — text never before voice.
           if (!stale()) {
-            // pending: client holds the line, adds no transcript yet, and
-            // it does NOT count as sent — if a newer turn supersedes this
-            // one during synthesis, the reply is neither spoken nor saved
-            // (gate-race invariant). The confirmed caption rides with
-            // the audio (or the silent fallback) below.
-            send({ type: 'caption', role: 'assistant', text, final: true, pending: true, lineId: lineUid });
-            captionSent = true;
+            send({ type: 'caption', role: 'assistant', text, final: true, pending: true, lineId: lineUid, ...(turn != null && { turn }) });
           }
-          // Rest chunks synthesize IN PARALLEL with the first (same fixed
-          // voice, so no voice decision waits on chunk 1), capped at 4 in
-          // flight for the 1 GB box; they are still sent in order below.
-          // Sequential synthesis left silent gaps on long replies whenever
-          // a chunk took longer than the previous chunk's playback.
-          const restAudio = restChunks.map(() => {
-            let resolve; const promise = new Promise((r) => { resolve = r; });
-            return { promise, resolve };
-          });
-          // Rest synthesis must not grab the single Edge slot before the
-          // first chunk (priority only orders the QUEUE; a rest worker
-          // that starts first already holds the slot, so first audio
-          // waited behind the rest of the line). Gate rest workers until
-          // the first chunk's first byte is out (or it failed).
-          let openRestGate;
-          const restGate = new Promise((r) => { openRestGate = r; });
-          let restNext = 0;
-          const restWorkers = Array.from({ length: Math.min(1, restChunks.length) }, async () => {
-            await restGate;
-            while (restNext < restChunks.length) {
-              const i = restNext; restNext += 1;
-              const t0 = Date.now();
-              let audio = await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), priority: 1 }).catch(() => null);
-              // One sequential retry on a FAST failure only; a slow failure
-              // is IP throttling and an immediate second connection deepens it.
-              if (!audio && Date.now() - t0 < 4000) {
-                audio = await edgeSpeech(restChunks[i], { voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 8000), priority: 1 }).catch(() => null);
-              }
-              restAudio[i].resolve(audio);
+          // Same-voice retry for EVERY part: fast failure retries at
+          // once, slow failure after a short backoff (playback of the
+          // previous part covers it), first part bounded by a 12 s
+          // first-audio deadline so a throttled provider captions
+          // honestly instead of 21 s of dead air.
+          const synthPart = (chunk, i) => synthPartWithRetry(async (c, attempt, attemptSignal) => {
+            if (i === 0 && attempt === 0 && provider.synthesizeHedged) {
+              const buffers = [];
+              const out = await provider.synthesizeHedged(c, {
+                voice: serverVoice, lang: langCode,
+                // Hedge at 6 s replaces a throttled connection with a
+                // fresh same-voice one; attemptSignal (12 s first-audio
+                // deadline) bounds the whole thing — never 23 s again.
+                timeoutMs: 7000,
+                callState: callEdgeState, hedgeDelaysMs: [0, 6000],
+                signal: attemptSignal, scope: callId, generation,
+                onChunk: (b) => buffers.push(Buffer.from(b)),
+              }).catch(() => null);
+              return out && buffers.length ? { buffer: Buffer.concat(buffers), mimeType: 'audio/mpeg' } : null;
             }
-          });
-          void Promise.all(restWorkers);
-          // The first sentence gets the same floor as the rest and the /tts
-          // preview (15 s): a cold Edge connection takes ~4.7 s to its first
-          // byte and occasionally over 8 s (live, 2026-12-07: 8.0 s on a
-          // Hindi reply), which the old 4.5 s budget aborted - every reply
-          // fell back to the browser voice (live call, 2026-12-07).
-          // Hedged: if the default voice is slow on Microsoft's side, the backup
-          // voice (Brian) answers instead (Bhavesh, 2026-12-07 16:03 IST).
-          // An explicitly picked Edge voice (even Andrew himself) is never
-          // swapped for Brian; only the platform default may fall back.
-          void String(effVoiceId ?? '').startsWith(EDGE_VOICE_PREFIX); // user-picked Edge voice: same fixed-voice path, never swapped
-          // Streaming passthrough (2026-12-17 latency): MP3 bytes are
-          // forwarded as the sidecar produces them, so playback starts at
-          // first byte instead of after the whole first chunk downloaded.
-          // Same hedged fixed voice; frames carry stream+seq, a final
-          // streamEnd frame closes part 0. Clients without MSE buffer the
-          // frames and play the joined chunk (old behaviour).
-          let streamSeq = 0;
-          let streamStarted = false;
-          const audio = await edgeSpeechHedgedStream(first, {
-            voice: edge, lang: langCode, timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, 12000), callState: callEdgeState,
-            onChunk: (chunk) => {
-              if (stale()) return; // superseded mid-stream: stop forwarding
-              if (!streamStarted) {
-                streamStarted = true;
-                // Echo window from when audio actually starts playing, not
-                // from synthesis start: with a slow synthesis the estimated
-                // window had already expired before B0SS said a word, so
-                // its own voice coming back through the mic was not
-                // recognised as echo.
+            return provider.synthesize(c, {
+              voice: serverVoice, lang: langCode,
+              timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, i === 0 ? 6000 : 8000),
+              signal: attemptSignal, priority: i === 0 ? 0 : 1, scope: callId, generation,
+            }).catch(() => null);
+          }, chunk, i, { startedAt, signal, isStale: stale });
+          const result = await deliverLineParts({
+            chunks,
+            synthPart,
+            isStale: () => stale() || signal.aborted,
+            onPart: (audio, i) => {
+              if (i === 0) {
                 line.startedAt = Date.now();
                 line.endsAt = line.startedAt + estimateSpeechMs(text);
-                onFirstAudio?.(); // TTS first byte = first audio frame out
+                send({ type: 'state', state: 'speaking' }); // avatar speaks only when audio is real
+                onFirstAudio?.();
                 sent = true;
                 sentAudio = true;
                 expectPlayback = true;
-                send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid }); // confirms the pending caption
+                send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid, ...(turn != null && { turn }) });
                 notifySent();
-                openRestGate(); // first audio is out: rest may synthesize behind playback
               }
-              audioBytesSent += chunk.length;
-              send({ type: 'audio', stream: true, seq: streamSeq, data: chunk.toString('base64'), mimeType: 'audio/mpeg', part: 0, last: false, lineId: lineUid });
-              streamSeq += 1;
+              audioBytesSent += audio.buffer.length;
+              send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType ?? 'audio/mpeg', part: i, last: false, lineId: lineUid });
             },
           });
-          openRestGate(); // first chunk failed or finished: rest proceeds either way
-          // No second retry round: hedge + circuit breaker bound the wait;
-          // a silent caption after ~8 s beats 22 s of dead air.
-          if (audio && streamStarted) {
-            // last:false always: a part ending is NOT the line ending.
-            // The line ends only with audio_end (finalPart), after every
-            // part is sent — the old last:true on the first sentence made
-            // the client declare playback finished while the rest was
-            // still synthesizing, and the rest was then dropped as stale
-            // when the user spoke into the silence (2026-12-18).
-            send({ type: 'audio', stream: true, streamEnd: true, seq: streamSeq, data: '', mimeType: 'audio/mpeg', part: 0, last: false, lineId: lineUid });
-            ttsPath = { provider: 'edge', voice: audio.voice || edge };
-            if (stale()) return bail();
-            // The rest, sentence by sentence, each sent as soon as it is
-            // synthesized: synthesis of chunk N+1 overlaps playback of
-            // chunk N, so a long reply has no silent gap mid-line. Every
-            // chunk keeps the voice that spoke the first one.
-            for (let i = 0; i < restChunks.length; i += 1) {
-              const more = await restAudio[i].promise; // synthesizing behind chunk 1's playback
-              if (more) audioBytesSent += more.buffer.length;
-              if (stale()) break; // barged in / superseded: the user owns the floor now
-              // One chunk failing must not silence the rest of the line
-              // (Bhavesh: "chhota sa part bolke band ho jata hai"): skip
-              // only that chunk, keep speaking the remaining sentences.
-              // The full caption is already on screen.
-              if (!more) {
-                logger.warn({ callId, part: i + 1, parts: restChunks.length + 1 }, 'call tts rest chunk failed; continuing line');
-                continue;
-              }
-              send({ type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: i + 1, last: false, lineId: lineUid });
-            }
+          deliveredParts = result.delivered;
+          complete = result.complete;
+          if (complete) {
+            ttsPath = { provider: provider.id, voice: serverVoice };
+            sendAudioEnd();
+          } else if (stale() || signal.aborted) {
+            return bail();
+          } else if (deliveredParts > 0) {
+            // Part spoken, rest could not be synthesized after retries:
+            // mark the line INCOMPLETE honestly. The unspoken rest is
+            // never dumped as silent text pretending it was spoken;
+            // the full reply is in the hunt for reading.
+            ttsPath = { provider: provider.id, voice: serverVoice };
+            logger.warn({ callId, deliveredParts, totalParts }, 'call tts line incomplete after retries');
+            send({ type: 'caption', role: 'assistant', text, final: true, incomplete: true, spokenText: chunks.slice(0, deliveredParts).join(' '), lineId: lineUid, ...(turn != null && { turn }) });
+            sendAudioEnd({ incomplete: true });
           }
-        } else if (!groqSpoke && v && !v.startsWith('device:') && say) {
+          // deliveredParts === 0: fall through to the silent-full caption.
+        } else if (!silentOnly && v && !v.startsWith('device:') && say) {
           const audio = await synthesize({ voiceId: v, text: say });
           if (stale()) return bail();
           sent = true;
-          audioBytesSent += audio.buffer.length;
-          send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
-          send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
           sentAudio = true;
+          complete = true;
+          deliveredParts = 1;
+          totalParts = 1;
+          audioBytesSent += audio.buffer.length;
+          send({ type: 'state', state: 'speaking' });
+          onFirstAudio?.();
+          send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid, ...(turn != null && { turn }) });
+          send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: false, lineId: lineUid });
           expectPlayback = true;
           notifySent();
           ttsPath = { provider: v.split(':')[0], voice: v };
-        } else if (!groqSpoke && serverTtsConfigured() && !String(voiceId ?? '').startsWith('device:') && say) {
-          // Optional OpenAI-compatible server voice (off by default). A device
-          // voice the user picked always wins.
+          sendAudioEnd();
+        } else if (!silentOnly && serverTtsConfigured() && !String(effVoiceId ?? '').startsWith('device:') && say) {
           const audio = await serverSpeech(say);
           if (stale()) return bail();
           if (audio) {
             sent = true;
-            audioBytesSent += audio.buffer.length;
-            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid });
-            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, lineId: lineUid });
             sentAudio = true;
-          expectPlayback = true;
+            complete = true;
+            deliveredParts = 1;
+            totalParts = 1;
+            audioBytesSent += audio.buffer.length;
+            send({ type: 'state', state: 'speaking' });
+            onFirstAudio?.();
+            send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid, ...(turn != null && { turn }) });
+            send({ type: 'audio', data: audio.buffer.toString('base64'), mimeType: audio.mimeType, part: 0, last: false, lineId: lineUid });
+            expectPlayback = true;
             notifySent();
             ttsPath = { provider: 'server-tts', voice: config.TTS_VOICE };
+            sendAudioEnd();
           }
         }
       } catch {
-        /* no TTS: the client voices the caption itself */
+        /* no TTS: the caption fallback below closes the line honestly */
       }
       if (!sentAudio) {
         if (stale()) return bail();
         sent = true;
         audioFallbacks += 1;
-        // ONE fixed voice (Bhavesh 2026-12-17): when the server voice is
-        // configured but every same-voice attempt failed, the caption is
-        // shown WITHOUT speak:true — the browser device voice must never
-        // substitute a different voice mid-call. Only when no server TTS
-        // is configured at all (or the user picked a device voice) does
-        // the client speak the caption itself.
-        const serverVoiceExpected = edgeConfigured() && !String(voiceId ?? '').startsWith('device:');
+        // ONE fixed voice: when the server voice is configured but
+        // every same-voice attempt failed, the caption is shown
+        // WITHOUT speak:true (silent-full) — never a substitute voice.
+        // Only with no server TTS at all (or a device pick) does the
+        // client speak the caption itself.
+        const serverVoiceExpected = activeTtsProvider().configured() && !String(voiceId ?? '').startsWith('device:');
+        if (continuationOfSpoken) {
+          // The first part was spoken and this rest could not be:
+          // incomplete-marked, never a silent text dump of the rest.
+          send({ type: 'caption', role: 'assistant', text, final: true, incomplete: true, spokenText: '', lineId: lineUid, ...(turn != null && { turn }) });
+          ttsPath = { provider: 'none', voice: null };
+          notifySent();
+          sendAudioEnd({ incomplete: true });
+          return { interrupted: false, sent, complete: false, incomplete: true, deliveredParts: 0, totalParts };
+        }
         if (serverVoiceExpected) {
-          send({ type: 'caption', role: 'assistant', text, final: true, silent: true, lineId: lineUid }); // confirms pending; silent = no audio will play, client types word-by-word at once
+          send({ type: 'caption', role: 'assistant', text, final: true, silent: true, lineId: lineUid, ...(turn != null && { turn }) });
           ttsPath = { provider: 'none', voice: null };
         } else {
-          send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid });
+          send({ type: 'state', state: 'speaking' });
+          send({ type: 'caption', role: 'assistant', text, final: true, speak: true, lang: langCode, say: speakable(text, langCode), lineId: lineUid, ...(turn != null && { turn }) });
           expectPlayback = true;
           ttsPath = { provider: 'browser', voice: null };
         }
         notifySent();
+        sendAudioEnd({ silent: serverVoiceExpected });
       }
-      // Which voice spoke this line (provider + voice, never the text): the
-      // live probe greps the api log for the groq-tts path.
-      if (ttsPath) logger.info({ provider: ttsPath.provider, voice: ttsPath.voice, callId }, 'call tts path');
+      if (ttsPath) logger.info({ provider: ttsPath.provider, voice: ttsPath.voice, callId, complete, deliveredParts, totalParts }, 'call tts path');
       notifySent();
-      // Line-complete signal: every part of this line has been sent (or
-      // will never come). Only now may the client finish the line once
-      // its queue drains. A non-final part (streamed first sentence)
-      // sends nothing here — the rest speak() closes the line.
-      if (finalPart) send({ type: 'audio_end', lineId: lineUid });
-      // Nothing will play (fixed server voice failed, caption shown
-      // silently): do not sit out the playback safety timeout
-      // (estimate*2+4s of dead air before listening again).
-      if (!playbackAcks || !expectPlayback) return { interrupted: false, sent };
-      // Wait for the client to say it finished (or a generous safety
-      // timeout). Several speak() calls of one line (first chunk, then the
-      // rest, synthesized while the first plays) share one playback: the
-      // client's single playback-end frame resolves them all, and a
-      // barge-in interrupts them all. The old single `speaking.done` slot
-      // was overwritten by the second call, stranding the first until its
-      // safety timeout.
+      sendAudioEnd(); // guarantee, whatever path was taken
+      if (!playbackAcks || !expectPlayback) {
+        return { interrupted: false, sent, complete, incomplete: deliveredParts > 0 && !complete, deliveredParts, totalParts };
+      }
       const result = await new Promise((resolve) => {
         if (!speaking) {
           const waiters = new Set();
           speaking = { waiters, done: (out) => [...waiters].forEach((finish) => finish(out)) };
         }
         const { waiters } = speaking;
-        // Generous: synthesis of the rest can legitimately take seconds
-        // behind playback; timing out early flipped the call back to
-        // listening mid-line and the user's next words made the rest
-        // "stale" and dropped it. Barge-in / socket close resolve sooner.
         const timer = setTimeout(() => finish({ interrupted: false }), Math.min(estimateSpeechMs(text) * 3 + 30_000, 180_000));
         function finish(out = { interrupted: false }) {
           clearTimeout(timer);
           waiters.delete(finish);
           if (!waiters.size && speaking?.waiters === waiters) speaking = null;
-          resolve({ ...out, sent });
+          resolve({ ...out, sent, complete, incomplete: deliveredParts > 0 && !complete, deliveredParts, totalParts });
         }
         waiters.add(finish);
       });
-      if (!result.interrupted) line.endsAt = Date.now();
-      audioBuf = [];
-      audioBytes = 0;
+      if (!result.interrupted) {
+        line.endsAt = Date.now();
+        // No barge-in came: the pre-roll was B0SS's own echo. Discard.
+        preRollBuf = [];
+        preRollBytes = 0;
+        audioBuf = [];
+        audioBytes = 0;
+      }
       return result;
     }
 
@@ -1528,6 +1571,7 @@ export function attachVoiceServer(httpServer) {
      * schedule the callback into).
      */
     async function runVoiceCommand(command, turnLang, isStale = null, beforeSave = null) {
+      if (isStale?.()) return true; // superseded: no hang-up/mute/hold/callback side effect
       const code = turnLang.code;
       const turnVoiceId = voiceForLanguage(voiceId, code);
       const speakAndSave = async (line) => {
@@ -1544,6 +1588,7 @@ export function attachVoiceServer(httpServer) {
         const line = callLine('bye', code);
         const lineId = id('line');
         await beforeSave; // the summary + goodbye save need the hunt this turn may have just created
+        if (isStale?.()) return true;
         await hangUp('user_asked', line, code, { lineId });
         await saveToChat('assistant', line, { lineId });
         return true;
@@ -1577,6 +1622,7 @@ export function attachVoiceServer(httpServer) {
       }
       if (command.kind === 'callback') {
         await beforeSave; // a home call's hunt is created by this turn's save
+        if (isStale?.()) return true;
         if (!chatId) return false;
         try {
           const { requestCall } = await import('./ringing.js');
@@ -1605,7 +1651,7 @@ export function attachVoiceServer(httpServer) {
     // (passed in), not the shared `lang`: a newer turn may have flipped that
     // while this call was hanging up. Idle hang-ups pass nothing and use the
     // current language, which is the user's latest one.
-    async function hangUp(reason, line, langCode = lang.code, { speakLine = line, lineId = null } = {}) {
+    async function hangUp(reason, line, langCode = lang.code, { speakLine = line, lineId = null, silentOnly = false, continuationOfSpoken = false } = {}) {
       idle?.stop();
       busy = true;
       if (line) {
@@ -1616,7 +1662,7 @@ export function attachVoiceServer(httpServer) {
         // remount at 0). Idle lines get a fresh id each (see idleCheckIn /
         // idleHangup): sharing one id merged the check-in and the goodbye
         // into a single client line and suppressed the second as a repeat.
-        if (speakLine) await speak(speakLine, { langCode, lineId });
+        if (speakLine) await speak(speakLine, { langCode, lineId, silentOnly, continuationOfSpoken });
       }
       await Promise.allSettled([
         saveCallSummary(),
@@ -1646,6 +1692,7 @@ export function attachVoiceServer(httpServer) {
 
     async function respond(text, { sttLang = null } = {}) {
       const myTurn = ++turnSeq;
+      bumpEpoch(); // supersede: kill previous generation's queued/running TTS now
       // One spoken reply, one line on the screen: the streamed first sentence
       // and the rest share this id, so the client types one line, never two.
       // Globally unique, not turn-N: turn numbers restart every call, so a
@@ -1662,7 +1709,7 @@ export function attachVoiceServer(httpServer) {
       // weighted vote over earlier turns, never the saved language — a Hindi
       // turn followed by an English turn is answered in English, at once.
       // A turn too short to tell ("ok") keeps the call's language so far.
-      lang = turnLanguageFor({ text, sttLang }) ?? lang;
+      lang = turnLanguageFor({ text, sttLanguage: sttLang }) ?? lang; // param is sttLanguage (the sttLang shorthand silently disconnected Whisper's detected language)
       // Pin this turn's language: a newer turn may flip the shared `lang`
       // while this reply is still being made, and the reply must stay in the
       // language of the message it answers.
@@ -1760,7 +1807,9 @@ export function attachVoiceServer(httpServer) {
         timing.mark('firstAudioSent');
         logger.info({ callId, ...timing.summary() }, 'call turn timing');
       };
-      const { reply, action, card } = await voiceReply({
+      const { reply, action, card, stale: replyStale } = await voiceReply({
+        isStale,
+        turnKey: `${callId}:${myTurn}`,
         history: [...chatContext, ...history],
         text,
         lang: turnLang,
@@ -1775,7 +1824,7 @@ export function attachVoiceServer(httpServer) {
           if (!preSpeak && !isStale()) {
             firstSentence = sentence;
             preSentPromise = new Promise((resolve) => {
-              preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio, finalPart: false });
+              preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio, finalPart: false, turn: myTurn });
               preSpeak.catch(() => resolve(false)); // a failed speak must never hang the turn
             });
           }
@@ -1787,8 +1836,22 @@ export function attachVoiceServer(httpServer) {
       // awaited the whole first-sentence playback, then started making
       // the rest's audio — a multi-second pause mid-reply.)
       const preSent = preSpeak ? await preSentPromise : false;
+      // If the first part already settled (silent-full or incomplete:
+      // no playback to wait for), its result decides how the rest is
+      // handled. Still playing = it spoke, rest continues normally.
+      const preResult = preSpeak ? await Promise.race([preSpeak, Promise.resolve(null)]) : null;
+      const preSpoke = preResult ? preResult.deliveredParts > 0 : preSent;
+      const preSilent = Boolean(preResult && preResult.sent && preResult.deliveredParts === 0);
       const pre = preSpeak ? { sent: preSent } : null;
+      if (replyStale && !preSent) {
+        if (preSpeak) send({ type: 'audio_end', lineId, cancelled: true }); // held line must close, never hang
+        busy = false; return;
+      } // tool turn superseded: nothing executed, nothing spoken
       if (isStale() || ws.readyState !== 1) {
+        // The pre-speak part was finalPart:false, so no audio_end has
+        // gone out for this line yet: close it here or the client
+        // stays stuck in "speaking" for a line that will never finish.
+        if (preSpeak) send({ type: 'audio_end', lineId, cancelled: true });
         // Barge-in after the first chunk went out: the user heard part
         // of this reply, so it is saved (whole, as generated) and kept in
         // history — never silently dropped as if it was never said. Only
@@ -1808,7 +1871,7 @@ export function attachVoiceServer(httpServer) {
         // types once in the bubble and again as the live line.
         const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
         if (pre && !rest) send({ type: 'audio_end', lineId });
-        await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply, lineId });
+        await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply, lineId, silentOnly: preSilent, continuationOfSpoken: Boolean(pre && preSpoke && rest) });
         await userSaved;
         await saveToChat('assistant', reply, { lineId });
         return;
@@ -1829,7 +1892,7 @@ export function attachVoiceServer(httpServer) {
       let restSpeak = null;
       const restSent = rest
         ? await new Promise((resolve) => {
-            restSpeak = speak(rest, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio });
+            restSpeak = speak(rest, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio, turn: myTurn, silentOnly: preSilent, continuationOfSpoken: Boolean(pre && preSpoke) });
             restSpeak.catch(() => resolve(false));
           })
         : preSent;
@@ -1849,7 +1912,18 @@ export function attachVoiceServer(httpServer) {
       // this call (bytes sent, fallbacks, client playback failures).
       await userData(authed.userId).calls.patch(callId, { transcript: history, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
       // Only now wait for playback to actually finish before listening again.
-      await Promise.allSettled([preSpeak, restSpeak].filter(Boolean));
+      const settled = await Promise.allSettled([preSpeak, restSpeak].filter(Boolean));
+      // Spoken-so-far commit: if the line was cut off or incomplete,
+      // history (what the model believes it said) keeps only the words
+      // actually heard — the saved hunt copy keeps the full reply.
+      const results = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+      const wasIncomplete = results.some((r) => r?.incomplete);
+      const wasInterrupted = results.some((r) => r?.interrupted);
+      if (wasIncomplete || wasInterrupted) {
+        const playedMs = lastPlayback?.lineId === lineId ? lastPlayback.playedMs : null;
+        const heard = playedMs != null ? spokenSoFar(reply, playedMs) : (preSpoke ? firstSentence : '');
+        if (heard && heard.length < reply.length) entry.text = heard;
+      }
       if (isStale() && !anySent) {
         await rollbackUnspoken(entry, saved);
         return;
@@ -1868,6 +1942,8 @@ export function attachVoiceServer(httpServer) {
 
     ws.on('close', async () => {
       clearTimeout(authTimer);
+      turnSeq += 1;
+      bumpEpoch(); // no synthesis outlives the socket
       if (callSockets.get(callId) === ws) callSockets.delete(callId);
       idle?.stop();
       speaking?.done({ interrupted: true });

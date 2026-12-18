@@ -1,57 +1,121 @@
 /*
   audioLine.js — when is a spoken line actually finished?
   ---------------------------------------------------------------------------
-  A reply arrives in parts: the streamed first sentence, then the rest
-  (a second speak() on the server, same lineId). The old protocol let a
-  part declare itself `last`, so the client finished the line — playback
-  ack, back to listening — while the rest was still synthesizing. The
-  user spoke into that silence, the server marked the rest stale, and
-  the reply was never fully spoken (Bhavesh, 2026-12-18: "poori line
-  nahi bol raha, chhota sa part bolke band ho jata hai").
+  A reply arrives in parts (first sentence, then the rest, same
+  lineId). Parts never end a line: only the server's `audio_end` for
+  that lineId + a drained playback queue does.
 
-  Protocol now: parts never end a line. Only the server's `audio_end`
-  frame for that lineId (sent after every part) closes it, and the line
-  finishes when the playback queue has also drained. This tracker is the
-  pure decision core, adversarially tested in test/callAdversarial.test.mjs.
+  Line-scoped, robust to every ordering (the old single-open-line
+  tracker got stuck in "speaking" when frames reordered):
+    - several lines can be open at once (a new line's part arriving
+      while the previous line still plays does not overwrite it);
+    - audio_end BEFORE any part is remembered: the part still plays,
+      then the line can finish (end-before-part is not discarded);
+    - a late part after audio_end reopens the line: it needs another
+      audio_end before it can finish (no stuck, no premature end);
+    - a cancelled audio_end (barge-in/supersede) kills the line:
+      later parts never resurrect it;
+    - duplicate audio_end is idempotent.
+  Pure decision core, adversarially tested in test/callAdversarial.test.mjs
+  and test/callSim.test.mjs.
 */
-export function createAudioLineTracker() {
-  let openLineId = null; // line whose parts may still arrive
-  let closed = false; // audio_end received for openLineId
-  const dead = new Set(); // barged-in lines: later parts never resurrect
+export function createAudioLineTracker({ maxLines = 200 } = {}) {
+  const lines = new Map(); // lineId -> { closed, dead, finished, sawPart }
+  let latestLineId = null;
+
+  const entry = (lineId) => {
+    let line = lines.get(lineId);
+    if (!line) {
+      line = { closed: false, dead: false, finished: false, sawPart: false };
+      lines.set(lineId, line);
+      if (lines.size > maxLines) {
+        // Prune oldest finished/dead lines; never an open one.
+        for (const [id, l] of lines) {
+          if (lines.size <= maxLines) break;
+          if (id !== lineId && (l.finished || l.dead)) lines.delete(id);
+        }
+      }
+    }
+    return line;
+  };
 
   return {
     /** A part arrived. Returns 'start' | 'continue' | 'ignore'. */
     onPart(lineId) {
-      if (lineId && dead.has(lineId)) return 'ignore';
-      if (openLineId && lineId === openLineId && !closed) return 'continue';
-      // A part for a line already closed but never finished playing
-      // (should not happen with audio_end; if it does, it is still the
-      // same line continuing, not a new one) — caller restarts speaking.
-      if (openLineId && lineId === openLineId && closed) { closed = false; return 'continue'; }
-      openLineId = lineId ?? null;
-      closed = false;
-      return 'start';
+      if (!lineId) {
+        latestLineId = null;
+        return 'start';
+      }
+      const line = entry(lineId);
+      if (line.dead || line.finished) return 'ignore';
+      const first = !line.sawPart;
+      line.sawPart = true;
+      latestLineId = lineId;
+      if (!first && line.closed) {
+        // Late part after audio_end: the line continues and needs a
+        // fresh audio_end before it may finish.
+        line.closed = false;
+        return 'continue';
+      }
+      return first ? 'start' : 'continue';
     },
-    /** Server closed the line: no more parts will come. */
-    onAudioEnd(lineId) {
-      if (!openLineId || (lineId && lineId !== openLineId)) return false;
-      closed = true;
+    /**
+     * Server closed the line. Returns true when this end should arm
+     * the finish check (first end for a live line, or an end that
+     * arrived before its parts). Duplicate/cancelled ends: false.
+     */
+    onAudioEnd(lineId, { cancelled = false } = {}) {
+      if (!lineId) {
+        // Unscoped end (older server): close the latest open line.
+        if (!latestLineId) return false;
+        lineId = latestLineId;
+      }
+      const line = entry(lineId);
+      if (cancelled) {
+        line.dead = true;
+        line.closed = true;
+        return false;
+      }
+      if (line.dead || line.finished || line.closed) return false;
+      line.closed = true;
       return true;
     },
     /** May the line finish now (queue drained)? Only after audio_end. */
     canFinish(lineId) {
-      return Boolean(openLineId) && closed && (!lineId || lineId === openLineId);
+      const id = lineId ?? latestLineId;
+      if (!id) return false;
+      const line = lines.get(id);
+      return Boolean(line && line.closed && !line.dead && !line.finished);
+    },
+    isDead(lineId) {
+      return Boolean(lineId && lines.get(lineId)?.dead);
     },
     /** Barge-in: this line is dead, whatever arrives later. */
     kill(lineId) {
-      if (lineId) dead.add(lineId);
-      if (lineId === openLineId) { openLineId = null; closed = false; }
+      if (!lineId) return;
+      const line = entry(lineId);
+      line.dead = true;
+      line.closed = true;
     },
-    /** Line finished playing: reset for the next one. */
+    /** Line finished playing. */
     finished(lineId) {
-      if (!lineId || lineId === openLineId) { openLineId = null; closed = false; }
+      const id = lineId ?? latestLineId;
+      if (!id) return;
+      const line = entry(id);
+      line.finished = true;
+      line.closed = true;
     },
-    get openLineId() { return openLineId; },
-    get closed() { return closed; },
+    get openLineId() {
+      // Latest line that may still receive parts (back-compat).
+      if (latestLineId) {
+        const line = lines.get(latestLineId);
+        if (line && !line.closed && !line.dead && !line.finished) return latestLineId;
+      }
+      return null;
+    },
+    get closed() {
+      const line = latestLineId ? lines.get(latestLineId) : null;
+      return Boolean(line?.closed);
+    },
   };
 }

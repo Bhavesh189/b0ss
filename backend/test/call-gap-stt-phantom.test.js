@@ -52,7 +52,8 @@ test('edge synthesis serializes: never two live connections to Microsoft', async
     E.edgeSpeech('Doosri line bhai, ye bhi suno.', { voice: ANDREW, timeoutMs: 5000, priority: 1 }),
     E.edgeSpeech('Hi.', { voice: ANDREW, timeoutMs: 5000, priority: 2 }),
   ]);
-  assert.ok(outs.every(Boolean), 'all three synthesized');
+  assert.ok(outs[0] && outs[1], 'real lines synthesized');
+  assert.equal(outs[2], null, 'warm-up dropped instead of queueing behind real work');
   assert.equal(maxInFlight, 1, `max concurrent sidecar requests was ${maxInFlight}`);
 });
 

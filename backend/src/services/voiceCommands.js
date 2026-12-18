@@ -192,6 +192,14 @@ export function parseVoiceCommand(text, { now = new Date() } = {}) {
   if (!norm) return null;
   const words = norm.split(' ').filter(Boolean);
   const short = words.length <= 12;
+  // Negation guard: "call mat kaatna", "bye nahi bol raha", "mute mat
+  // karo", "hold nahi karna" SAY the command words to refuse them.
+  // A deterministic parser must never execute a negated command; the
+  // LLM answers instead. ("unmute" is exempt: it contains no negation
+  // word, it IS the opposite command.)
+  const negated = /\b(nahi|nahin|mat|dont|don t|do not|never|nope)\b/.test(norm)
+    || /(नहीं|मत)/.test(norm);
+  if (negated && !/\bunmute\b/.test(norm)) return null;
 
   // Hang up: "call kaat de", "rakh de", "bye", "hang up" — the whole turn,
   // or a short turn built around one of those phrases. A turn that merely

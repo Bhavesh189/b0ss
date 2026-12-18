@@ -26,6 +26,63 @@ export const ACCOUNT_ACTIONS = Object.freeze([
 
 const DESTRUCTIVE = new Set(['goal_delete', 'hunt_stop', 'schedule_cancel']);
 
+/*
+  Server-side confirm proof for destructive actions. The old gate was
+  model-supplied only: `confirm:true` in the tool arguments, which the
+  model could set in the very same turn without the user ever
+  confirming. Now the first destructive call only REGISTERS a pending
+  confirm (user + action + target + the user-turn it was asked in);
+  execution requires a later call with confirm:true from a DIFFERENT
+  user turn (turnKey differs) — proof a new user message arrived
+  between asking and doing. Same-turn confirm, expired confirm
+  (10 min), or a confirm for a different target never executes.
+  Callers pass turnKey: voice = callId:turnSeq, chat = the user
+  message/job id. Without a turnKey (direct internal calls/tests) the
+  legacy confirm:true gate applies, since there is no model in between.
+*/
+const pendingConfirms = new Map(); // key -> { turnKey, expiresAt }
+const CONFIRM_TTL_MS = 10 * 60_000;
+const confirmKey = (userId, action, args, chatId) =>
+  [userId, action, args.scheduleId ?? args.goalId ?? args.chatId ?? chatId ?? ''].join('|');
+/** Tests: forget pending confirms. */
+export function resetPendingConfirms() { pendingConfirms.clear(); }
+/**
+ * The user's actual words must affirm. A later turn alone is not
+ * consent: "nahi, rehne do" followed by a model confirm:true must
+ * never execute. Only checked when the caller supplies the user text
+ * (voice does); chat relies on the turnKey proof.
+ */
+export function userAffirmed(text) {
+  const norm = ` ${String(text ?? '').toLowerCase().replace(/[^a-z\u0900-\u097f]+/g, ' ')} `;
+  if (/\b(nahi|nahin|mat|dont|do not|never|nope|no|ruk|stop|cancel)\b/.test(norm) || /(नहीं|मत|रुक)/.test(norm)) return false;
+  return /\b(haan|han|ha|yes|yeah|yep|ok|okay|confirm|confirmed|kar do|kardo|kar de|karde|delete kar|hata do|hatado|theek hai|thik hai|sure|go ahead|do it)\b/.test(norm)
+    || /(हाँ|हा|ठीक है|कर दो|कर दे|हटा दो)/.test(norm);
+}
+export function checkDestructiveConfirm(userId, action, args, { chatId, turnKey, userText = null }) {
+  if (!turnKey) {
+    return args.confirm === true
+      ? { ok: true }
+      : { ok: false, needsConfirm: true, error: 'Destructive action: ask the user to confirm first, then call again with confirm:true.' };
+  }
+  const key = confirmKey(userId, action, args, chatId);
+  const pending = pendingConfirms.get(key);
+  if (args.confirm === true && pending && pending.expiresAt > Date.now() && pending.turnKey !== turnKey
+    && (userText == null || userAffirmed(userText))) {
+    pendingConfirms.delete(key); // single-use
+    return { ok: true };
+  }
+  // Register (or refresh) the pending confirm for a later user turn.
+  pendingConfirms.set(key, { turnKey, expiresAt: Date.now() + CONFIRM_TTL_MS });
+  if (pendingConfirms.size > 1000) {
+    for (const [k, v] of pendingConfirms) if (v.expiresAt <= Date.now()) pendingConfirms.delete(k);
+  }
+  return {
+    ok: false,
+    needsConfirm: true,
+    error: 'Destructive action: ask the user to confirm, and only call again with confirm:true after they reply. Confirming in the same turn does not count.',
+  };
+}
+
 async function audit(userId, action, source, ok) {
   await recordActivity(userId, 'account_action', { meta: { action, via: source, outcome: ok ? 'ok' : 'error' } }).catch(() => {});
 }
@@ -38,13 +95,14 @@ async function audit(userId, action, source, ok) {
  *         feature?, confirm? }
  * Returns a plain result object the model speaks/reports from.
  */
-export async function executeAccountAction(userId, args = {}, { chatId = null, source = 'chat' } = {}) {
+export async function executeAccountAction(userId, args = {}, { chatId = null, source = 'chat', turnKey = null, userText = null } = {}) {
   const action = String(args.action ?? '').trim();
   if (!ACCOUNT_ACTIONS.includes(action)) {
     return { ok: false, error: `Unknown account action "${action}". Available: ${ACCOUNT_ACTIONS.join(', ')}` };
   }
-  if (DESTRUCTIVE.has(action) && args.confirm !== true) {
-    return { ok: false, needsConfirm: true, error: 'Destructive action: ask the user to confirm first, then call again with confirm:true.' };
+  if (DESTRUCTIVE.has(action)) {
+    const gate = checkDestructiveConfirm(userId, action, args, { chatId, turnKey, userText });
+    if (!gate.ok) return gate;
   }
   try {
     const out = await run(userId, action, args, { chatId, source });

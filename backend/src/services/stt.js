@@ -94,8 +94,11 @@ const HALLUCINATIONS = [
   /^(thank(s| you)( (so much|very much))?( for watching)?[.!]*)$/i,
   /^(subtitles? (by|from).*|transcribed by.*|amara\.org.*)$/i,
   /^(please subscribe.*|like and subscribe.*)$/i,
-  /^(you|bye[.!]*|\.+|…)$/i,
 ];
+// A bare "bye"/"you" is only a silence hallucination on a truly tiny
+// clip; on a real short utterance it is the user hanging up — dropping
+// it meant "bye" never ended the call (phantom gate ate the turn).
+const TINY_CLIP_HALLUCINATIONS = [/^(you|bye[.!]*|\.+|…)$/i];
 
 /*
   Language guard (Bhavesh, 2026-12-03): his Hindi was written as Turkish
@@ -128,7 +131,24 @@ export function cleanTranscript(text, { audioBytes = Infinity } = {}) {
   if (isPromptEcho(t) || isStylePromptEcho(t)) return '';
   // Only tiny clips are suspicious; a long utterance that ends in "thank you" is real.
   if (audioBytes < 60_000 && HALLUCINATIONS.some((re) => re.test(t))) return '';
+  if (audioBytes < 8_000 && TINY_CLIP_HALLUCINATIONS.some((re) => re.test(t))) return '';
   return t;
+}
+
+/**
+ * Is this transcript a phantom (prompt echo / silence hallucination)
+ * rather than the user? Applied to EVERY transcript source — server
+ * Whisper, its language retries, and browser-recogniser text frames,
+ * which used to bypass all gates and could answer B0SS's own prompt.
+ */
+export function isPhantomTranscript(text, { audioBytes = Infinity } = {}) {
+  return cleanTranscript(text, { audioBytes }) === '' && String(text ?? '').trim() !== '';
+}
+
+/** Whisper's own silence signals on one decode result. */
+export function isSilenceDecode(out, text) {
+  return String(text ?? '').length < 120 && out?.noSpeechProb != null
+    && (out.noSpeechProb > 0.85 || (out.noSpeechProb > 0.55 && out.avgLogprob != null && out.avgLogprob < -1.0));
 }
 
 /** The prompt hint: a line in the user's style + the B0SS words + their first name. */
@@ -187,7 +207,7 @@ export function setSttFetch(fn) {
   fetchImpl = fn ?? ((...args) => fetch(...args));
 }
 
-async function openaiOnce(buffer, { mimeType, language, prompt, model }) {
+async function openaiOnce(buffer, { mimeType, language, prompt, model, deadlineAt = null }) {
   const form = new FormData();
   const ext = /ogg/.test(mimeType) ? 'ogg' : /wav/.test(mimeType) ? 'wav' : /mp4|m4a/.test(mimeType) ? 'm4a' : 'webm';
   form.append('file', new Blob([buffer], { type: mimeType }), `turn.${ext}`);
@@ -202,7 +222,7 @@ async function openaiOnce(buffer, { mimeType, language, prompt, model }) {
       method: 'POST',
       headers: { Authorization: `Bearer ${config.STT_API_KEY}`, 'User-Agent': 'b0ss-api' },
       body: form,
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(deadlineAt ? Math.max(500, Math.min(20000, deadlineAt - Date.now())) : 20000),
     });
   } catch (err) {
     logger.debug({ err: err.message }, 'stt request failed');
@@ -230,6 +250,7 @@ async function openaiOnce(buffer, { mimeType, language, prompt, model }) {
 async function openaiTranscribe(buffer, opts) {
   let last = { error: 'provider' };
   for (const model of sttModels()) {
+    if (opts.deadlineAt && Date.now() > opts.deadlineAt - 500) break; // overall STT deadline: never stack model waits
     const out = await openaiOnce(buffer, { ...opts, model });
     if (!out.error) return out;
     last = out;
@@ -341,7 +362,11 @@ export function sniffAudioMimeType(buffer, declared = null) {
   return 'audio/webm';
 }
 
-export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '', language = null, turnHint = null } = {}) {
+export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLanguage = null, userName = '', language = null, turnHint = null, deadlineMs = 12_000 } = {}) {
+  // One overall deadline for the whole transcription (first decode +
+  // model fallback + language retries): stacked 20 s timeouts used to
+  // leave the call silent for 40 s+ on a bad provider day.
+  const deadlineAt = Date.now() + deadlineMs;
   const provider = sttProvider();
   if (!provider || !buffer?.length) return null;
   mimeType = sniffAudioMimeType(buffer, mimeType);
@@ -350,7 +375,7 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
       method: 'POST',
       headers: { 'Content-Type': mimeType },
       body: buffer,
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(Math.max(500, deadlineAt - Date.now())),
     }).catch(() => null);
     if (!res?.ok) return { error: 'provider' };
     const data = await res.json().catch(() => null);
@@ -362,7 +387,7 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
   // would bias Whisper back toward English. Otherwise the account language.
   const prompt = sttPrompt({ userLanguage: language ?? userLanguage, userName });
   // A language seen live (Hindi on screen) is used as is: transcribe, never translate.
-  let out = await openaiTranscribe(buffer, { mimeType, prompt, ...(language && { language }) });
+  let out = await openaiTranscribe(buffer, { mimeType, prompt, deadlineAt, ...(language && { language }) });
   if (out.error) return out;
   // A prompt echo or a silence hallucination is dropped here, before any
   // language retry: the same silence must never be decoded twice, and it
@@ -373,10 +398,7 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
   // with very low token confidence, on a short clip = noise/echo, not a
   // turn. (The old gate needed >0.9, so phantom phrases on quiet clips
   // sailed through.) Long real utterances are never dropped by this.
-  if (text.length < 120 && out.noSpeechProb != null
-    && (out.noSpeechProb > 0.85 || (out.noSpeechProb > 0.55 && out.avgLogprob != null && out.avgLogprob < -1.0))) {
-    return { text: '', language: out.language };
-  }
+  if (isSilenceDecode(out, text)) return { text: '', language: out.language };
   if (language) {
     return { text, language: language === 'hi' ? 'hindi' : language === 'en' ? 'english' : language };
   }
@@ -387,13 +409,17 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
   // never replaced with phonetic English gibberish.
   const mismatch = scriptMismatchLang({ detected: out.language, text });
   if (mismatch) {
-    const again = await openaiTranscribe(buffer, {
+    const again = Date.now() < deadlineAt - 1500 ? await openaiTranscribe(buffer, {
       mimeType,
       language: mismatch,
       prompt: sttPrompt({ userLanguage: mismatch, userName }),
-    });
+      deadlineAt,
+    }) : { error: 'deadline' };
     if (!again.error && again.text) {
       const againText = cleanTranscript(again.text, { audioBytes: buffer.length });
+      // The phantom/silence gates reapply to the retry decode too: a
+      // retry must never resurrect what the first gate dropped.
+      if (againText && isSilenceDecode(again, againText)) return { text: '', language: out.language };
       const fixed = mismatch === 'en' ? scriptOf(againText) !== 'devanagari' : scriptOf(againText) === 'devanagari';
       if (againText && fixed) {
         out = { ...again, language: mismatch === 'hi' ? 'hindi' : 'english' };
@@ -408,10 +434,12 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
   if (retry && turnHint === 'en') retry = 'en';
   if (retry) {
     // Hindi heard as Turkish / written in Urdu script: decode once more as Hindi.
-    const again = await openaiTranscribe(buffer, { mimeType, language: retry, prompt: sttPrompt({ userLanguage: retry, userName }) });
+    const again = Date.now() < deadlineAt - 1500
+      ? await openaiTranscribe(buffer, { mimeType, language: retry, prompt: sttPrompt({ userLanguage: retry, userName }), deadlineAt })
+      : { error: 'deadline' };
     if (!again.error && again.text) {
       const againText = cleanTranscript(again.text, { audioBytes: buffer.length });
-      if (!againText) return { text: '', language: out.language };
+      if (!againText || isSilenceDecode(again, againText)) return { text: '', language: out.language };
       out = { ...again, language: retry === 'hi' ? 'hindi' : retry === 'en' ? 'english' : retry };
       text = againText;
     }

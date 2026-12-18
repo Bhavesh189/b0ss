@@ -180,7 +180,7 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
   const [isPicking, setIsPicking] = useState(false);
   // Post-call summary: a small chip on the side, expandable on click
   // (Bhavesh) instead of a big full-width text block.
-  const callSummary = !message.isStreaming && !message.notice ? parseCallSummary(message.content) : null;
+  const callSummary = !message.isStreaming && !message.notice ? parseCallSummary(message.content, message.kind ?? null) : null;
   const [summaryOpen, setSummaryOpen] = useState(false);
   const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp') && !String(message.id).startsWith('reply_');
   const canReply = Boolean(onReply) && canQuote(message) && !message.notice;

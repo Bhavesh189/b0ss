@@ -137,3 +137,37 @@ export function createTurnTiming(now = () => Date.now()) {
     },
   };
 }
+
+const STRIP_WINDOW_MS = 15000;
+function speechTokens(text) {
+  return String(text ?? '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((raw) => ({ raw, norm: normalizeSpeech(raw) }))
+    .filter((token) => token.norm);
+}
+
+/**
+ * Removes B0SS's own words from the START of a transcript (pre-roll
+ * audio captured while B0SS was still speaking contains its echo tail
+ * plus the user's interrupting words). Same rule as the client's
+ * stripEcho: a run of >=2 words appearing in order in a recent line.
+ * Returns the user's words ('' when it was all echo).
+ */
+export function stripEcho(heard, spoken, now = Date.now()) {
+  const words = speechTokens(heard);
+  if (!words.length) return '';
+  let best = 0;
+  for (const line of spoken ?? []) {
+    if (!line?.text) continue;
+    if (now < (line.startedAt ?? 0) - 250 || now > (line.endsAt ?? 0) + STRIP_WINDOW_MS) continue;
+    const ref = normalizeSpeech(line.text).split(' ').filter(Boolean);
+    for (let start = 0; start < ref.length; start += 1) {
+      let k = 0;
+      while (k < words.length && start + k < ref.length && ref[start + k] === words[k].norm) k += 1;
+      if (k > best) best = k;
+    }
+  }
+  if (best < 2) return String(heard).trim();
+  return words.slice(best).map((token) => token.raw).join(' ');
+}

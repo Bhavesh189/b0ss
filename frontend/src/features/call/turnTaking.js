@@ -322,6 +322,12 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP
       lastLoud = null;
       specFired = false;
     },
+    /** Barge-in: the user is already mid-utterance (pre-roll kept it). */
+    prime(now) {
+      if (speechStart === null) speechStart = now - 300;
+      lastLoud = now;
+      specFired = false;
+    },
   };
 }
 

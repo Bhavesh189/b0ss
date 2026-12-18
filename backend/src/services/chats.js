@@ -38,6 +38,9 @@ export function toMessage(userId, m) {
   // The call's spoken line id: the client matches a saved assistant copy
   // to the line it already typed live by lineId, not by text prefix.
   if (m.meta?.lineId) out.lineId = m.meta.lineId;
+  // Post-call summary marker: kind-based, so the client chip never
+  // depends on matching the summary text (language/wording changes).
+  if (m.meta?.kind === 'call_summary') out.kind = 'call_summary';
   // B0SS's predefined (zero-token) replies: the recharge card and the blocked
   // notice both draw from this, so a reload shows the same exchange.
   if (m.notice?.kind === 'recharge' || m.notice?.kind === 'blocked') out.notice = { kind: m.notice.kind, variant: m.notice.variant, language: m.notice.language, dir: m.notice.dir, text: m.notice.text, action: m.notice.action, reason: m.notice.reason, needsGoogle: Boolean(m.notice.needsGoogle), needsAccount: Boolean(m.notice.needsAccount) };

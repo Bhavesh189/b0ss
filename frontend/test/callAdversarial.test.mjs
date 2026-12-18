@@ -24,8 +24,12 @@ test('long reply in parts: line cannot finish before audio_end, however late the
 test('audio_end for another line never closes this one', () => {
   const t = createAudioLineTracker();
   t.onPart('L1');
-  assert.equal(t.onAudioEnd('L2'), false);
+  // End-before-part for L2 is remembered for L2 (reordering must not
+  // discard it), but it never closes L1.
+  assert.equal(t.onAudioEnd('L2'), true);
   assert.equal(t.canFinish('L1'), false);
+  assert.equal(t.onPart('L2'), 'start');
+  assert.equal(t.canFinish('L2'), true);
 });
 
 test('barge-in kills the line: late rest parts are ignored, next line starts clean', () => {

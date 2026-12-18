@@ -144,9 +144,12 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
       frozen = false;
       const word = spans.length ? wordAt(spans, Math.max(0, shown - 1)) : 0;
       if (progressFn) {
-        // Server audio: the real playback clock drives the reveal, so the
-        // rest cannot type ahead of audio that has not played yet.
-        anchor = { word, at, mode: 'start', capChar: null };
+        // Server audio: the real playback clock drives the reveal, but
+        // word-start estimates can run ahead of the real voice on a
+        // revived line (rest caption arrived, rest audio not playing
+        // yet). Cap the reveal at the current word until the next
+        // part actually starts (onPartStart).
+        anchor = { word, at, mode: 'start', capChar: spans[word]?.end ?? shown };
         pendingSince = null;
       } else {
         // Device voice: the rest's caption can arrive before its voice
@@ -196,6 +199,13 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
         shown = Math.max(shown, Math.min(str.length, end));
         anchor = { word, at, mode: 'word', capChar: null };
       }
+    },
+    /** The next audio part of this line started playing: lift the revive cap. */
+    onPartStart(at) {
+      if (done) return;
+      const word = spans.length ? wordAt(spans, Math.max(0, shown - 1)) : 0;
+      anchor = { word, at, mode: 'start', capChar: null };
+      pendingSince = null;
     },
     onEnd() {
       done = true;

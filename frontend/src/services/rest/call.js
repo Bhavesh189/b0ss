@@ -4,6 +4,7 @@ import { pulseSpeech } from '../../features/avatar/avatarStore';
 import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, echoTrimSamples, estimateSpeechMs, isLikelyEcho, MIN_UTTERANCE_MS, readRecognitionResults, recognitionLang, scriptLanguage, stripEcho } from '../../features/call/turnTaking';
 import { createAudioPlayer } from '../../features/call/audioPlayer';
 import { createAudioLineTracker } from '../../features/call/audioLine';
+import { createPreRoll } from '../../features/call/preRoll';
 import { estimateWordStarts, wordSpans } from '../../features/call/speechSync';
 import { pickDeviceVoice } from '../../features/call/voiceChoice';
 import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
@@ -120,7 +121,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let ended = false;
       let muted = false;
       let speaking = null; // { text, startedAt, kind: 'audio' | 'device', lineId }
-      let awaitingAudio = null; // { text, lineId }: caption that a server audio frame will voice
+      const awaitingAudio = new Map(); // lineId -> { text }: captions a server audio frame will voice (per line: a new caption never overwrites another line's held text)
+      let serverPhase = 'connecting'; // last state frame: barge-in also works while thinking/held
+      const preRoll = createPreRoll(); // mic chunks while B0SS speaks: interrupting words are kept
+      let recordingHeader = null; // first chunk of the current recording (container header)
+      let headerSent = false;
+      let bargedRecording = false; // current recording holds a barge-in utterance: never discard it
+      let tentativeBarge = null; // { timer, loudFrames }: level barge paused playback, awaiting confirmation
       let audioFailed = false; // this line's server audio could not play: the device voice speaks it, later audio frames for the line are ignored
       let audioFailedLineId = null; // the line that failed: only its audio is ignored, the next line plays
       let lastAudioLineId = null;
@@ -187,17 +194,20 @@ export function createCallApi(http, { voiceSocketUrl }) {
             }
             const part = audioLine.onPart(lineId);
             if (part === 'ignore') return;
+            if (part === 'continue' && message.part > 0) {
+              onEvent({ type: 'speech', state: 'progress', text: lineTexts.get(lineId) ?? '', boundary: 'part', charIndex: 0, charLength: 0, lineId });
+            }
             if (part === 'start' || !speaking) {
               // New line, or a continuation arriving after a premature
               // finish: (re)start speaking so barge-in, the typewriter
               // and the playback ack all track this audio.
               markFirstAudio();
-              const { text, lineId: awaited } = awaitingAudio ?? {};
-              awaitingAudio = null;
+              const awaited = lineId ? awaitingAudio.get(lineId) : null;
+              if (lineId) awaitingAudio.delete(lineId);
               lastAudioLineId = lineId;
-              const lineText = text ?? lineTexts.get(lineId) ?? '';
-              startSpeaking(lineText, 'audio', awaited ?? lineId);
-              onEvent({ type: 'speech', state: 'progress', text: lineText, boundary: 'start', charIndex: 0, charLength: 0, lineId: awaited ?? lineId });
+              const lineText = awaited?.text ?? lineTexts.get(lineId) ?? '';
+              startSpeaking(lineText, 'audio', lineId);
+              onEvent({ type: 'speech', state: 'progress', text: lineText, boundary: 'start', charIndex: 0, charLength: 0, lineId });
             }
             if (message.stream) {
               // Streamed first chunk: bytes play as they arrive (MSE) or
@@ -215,7 +225,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
             player.enqueue(message.data, message.mimeType, lineId);
           } else if (message.type === 'audio_end') {
             if (audioStream && (!message.lineId || audioStream.lineId === message.lineId)) { audioStream.session.end(); audioStream = null; }
-            if (audioLine.onAudioEnd(message.lineId ?? null)) endAudioLineWhenPlayed(message.lineId ?? null);
+            if (message.lineId) awaitingAudio.delete(message.lineId);
+            if (message.cancelled && message.lineId) deadLineIds.add(message.lineId);
+            if (audioLine.onAudioEnd(message.lineId ?? null, { cancelled: Boolean(message.cancelled) })) endAudioLineWhenPlayed(message.lineId ?? null);
+            else if (message.incomplete || message.silent) endAudioLineWhenPlayed(message.lineId ?? null);
           } else if (message.type === 'stt_fallback') {
             // The server's Whisper is down or out of free requests: listen on the device,
             // in the language the server last heard - never silently back to English.
@@ -245,7 +258,11 @@ export function createCallApi(http, { voiceSocketUrl }) {
                 audioFailed = false; // a new line: its audio is tried again
                 audioFailedLineId = null;
               }
-              awaitingAudio = { text: message.text, lineId: message.lineId ?? null };
+              if (message.silent || message.incomplete) {
+                if (message.lineId) awaitingAudio.delete(message.lineId);
+              } else if (message.lineId) {
+                awaitingAudio.set(message.lineId, { text: message.text });
+              }
             }
           } else if (message.type === 'end_call') {
             // B0SS hung up because the user asked it to ("call kaat de", "bye").
@@ -260,6 +277,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
               modelVoice.stop();
               onEvent({ type: 'end_call', reason: message.reason });
             });
+          } else if (message.type === 'state') {
+            serverPhase = message.state;
+            onEvent(message);
           } else if (message.type === 'lang') {
             // The server noticed which language the user speaks: listen in it
             setHeardLanguage(message.code);
@@ -394,19 +414,62 @@ export function createCallApi(http, { voiceSocketUrl }) {
         audioLine.finished(lineId);
         lastSpokeEndedAt = Date.now();
         onEvent({ type: 'speech', state: 'end', text, interrupted, lineId });
-        socket.send({ type: 'playback', state: 'end' });
+        socket.send({ type: 'playback', state: 'end', lineId, playedMs: Math.round(player.positionMs?.(lineId) ?? 0), interrupted: Boolean(interrupted) });
         // Second-turn fix: the next turn must start clean, not continue the
         // recording / phrase that holds B0SS's own voice (see turnTaking.js).
         if (listenMode === 'device' && !interrupted) recognizer?.restart();
-        if (listenMode === 'server') restartServerRecording();
+        // Barge-in: the current recording holds the interrupting
+        // words — keep it and let end-of-turn close it. Only a clean
+        // finish restarts (discarding B0SS's echo recording).
+        if (listenMode === 'server' && !interrupted) restartServerRecording();
       }
 
       /** The user talks over B0SS: silence it at once and listen. */
-      function bargeIn() {
+      function bargeIn({ tentative = false } = {}) {
+        // False-interruption handling (Pipecat pattern): a level-only
+        // barge over server audio PAUSES playback instantly and waits
+        // ~400 ms for continued speech. A cough resumes the line; real
+        // speech confirms the barge. Word-based barges (live recogniser
+        // heard real words) and thinking/held barges confirm at once.
+        if (tentative && speaking?.kind === 'audio' && !tentativeBarge) {
+          player.pause();
+          tentativeBarge = { loudFrames: 0, timer: null };
+          tentativeBarge.timer = setTimeout(() => {
+            const wasTentative = tentativeBarge;
+            tentativeBarge = null;
+            if (!wasTentative || ended) return;
+            if (wasTentative.loudFrames >= 2) bargeIn();
+            else {
+              player.resume(); // false interruption: line continues
+              detector.reset();
+              preRoll.clear();
+            }
+          }, 400);
+          return;
+        }
+        if (tentativeBarge) { clearTimeout(tentativeBarge.timer); tentativeBarge = null; }
         const detectedAt = performance.now();
         if (audioStream) { audioStream.session.abort(); audioStream = null; }
         if (speaking?.lineId) { deadLineIds.add(speaking.lineId); audioLine.kill(speaking.lineId); }
-        if (!speaking) { socket.send({ type: 'barge_in' }); return; }
+        // Held lines (caption waiting for voice, or reply still
+        // thinking) die too: their audio must never start after this.
+        for (const heldLineId of awaitingAudio.keys()) { deadLineIds.add(heldLineId); audioLine.kill(heldLineId); }
+        awaitingAudio.clear();
+        // Flush interruption pre-roll BEFORE the barge frame: the
+        // server buffers it while speaking and makes it the start of
+        // the next utterance. Header first if it never went out.
+        if (listenMode === 'server' && recorder && recorder.state !== 'inactive') {
+          bargedRecording = true;
+          const headerToSend = !headerSent ? recordingHeader : null;
+          if (headerToSend) { socket.sendBinary(headerToSend); headerSent = true; }
+          for (const chunk of preRoll.flush(undefined, Date.now(), headerToSend)) socket.sendBinary(chunk);
+          endOfTurn.prime?.(Date.now());
+        } else preRoll.clear();
+        if (!speaking) {
+          socket.send({ type: 'barge_in', stopMs: Math.round(performance.now() - detectedAt) });
+          onEvent({ type: 'barge_in' });
+          return;
+        }
         player.stop();
         voice.stop();
         modelVoice.stop();
@@ -549,7 +612,15 @@ export function createCallApi(http, { voiceSocketUrl }) {
             return;
           }
           // The server drops audio while B0SS speaks; don't even send it
-          recorder.ondataavailable = (event) => event.data.size && !speaking && !muted && !discardRecording && socket.sendBinary(event.data);
+          recordingHeader = null;
+          headerSent = false;
+          recorder.ondataavailable = (event) => {
+            if (!event.data.size || muted) return;
+            if (!recordingHeader) recordingHeader = event.data;
+            const sendNow = !speaking && !discardRecording;
+            preRoll.push(event.data, Date.now(), sendNow);
+            if (sendNow) { socket.sendBinary(event.data); headerSent = true; }
+          };
           recorder.start(AUDIO_CHUNK_MS);
           startLiveWords();
         } else if (Recognition) {
@@ -665,6 +736,10 @@ export function createCallApi(http, { voiceSocketUrl }) {
           // right container, not assume webm.
           turnSentAt = performance.now();
           socket.send({ type: 'eot', uid, ...(rec.mimeType && { mimeType: rec.mimeType }), ...(live && { live, liveLang }) });
+          bargedRecording = false;
+          preRoll.clear();
+          recordingHeader = null;
+          headerSent = false;
           if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
         rec.stop();
@@ -682,6 +757,9 @@ export function createCallApi(http, { voiceSocketUrl }) {
         rec.onstop = () => {
           rec.onstop = null;
           discardRecording = false;
+          preRoll.clear();
+          recordingHeader = null;
+          headerSent = false;
           if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };
         rec.stop();
@@ -706,7 +784,11 @@ export function createCallApi(http, { voiceSocketUrl }) {
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
         });
         levelMeter = createLevelMeter(micStream, (level) => {
-          if (!muted && detector.update(level, Date.now(), { assistantSpeaking: Boolean(speaking) })) bargeIn();
+          if (tentativeBarge && level > 0.035) tentativeBarge.loudFrames += 1;
+          const bargeEligible = Boolean(speaking) || serverPhase === 'thinking' || serverPhase === 'speaking' || awaitingAudio.size > 0;
+          if (!muted && !tentativeBarge && detector.update(level, Date.now(), { assistantSpeaking: bargeEligible })) {
+            bargeIn({ tentative: Boolean(speaking) });
+          }
           // Server STT: tell the server the user finished, so it transcribes the whole turn
           if (listenMode === 'server' && !muted && !speaking) {
             const now = Date.now();
@@ -721,8 +803,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
             } else if (!specPaused && endOfTurn.speculative(now) && recorder?.state === 'recording') {
               specPaused = true;
               const live = `${liveText.finals} ${liveText.interim}`.trim().slice(0, 2000);
-              socket.send({ type: 'spec_eot', ...(recorder.mimeType && { mimeType: recorder.mimeType }), ...(live && { live, liveLang: heardLang || null }) });
+              // Pause FIRST, then send spec_eot after pending chunks
+              // flush: the snapshot must include the tail, not race it.
               recorder.pause();
+              const mimeType = recorder.mimeType;
+              setTimeout(() => {
+                if (specPaused) socket.send({ type: 'spec_eot', ...(mimeType && { mimeType }), ...(live && { live, liveLang: heardLang || null }) });
+              }, 60);
             }
             if (endOfTurn.update(level, now)) { specPaused = false; endServerTurn(); }
             // The server writes the words after the turn: a "listening…" bubble meanwhile

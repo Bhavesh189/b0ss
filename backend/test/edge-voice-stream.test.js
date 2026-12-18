@@ -37,7 +37,11 @@ config.EDGE_TTS_URL = `http://127.0.0.1:${sidecar.address().port}`;
 config.EDGE_TTS_VOICE = ANDREW;
 const reset = () => { mode = 'stream'; requests = 0; E.resetEdgeCircuit?.(); };
 
-test('stream: chunks arrive incrementally, first byte before completion', async () => {
+test('stream: complete-or-fail — bytes forward only after the chunk completes', async () => {
+  // 2026-12-18 completion semantics: a truncated stream used to count
+  // as success and the line stopped part-spoken. Now the chunk is
+  // buffered until complete, then forwarded; first-audio pays the
+  // full first-chunk download instead of first byte.
   reset();
   const at = [];
   const t0 = Date.now();
@@ -47,9 +51,10 @@ test('stream: chunks arrive incrementally, first byte before completion', async 
   });
   assert.equal(out.voice, ANDREW);
   assert.equal(out.bytes, 2500);
-  assert.ok(at.length >= 2, `incremental chunks: ${JSON.stringify(at)}`);
-  assert.ok(at[0].ms < 100, `first chunk early: ${at[0].ms}ms`);
-  assert.equal(requests, 1, 'fast first byte: hedge never fires');
+  assert.equal(out.truncated, false);
+  assert.ok(at.length >= 1, `forwarded chunks: ${JSON.stringify(at)}`);
+  assert.equal(at.reduce((n, c) => n + c.bytes, 0), 2500);
+  assert.equal(requests, 1, 'fast completion: hedge never fires');
 });
 
 test('stream: dying attempt bytes are discarded, hedged same voice wins', async () => {

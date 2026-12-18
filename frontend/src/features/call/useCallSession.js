@@ -74,6 +74,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
   // A call started from home: the hunt the server created on the first spoken turn
   const [createdChatId, setCreatedChatId] = useState(null);
   const [liveTurn, setLiveTurn] = useState(null);
+  const liveTurnRef = useRef(null);
   // Call-wide order of live lines (user turns and B0SS's spoken lines share
   // one counter): the screen draws them oldest-first by seq, so a new
   // utterance never appears above B0SS's previous reply (liveTurn.js).
@@ -118,13 +119,25 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
     // A held line whose voice never starts (speech failed): one typewriter pass, then final.
     // Captions of one spoken line (first sentence, then the rest) share a lineId:
     // they extend the same line — words already shown stay shown, nothing re-types.
-    const holdLine = (text, lineId = null, { silent = false } = {}) => {
+    const holdLine = (text, lineId = null, { silent = false, incomplete = false, spokenText = null, turn = null } = {}) => {
       const now = performance.now();
       const current = speechRef.current;
       // A caption with no lineId (older server) continues the live line
       // instead of starting a fresh one at 0. Current servers give every
       // line — opening, idle check-in, bye — its own unique lineId.
       if (!lineId && current && !current.done) lineId = current.lineId;
+      if (incomplete && current && lineId && current.lineId === lineId) {
+        // Part spoken, rest never synthesized: freeze the typewriter
+        // at the spoken words and mark the line incomplete — the
+        // unspoken rest must not dump onto the screen as if spoken.
+        const full = appendLineText(current.text, text);
+        current.sync.extendText(full);
+        if (spokenText) current.sync.revealUpTo(Math.min(full.length, spokenText.length), now);
+        current.sync.onInterrupt();
+        clearTimeout(holdTimer.current);
+        updateSpeech({ ...current, text: full, incomplete: true, held: false, ending: true, tick: current.tick + 1 });
+        return;
+      }
       if (current && lineId && current.lineId === lineId) {
         const full = appendLineText(current.text, text);
         if (full === current.text) return; // duplicate caption: ignore, never re-type
@@ -150,7 +163,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         // voice failed): caption-only, word-by-word pass at once instead
         // of holding dots for a voice that is never coming.
         clearTimeout(holdTimer.current);
-        updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, wallAt: Date.now(), sync: createSpeechSync(text, { now }), tick: 0, done: false, held: false, fallback: { at: now, ms: typingPassMs(text) } });
+        updateSpeech({ text, lineId, seq: turn != null ? (lineSeqRef.current = Math.max(lineSeqRef.current, turn * 2 + 1)) : nextSeq(), startedAt: now, wallAt: Date.now(), sync: createSpeechSync(text, { now }), tick: 0, done: false, held: false, fallback: { at: now, ms: typingPassMs(text) } });
         clearTimeout(endTimer.current);
         endTimer.current = setTimeout(() => {
           if (!isActive) return;
@@ -161,7 +174,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         }, typingPassMs(text));
         return;
       }
-      updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, wallAt: Date.now(), sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
+      updateSpeech({ text, lineId, seq: turn != null ? (lineSeqRef.current = Math.max(lineSeqRef.current, turn * 2 + 1)) : nextSeq(), startedAt: now, wallAt: Date.now(), sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
       clearTimeout(holdTimer.current);
       holdTimer.current = setTimeout(() => {
         if (!isActive) return;
@@ -190,11 +203,25 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         // B0SS's reply: its line is held (nothing shown yet) from the moment the
         // text arrives until the voice starts, so the full reply never flashes
         // up and then re-types. Words then appear only with the voice, once.
-        if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text, event.lineId ?? null, { silent: Boolean(event.silent) });
+        if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text, event.lineId ?? null, { silent: Boolean(event.silent), incomplete: Boolean(event.incomplete), spokenText: event.spokenText ?? null, turn: event.turn ?? null });
         // The user's own words: one live bubble, faded while talking, solid once sent
         if (event.role === 'user') {
-          const seq = nextSeq();
-          setLiveTurn((state) => nextLiveTurn(state, event, Date.now(), seq));
+          // Order by turn start: the server's turn number when known
+          // (final caption), else a local seq only for a fresh turn —
+          // interim/final updates of the same turn keep their place
+          // instead of jumping below B0SS's reply.
+          let seq;
+          if (event.turn != null) {
+            seq = event.turn * 2;
+            lineSeqRef.current = Math.max(lineSeqRef.current, seq + 1);
+          } else if (liveTurnRef.current && liveTurnRef.current.status !== 'sent' && event.final === false) {
+            seq = liveTurnRef.current.seq ?? nextSeq(); // same turn: keep its slot
+          } else seq = nextSeq();
+          setLiveTurn((state) => {
+            const next = nextLiveTurn(state, event, Date.now(), seq);
+            liveTurnRef.current = next;
+            return next;
+          });
         }
         if (event.final === false) setPartial({ role: event.role, text: event.text });
         else if (event.pending) setPartial(null); // instant caption, voice not confirmed yet: held line only, no transcript (a superseded reply must not appear)
@@ -253,7 +280,9 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
           if (!s) return;
           if (event.lineId && s.lineId && event.lineId !== s.lineId) return;
           if (!event.lineId && s.text !== event.text) return;
-          if (event.boundary === 'start') {
+          if (event.boundary === 'part') {
+            s.sync.onPartStart?.(now);
+          } else if (event.boundary === 'start') {
             // A fallback voice taking over mid-line resumes from the word it
             // starts at; a fresh start begins at the first word.
             if (event.charIndex > 0) s.sync.onResume(now, event.charIndex);
@@ -384,5 +413,9 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
 
   const dropCard = useCallback((approvalId) => setCards((current) => current.filter((c) => c.approvalId !== approvalId)), []);
 
-  return { phase, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isHeld, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput, wasLiveTyped };
+  // Avatar/phase say "speaking" only when audio is actually audible:
+  // a held line (voice synthesizing) or silent fallback is thinking.
+  const audible = Boolean(speech && !speech.held && !speech.fallback && !speech.done);
+  const shownPhase = phase === 'speaking' && !audible ? 'thinking' : phase;
+  return { phase: shownPhase, audible, activity, caption, transcript, partial, speech, errorCode, errorDetails, seconds, endedByAgent, isMuted, isHeld, isSpeakerOn, toggleMute, toggleSpeaker, endCall, cards, dropCard, createdChatId, holdListening, liveTurn, outputId, setOutput, wasLiveTyped };
 }

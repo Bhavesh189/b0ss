@@ -235,6 +235,14 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed, 
       sinkId = id || null;
       if (current?.setSinkId) current.setSinkId(sinkId ?? '').catch(() => {});
     },
+    /** False-interruption pause: silence now, resume if it was a cough. */
+    pause() {
+      current?.pause();
+    },
+    resume() {
+      const played = current?.play?.();
+      played?.catch?.(() => {});
+    },
     stop() {
       queue.length = 0;
       current?.pause();
