@@ -145,7 +145,12 @@ export const MIN_UTTERANCE_MS = 300;
  * talks it also learns how loud B0SS's own echo is, and fires only when the
  * level stays above both by a clear margin for `holdMs`.
  */
-export function createBargeInDetector({ minLevel = 0.06, ratio = 2.2, holdMs = 320, warmupMs = 350 } = {}) {
+// Bhavesh 2026-12-18: "beech mein toke to turant ruk jaye — abhi rukta
+// nahi hai." The old bar (echo x2.2 for 320 ms) sat above a normal
+// speaking voice after echo cancellation, so it never fired. Now:
+// clearly-above-echo (x1.5) for 200 ms fires; steady echo still never
+// does (it defines the bar), a cough (<200 ms) still does not.
+export function createBargeInDetector({ minLevel = 0.04, ratio = 1.5, holdMs = 200, warmupMs = 250 } = {}) {
   let noise = 0.01; // room noise, learnt while nobody talks
   let echo = 0; // B0SS's own voice as the mic hears it
   let speakingSince = null;
@@ -168,7 +173,9 @@ export function createBargeInDetector({ minLevel = 0.06, ratio = 2.2, holdMs = 3
       const isAbove = value > threshold;
       // The first moments of B0SS speaking only teach the echo level
       if (now - speakingSince < warmupMs || !isAbove) {
-        echo = Math.max(echo * 0.97, Math.min(value, 0.35) * (now - speakingSince < warmupMs ? 1 : 0.6));
+        // Cap learned echo: the user's own voice must not raise the bar
+        // against itself while the detector is deciding.
+        echo = Math.max(echo * 0.995, Math.min(value, 0.12) * (now - speakingSince < warmupMs ? 1 : 0.9));
         aboveSince = null;
         return false;
       }

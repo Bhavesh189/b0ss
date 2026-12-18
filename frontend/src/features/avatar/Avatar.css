@@ -48,6 +48,53 @@
   display: block;
 }
 
+/* Animated custom avatar (Bhavesh 2026-12-18: lagne ke baad hile-dule,
+   jaise Muse ka avatar). Idle breathing/sway, listening lean-in,
+   speaking bounce + glow ring, working bob. Reduced motion: still. */
+.b0ss-avatar__visual--custom .b0ss-avatar__image {
+  animation: b0ss-custom-idle 4.2s ease-in-out infinite;
+  transform-origin: 50% 62%;
+  will-change: transform;
+}
+.b0ss-avatar__visual--custom[data-state='listening'] .b0ss-avatar__image {
+  animation: b0ss-custom-listen 1.6s ease-in-out infinite;
+}
+.b0ss-avatar__visual--custom[data-state='speaking'] .b0ss-avatar__image {
+  animation: b0ss-custom-talk 0.62s ease-in-out infinite;
+}
+.b0ss-avatar__visual--custom[data-state='speaking'] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent),
+    0 0 26px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.b0ss-avatar__visual--custom[data-state='thinking'] .b0ss-avatar__image,
+.b0ss-avatar__visual--custom[data-state='searching'] .b0ss-avatar__image,
+.b0ss-avatar__visual--custom[data-state='scanning'] .b0ss-avatar__image,
+.b0ss-avatar__visual--custom[data-state='recon'] .b0ss-avatar__image,
+.b0ss-avatar__visual--custom[data-state='writing'] .b0ss-avatar__image {
+  animation: b0ss-custom-work 1.15s ease-in-out infinite;
+}
+@keyframes b0ss-custom-idle {
+  0%, 100% { transform: translateY(0) rotate(0deg) scale(1.04); }
+  30% { transform: translateY(-1.6%) rotate(-1.1deg) scale(1.05); }
+  65% { transform: translateY(0.8%) rotate(1.1deg) scale(1.04); }
+}
+@keyframes b0ss-custom-listen {
+  0%, 100% { transform: scale(1.05) rotate(-1.6deg); }
+  50% { transform: scale(1.09) rotate(1.6deg); }
+}
+@keyframes b0ss-custom-talk {
+  0%, 100% { transform: translateY(0) scale(1.05); }
+  35% { transform: translateY(-2.4%) scale(1.08); }
+  70% { transform: translateY(0.6%) scale(1.045); }
+}
+@keyframes b0ss-custom-work {
+  0%, 100% { transform: translateY(0) rotate(0deg) scale(1.05); }
+  50% { transform: translateY(-2%) rotate(0.8deg) scale(1.06); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .b0ss-avatar__visual--custom .b0ss-avatar__image { animation: none; transform: scale(1.04); }
+}
+
 /* ------------------------------------------------------------------ */
 /* Status line                                                        */
 /* ------------------------------------------------------------------ */

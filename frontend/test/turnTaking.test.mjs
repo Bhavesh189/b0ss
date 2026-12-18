@@ -14,7 +14,7 @@ test('echo: B0SS hearing its own words is ignored, real replies are not', () => 
   assert.equal(normalizeSpeech('ठीक है।'), 'ठीक है');
 });
 
-test('barge-in: B0SS own echo never triggers; the user talking over it does (after ~300 ms)', () => {
+test('barge-in: B0SS own echo never triggers; the user talking over it does (after ~200 ms)', () => {
   const d = createBargeInDetector();
   let t = 0;
   const step = (level, speaking) => d.update(level, (t += 50), { assistantSpeaking: speaking });
@@ -23,14 +23,14 @@ test('barge-in: B0SS own echo never triggers; the user talking over it does (aft
   let fired = false;
   for (let i = 0; i < 60; i++) fired ||= step(0.05 + (i % 3) * 0.005, true);
   assert.equal(fired, false, 'echo alone is not a barge-in');
-  // A short cough (150 ms) is not a barge-in
-  for (let i = 0; i < 3; i++) fired ||= step(0.3, true);
+  // A short cough (100 ms) is not a barge-in
+  for (let i = 0; i < 2; i++) fired ||= step(0.3, true);
   for (let i = 0; i < 4; i++) fired ||= step(0.05, true);
   assert.equal(fired, false, 'short noise is not a barge-in');
-  // The user talks over B0SS for 400 ms
+  // The user talks over B0SS at normal voice level (0.09 vs 0.05 echo)
   let at = -1;
-  for (let i = 0; i < 8; i++) if (step(0.3, true) && at === -1) at = i;
-  assert.ok(at >= 5 && at <= 7, `fired after ~300 ms (step ${at})`);
+  for (let i = 0; i < 8; i++) if (step(0.09, true) && at === -1) at = i;
+  assert.ok(at >= 3 && at <= 5, `fired after ~200 ms (step ${at})`);
   // only once per stretch of speech
   assert.equal(step(0.3, true), false);
   // B0SS quiet again: resets

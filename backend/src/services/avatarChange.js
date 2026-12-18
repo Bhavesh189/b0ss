@@ -50,6 +50,7 @@ import { processAvatarImage } from './avatarImage.js';
 import { assertWithinBudget, monthlyFreeLeft, recordUsage } from './metering.js';
 import { publishUserEvent } from './userEvents.js';
 import { logger } from '../lib/logger.js';
+import { generateProceduralAvatars } from './avatarProcedural.js';
 
 export const B0SS_NAME = 'B0SS';
 
@@ -62,7 +63,7 @@ export const DEFAULT_AVATAR = Object.freeze({
 export const AVATAR_CAPS = Object.freeze({
   optionsPerSet: 4,
   pendingSets: 3,
-  setsPerHour: 6,
+  setsPerHour: 12, // description options are drawn locally/free now; iterating is normal
   optionTtlMs: 24 * 60 * 60 * 1000,
   quotaBytes: 8 * 1024 * 1024, // active + pending options together
   descriptionChars: 500,
@@ -287,14 +288,13 @@ export function avatarStateView(state) {
     active: publicActive(state.active),
     options: state.options.map(publicOption),
     generation: {
-      configured: gen.usable,
-      provider: gen.provider,
+      // Description -> 4 options always works: paid provider when
+      // configured, else B0SS draws them itself free (procedural).
+      configured: true,
+      provider: gen.usable ? gen.provider : 'procedural',
       model: gen.model,
-      tokenCostPerOption: gen.tokenCostPerOption,
+      tokenCostPerOption: gen.usable ? gen.tokenCostPerOption : 0,
       optionsPerSet: AVATAR_CAPS.optionsPerSet,
-      ...(gen.usable ? {} : {
-        reason: 'Image generation is not configured on this server. Upload an image instead.',
-      }),
     },
     limits: {
       optionTtlHours: AVATAR_CAPS.optionTtlMs / 3600000,
@@ -410,8 +410,20 @@ export async function createAvatarOptionsFromDescription(userId, rawDescription,
   const description = sanitizeAvatarDescription(rawDescription);
   const gen = imageGenConfig();
   if (!gen.usable) {
-    throw new AppError(503, 'image_gen_not_configured',
-      'Image generation is not configured on this server, so I cannot draw avatar options from a description yet. Upload an image instead and I will make options from it.');
+    // No paid provider: B0SS draws 4 options itself, free (Bhavesh
+    // 2026-12-18 — description se khud banaye, image deni na pade).
+    // Upload stays available as the other path.
+    return withAvatarLock(userId, async () => {
+      const state = await pruneExpired(userId, await readState(userId));
+      assertSetRate(state);
+      const variants = generateProceduralAvatars(description, AVATAR_CAPS.optionsPerSet);
+      const { setId, options } = await storeOptionSet(userId, state, {
+        source: 'generated', description, variants,
+      });
+      await writeState(userId, state);
+      await publishState(userId, state);
+      return { setId, options: options.map(publicOption), state: avatarStateView(state), chargedTokens: 0, procedural: true };
+    });
   }
   const count = AVATAR_CAPS.optionsPerSet;
   const cost = gen.tokenCostPerOption * count;
@@ -621,7 +633,9 @@ export function detectAvatarIntent(content, { hasAttachment = false } = {}) {
   const text = norm(content);
   const none = { kind: null, description: null, pickIndex: null, requestedName: null };
   if (!text || text.length > 700) return none;
-  const mentionsAvatar = /\bavatar\b|अवतार/u.test(text);
+  // Fuzzy (Bhavesh 2026-12-18): misspellings must still be understood —
+  // "reset avtar kar de" is a reset, exact text is never required.
+  const mentionsAvatar = /\b(avatar|avtar|avater|awatar|avataar)\b|अवतार/u.test(text);
   const mentionsRename = /\b(rename|your name|apna naam|tumhara naam|tera naam|call yourself)\b|अपना नाम/u.test(text);
   const mentionsPick = /^(option|avatar option|number|no\.?|[1-9]\b|pehla|dusra|teesra|chautha|first|second|third|fourth)/.test(text);
   if (!mentionsAvatar && !mentionsRename && !mentionsPick) return none;
@@ -633,6 +647,11 @@ export function detectAvatarIntent(content, { hasAttachment = false } = {}) {
     if (m) return { ...none, kind: 'rename', requestedName: m[1].trim().slice(0, 60) };
   }
   if (AVATAR_RESET.test(text)) return { ...none, kind: 'avatar-reset' };
+  // Fuzzy reset: avatar-ish word + reset-ish word, any order/spelling.
+  if (mentionsAvatar && /\b(reset|rest|reest|restore|default|purana|original|wapas|hata|remove)\b/.test(text)
+    && !/\b(change|badal|bana)\b[^.]{0,30}\b(to|ko)\b/.test(text)) {
+    return { ...none, kind: 'avatar-reset' };
+  }
   if (AVATAR_USE_IMAGE.test(text)) {
     return hasAttachment
       ? { ...none, kind: 'avatar-upload' }

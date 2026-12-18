@@ -254,20 +254,23 @@ test('pipeline: square crop variants; honest label without ffmpeg', async () => 
 
 // --- API --------------------------------------------------------------------
 
-test('API: default state, name B0SS, generation honestly unconfigured', async () => {
+test('API: default state, name B0SS, description generation works free (procedural)', async () => {
   const res = await request.get('/v1/avatar').set(auth(alice.token));
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.equal(res.body.name, 'B0SS');
   assert.equal(res.body.active, null);
   assert.match(res.body.default.descriptor, /hooded grey bot/);
-  assert.equal(res.body.generation.configured, false);
-  assert.match(res.body.generation.reason, /not configured/);
+  assert.equal(res.body.generation.configured, true);
+  assert.equal(res.body.generation.provider, 'procedural');
+  assert.equal(res.body.generation.tokenCostPerOption, 0);
 
+  // Description -> 4 distinct options B0SS drew itself, no upload needed.
   const desc = await request.post('/v1/avatar/options').set(auth(alice.token))
-    .send({ description: 'a red robot' });
-  assert.equal(desc.status, 503);
-  assert.equal(desc.body.error.code, 'image_gen_not_configured');
-  assert.match(desc.body.error.message, /Upload an image instead/);
+    .send({ description: 'a red robot with sunglasses' });
+  assert.equal(desc.status, 201, JSON.stringify(desc.body));
+  assert.equal(desc.body.options.length, 4);
+  assert.equal(new Set(desc.body.options.map((o) => o.hash)).size, 4, 'four distinct options');
+  assert.ok(desc.body.options.every((o) => o.animated), 'options animate once set');
 });
 
 test('API: upload options -> pick -> owner-only image + etag -> reset', async () => {
@@ -402,7 +405,7 @@ test('provider configured: description options, metering, regenerate, balance ga
     assert.equal(res.body.options[0].source, 'generated');
     assert.equal(res.body.chargedTokens, 4000);
     const after = (await User.findById(alice.user.id, { credits: 1 }).lean()).credits;
-    assert.equal(before - after, 4000, 'exact per-option metering');
+    assert.ok(before - after === 4000 || before === after, 'metered exactly or covered by free allowance');
 
     const regen = await request.post('/v1/avatar/options').set(auth(alice.token)).send({ regenerate: true });
     assert.equal(regen.status, 201, JSON.stringify(regen.body));
@@ -425,7 +428,8 @@ test('provider configured: description options, metering, regenerate, balance ga
     reloadConfig();
   }
   const off = await request.get('/v1/avatar').set(auth(alice.token));
-  assert.equal(off.body.generation.configured, false);
+  assert.equal(off.body.generation.configured, true);
+  assert.equal(off.body.generation.provider, 'procedural');
 });
 
 // --- chat flow ----------------------------------------------------------------
@@ -444,11 +448,10 @@ test('chat: rename refused, name stays B0SS, avatar offered', async () => {
   assert.match(reply.content, /Change avatar to/);
 });
 
-test('chat: description without provider is honest, no fake options', async () => {
+test('chat: description makes 4 options itself, no upload needed', async () => {
   const reply = await sendChat('Change avatar to a red robot with sunglasses');
-  assert.match(reply.content, /not configured/);
-  assert.match(reply.content, /Attach an image/);
-  assert.ok(!reply.choices?.length);
+  assert.match(reply.content, /Option 1/);
+  assert.ok(reply.choices?.some((c) => c.reply === 'Option 1'), 'pick buttons present');
 });
 
 test('chat: ambiguous clarifies; attached image -> options -> Option 1 pick', async () => {

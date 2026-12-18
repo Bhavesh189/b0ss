@@ -43,6 +43,7 @@ export const ACTIVITY_TYPES = [
   'payment_approved',
   'payment_rejected',
   'tokens_granted',
+  'account_action',
 ];
 
 export const LOGIN_METHODS = ['email', 'google', 'guest'];
@@ -65,7 +66,7 @@ activitySchema.index({ type: 1, at: -1 });
 export const ActivityEvent = mongoose.models.ActivityEvent || mongoose.model('ActivityEvent', activitySchema);
 
 /** Keeps meta tiny and content-free: short scalar values only, known keys only. */
-const META_KEYS = ['chatId', 'keys', 'via', 'outcome', 'linked', 'email', 'mode', 'tokens', 'governor'];
+const META_KEYS = ['chatId', 'keys', 'via', 'outcome', 'linked', 'email', 'mode', 'tokens', 'governor', 'action'];
 function cleanMeta(meta) {
   if (!meta || typeof meta !== 'object') return undefined;
   const out = {};

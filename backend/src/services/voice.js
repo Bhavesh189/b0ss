@@ -31,6 +31,7 @@ import { detectLanguage, callLine, turnLanguageFor } from './language.js';
 import { isLikelyEcho, isDuplicateTurn, estimateSpeechMs } from './voiceTurns.js';
 import { parseVoiceCommand, callbackConfirmLine } from './voiceCommands.js';
 import { frameUntrusted, untrustedFramingRule } from '../lib/untrusted.js';
+import { capabilityPromptBlock } from './capabilities.js';
 
 /** Live voice sockets by call id, so the REST end-call route can close one too (not only the WS 'end' frame). */
 const callSockets = new Map();
@@ -432,11 +433,11 @@ export function firstSpeakableChunk(seen) {
   const text = String(seen ?? '');
   const sentence = /^(.{6,48}?[.!?।]["')\]]?)\s/u.exec(text); // 6+: "हाँ भाई।" is 7 chars before the danda
   if (sentence) return sentence[1];
-  const clause = /^(.{24,64}?[,;:—])\s/u.exec(text);
-  if (clause && clause[1].split(/\s+/).length >= 5) return clause[1];
-  if (text.length >= 56) {
-    const cut = text.lastIndexOf(' ', 56);
-    if (cut >= 32) return text.slice(0, cut);
+  const clause = /^(.{18,64}?[,;:—])\s/u.exec(text);
+  if (clause && clause[1].split(/\s+/).length >= 4) return clause[1];
+  if (text.length >= 44) {
+    const cut = text.lastIndexOf(' ', 44);
+    if (cut >= 24) return text.slice(0, cut);
   }
   return null;
 }
@@ -449,11 +450,37 @@ export function firstSpeakableChunk(seen) {
  * and Hindi words for hunting, links, logins and reports) so a real
  * request never loses its tool; ordinary talk just starts faster.
  */
-const CALL_TOOL_TRIGGER = /hunt|hack|scan|recon|program|target|scope|bug|report|submit|bounty|hackerone|bugcrowd|yeswehack|intigriti|connect|token|login|log in|password|api[ -]?key|vault|secret|account|website|domain|https?:|www\.|\.com|\.in\b|\.io|\.xyz|check kar|dekh|shuru|start kar|test|try kar|chalao|bhejo|kar de|karo|हंट|हैक|स्कैन|प्रोग्राम|रिपोर्ट|लिंक|लॉगिन|टोकन|शुरू|चेक|टेस्ट|कर दो|करो/i;
+const CALL_TOOL_TRIGGER = /hunt|hack|scan|recon|program|target|scope|bug|report|submit|bounty|hackerone|bugcrowd|yeswehack|intigriti|connect|token|login|log in|password|api[ -]?key|vault|secret|account|website|domain|https?:|www\.|\.com|\.in\b|\.io|\.xyz|check kar|dekh|shuru|start kar|test|try kar|chalao|bhejo|kar de|karo|avatar|avtar|schedule|reminder|goal|setting|theme|balance|profile|हंट|हैक|स्कैन|प्रोग्राम|रिपोर्ट|लिंक|लॉगिन|टोकन|शुरू|चेक|टेस्ट|कर दो|करो|अवतार|शेड्यूल/i;
 export function voiceToolsFor(text, { withCallTools = true } = {}) {
   if (!withCallTools) return VOICE_TOOLS;
-  return CALL_TOOL_TRIGGER.test(String(text ?? '')) ? [...VOICE_TOOLS, ...CALL_TOOLS] : VOICE_TOOLS;
+  // account_action is ALWAYS offered: "reset avtar kar de" must work
+  // however it is spelled/spoken, without a trigger-word lottery.
+  return CALL_TOOL_TRIGGER.test(String(text ?? ''))
+    ? [...VOICE_TOOLS, ACCOUNT_TOOL, ...CALL_TOOLS]
+    : [...VOICE_TOOLS, ACCOUNT_TOOL];
 }
+
+const ACCOUNT_TOOL = {
+  type: 'function',
+  function: {
+    name: 'account_action',
+    description: 'Do something on the caller\'s OWN B0SS account: avatar_reset, avatar_change (description), avatar_pick (optionIndex), avatar_status, settings_update (settings object), permissions_update, profile_name (name), balance, schedule_set (note+at/inMinutes, or cron+title+prompt), schedule_list, schedule_cancel (scheduleId+confirm), goal_delete (goalId+confirm), hunt_status, hunt_pause/hunt_resume/hunt_stop (stop needs confirm), connect_offer (platform), capability_check (feature). Infer intent from misheard/misspelled Hinglish; never demand exact words. Just do it, then say done briefly.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['capability_check', 'avatar_status', 'avatar_reset', 'avatar_change', 'avatar_pick', 'settings_update', 'permissions_update', 'profile_name', 'balance', 'schedule_set', 'schedule_list', 'schedule_cancel', 'goal_delete', 'hunt_status', 'hunt_pause', 'hunt_resume', 'hunt_stop', 'connect_offer'] },
+        description: { type: 'string' }, feature: { type: 'string' },
+        optionIndex: { type: 'integer' },
+        settings: { type: 'object' }, permissions: { type: 'object' },
+        name: { type: 'string' }, title: { type: 'string' }, prompt: { type: 'string' },
+        cron: { type: 'string' }, note: { type: 'string' }, at: { type: 'string' },
+        inMinutes: { type: 'number' }, scheduleId: { type: 'string' }, goalId: { type: 'string' },
+        platform: { type: 'string' }, confirm: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+};
 
 
 /**
@@ -504,7 +531,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
   try {
     const brief = briefIn != null ? await briefIn : userId ? await reportsBrief(userId) : '';
     const messages = [
-      { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}${nameLine(userName)}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
+      { role: 'system', content: `${VOICE_SYSTEM}\n${CALL_PROMPT}\n${capabilityPromptBlock({ voice: true })}${nameLine(userName)}\nThe user is speaking ${language.name} right now. Reply in exactly that language and script (switch whenever they switch).${brief}` },
       ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
       ...(history.at(-1)?.text === text && history.at(-1)?.role === 'user' ? [] : [{ role: 'user', content: text }]),
     ];
@@ -556,7 +583,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
     // is the model's answer, never a predefined repeat-request.
     const handledTool = (r) => {
       const c = resolveVoiceToolCalls(r?.toolCalls);
-      return c && ['end_call', 'mute_user', 'start_hunt', 'request_platform_connect', 'request_vault_secret'].includes(c.name);
+      return c && ['end_call', 'mute_user', 'start_hunt', 'request_platform_connect', 'request_vault_secret', 'account_action'].includes(c.name);
     };
     if (!String(res?.content ?? '').trim() && !handledTool(res) && !firstSentence) {
       logger.warn({ finishReason: res?.finishReason ?? null, reasoningTokens: res?.usage?.reasoning_tokens ?? null, completionTokens: res?.usage?.completion_tokens ?? null }, 'voice reply came back empty; retrying once');
@@ -590,6 +617,24 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
         /* keep defaults */
       }
       return { reply: await startHuntOnCall({ userId, chatId: await chatId, url: String(args.url ?? ''), language }), action: null };
+    }
+    if (call && userId && call.name === 'account_action') {
+      let args = {};
+      try { args = JSON.parse(call.arguments || '{}'); } catch { /* empty */ }
+      const { executeAccountAction } = await import('./accountActions.js');
+      const result = await executeAccountAction(userId, args, { chatId: await chatId, source: 'voice' });
+      // Speak the API's own phrasing of the real result, not a canned line.
+      const follow = await chatCompletions({
+        ...(userId && { meter: { userId, kind: 'voice', free } }),
+        model: pickModel('fast'), temperature: 0.4, maxTokens: 800, reasoningEffort: 'minimal',
+        messages: [
+          ...messages,
+          { role: 'system', content: `You just ran account_action(${args.action}) on the caller's own account. Result: ${JSON.stringify(result).slice(0, 1200)}. Tell them the outcome in 1-2 short spoken sentences in their language/script. If it failed or needs confirm, say exactly what is needed. Never claim success the result does not show.` },
+        ],
+      }).catch(() => null);
+      const said = String(follow?.content ?? '').trim()
+        || result.done || result.error || (result.ok ? 'Ho gaya bhai.' : 'Ye abhi nahi ho paaya bhai.');
+      return { reply: said.slice(0, 600), action: null, accountAction: { action: args.action, ok: result.ok } };
     }
     if (call && userId && (call.name === 'request_platform_connect' || call.name === 'request_vault_secret')) {
       const out = await callCard(userId, callId, call).catch((err) => ({ error: err.message }));

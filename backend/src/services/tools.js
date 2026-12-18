@@ -389,7 +389,7 @@ export function workerToolAllowlist({ family = 'general', kind = null } = {}) {
   for (const banned of [
     'spawn_subagent', 'spawn_specialist', 'request_approval',
     'request_vault_secret', 'request_platform_connect', 'submit_platform_report',
-    'draft_platform_report', 'platform_login', 'install_tool', 'hunt_complete',
+    'draft_platform_report', 'platform_login', 'install_tool', 'hunt_complete', 'account_action',
   ]) tools.delete(banned);
   return tools;
 }
@@ -2962,6 +2962,32 @@ export function buildTools(ctx) {
         }
         await saveVoiceChoice(userId, match.id);
         return { ok: true, voice: { id: match.id, name: match.name, lang: match.lang }, note: 'Saved. The app uses it from the next thing it says (a running call picks it up on the next call).' };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'account_action',
+      'Operate the user\'s OWN B0SS account yourself: avatar_status/avatar_reset/avatar_change(description)/avatar_pick(optionIndex), settings_update(settings{theme,colorTheme,fontSize,replyLanguage,speakingStyle,notifications,proactiveTips}), permissions_update(permissions{autoRunHunts,useConnectors,sendEmails,requireApproval,activeScanning}), profile_name(name), balance, schedule_set(cron+title+prompt OR note+at/inMinutes), schedule_list, schedule_cancel(scheduleId, confirm), goal_delete(goalId, confirm), hunt_status, hunt_pause/hunt_resume/hunt_stop(chatId; stop needs confirm), connect_offer(platform), capability_check(feature). Infer intent from misspelled/partial/Hinglish commands — never demand exact wording. Just do it and report done; confirm first only for destructive actions.',
+      obj({
+        action: { type: 'string', enum: ['capability_check', 'avatar_status', 'avatar_reset', 'avatar_change', 'avatar_pick', 'settings_update', 'permissions_update', 'profile_name', 'balance', 'schedule_set', 'schedule_list', 'schedule_cancel', 'goal_delete', 'hunt_status', 'hunt_pause', 'hunt_resume', 'hunt_stop', 'connect_offer'] },
+        description: str('Avatar description, or reason'),
+        feature: str('capability_check: the feature asked about'),
+        optionIndex: { type: 'integer', description: 'avatar_pick: 1-based option number' },
+        settings: { type: 'object', description: 'settings_update changes' },
+        permissions: { type: 'object', description: 'permissions_update toggles' },
+        name: str('profile_name: new display name'),
+        title: str('schedule_set title'), prompt: str('schedule_set hunt prompt'),
+        cron: str('schedule_set cron expression'), timezone: str('IANA timezone'),
+        note: str('schedule_set reminder note'), at: str('ISO date-time'), inMinutes: { type: 'number' },
+        scheduleId: str('schedule_cancel id'), goalId: str('goal_delete id'),
+        chatId: str('hunt pause/resume/stop/status target hunt'),
+        platform: str('connect_offer: hackerone|bugcrowd'),
+        confirm: { type: 'boolean', description: 'true only after the user confirmed a destructive action' },
+      }, ['action']),
+      async (args) => {
+        const { executeAccountAction } = await import('./accountActions.js');
+        return executeAccountAction(userId, args, { chatId, source: 'chat' });
       },
       { action: true },
     ),

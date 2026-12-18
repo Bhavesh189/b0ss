@@ -546,8 +546,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
         liveWords = createRecognizer({
           language: heardLang,
           onHeard: (text, isFinal) => {
-            if (listenMode !== 'server' || muted || ended || speaking) return;
+            if (listenMode !== 'server' || muted || ended) return;
             const clean = stripEcho(String(text ?? '').trim(), spoken, Date.now());
+            if (speaking) {
+              // Real words over B0SS (not its echo): stop it NOW and
+              // listen — the level detector is not the only path
+              // (Bhavesh 2026-12-18: barge-in was not stopping it).
+              const first = clean.split(/\s+/)[0]?.toLowerCase().replace(/[^\p{L}]/gu, '');
+              if (clean && !isLikelyEcho(clean, spoken, Date.now())
+                && (['ruko', 'ruk', 'stop', 'bas', 'rukoji', 'sun', 'suno'].includes(first) || clean.split(/\s+/).length >= 2)) {
+                bargeIn();
+                liveText = { finals: '', interim: clean };
+                onEvent({ type: 'caption', role: 'user', text: clean, final: false });
+              }
+              return;
+            }
             if (isFinal) {
               if (clean) liveText.finals = `${liveText.finals} ${clean}`.trim();
               liveText.interim = '';
