@@ -14,13 +14,15 @@ import ShortcutsDialog from './ShortcutsDialog';
 
 // cmdk is only needed once the palette opens, so it loads on first use
 const CommandPalette = lazyWithReload(() => import('./CommandPalette'));
+// The file viewer (Markdown, highlighting) loads on first file open, not first paint
+const FileViewerHost = lazyWithReload(() => import('../features/fileViewer/FileViewer').then((m) => ({ default: m.FileViewerHost })));
 import ErrorBoundary from '../components/ErrorBoundary';
 import { lazyWithReload } from '../utils/lazyWithReload';
 import Sidebar from './Sidebar';
 import AvatarPanel from '../features/avatarPanel/AvatarPanel';
 import AvatarSheet from '../features/avatarPanel/AvatarSheet';
 import { setAvatarPanelOpen, useAvatarPanel } from '../features/avatarPanel/avatarPanelStore';
-import { FileViewerHost } from '../features/fileViewer/FileViewer';
+import { useFileViewer } from '../features/fileViewer/fileViewerStore';
 import StandbyBanner from './StandbyBanner';
 import './AppLayout.css';
 
@@ -51,6 +53,10 @@ export default function AppLayout() {
   const isMobile = useMediaQuery(MOBILE_QUERY);
   const isWide = useMediaQuery(PANEL_QUERY);
   const { panelOpen } = useAvatarPanel();
+  const { file: viewerFile } = useFileViewer();
+  // Stays mounted after first open so the close slide-out still plays
+  const [hasOpenedViewer, setHasOpenedViewer] = useState(false);
+  if (viewerFile && !hasOpenedViewer) setHasOpenedViewer(true);
   // The page itself never scrolls inside the app; only the chat / lists do
   usePageScrollLock();
   // So B0SS can suggest voices this device really has ("change your voice")
@@ -124,7 +130,13 @@ export default function AppLayout() {
       <div className={`app-layout__backdrop ${isDrawerOpen ? 'app-layout__backdrop--visible' : ''}`} onClick={closeDrawer} aria-hidden="true" />
 
       {/* Files B0SS made, opened from a chip: left of the chat on desktop, full screen on phones (closes on navigation) */}
-      <FileViewerHost />
+      {hasOpenedViewer && (
+        <ErrorBoundary fallback={null}>
+          <Suspense fallback={null}>
+            <FileViewerHost />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
       <div className="app-layout__main">
         <MobileTopBar onMenuClick={() => setIsDrawerOpen(true)} />

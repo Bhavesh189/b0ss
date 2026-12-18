@@ -11,6 +11,7 @@ import { PaymentsTab } from './AdminPayments';
 import { FeedTab } from './AdminFeed';
 import { HealthTab, PlatformTab } from './AdminPlatform';
 import './AdminPage.css';
+import { handleTabListKeyDown } from '../../utils/tabKeys';
 
 /*
   /admin — the owner's dashboard. Tabs:
@@ -118,7 +119,7 @@ function AdminShell({ onBack }) {
       </header>
 
       <main className="admin__main">
-        <nav className="admin-tabs" role="tablist" aria-label="Admin sections">
+        <nav className="admin-tabs" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Admin sections">
           {TABS.map((t) => (
             <button key={t.id} type="button" role="tab" id={`admin-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="admin-panel" className={tab === t.id ? 'is-active' : ''} onClick={() => choose(t.id)}>
               {t.label}

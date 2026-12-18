@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services';
 import { formatMoney, formatTokens } from '../../utils/tokens';
 import './AdminUsage.css';
+import { handleTabListKeyDown } from '../../utils/tabKeys';
 
 /*
   Admin → Usage: what the AI costs B0SS against the monthly budget, today /
@@ -72,7 +73,7 @@ export default function AdminUsage() {
         <h2 id="admin-usage-title" className="admin-usage__title">
           Usage &amp; revenue
         </h2>
-        <div className="admin-seg" role="tablist" aria-label="Period">
+        <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Period">
           {[7, 30, 90].map((value) => (
             <button key={value} type="button" role="tab" aria-selected={days === value} className={days === value ? 'is-active' : ''} onClick={() => setDays(value)}>
               {value}d

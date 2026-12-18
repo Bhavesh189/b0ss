@@ -535,34 +535,57 @@ ol[class] {
   input, select, textarea { font-size: 16px; }
 }
 @media (max-width: 760px), (pointer: coarse) {
+  /* Every tappable row/chip reaches the 44px thumb target (was 40px, and
+     several small controls were missed entirely). */
   html .library-chip,
   html .warroom-target,
   html .findings-chip,
   html .feed-bug__toggle,
+  html .feed-bug__link,
   html .hunt-options__row button,
   html .library-group__link,
-  html .goal-card__link {
-    min-height: 40px;
-  }
-  html .composer__chip button,
-  html .onboarding__dismiss {
-    width: 36px;
-    height: 36px;
-  }
-  /* Non-stop switch gets the same invisible tap pad as shared toggles */
-  html .composer__nonstop { position: relative; }
-  html .composer__nonstop::after {
-    content: '';
-    position: absolute;
-    inset: -12px -6px;
-  }
-}
-
-@media (max-width: 760px), (pointer: coarse) {
+  html .goal-card__link,
   html .menu__item,
   html .dropdown__item,
+  html .message-menu__item,
   html .chip,
-  html .voice-row__preview {
-    min-height: 40px;
+  html .voice-row__preview,
+  html .call-summary__chip,
+  html .admin-seg button,
+  html .file-viewer__lang-button,
+  html .secret-input__toggle {
+    min-height: 44px;
+  }
+  html .feed-bug__link {
+    display: inline-flex;
+    align-items: center;
+  }
+  /* Small round/close buttons grow to a full 44px tap square */
+  html .composer__chip button,
+  html .onboarding__dismiss,
+  html .reply-preview__close,
+  html .avatar-panel__close,
+  html .sidebar__flyout-close {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+  }
+  html .composer__chip {
+    height: auto;
+    min-height: 44px;
+  }
+  /* Reaction badges: taller tap area, same quiet look */
+  html button.reaction-badge {
+    min-height: 44px;
+    padding-inline: 12px;
+  }
+  /* Non-stop: the whole labelled row is the switch now (Composer.jsx);
+     no overlay pad — it sat above the button and could eat the tap. */
+  html .composer__nonstop-btn {
+    min-height: 44px;
+  }
+  /* File viewer Preview/Raw segmented items match the shared 44px rule */
+  html .file-viewer__mode .segmented__item {
+    height: 44px;
   }
 }

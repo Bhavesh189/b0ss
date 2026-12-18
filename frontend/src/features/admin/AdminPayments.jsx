@@ -21,6 +21,7 @@ import { formatMoney, formatTokens } from '../../utils/tokens';
 import { ErrorLine } from './AdminAnalytics';
 import './AdminInbox.css';
 import './AdminPayments.css';
+import { handleTabListKeyDown } from '../../utils/tabKeys';
 
 const STATUSES = [
   { id: 'pending', label: 'Pending' },
@@ -78,7 +79,7 @@ export function PaymentsTab() {
     <section className="admin-card inbox payments" aria-label="Payments">
       <p className="payments__hint">Check your bank or UPI app for a credit with the same Payment ID (in the UPI note), UTR and amount before approving. Approving adds the tokens immediately.</p>
       <div className="inbox__filters">
-        <div className="admin-seg" role="tablist" aria-label="Status">
+        <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Status">
           {STATUSES.map((s) => (
             <button key={s.id} type="button" role="tab" aria-selected={status === s.id} className={status === s.id ? 'is-active' : ''} onClick={() => setStatus(s.id)}>
               {s.label}

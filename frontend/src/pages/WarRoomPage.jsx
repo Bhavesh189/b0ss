@@ -20,6 +20,7 @@ import PlanPanel from '../features/warroom/PlanPanel';
 import { CVSS_METRICS, looseParseVector, parsePartialVector, setMetricInVector, draftReportMarkdown } from '../features/findings/cvss';
 import { displayChatTitle } from '../features/chat/chatTitle';
 import './WarRoomPage.css';
+import { handleTabListKeyDown } from '../utils/tabKeys';
 
 /*
   War Room: what B0SS mapped and found, per target.
@@ -61,7 +62,7 @@ export default function WarRoomPage() {
     <div className="page warroom">
       <PageHeader title={t('warRoom.title')} subtitle={t('warRoom.subtitle')} />
 
-      <div className="segmented segmented--tabs page-tabs warroom-tabs" role="tablist">
+      <div className="segmented segmented--tabs page-tabs warroom-tabs" role="tablist" onKeyDown={handleTabListKeyDown}>
         {TABS.map((id) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} className="segmented__item" onClick={() => setTab(id)}>
             {t(`warRoom.tabs.${id}`)}
@@ -93,7 +94,7 @@ export default function WarRoomPage() {
           }}
         >
           {data.targets.length > 1 && (
-            <div className="warroom-targets" role="tablist" aria-label={t('warRoom.target')}>
+            <div className="warroom-targets" role="tablist" onKeyDown={handleTabListKeyDown} aria-label={t('warRoom.target')}>
               {data.targets.map((tg) => (
                 <button
                   key={tg.target}

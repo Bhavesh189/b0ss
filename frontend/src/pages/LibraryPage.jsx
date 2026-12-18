@@ -20,6 +20,7 @@ import { goToSafeUrl } from '../utils/url';
 import { formatBytes } from '../utils/format';
 import { displayChatTitle } from '../features/chat/chatTitle';
 import './LibraryPage.css';
+import { handleTabListKeyDown } from '../utils/tabKeys';
 
 const SEARCH_DELAY_MS = 300;
 const CATEGORIES = ['all', 'report', 'log', 'screenshot', 'image', 'export', 'evidence', 'note'];
@@ -144,7 +145,7 @@ export default function LibraryPage() {
         }}
       />
 
-      <div className="segmented library-views" role="tablist" aria-label={t('library.title')}>
+      <div className="segmented library-views" role="tablist" onKeyDown={handleTabListKeyDown} aria-label={t('library.title')}>
         {['library', 'all'].map((v) => (
           <button key={v} type="button" role="tab" className="segmented__item" aria-selected={view === v} onClick={() => setView(v)}>
             {t(v === 'all' ? 'library.views.allFiles' : 'library.views.library')}
@@ -172,7 +173,7 @@ export default function LibraryPage() {
             </div>
           </div>
 
-          <div className="library-chips" role="tablist" aria-label={t('library.search')}>
+          <div className="library-chips" role="tablist" onKeyDown={handleTabListKeyDown} aria-label={t('library.search')}>
             {CATEGORIES.map((c) => (
               <button key={c} type="button" role="tab" aria-selected={category === c} className="library-chip" onClick={() => setCategory(c)}>
                 {t(`library.categories.${c}`)}

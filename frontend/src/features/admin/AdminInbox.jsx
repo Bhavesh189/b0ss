@@ -13,6 +13,7 @@ import { api } from '../../services';
 import { formatRelativeDate } from '../../utils/date';
 import { ErrorLine } from './AdminAnalytics';
 import './AdminInbox.css';
+import { handleTabListKeyDown } from '../../utils/tabKeys';
 
 const TYPES = [
   { id: 'all', label: 'All' },
@@ -76,7 +77,7 @@ export function InboxTab() {
   return (
     <section className="admin-card inbox" aria-label="Inbox">
       <div className="inbox__filters">
-        <div className="admin-seg" role="tablist" aria-label="Status">
+        <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Status">
           {STATUSES.map((s) => (
             <button key={s.id} type="button" role="tab" aria-selected={status === s.id} className={status === s.id ? 'is-active' : ''} onClick={() => setStatus(s.id)}>
               {s.label}
@@ -84,7 +85,7 @@ export function InboxTab() {
             </button>
           ))}
         </div>
-        <div className="admin-seg" role="tablist" aria-label="Type">
+        <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Type">
           {TYPES.map((t) => (
             <button key={t.id} type="button" role="tab" aria-selected={type === t.id} className={type === t.id ? 'is-active' : ''} onClick={() => setType(t.id)}>
               {t.label}

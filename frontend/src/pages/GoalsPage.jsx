@@ -16,6 +16,7 @@ import { formatShortDate, formatTime } from '../utils/date';
 import { errorMessage } from '../utils/errors';
 import ScheduledHunts from '../features/goals/ScheduledHunts';
 import './GoalsPage.css';
+import { handleTabListKeyDown } from '../utils/tabKeys';
 
 export default function GoalsPage() {
   const goals = useAsync(() => api.goals.list(), []);
@@ -32,7 +33,7 @@ export default function GoalsPage() {
     <div className="page">
       <PageHeader title={t('goals.title')} subtitle={t('goals.subtitle')} action={tab === 'goals' ? newGoalButton : null} />
 
-      <div className="segmented segmented--tabs page-tabs" role="tablist">
+      <div className="segmented segmented--tabs page-tabs" role="tablist" onKeyDown={handleTabListKeyDown}>
         {['goals', 'scheduled'].map((id) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} className="segmented__item" onClick={() => setTab(id)}>
             {t(`goals.tabs.${id}`)}

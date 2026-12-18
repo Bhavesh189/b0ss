@@ -8,6 +8,7 @@ import ProgramList from '../features/armory/ProgramList';
 import ReportList from '../features/armory/ReportList';
 import TrustNotice from '../features/armory/TrustNotice';
 import { useArmoryPlatforms } from '../features/armory/useArmory';
+import { handleTabListKeyDown } from '../utils/tabKeys';
 
 const TABS = ['programs', 'reports'];
 
@@ -37,7 +38,7 @@ export default function ArmoryPage() {
       <section className="armory-page__section">
         {linked.length > 0 && (
         <div className="armory-toolbar">
-          <div className="segmented segmented--tabs" role="tablist">
+          <div className="segmented segmented--tabs" role="tablist" onKeyDown={handleTabListKeyDown}>
             {TABS.map((id) => (
               <button key={id} type="button" role="tab" aria-selected={tab === id} className="segmented__item" onClick={() => setTab(id)}>
                 {t(id === 'programs' ? 'armory.tabPrograms' : 'armory.tabReports')}

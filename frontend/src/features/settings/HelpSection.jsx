@@ -12,6 +12,7 @@ import { api } from '../../services';
 import { CONTACT_EMAIL } from '../../content/legal';
 import { errorMessage } from '../../utils/errors';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
+import { handleTabListKeyDown } from '../../utils/tabKeys';
 
 const FORMS = ['feedback', 'issue'];
 
@@ -30,7 +31,7 @@ export default function HelpSection() {
 
       <HelpCenterCard url={env.helpCenterUrl} />
 
-      <div className="segmented segmented--tabs" role="tablist">
+      <div className="segmented segmented--tabs" role="tablist" onKeyDown={handleTabListKeyDown}>
         {FORMS.map((id) => (
           <button key={id} type="button" role="tab" aria-selected={form === id} className="segmented__item" onClick={() => setForm(id)}>
             {t(`help.tabs.${id}`)}

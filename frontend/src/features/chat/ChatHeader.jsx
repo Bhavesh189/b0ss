@@ -66,7 +66,8 @@ export default function ChatHeader({ chatId, title, canManage = false, spend = n
 
   return (
     <header className="chat-header">
-      {chatId ? <h1 className="chat-header__title">{displayChatTitle(title)}</h1> : <h1 className="visually-hidden">{displayChatTitle(title)}</h1>}
+      {/* Home already has its greeting <h1>; a second hidden one only confuses screen readers */}
+      {chatId && <h1 className="chat-header__title">{displayChatTitle(title)}</h1>}
 
       <div className="chat-header__actions">
         {/* This hunt's spend so far (tokens + $), from the provider's usage events; only once a hunt has spent something */}

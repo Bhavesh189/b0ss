@@ -6,6 +6,7 @@ import { api } from '../../services';
 import AdminUsage from './AdminUsage';
 import { pollWhenVisible } from '../../utils/polling';
 import './AdminAnalytics.css';
+import { handleTabListKeyDown } from '../../utils/tabKeys';
 
 /*
   Admin → Overview / Users / Activity. All from the main B0SS API
@@ -123,7 +124,7 @@ export function OverviewTab() {
       <section className="admin-card aa-chart-card" aria-labelledby="aa-daily">
         <div className="aa-card-head">
           <h2 id="aa-daily" className="aa-card-title">Signups and logins per day</h2>
-          <div className="admin-seg" role="tablist" aria-label="Period">
+          <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Period">
             {[7, 30, 90].map((value) => (
               <button key={value} type="button" role="tab" aria-selected={days === value} className={days === value ? 'is-active' : ''} onClick={() => setDays(value)}>
                 {value}d
@@ -341,7 +342,7 @@ export function UsersTab() {
           <span className="visually-hidden">Search users</span>
           <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name or email" maxLength={80} />
         </label>
-        <div className="admin-seg" role="tablist" aria-label="Account type">
+        <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Account type">
           {[
             ['', 'All'],
             ['google', 'Google'],

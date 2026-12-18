@@ -405,3 +405,11 @@
     transform: none !important;
   }
 }
+
+/* --- long unbroken text (URLs, hashes, target names) never widens a page --- */
+:root .goal-card__next,
+:root .goal-card__why,
+:root .feed-bug__meta,
+:root .state-message__text {
+  overflow-wrap: anywhere;
+}

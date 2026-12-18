@@ -229,18 +229,21 @@ export default function Composer({ onSend, onStop, isReplying = false, isBusy = 
       {/* One quiet footer row below the box: non-stop left, disclaimer right.
           The input row (attach / mic / send) is untouched on PC and phone. */}
       <div className="composer__footer">
+      {/* Whole row is the switch: tapping the words works too, not just the pill */}
       <div className="composer__nonstop">
         <button
           type="button"
           role="switch"
           aria-checked={nonStop}
-          aria-label={t('chat.nonStop')}
-          className={`composer__switch${nonStop ? ' composer__switch--on' : ''}`}
+          className="composer__nonstop-btn"
+          title={t('chat.nonStopHint')}
           onClick={() => setNonStopChoice(!nonStop)}
         >
-          <span className="composer__switch-knob" />
+          <span className={`composer__switch${nonStop ? ' composer__switch--on' : ''}`} aria-hidden="true">
+            <span className="composer__switch-knob" />
+          </span>
+          <span className="composer__nonstop-label">{t('chat.nonStop')}</span>
         </button>
-        <span className="composer__nonstop-label" title={t('chat.nonStopHint')}>{t('chat.nonStop')}</span>
       </div>
       {showHint && (
       <p className="composer__hint">
