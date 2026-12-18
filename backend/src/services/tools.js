@@ -41,6 +41,7 @@ import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGr
 import { runDifferential } from './differential.js';
 import { discoverApiSurface } from './apiDiscovery.js';
 import { runBatchSweep } from './differentialBatch.js';
+import { runProbeInput, PROBE_FAMILIES } from './probeInput.js';
 import {
   applyBlindOutcomeIn, authzSummary, closeAuthzCellsIn, discoverFromAssetsIn,
   publicAuthzView, registerActorIn, syncLeadsIn, upsertResourceIn,
@@ -305,16 +306,16 @@ export function restoreHuntRuntime(userId, chatId, snapshot) {
 export const TARGET_FACING_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
-  'discover_params', 'discover_api', 'run_command', 'run_script', 'differential_test', 'differential_sweep',
+  'discover_params', 'discover_api', 'run_command', 'run_script', 'differential_test', 'differential_sweep', 'probe_input',
   'record_reproduction', 'business_logic',
 ]);
 /** Self-governed: they pass the governor into scopeCheckedFetch per hop. */
-const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test', 'differential_sweep', 'business_logic', 'discover_api']);
+const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test', 'differential_sweep', 'probe_input', 'business_logic', 'discover_api']);
 /** Scope-checked tools whose cached result must re-verify scope before reuse. */
 const SCOPE_CHECKED_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
-  'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'record_reproduction',
+  'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'probe_input', 'record_reproduction',
 ]);
 
 /**
@@ -342,7 +343,7 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'http_fetch', 'http_probe', 'differential_test', 'differential_sweep', 'browser_open',
     'analyze_js', 'discover_params'],
   injection: [...WORKER_BASE_TOOLS,
-    'http_fetch', 'browser_open', 'discover_params', 'analyze_js',
+    'http_fetch', 'browser_open', 'discover_params', 'analyze_js', 'probe_input',
     'differential_test', 'run_command', 'run_script', 'write_script'],
   logic: [...WORKER_BASE_TOOLS,
     'http_fetch', 'differential_test', 'browser_open', 'discover_params', 'analyze_js', 'business_logic'],
@@ -352,11 +353,11 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'dns_lookup', 'subdomain_enum', 'http_probe', 'http_fetch', 'tls_check', 'port_scan',
     'wayback_urls', 'github_recon', 'analyze_js', 'run_command'],
   api: [...WORKER_BASE_TOOLS,
-    'http_fetch', 'differential_test', 'differential_sweep', 'discover_params', 'discover_api', 'analyze_js',
+    'http_fetch', 'differential_test', 'differential_sweep', 'probe_input', 'discover_params', 'discover_api', 'analyze_js',
     'browser_open', 'http_probe', 'run_command'],
   general: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open', 'port_scan',
-    'analyze_js', 'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'wayback_urls'],
+    'analyze_js', 'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'probe_input', 'wayback_urls'],
 });
 
 /** Allowlist for one pool worker (family + intent-kind additions). */
@@ -1414,6 +1415,40 @@ export function buildTools(ctx) {
           governor: runtime.governor,
         });
         return out;
+      },
+      { action: true },
+    ),
+
+    tool(
+      'probe_input',
+      'Deterministic input-probe pack for ONE parameter: sends a benign baseline, then a fixed ordered payload set (reflection, SQL error, SSTI arithmetic, path traversal, open redirect) with a stable marker, and judges signals in code against the baseline (raw vs encoded reflection, DB error signatures, 31337*7 evaluated, passwd shape, redirect Location — the out-of-scope redirect hop is refused, never fetched). Sequential, capped, stops on governor/429/503, every hop scope-checked. Signals are leads, NOT findings: plain reflection is not XSS, an error string is not SQLi — confirm with verify_finding blind pairs. Baseline and signal responses are captured as evidence.',
+      obj(
+        {
+          url: str('In-scope URL carrying the parameter'),
+          param: str('Parameter name to probe, e.g. "q" or "redirect"'),
+          location: { type: 'string', enum: ['query', 'json', 'form'], description: 'Where the parameter lives (default query; json/form POST)' },
+          families: { type: 'array', items: { type: 'string', enum: [...PROBE_FAMILIES] }, description: 'Families to run (default all)' },
+          headers: { type: 'object', description: 'Headers sent with every probe (e.g. your test-account session)' },
+          bodyTemplate: { type: 'object', description: 'Base JSON/form fields for json/form locations (the probed param is overwritten)' },
+          actor: { type: 'string', enum: ['unauth', 'A', 'B'], description: 'Actor label for evidence capture (default unauth)' },
+          maxProbes: { type: 'integer', description: 'Probe cap (default 12, max 16)' },
+        },
+        ['url', 'param'],
+      ),
+      async ({ url, param, location = 'query', families, headers = {}, bodyTemplate, actor = 'unauth', maxProbes }) => {
+        await scopeTarget(url, location === 'query' ? 'GET' : 'POST');
+        const runtime = huntRuntimeFor(userId, chatId, ctx);
+        return runProbeInput({
+          url, param, location, families, headers, bodyTemplate, maxProbes,
+          assertScope: hopScope(location === 'query' ? 'GET' : 'POST'),
+          transport: singleHopTransport,
+          governor: runtime.governor,
+          capture: (req, res) => captureHttpEvidence(userId, chatId, {
+            request: { method: req.method, url: req.url, headers: { ...headers, ...req.headers }, body: req.body ?? '' },
+            response: { status: res.status, headers: res.headers, body: String(res.body ?? '') },
+            tool: 'probe_input', actor,
+          }),
+        });
       },
       { action: true },
     ),
