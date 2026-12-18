@@ -973,7 +973,7 @@ export function browseGateBlocksTool(name, args = {}) {
       || (s?.action === 'goto' && Boolean(sideEffectGetReason(s?.url ?? s?.target ?? ''))));
   }
   return [
-    'differential_test', 'run_command', 'run_script', 'verify_finding', 'business_logic',
+    'differential_test', 'differential_sweep', 'run_command', 'run_script', 'verify_finding', 'business_logic',
     // Recording a reproduction is an attack/replay action, not browsing.
     'record_reproduction',
   ].includes(tool);

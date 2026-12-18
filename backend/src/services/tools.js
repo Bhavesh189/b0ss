@@ -40,6 +40,7 @@ import { runBlindCheck, blindGuidance, BLIND_CONTROLS } from './blindCheck.js';
 import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus, normalizeActor } from './huntGraph.js';
 import { runDifferential } from './differential.js';
 import { discoverApiSurface } from './apiDiscovery.js';
+import { runBatchSweep } from './differentialBatch.js';
 import {
   applyBlindOutcomeIn, authzSummary, closeAuthzCellsIn, discoverFromAssetsIn,
   publicAuthzView, registerActorIn, syncLeadsIn, upsertResourceIn,
@@ -304,16 +305,16 @@ export function restoreHuntRuntime(userId, chatId, snapshot) {
 export const TARGET_FACING_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
-  'discover_params', 'discover_api', 'run_command', 'run_script', 'differential_test',
+  'discover_params', 'discover_api', 'run_command', 'run_script', 'differential_test', 'differential_sweep',
   'record_reproduction', 'business_logic',
 ]);
 /** Self-governed: they pass the governor into scopeCheckedFetch per hop. */
-const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test', 'business_logic', 'discover_api']);
+const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test', 'differential_sweep', 'business_logic', 'discover_api']);
 /** Scope-checked tools whose cached result must re-verify scope before reuse. */
 const SCOPE_CHECKED_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
-  'discover_params', 'discover_api', 'differential_test', 'record_reproduction',
+  'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'record_reproduction',
 ]);
 
 /**
@@ -338,7 +339,7 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'dns_lookup', 'subdomain_enum', 'http_probe', 'tls_check', 'http_fetch', 'port_scan',
     'analyze_js', 'github_recon', 'wayback_urls', 'discover_params', 'discover_api', 'web_search', 'run_command'],
   auth: [...WORKER_BASE_TOOLS,
-    'http_fetch', 'http_probe', 'differential_test', 'browser_open',
+    'http_fetch', 'http_probe', 'differential_test', 'differential_sweep', 'browser_open',
     'analyze_js', 'discover_params'],
   injection: [...WORKER_BASE_TOOLS,
     'http_fetch', 'browser_open', 'discover_params', 'analyze_js',
@@ -351,11 +352,11 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'dns_lookup', 'subdomain_enum', 'http_probe', 'http_fetch', 'tls_check', 'port_scan',
     'wayback_urls', 'github_recon', 'analyze_js', 'run_command'],
   api: [...WORKER_BASE_TOOLS,
-    'http_fetch', 'differential_test', 'discover_params', 'discover_api', 'analyze_js',
+    'http_fetch', 'differential_test', 'differential_sweep', 'discover_params', 'discover_api', 'analyze_js',
     'browser_open', 'http_probe', 'run_command'],
   general: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open', 'port_scan',
-    'analyze_js', 'discover_params', 'discover_api', 'differential_test', 'wayback_urls'],
+    'analyze_js', 'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'wayback_urls'],
 });
 
 /** Allowlist for one pool worker (family + intent-kind additions). */
@@ -1359,6 +1360,63 @@ export function buildTools(ctx) {
       { action: true },
     ),
 
+
+    tool(
+      'differential_sweep',
+      'Batch A/B sweep: replay MANY candidate object routes (from discover_api templates / analyze_js endpoints) as unauth/A/B in one call. Candidates are deduped by route template (/api/users/1 and /api/users/2 = one entry), object-slot routes run first, each entry uses the full differential machinery (scope-checked hops, session jars, evidence, authz matrix, fresh-cell cache = zero requests), and the sweep stops on the first governor/429/503 brake. GET/HEAD only — state-changing verbs stay single declared differential_test calls. Declare ownerActor/sensitivity per target (or once for the batch) so the matrix can judge leak vs allowed. Ranked hints are NOT findings: confirm with verify_finding blind pairs.',
+      obj(
+        {
+          targets: {
+            type: 'array',
+            description: 'Candidate URLs (strings) or {url, ownerActor, sensitivity} objects. Max 20 planned, default 12.',
+            items: { type: ['string', 'object'] },
+          },
+          actors: {
+            type: 'array',
+            description: 'Actors to replay as, e.g. [{label:"unauth"},{label:"A",vaultRef:"vault:…"},{label:"B"}]. Default unauth + A (+B when registered).',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string', enum: ['unauth', 'A', 'B'] },
+                headers: { type: 'object' },
+                vaultRef: str('Optional "vault:<id>" secret sent as Authorization for this actor (resolved per target host)'),
+                freshSession: { type: 'boolean' },
+              },
+              required: ['label'],
+              additionalProperties: false,
+            },
+          },
+          ownerActor: { type: 'string', enum: ['A', 'B', 'shared', 'public', 'unknown'], description: 'Default owner declaration for targets without their own' },
+          sensitivity: { type: 'string', enum: ['private', 'shared', 'public', 'unknown'], description: 'Default sensitivity declaration' },
+          maxTargets: { type: 'integer', description: 'Planned entries cap (default 12, max 20)' },
+          force: { type: 'boolean', description: 'Re-run even when fresh matrix cells exist' },
+        },
+        ['targets'],
+      ),
+      async ({ targets, actors, ownerActor, sensitivity, maxTargets, force }) => {
+        const runtime = huntRuntimeFor(userId, chatId, ctx);
+        const actorsFor = actors?.length ? async (url) => {
+          const resolved = [];
+          for (const actor of actors) {
+            const actorHeaders = { ...(actor.headers ?? {}) };
+            if (actor.vaultRef) {
+              const secret = await resolveVaultRef(userId, actor.vaultRef, hostOf(url));
+              actorHeaders.Authorization = secret.startsWith('Basic ') || secret.startsWith('Bearer ') || secret.startsWith('Token ') ? secret : `Bearer ${secret}`;
+            }
+            resolved.push({ label: actor.label, headers: actorHeaders, vaultRef: actor.vaultRef ?? null, freshSession: actor.freshSession === true });
+          }
+          return resolved;
+        } : null;
+        const out = await runBatchSweep(userId, chatId, {
+          targets, actorsFor, ownerActor, sensitivity, maxTargets, force,
+          assertScope: hopScope('GET'),
+          transport: singleHopTransport,
+          governor: runtime.governor,
+        });
+        return out;
+      },
+      { action: true },
+    ),
 
     tool(
       'authz_matrix',

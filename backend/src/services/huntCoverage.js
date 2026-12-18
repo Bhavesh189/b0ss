@@ -512,7 +512,7 @@ export function signalCategories(act) {
   const cats = new Set();
   if (['http_fetch', 'http_probe', 'browser_open', 'analyze_js', 'discover_params', 'discover_api'].includes(tool)) cats.add('baseline');
   if (SPECIALIZED_TOOLS.has(tool)) cats.add('specialized');
-  if (tool === 'differential_test') { cats.add('differential'); cats.add('auth'); }
+  if (tool === 'differential_test' || tool === 'differential_sweep') { cats.add('differential'); cats.add('auth'); }
   if (tool === 'business_logic') { cats.add('state'); cats.add('input'); cats.add('auth'); cats.add('auth-surface'); }
   if (params.length || bodyKeys.length || act?.bodyPresent) cats.add('input');
   if (headers.some((h) => !/^(user-agent|accept|accept-language|accept-encoding|content-type|content-length|host|connection)$/.test(h))) cats.add('header-mutation');
