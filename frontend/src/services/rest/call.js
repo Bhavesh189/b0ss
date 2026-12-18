@@ -139,12 +139,23 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let liveText = { finals: '', interim: '' }; // what it heard in the current turn
       let serverSttOn = Boolean(serverStt); // false after the server said its Whisper is unavailable
       const detector = createBargeInDetector();
+      // Per-turn timing (accepted design: har turn measure hoga). Endpoint =
+      // the turn frame leaving this device; first audio = first reply audio
+      // frame / device-voice start. Sent to the server log, no text content.
+      let turnSentAt = null;
+      const markFirstAudio = () => {
+        if (!turnSentAt) return;
+        const ms = Math.round(performance.now() - turnSentAt);
+        turnSentAt = null;
+        socket.send({ type: 'call_timing', endpointToFirstAudioMs: ms });
+      };
       const endOfTurn = createEndOfTurnDetector();
 
       // The user's finished turn (sentences joined until a short pause)
       const turns = createTurnBuffer({
         onTurn: (text) => {
           if (isLikelyEcho(text, spoken, Date.now())) return;
+          turnSentAt = performance.now();
           socket.send({ type: 'text', text, uid: newUid() });
         },
       });
@@ -168,6 +179,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
               return; // failed/interrupted line: never resurrect
             }
             if (isFirst && lineId !== lastAudioLineId) {
+              markFirstAudio();
               const { text, lineId: awaited } = awaitingAudio ?? {};
               awaitingAudio = null;
               lastAudioLineId = lineId;
@@ -312,7 +324,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         }
         const useModel = lang === 'en' && !userPickedVoice && pinnedDeviceMode === 'model'; // Kokoro is English-only: Hindi turns always use the browser voice
         (useModel ? modelVoice : voice).speak(say, lang, {
-          onStart: () => progress('start'),
+          onStart: () => { markFirstAudio(); progress('start'); },
           onBoundary: ({ charIndex, charLength, name }) => progress(name === 'sentence' ? 'sentence' : 'word', charIndex, charLength),
           // Kokoro too slow / failed and the browser voice took over: trip
           // the guard and unpin, so later lines go straight to the device
@@ -367,13 +379,18 @@ export function createCallApi(http, { voiceSocketUrl }) {
 
       /** The user talks over B0SS: silence it at once and listen. */
       function bargeIn() {
+        const detectedAt = performance.now();
         if (audioStream) { audioStream.session.abort(); audioStream = null; }
         if (speaking?.lineId) deadLineIds.add(speaking.lineId);
         if (!speaking) { socket.send({ type: 'barge_in' }); return; }
         player.stop();
         voice.stop();
         modelVoice.stop();
-        socket.send({ type: 'barge_in' });
+        // Measured stop latency (target: voice silent <=300 ms from the
+        // detector firing; the detector itself needs ~200 ms of clear
+        // speech first so a cough never stops B0SS).
+        socket.send({ type: 'barge_in', stopMs: Math.round(performance.now() - detectedAt) });
+        socket.send({ type: 'call_timing', bargeInStopMs: Math.round(performance.now() - detectedAt) });
         finishSpeaking(true);
         onEvent({ type: 'barge_in' });
       }
@@ -420,7 +437,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         modelStarting = true; // the engine can report "ready" more than once: one VAD only
         try {
           const started = await engine.startVad(micStream, {
-            silenceMs: 900, // was 1600: over a second of pure waiting after he stopped (2026-12-17 latency fix)
+            silenceMs: 700, // accepted design 2026-12-18: tez endpointing (500 long / 700 short); supersede keeps a cut thought
             onSpeechStart: () => {
               segmentStartAt = Date.now();
               if (!speaking && !muted) {
@@ -622,6 +639,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
           // The recorder's real format (Safari: audio/mp4, Chrome:
           // audio/webm;codecs=opus): the server must hand Whisper the
           // right container, not assume webm.
+          turnSentAt = performance.now();
           socket.send({ type: 'eot', uid, ...(rec.mimeType && { mimeType: rec.mimeType }), ...(live && { live, liveLang }) });
           if (!ended && recorder === rec) rec.start(AUDIO_CHUNK_MS);
         };

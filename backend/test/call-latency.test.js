@@ -75,8 +75,10 @@ test('splitSpokenChunks: first sentence alone, rest merged, line reassembles', (
 
 test('voiceToolsFor: ordinary talk skips the hunt tools, a hunt request keeps them', () => {
   const names = (text, opts) => voiceToolsFor(text, opts).map((t) => t.function.name);
-  assert.deepEqual(names('kya haal hai bhai'), ['end_call', 'mute_user']);
-  assert.deepEqual(names('mera naam kya hai'), ['end_call', 'mute_user']);
+  // account_action is ALWAYS offered (Bhavesh, 2026-12-18: full account
+  // access, "reset avtar" must work however spelled); hunt tools are not.
+  assert.deepEqual(names('kya haal hai bhai'), ['end_call', 'mute_user', 'account_action']);
+  assert.deepEqual(names('mera naam kya hai'), ['end_call', 'mute_user', 'account_action']);
   for (const ask of ['example.com hack kar de', 'is program ko scan karo', 'meri report ka status batao', 'HackerOne connect karna hai', 'login ke liye token chahiye', 'इस प्रोग्राम को स्कैन करो']) {
     assert.ok(names(ask).includes('start_hunt'), ask);
     assert.ok(names(ask).includes('request_vault_secret'), ask);

@@ -103,12 +103,13 @@ test('server STT: the level detector says when the user is talking (for the list
   assert.equal(d.isTalking(100), false);
   d.update(0.2, 300);
   assert.equal(d.isTalking(300), true);
-  // A 300 ms utterance gets a little extra room (adaptive endpointing:
-  // it may be a sentence starting), so the turn ends at ~1.2 s of silence.
-  d.update(0.0, 1400);
-  assert.equal(d.isTalking(1400), true, 'short utterance: still his turn at 1.1 s of silence');
-  d.update(0.0, 1600); // silence -> turn over
-  assert.equal(d.isTalking(1600), false);
+  // Accepted design (2026-12-18): a short utterance ends after 700 ms of
+  // silence (500 ms for a long one) — tez endpointing, supersede keeps a
+  // cut thought. 300 ms spoken, last loud at 300: still his turn at 900.
+  d.update(0.0, 900);
+  assert.equal(d.isTalking(900), true, 'short utterance: still his turn at 600 ms of silence');
+  d.update(0.0, 1100); // 800 ms silence -> turn over
+  assert.equal(d.isTalking(1100), false);
 });
 
 

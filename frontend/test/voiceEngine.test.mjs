@@ -50,14 +50,14 @@ test('words never get lost when the recogniser restarts without a final result',
   assert.deepEqual(sent, ['example dot com pe scan chala do bhai'], 'the unfinished tail is sent, not dropped');
 });
 
-test('server-STT end-of-turn: adaptive — long utterance ends ~0.65 s after he stops, short one gets more room', () => {
+test('server-STT end-of-turn: accepted design — long utterance ends 500 ms after he stops, short one 700 ms', () => {
   // Long utterance (>=1.8 s of speech): a finished thought, ends fast.
   const long = createEndOfTurnDetector();
   let t = 0;
   for (; t < 3000; t += 50) long.update(0.2, t); // talking 3 s
   let firedAt = null;
   for (; t < 3000 + 2000; t += 50) if (long.update(0.0, t)) { firedAt = t; break; }
-  assert.ok(firedAt !== null && firedAt - 2950 <= 750, `long turn fired at +${firedAt - 2950} ms of silence`);
+  assert.ok(firedAt !== null && firedAt - 2950 <= 550, `long turn fired at +${firedAt - 2950} ms of silence (500 target)`);
   // A mid-thought pause under the gap is still the same turn.
   const d = createEndOfTurnDetector();
   t = 0;
@@ -69,12 +69,12 @@ test('server-STT end-of-turn: adaptive — long utterance ends ~0.65 s after he 
   fired = false;
   for (t += 50; t < 1000 + 500 + 2000; t += 50) if (d.update(0.0, t)) { fired = true; break; }
   assert.equal(fired, true, 'and the turn ends after the real stop');
-  // Very short utterance ("haan…") may be a sentence starting: ~1 s room.
+  // Very short utterance ("haan…") may be a sentence starting: 700 ms room.
   const short = createEndOfTurnDetector();
   short.update(0.2, 0);
   short.update(0.2, 300);
-  assert.equal(short.update(0.0, 300 + 800), false, 'short turn not cut at 0.8 s');
-  assert.equal(short.update(0.0, 300 + 1050), true, 'short turn ends by ~1 s');
+  assert.equal(short.update(0.0, 300 + 600), false, 'short turn not cut at 0.6 s');
+  assert.equal(short.update(0.0, 300 + 750), true, 'short turn ends at ~700 ms');
 });
 
 test('recogniser language: Hindi and Hinglish listen in hi-IN, all languages mapped', () => {

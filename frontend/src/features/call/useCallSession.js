@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services';
-import { createLiveTypedTracker, createSpeechSync, appendLineText } from './speechSync';
+import { createLiveTypedTracker, createSpeechSync, appendLineText, fallbackShownChars } from './speechSync';
 import { loadOutputId, loadSpeakerOn, saveOutputId, saveSpeakerOn } from './callDevice';
 import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } from './liveTurn';
 
@@ -17,7 +17,14 @@ import { expireLiveTurn, LISTENING_TIMEOUT_MS, nextLiveTurn, SENT_TIMEOUT_MS } f
   phase: connecting | listening | thinking | speaking | ended | failed
 */
 // How long a reply waits for its voice before it types out on its own
-const HOLD_FOR_VOICE_MS = 800; // reply text types at once; never blank-wait for voice
+// Accepted flow (Bhavesh, 2026-12-18): the reply text must NOT appear before
+// the voice — it reveals word by word WITH the audio. The old 800 ms hold
+// typed the text out while TTS was still synthesizing (text first, voice
+// later — exactly what he rejected). Now the line stays held (quiet dots)
+// until speech actually starts; this timer is only a dead-voice backstop
+// (Edge synthesis can legitimately take seconds; a truly silent caption is
+// flagged `silent` by the server and types at once, see holdLine).
+const HOLD_FOR_VOICE_MS = 20000;
 /** One quick typewriter pass for a reply that was never spoken (2–3 s for a long one). */
 const typingPassMs = (text) => Math.min(3000, Math.max(600, String(text).length * 12));
 /**
@@ -111,7 +118,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
     // A held line whose voice never starts (speech failed): one typewriter pass, then final.
     // Captions of one spoken line (first sentence, then the rest) share a lineId:
     // they extend the same line — words already shown stay shown, nothing re-types.
-    const holdLine = (text, lineId = null) => {
+    const holdLine = (text, lineId = null, { silent = false } = {}) => {
       const now = performance.now();
       const current = speechRef.current;
       // A caption with no lineId (older server) continues the live line
@@ -125,6 +132,12 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         if (current.sync.done) current.sync.revive(now);
         current.sync.extendText(full);
         typedTrackerRef.current.note(full, lineId);
+        if (silent && current.held) {
+          // Held for a voice that the server now says is not coming.
+          clearTimeout(holdTimer.current);
+          updateSpeech({ ...current, text: full, done: false, ending: false, held: false, fallback: { at: performance.now(), ms: typingPassMs(full) }, tick: current.tick + 1 });
+          return;
+        }
         updateSpeech({ ...current, text: full, done: false, ending: false, tick: current.tick + 1 });
         return;
       }
@@ -132,6 +145,22 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
       // A new turn's caption ends the previous line's hold at once.
       if (current && current.ending) clearTimeout(endTimer.current);
       typedTrackerRef.current.note(text, lineId);
+      if (silent) {
+        // The server confirmed no audio will play for this line (fixed
+        // voice failed): caption-only, word-by-word pass at once instead
+        // of holding dots for a voice that is never coming.
+        clearTimeout(holdTimer.current);
+        updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: false, fallback: { at: now, ms: typingPassMs(text) } });
+        clearTimeout(endTimer.current);
+        endTimer.current = setTimeout(() => {
+          if (!isActive) return;
+          const cur = speechRef.current;
+          if (!cur || cur.lineId !== lineId || cur.done) return;
+          cur.sync.onEnd();
+          updateSpeech({ ...cur, done: true });
+        }, typingPassMs(text));
+        return;
+      }
       updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
       clearTimeout(holdTimer.current);
       holdTimer.current = setTimeout(() => {
@@ -161,7 +190,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         // B0SS's reply: its line is held (nothing shown yet) from the moment the
         // text arrives until the voice starts, so the full reply never flashes
         // up and then re-types. Words then appear only with the voice, once.
-        if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text, event.lineId ?? null);
+        if (event.role === 'assistant' && event.final !== false && event.text?.trim()) holdLine(event.text, event.lineId ?? null, { silent: Boolean(event.silent) });
         // The user's own words: one live bubble, faded while talking, solid once sent
         if (event.role === 'user') {
           const seq = nextSeq();
@@ -200,7 +229,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
             if (s.sync.done) s.sync.revive(now);
             if (s.fallback) {
               // The fallback pass already typed some words: keep them shown.
-              const shownChars = Math.min(s.text.length, Math.round((s.text.length * (now - s.fallback.at)) / s.fallback.ms));
+              const shownChars = fallbackShownChars(s.text, now - s.fallback.at, s.fallback.ms);
               s.sync.revealUpTo(shownChars, now);
             }
             s.sync.setProgressMs(event.progressMs ?? null);
@@ -231,7 +260,11 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
           if (!s) return;
           if (event.lineId && s.lineId && event.lineId !== s.lineId) return;
           if (!event.lineId && s.text !== event.text) return;
-          s.sync.onEnd(); // finished, failed or cut off: the whole line shows
+          // Finished: the whole line shows. Cut off (barge-in): freeze at
+          // the words actually spoken — the unspoken rest never dumps
+          // onto the screen (accepted flow, 2026-12-18).
+          if (event.interrupted) s.sync.onInterrupt();
+          else s.sync.onEnd();
           // The rest of this line may still be coming (the server speaks the
           // first sentence, then the rest): give it a moment before the line
           // leaves the screen, or it would vanish and come back again.

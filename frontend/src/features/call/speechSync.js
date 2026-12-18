@@ -26,7 +26,11 @@ const COMMA_PAUSE_MS = 180;
 const SENTENCE_PAUSE_MS = 380;
 // With word boundaries flowing, the estimate only covers gaps (slower than real)
 const WORD_MODE_SLACK = 1.6;
-export const NO_START_FALLBACK_MS = 3500;
+// Accepted flow (Bhavesh, 2026-12-18): text NEVER shows before the voice.
+// This is only the backstop for a device voice that never reports `start`
+// while it is in fact speaking — long, so it cannot type ahead of a slow
+// voice start. The normal path reveals from the real start/progress clock.
+export const NO_START_FALLBACK_MS = 6000;
 
 /** Every word of `text` as { start, end } character offsets. */
 export function wordSpans(text) {
@@ -91,6 +95,7 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
   let pendingSince = now; // when the current wait-for-voice began (no-start fallback)
   let heardBoundary = false;
   let done = false;
+  let frozen = false; // barge-in: reveal locked at the words actually spoken
   let shown = 0;
   let progressFn = typeof progressMs === 'function' ? progressMs : null;
 
@@ -100,6 +105,10 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
     if (anchor.mode === 'pending') return 0; // waiting for the voice to start
     const slack = anchor.mode === 'word' ? WORD_MODE_SLACK : 1;
     // Real audio position when the player reports it, else the wall clock.
+    // Position 0 = the first audio frame arrived but nothing is audible yet
+    // (decode/MSE start): reveal NOTHING until the clock actually moves, so
+    // the first word never precedes the first sound.
+    if (progressFn && progressFn() <= 0) return shown;
     const elapsed = progressFn ? Math.max(0, progressFn() - starts[anchor.word]) : Math.max(0, at - anchor.at);
     let word = anchor.word;
     while (word + 1 < spans.length && (starts[word + 1] - starts[anchor.word]) * slack <= elapsed) word += 1;
@@ -132,6 +141,7 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
     revive(at) {
       if (!done) return;
       done = false;
+      frozen = false;
       const word = spans.length ? wordAt(spans, Math.max(0, shown - 1)) : 0;
       if (progressFn) {
         // Server audio: the real playback clock drives the reveal, so the
@@ -192,6 +202,15 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
       shown = str.length;
     },
     /**
+     * Barge-in: the user cut this line off. Freeze the reveal at the words
+     * already shown — the unspoken rest must NOT dump onto the screen
+     * (it was never said). The saved copy still carries the full reply.
+     */
+    onInterrupt() {
+      done = true;
+      frozen = true; // shown stays where the voice had reached
+    },
+    /**
      * The line grew (the reply's first sentence, then the rest, same turn):
      * the new text must extend the old one, so every word span so far stays
      * valid and nothing already shown moves. Returns false otherwise.
@@ -209,6 +228,7 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
       progressFn = typeof fn === 'function' ? fn : null;
     },
     shownAt(at) {
+      if (frozen) return shown;
       if (done) return str.length;
       if (anchor.mode === 'pending') {
         // Wait for the voice's start event — but not forever: past the
@@ -223,6 +243,20 @@ export function createSpeechSync(text, { rate = 1, now = 0, progressMs = null, n
       return shown;
     },
   };
+}
+
+/**
+ * Characters to show in the caption-only fallback pass (voice failed, text
+ * types on its own): WORD by word, never partial words / character by
+ * character (Bhavesh, 2026-12-18). `elapsedMs` into a pass of `passMs`.
+ */
+export function fallbackShownChars(text, elapsedMs, passMs) {
+  const str = String(text ?? '');
+  const spans = wordSpans(str);
+  if (!spans.length) return str.length;
+  const frac = Math.min(1, Math.max(0, (Number(elapsedMs) || 0) / Math.max(1, Number(passMs) || 1)));
+  const words = Math.min(spans.length, Math.floor(frac * spans.length));
+  return words ? spans[words - 1].end : 0;
 }
 
 /**

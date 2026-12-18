@@ -103,3 +103,37 @@ export function isDuplicateTurn(previous, next) {
   }
   return false;
 }
+
+/**
+ * Per-turn call timing (accepted design, Bhavesh 2026-12-18: "har turn
+ * measure hoga"). Marks are ms timestamps; summary() returns each stage's
+ * offset from the endpoint (the user stopped talking / the turn frame
+ * arrived), so the log proves where the wait went — endpoint, STT, LLM
+ * first clause, TTS first byte, first audio sent — instead of guessing.
+ * No text content ever rides in a timing summary.
+ */
+export const TURN_TIMING_STAGES = ['endpoint', 'sttDone', 'llmStart', 'llmFirstClause', 'ttsFirstByte', 'firstAudioSent', 'bargeIn'];
+
+export function createTurnTiming(now = () => Date.now()) {
+  const marks = {};
+  return {
+    mark(stage, at = now()) {
+      if (TURN_TIMING_STAGES.includes(stage) && marks[stage] === undefined) marks[stage] = at;
+    },
+    has: (stage) => marks[stage] !== undefined,
+    /** { endpointMs: 0, sttMs, llmFirstClauseMs, ttsFirstByteMs, firstAudioMs, bargeInMs } — only stages reached. */
+    summary() {
+      const base = marks.endpoint ?? marks.llmStart ?? null;
+      if (base === null) return {};
+      const out = {};
+      const put = (key, stage) => { if (marks[stage] !== undefined) out[key] = Math.max(0, Math.round(marks[stage] - base)); };
+      put('sttMs', 'sttDone');
+      put('llmStartMs', 'llmStart');
+      put('llmFirstClauseMs', 'llmFirstClause');
+      put('ttsFirstByteMs', 'ttsFirstByte');
+      put('firstAudioMs', 'firstAudioSent');
+      put('bargeInMs', 'bargeIn');
+      return out;
+    },
+  };
+}

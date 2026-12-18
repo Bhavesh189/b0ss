@@ -195,7 +195,7 @@ export function createBargeInDetector({ minLevel = 0.04, ratio = 1.5, holdMs = 2
 }
 
 /** How long the user may pause before their turn counts as finished. */
-export const TURN_GAP_MS = 800; // Bhavesh 2026-12-17: replies felt very late; 1.4 s of pure waiting was the first slice. A mid-thought pause under this stays one turn, and if he does continue after it the newer turn supersedes the old reply server-side.
+export const TURN_GAP_MS = 700; // Accepted design (Bhavesh, 2026-12-18): tez endpointing 500 ms (long utterance) / 700 ms (short). A mid-thought pause under this stays one turn, and if he does continue after it the newer turn supersedes the old reply server-side, so a cut thought is never lost.
 
 /**
  * Joins the user's sentences until a quiet gap, then flushes them as one turn.
@@ -278,9 +278,9 @@ export function createEndOfTurnDetector({ minLevel = 0.035, silenceMs = TURN_GAP
   // well under the old flat 1.4 s.
   const requiredSilenceMs = () => {
     const spokeMs = speechStart === null || lastLoud === null ? 0 : lastLoud - speechStart;
-    if (spokeMs >= 1800) return Math.max(600, silenceMs - 150);
-    if (spokeMs < 700) return silenceMs + 200;
-    return silenceMs;
+    if (spokeMs >= 1800) return 500; // long utterance: a finished thought, answer fast
+    if (spokeMs < 700) return 700; // short ("haan…"): may be a sentence starting
+    return Math.min(silenceMs, 600);
   };
   return {
     update(level, now) {

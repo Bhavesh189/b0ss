@@ -91,7 +91,7 @@ test('progress clock: words follow the audio position, not the wall clock', () =
   let progress = 0;
   const sync = createSpeechSync(text, { now: 0, progressMs: () => progress });
   sync.onStart(0);
-  assert.equal(sync.shownAt(60000), 'Recon'.length, 'wall clock far ahead, audio still at 0: only the first word');
+  assert.equal(sync.shownAt(60000), 0, 'audio position 0 = nothing audible yet: no word before the first sound (accepted flow)');
   progress = 400; // 'is' starts at 310 ms
   assert.equal(sync.shownAt(60000), upTo('is'));
   progress = 800; // 'first' starts at 690 ms
@@ -296,12 +296,12 @@ test('no-caption-1 sequence: a short single-sentence reply types once (tracker +
 test('no-start fallback: waits for onStart, but a voice that never reports start still reveals', () => {
   const sync = createSpeechSync('Recon is the first look at a target.', { now: 0 });
   assert.equal(sync.shownAt(1000), 0, 'inside the no-start window: nothing shown before the voice');
-  assert.equal(sync.shownAt(3499), 0, 'still waiting just before the fallback');
-  assert.ok(sync.shownAt(4000) > 0, 'past the window the estimate reveals instead of sitting invisible');
+  assert.equal(sync.shownAt(5999), 0, 'still waiting just before the fallback (accepted flow: text never before voice)');
+  assert.ok(sync.shownAt(6500) > 0, 'past the window the estimate reveals instead of sitting invisible');
   // A late real start never moves the reveal backwards.
-  const shown = sync.shownAt(4000);
-  sync.onStart(4000);
-  assert.ok(sync.shownAt(4000) >= shown, 'late onStart keeps shown words');
+  const shown = sync.shownAt(6500);
+  sync.onStart(6500);
+  assert.ok(sync.shownAt(6500) >= shown, 'late onStart keeps shown words');
 });
 
 test('revive (device voice): the rest waits for its voice, then types on', () => {

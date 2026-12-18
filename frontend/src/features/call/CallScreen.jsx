@@ -35,6 +35,7 @@ import Waveform from './Waveform';
 import CallVoicePicker from './CallVoicePicker';
 import { liveLineOrder, showLiveTurn } from './liveTurn';
 import { splitCallLines } from './callLineVisibility';
+import { fallbackShownChars } from './speechSync';
 import { OutputPicker, ProximityShield, useCallDevice } from './CallDeviceControls';
 import './CallScreen.css';
 
@@ -513,7 +514,7 @@ function TypedLine({ speech, who }) {
       const now = performance.now();
       // Not spoken (voice failed): one quick typewriter pass
       const next = speech.fallback
-        ? Math.min(speech.text.length, Math.round((speech.text.length * (now - speech.fallback.at)) / speech.fallback.ms))
+        ? fallbackShownChars(speech.text, now - speech.fallback.at, speech.fallback.ms) // word by word, never characters
         : speech.sync.shownAt(now);
       setShown((current) => (current === next ? current : next));
       frame = requestAnimationFrame(tick);
