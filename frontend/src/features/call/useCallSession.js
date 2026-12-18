@@ -150,7 +150,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         // voice failed): caption-only, word-by-word pass at once instead
         // of holding dots for a voice that is never coming.
         clearTimeout(holdTimer.current);
-        updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: false, fallback: { at: now, ms: typingPassMs(text) } });
+        updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, wallAt: Date.now(), sync: createSpeechSync(text, { now }), tick: 0, done: false, held: false, fallback: { at: now, ms: typingPassMs(text) } });
         clearTimeout(endTimer.current);
         endTimer.current = setTimeout(() => {
           if (!isActive) return;
@@ -161,7 +161,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         }, typingPassMs(text));
         return;
       }
-      updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
+      updateSpeech({ text, lineId, seq: nextSeq(), startedAt: now, wallAt: Date.now(), sync: createSpeechSync(text, { now }), tick: 0, done: false, held: true });
       clearTimeout(holdTimer.current);
       holdTimer.current = setTimeout(() => {
         if (!isActive) return;
@@ -202,12 +202,17 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
         else if (event.text?.trim()) {
           setPartial(null);
           setTranscript((lines) => {
-            // One spoken line, one transcript line: a second caption for the
-            // same lineId extends the last line instead of adding another.
+            // One spoken line, one transcript line: a second caption for
+            // the same lineId extends that line IN PLACE, wherever it
+            // sits — if the user's next caption landed between the first
+            // sentence and the rest, the rest must not become a new line
+            // below the user's message (order + split reply).
             if (event.role === 'assistant' && event.lineId) {
-              const last = lines.at(-1);
-              if (last?.role === 'assistant' && last.lineId === event.lineId) {
-                return [...lines.slice(0, -1), { ...last, text: appendLineText(last.text, event.text) }];
+              const at = lines.findIndex((l) => l.role === 'assistant' && l.lineId === event.lineId);
+              if (at !== -1) {
+                const merged = appendLineText(lines[at].text, event.text);
+                if (merged === lines[at].text) return lines;
+                return lines.map((l, i) => (i === at ? { ...l, text: merged } : l));
               }
             }
             return [...lines.slice(-199), { id: `${Date.now()}-${lines.length}`, role: event.role, text: event.text, lineId: event.lineId ?? null, createdAt: new Date().toISOString() }];
@@ -241,7 +246,7 @@ export function useCallSession({ voiceId, chatId = null, language = 'en', ringId
             // its saved copy must never animate either.
             typedTrackerRef.current.note(event.text, startLineId);
             const startedAt = s && s.text === event.text && !s.done ? s.startedAt : now;
-            updateSpeech({ text: event.text, lineId: startLineId, seq: nextSeq(), startedAt, sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
+            updateSpeech({ text: event.text, lineId: startLineId, seq: nextSeq(), startedAt, wallAt: Date.now(), sync: createSpeechSync(event.text, { rate: event.rate ?? 1, now, progressMs: event.progressMs ?? null }), tick: (s?.tick ?? 0) + 1, done: false });
           }
         } else if (event.state === 'progress') {
           const s = speechRef.current;

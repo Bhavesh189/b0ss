@@ -3,6 +3,7 @@ import { tokenStore } from '../http/tokenStore';
 import { pulseSpeech } from '../../features/avatar/avatarStore';
 import { createBargeInDetector, createEndOfTurnDetector, createTurnBuffer, echoTrimSamples, estimateSpeechMs, isLikelyEcho, MIN_UTTERANCE_MS, readRecognitionResults, recognitionLang, scriptLanguage, stripEcho } from '../../features/call/turnTaking';
 import { createAudioPlayer } from '../../features/call/audioPlayer';
+import { createAudioLineTracker } from '../../features/call/audioLine';
 import { estimateWordStarts, wordSpans } from '../../features/call/speechSync';
 import { pickDeviceVoice } from '../../features/call/voiceChoice';
 import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
@@ -125,6 +126,8 @@ export function createCallApi(http, { voiceSocketUrl }) {
       let lastAudioLineId = null;
       let audioStream = null; // { lineId, session } streamed first chunk in flight
       const deadLineIds = new Set(); // barged-in lines: later parts never play again // the line whose part 0 started speaking last (a later part 0 for it is a continuation, not a new line)
+      const audioLine = createAudioLineTracker(); // a line ends only on server audio_end + queue drain, never on a part's last flag
+      const lineTexts = new Map(); // lineId -> latest caption text (restart speaking if a part arrives after a premature finish)
       const spokenLineTexts = new Map(); // lineId -> caption texts already spoken by the device voice: a re-sent caption never speaks twice, but the rest of a line (a different caption, same lineId) still speaks
       const deviceLineChars = new Map(); // lineId -> chars of the line already handed to the device voice (boundary offset for the rest)
       const deviceSpeechQueue = []; // rest-of-line device speech waiting for the first chunk to finish (pipelined captions arrive while it plays)
@@ -166,12 +169,13 @@ export function createCallApi(http, { voiceSocketUrl }) {
       const socket = openSocket(url.toString(), {
         onMessage(message) {
           if (message.type === 'audio') {
-            // A reply can come in parts (first sentence first, then the rest):
-            // only the first part 0 of a line starts it — the rest's part 0
-            // is a continuation of the same line, not a new one. Only the
-            // last part ends it.
+            // A reply can come in parts (first sentence first, then the
+            // rest). Parts NEVER end the line: only the server's
+            // audio_end (after every part) + a drained queue does
+            // (audioLine.js). The old part-level `last` finished the
+            // line while the rest was still synthesizing, and the rest
+            // was dropped unspoken.
             const isFirst = !(message.part > 0);
-            const isLast = message.last !== false;
             const lineId = message.lineId ?? null;
             if (isFirst && lineId !== audioFailedLineId) {
               audioFailed = false; // a new line: its audio is tried again
@@ -181,14 +185,19 @@ export function createCallApi(http, { voiceSocketUrl }) {
               if (audioStream?.lineId === lineId) { audioStream.session.abort(); audioStream = null; }
               return; // failed/interrupted line: never resurrect
             }
-            if (isFirst && lineId !== lastAudioLineId) {
+            const part = audioLine.onPart(lineId);
+            if (part === 'ignore') return;
+            if (part === 'start' || !speaking) {
+              // New line, or a continuation arriving after a premature
+              // finish: (re)start speaking so barge-in, the typewriter
+              // and the playback ack all track this audio.
               markFirstAudio();
               const { text, lineId: awaited } = awaitingAudio ?? {};
               awaitingAudio = null;
               lastAudioLineId = lineId;
-              startSpeaking(text ?? '', 'audio', awaited ?? lineId);
-              // Server audio has no word events: the typewriter estimates from now
-              onEvent({ type: 'speech', state: 'progress', text: text ?? '', boundary: 'start', charIndex: 0, charLength: 0, lineId: awaited ?? lineId });
+              const lineText = text ?? lineTexts.get(lineId) ?? '';
+              startSpeaking(lineText, 'audio', awaited ?? lineId);
+              onEvent({ type: 'speech', state: 'progress', text: lineText, boundary: 'start', charIndex: 0, charLength: 0, lineId: awaited ?? lineId });
             }
             if (message.stream) {
               // Streamed first chunk: bytes play as they arrive (MSE) or
@@ -200,21 +209,20 @@ export function createCallApi(http, { voiceSocketUrl }) {
               if (message.streamEnd) {
                 audioStream.session.end();
                 audioStream = null;
-                if (isLast) endAudioLineWhenPlayed();
               }
               return;
             }
             player.enqueue(message.data, message.mimeType, lineId);
-            if (isLast) endAudioLineWhenPlayed();
           } else if (message.type === 'audio_end') {
-            if (audioStream) { audioStream.session.end(); audioStream = null; }
-            endAudioLineWhenPlayed();
+            if (audioStream && (!message.lineId || audioStream.lineId === message.lineId)) { audioStream.session.end(); audioStream = null; }
+            if (audioLine.onAudioEnd(message.lineId ?? null)) endAudioLineWhenPlayed(message.lineId ?? null);
           } else if (message.type === 'stt_fallback') {
             // The server's Whisper is down or out of free requests: listen on the device,
             // in the language the server last heard - never silently back to English.
             if (message.lang) setHeardLanguage(message.lang);
             useDeviceListening();
           } else if (message.type === 'caption' && message.role === 'assistant' && message.final !== false) {
+            if (message.lineId && message.text) lineTexts.set(message.lineId, message.text);
             onEvent(message);
             if (message.speak) {
               // One line, one voice: a re-sent caption never speaks twice.
@@ -268,9 +276,21 @@ export function createCallApi(http, { voiceSocketUrl }) {
       });
       socket.send({ type: 'auth', token: tokenStore.get(), caps: ['playback', 'eot'] });
 
-      function endAudioLineWhenPlayed() {
-        const text = speaking?.text ?? '';
-        player.whenIdle(estimateSpeechMs(text) * 3 + 5000).then(() => speaking?.kind === 'audio' && finishSpeaking(false));
+      function endAudioLineWhenPlayed(lineId = null) {
+        const text = speaking?.text ?? lineTexts.get(lineId) ?? '';
+        const deadline = Date.now() + Math.min(estimateSpeechMs(text) * 3 + 30000, 180000);
+        const check = () => {
+          // Only finish if this line is still the speaking one, the
+          // queue really drained, and the server closed the line (a
+          // late part reopens it in the tracker, so a drained queue
+          // alone never ends a line). A whenIdle timeout is not a
+          // drain: re-arm instead of finishing mid-audio.
+          if (speaking?.kind !== 'audio' || (lineId && speaking.lineId !== lineId)) return;
+          if (!player.isIdle() && Date.now() < deadline) { player.whenIdle(30000).then(check); return; }
+          if (!player.isIdle()) player.stop(); // stuck stream past deadline: never sit in "speaking" forever
+          if (audioLine.canFinish(lineId)) finishSpeaking(false);
+        };
+        player.whenIdle(Math.min(estimateSpeechMs(text) * 3 + 30000, 180000)).then(check);
       }
 
       /**
@@ -371,6 +391,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         if (line) line.endsAt = Date.now();
         const { text, lineId } = speaking;
         speaking = null;
+        audioLine.finished(lineId);
         lastSpokeEndedAt = Date.now();
         onEvent({ type: 'speech', state: 'end', text, interrupted, lineId });
         socket.send({ type: 'playback', state: 'end' });
@@ -384,7 +405,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
       function bargeIn() {
         const detectedAt = performance.now();
         if (audioStream) { audioStream.session.abort(); audioStream = null; }
-        if (speaking?.lineId) deadLineIds.add(speaking.lineId);
+        if (speaking?.lineId) { deadLineIds.add(speaking.lineId); audioLine.kill(speaking.lineId); }
         if (!speaking) { socket.send({ type: 'barge_in' }); return; }
         player.stop();
         voice.stop();

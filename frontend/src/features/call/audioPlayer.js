@@ -160,6 +160,10 @@ export function createAudioPlayer({ AudioImpl = globalThis.Audio, onPlayFailed, 
   };
 
   return {
+    /** True when nothing is playing or queued right now. */
+    isIdle() {
+      return !current && queue.length === 0;
+    },
     /** Resolves once everything queued has played (or after timeoutMs). */
     whenIdle(timeoutMs = 5000) {
       if (!current && !queue.length) return Promise.resolve();

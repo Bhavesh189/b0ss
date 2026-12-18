@@ -72,6 +72,20 @@ export function visibleCallLines(lines, current) {
 export function splitCallLines(lines, current) {
   const list = Array.isArray(lines) ? lines : [];
   const hide = currentLineCopyIndex(list, current);
-  if (hide === -1) return { before: list, after: [] };
-  return { before: list.slice(0, hide), after: list.slice(hide + 1) };
+  if (hide !== -1) return { before: list.slice(0, hide), after: list.slice(hide + 1) };
+  // No saved copy yet (the reply is still being made/spoken and saves
+  // only once its audio is sent): the live line's wall-clock start is
+  // its slot. A user message saved after that moment is the NEXT turn
+  // and goes below the live line — rendering it above was Bhavesh's
+  // "mera message uske message ke upar send ho raha hai" (2026-12-18),
+  // which happened exactly while a long reply's rest was still coming.
+  const wallAt = Number(current?.wallAt);
+  if (Number.isFinite(wallAt) && wallAt > 0) {
+    const at = list.findIndex((m) => {
+      const t = Date.parse(m?.createdAt ?? '');
+      return m?.role === 'user' && Number.isFinite(t) && t > wallAt;
+    });
+    if (at !== -1) return { before: list.slice(0, at), after: list.slice(at) };
+  }
+  return { before: list, after: [] };
 }

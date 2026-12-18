@@ -1190,7 +1190,7 @@ export function attachVoiceServer(httpServer) {
      * client types one reply as one line (the first sentence and the rest
      * arrive as two captions for the same turn) and never re-types it.
      */
-    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null, onSent = null, onFirstAudio = null } = {}) {
+    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null, onSent = null, onFirstAudio = null, finalPart = true } = {}) {
       const stale = () => isStale?.() ?? false;
       // onSent(sent) fires once, as soon as the first frame is out (or it is
       // known none will be): the caller can then synthesize the rest of the
@@ -1265,8 +1265,16 @@ export function attachVoiceServer(httpServer) {
             let resolve; const promise = new Promise((r) => { resolve = r; });
             return { promise, resolve };
           });
+          // Rest synthesis must not grab the single Edge slot before the
+          // first chunk (priority only orders the QUEUE; a rest worker
+          // that starts first already holds the slot, so first audio
+          // waited behind the rest of the line). Gate rest workers until
+          // the first chunk's first byte is out (or it failed).
+          let openRestGate;
+          const restGate = new Promise((r) => { openRestGate = r; });
           let restNext = 0;
           const restWorkers = Array.from({ length: Math.min(1, restChunks.length) }, async () => {
+            await restGate;
             while (restNext < restChunks.length) {
               const i = restNext; restNext += 1;
               const t0 = Date.now();
@@ -1317,16 +1325,24 @@ export function attachVoiceServer(httpServer) {
                 expectPlayback = true;
                 send({ type: 'caption', role: 'assistant', text, final: true, lineId: lineUid }); // confirms the pending caption
                 notifySent();
+                openRestGate(); // first audio is out: rest may synthesize behind playback
               }
               audioBytesSent += chunk.length;
               send({ type: 'audio', stream: true, seq: streamSeq, data: chunk.toString('base64'), mimeType: 'audio/mpeg', part: 0, last: false, lineId: lineUid });
               streamSeq += 1;
             },
           });
+          openRestGate(); // first chunk failed or finished: rest proceeds either way
           // No second retry round: hedge + circuit breaker bound the wait;
           // a silent caption after ~8 s beats 22 s of dead air.
           if (audio && streamStarted) {
-            send({ type: 'audio', stream: true, streamEnd: true, seq: streamSeq, data: '', mimeType: 'audio/mpeg', part: 0, last: !restChunks.length, lineId: lineUid });
+            // last:false always: a part ending is NOT the line ending.
+            // The line ends only with audio_end (finalPart), after every
+            // part is sent — the old last:true on the first sentence made
+            // the client declare playback finished while the rest was
+            // still synthesizing, and the rest was then dropped as stale
+            // when the user spoke into the silence (2026-12-18).
+            send({ type: 'audio', stream: true, streamEnd: true, seq: streamSeq, data: '', mimeType: 'audio/mpeg', part: 0, last: false, lineId: lineUid });
             ttsPath = { provider: 'edge', voice: audio.voice || edge };
             if (stale()) return bail();
             // The rest, sentence by sentence, each sent as soon as it is
@@ -1334,15 +1350,18 @@ export function attachVoiceServer(httpServer) {
             // chunk N, so a long reply has no silent gap mid-line. Every
             // chunk keeps the voice that spoke the first one.
             for (let i = 0; i < restChunks.length; i += 1) {
-              const more = await restAudio[i].promise; // already synthesizing since before chunk 1 landed
+              const more = await restAudio[i].promise; // synthesizing behind chunk 1's playback
               if (more) audioBytesSent += more.buffer.length;
-              // A chunk failed (or a newer turn took over): close the line
-              // so the client stops waiting for audio that will not come.
-              if (!more || stale()) {
-                send({ type: 'audio_end', lineId: lineUid });
-                break;
+              if (stale()) break; // barged in / superseded: the user owns the floor now
+              // One chunk failing must not silence the rest of the line
+              // (Bhavesh: "chhota sa part bolke band ho jata hai"): skip
+              // only that chunk, keep speaking the remaining sentences.
+              // The full caption is already on screen.
+              if (!more) {
+                logger.warn({ callId, part: i + 1, parts: restChunks.length + 1 }, 'call tts rest chunk failed; continuing line');
+                continue;
               }
-              send({ type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: i + 1, last: i === restChunks.length - 1, lineId: lineUid });
+              send({ type: 'audio', data: more.buffer.toString('base64'), mimeType: more.mimeType, part: i + 1, last: false, lineId: lineUid });
             }
           }
         } else if (!groqSpoke && v && !v.startsWith('device:') && say) {
@@ -1400,6 +1419,11 @@ export function attachVoiceServer(httpServer) {
       // live probe greps the api log for the groq-tts path.
       if (ttsPath) logger.info({ provider: ttsPath.provider, voice: ttsPath.voice, callId }, 'call tts path');
       notifySent();
+      // Line-complete signal: every part of this line has been sent (or
+      // will never come). Only now may the client finish the line once
+      // its queue drains. A non-final part (streamed first sentence)
+      // sends nothing here — the rest speak() closes the line.
+      if (finalPart) send({ type: 'audio_end', lineId: lineUid });
       // Nothing will play (fixed server voice failed, caption shown
       // silently): do not sit out the playback safety timeout
       // (estimate*2+4s of dead air before listening again).
@@ -1417,7 +1441,11 @@ export function attachVoiceServer(httpServer) {
           speaking = { waiters, done: (out) => [...waiters].forEach((finish) => finish(out)) };
         }
         const { waiters } = speaking;
-        const timer = setTimeout(() => finish({ interrupted: false }), estimateSpeechMs(text) * 2 + 4000);
+        // Generous: synthesis of the rest can legitimately take seconds
+        // behind playback; timing out early flipped the call back to
+        // listening mid-line and the user's next words made the rest
+        // "stale" and dropped it. Barge-in / socket close resolve sooner.
+        const timer = setTimeout(() => finish({ interrupted: false }), Math.min(estimateSpeechMs(text) * 3 + 30_000, 180_000));
         function finish(out = { interrupted: false }) {
           clearTimeout(timer);
           waiters.delete(finish);
@@ -1747,7 +1775,7 @@ export function attachVoiceServer(httpServer) {
           if (!preSpeak && !isStale()) {
             firstSentence = sentence;
             preSentPromise = new Promise((resolve) => {
-              preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio });
+              preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio, finalPart: false });
               preSpeak.catch(() => resolve(false)); // a failed speak must never hang the turn
             });
           }
@@ -1779,6 +1807,7 @@ export function attachVoiceServer(httpServer) {
         // exists before the saved copy arrives, so a short goodbye never
         // types once in the bubble and again as the live line.
         const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
+        if (pre && !rest) send({ type: 'audio_end', lineId });
         await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply, lineId });
         await userSaved;
         await saveToChat('assistant', reply, { lineId });
@@ -1796,6 +1825,7 @@ export function attachVoiceServer(httpServer) {
       // Its synthesis overlaps the first chunk's playback (the client
       // queues the audio), and the saves below overlap both.
       const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
+      if (!rest && preSpeak) send({ type: 'audio_end', lineId }); // first part was the whole line: close it
       let restSpeak = null;
       const restSent = rest
         ? await new Promise((resolve) => {

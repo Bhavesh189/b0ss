@@ -339,7 +339,7 @@ function ActiveCall({ voiceId, language, assistantName, navigate, chatId, ringId
   );
 }
 
-const typingLine = (call) => (call.speech && !call.speech.done ? { text: call.speech.text, lineId: call.speech.lineId ?? null } : null);
+const typingLine = (call) => (call.speech && !call.speech.done ? { text: call.speech.text, lineId: call.speech.lineId ?? null, wallAt: call.speech.wallAt ?? null } : null);
 
 /** The running hunt, live (same messages as the hunt screen), plus what is being said now. */
 function HuntOnCall({ chatId, call, assistantName }) {
