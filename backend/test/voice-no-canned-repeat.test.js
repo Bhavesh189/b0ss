@@ -105,7 +105,7 @@ test('model returns nothing twice: rotating natural line in his language, never 
     assert.doesNotMatch(b.reply, /say that again/i);
     assert.notEqual(a.reply, b.reply, 'fallback rotates, never the same line twice');
     assert.match(a.reply, /bhai/);
-    assert.equal(requests.length, 4, 'exactly one retry per turn');
+    assert.equal(requests.length, 6, 'exactly two retries per turn before canned fallback');
   });
 });
 
@@ -125,9 +125,10 @@ test('streaming turn: empty stream retries and first sentence is spoken from the
     const spoken = [];
     const out = await voiceReply({ text: 'bhai sun raha hai kya', history: [], onSentence: (s) => spoken.push(s) });
     assert.match(out.reply, /Main yahin hoon/);
-    // First chunk is ~3 s of speech, not the 0.7 s opener alone
-    // (2026-12-18: a tiny first chunk guaranteed a mid-line stop).
-    assert.deepEqual(spoken, ['Haan bhai. Main yahin hoon, bolo kya scene hai,']);
+    // First chunk is ~2 s of speech, not the 0.7 s opener alone, and
+    // it fires earlier than the old 56-char gate (first-audio latency).
+    assert.deepEqual(spoken, ['Haan bhai. Main yahin hoon,']);
+    assert.equal(out.spokenPrefix, 'Haan bhai. Main yahin hoon,');
   });
 });
 

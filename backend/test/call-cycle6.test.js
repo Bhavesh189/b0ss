@@ -66,6 +66,7 @@ const t = await setup({ startWorker: false });
 const { request, auth, signupAdmin, base } = t;
 const { config } = await import('../src/config/env.js');
 const R = await import('../src/services/ringing.js');
+const { resetEdgeCircuit } = await import('../src/services/edgeVoice.js');
 const { User } = await import('../src/db/models/account.js');
 let user;
 let chatId;
@@ -84,6 +85,7 @@ const captions = (frames) => frames.filter((f) => f.type === 'caption' && f.role
 const realAsked = () => asked.filter((a) => a.text !== 'Hi.'); // drop warm-ups
 
 async function openCall({ ringId = null, autoAck = true } = {}) {
+  resetEdgeCircuit(); // circuit state must not leak between tests
   const call = await request.post('/v1/calls').set(auth(user.token)).send({ voiceId: null, chatId, ...(ringId && { ringId }) });
   assert.equal(call.status, 201, JSON.stringify(call.body));
   const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);

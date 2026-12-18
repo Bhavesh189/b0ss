@@ -127,7 +127,7 @@ export async function synthPartWithRetry(synth, chunk, i, { startedAt = Date.now
     // (previous part's playback covers the wait).
     if (elapsed >= 4000 && i === 0) return null;
     if (elapsed >= 4000 && attempt >= 1) return null;
-    if (attempt < maxAttempts - 1) await wait(elapsed < 4000 ? 0 : 600);
+    if (attempt < maxAttempts - 1) await wait(elapsed < 4000 ? 700 : 1500); // cooldown: instant retry deepens IP throttling
   }
   return null;
 }

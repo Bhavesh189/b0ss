@@ -11,7 +11,7 @@
  */
 import { sttConfigured, transcribeAudio, serverTtsConfigured, serverSpeech, languageFromLive, pickFinalText, promptLanguageFromLive, isPhantomTranscript } from './stt.js';
 import { speakable, pronounce } from './speakable.js';
-import { edgeConfigured, edgeSpeech, edgeVoiceFor, edgeRecentlyOk, edgeQueueBusy, EDGE_VOICE_PREFIX } from './edgeVoice.js';
+import { edgeConfigured, edgeSpeech, edgeVoiceFor, EDGE_VOICE_PREFIX } from './edgeVoice.js';
 import { WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
@@ -325,10 +325,6 @@ export async function createCall(userId, { voiceId = null, chatId = null, ringId
   }
   const callId = id('call');
   const now = new Date().toISOString();
-  // Wake the voice up while the call connects: the first request after a quiet
-  // spell is slow (3.1 s measured), which used to push B0SS's first reply onto
-  // the browser voice. Fire and forget; nothing is played or kept.
-  warmEdgeVoice();
   // Answering B0SS's incoming call: this call is in that hunt and B0SS speaks first
   let opening = null;
   if (ringId) {
@@ -355,32 +351,15 @@ export function preemptWarmEdgeVoice() {
 export function resetWarmEdgeVoice() {
   lastWarmAt = 0;
 }
-/**
- * One tiny synthesis keeps the edge-tts connection warm. At call start the
- * gap is 2 minutes; while a call is running, a reply warms it again (short
- * gap) so the real first sentence lands on a warm connection - every /speak
- * opens a fresh connection to Microsoft, so a single warm-up at call start
- * does not cover replies minutes later (live call, 2026-12-07: cold first
- * byte 4.7 s, 8 aborted streams in 10 minutes).
- */
-export function warmEdgeVoice({ minGapMs = 120_000 } = {}) {
-  // A warm-up is a real connection to Microsoft: firing one while the user
-  // talks / the model thinks used to run BESIDE the reply's own synthesis,
-  // and parallel connections from this IP get throttled (1006 after
-  // ~11.5 s, measured on Oracle 2026-12-18) — the warm-up caused the very
-  // cold-start silence it meant to prevent. Only warm when idle and when
-  // no synthesis succeeded recently.
-  if (!edgeConfigured() || Date.now() - lastWarmAt < minGapMs) return;
-  if (edgeQueueBusy() || edgeRecentlyOk(45_000)) return;
-  const stamp = Date.now();
-  lastWarmAt = stamp;
-  // A failed warm-up must not block the next one for the whole gap: the
-  // connection is still cold, so the next user_speaking / reply retries
-  // at once instead of paying the cold first byte on the real sentence.
-  warmController = new AbortController();
-  edgeSpeech('Hi.', { timeoutMs: 10000, priority: 2, scope: 'warmup', deadlineMs: 2500, signal: warmController.signal })
-    .then((audio) => { if (!audio && lastWarmAt === stamp) lastWarmAt = 0; })
-    .catch(() => { if (lastWarmAt === stamp) lastWarmAt = 0; });
+export function warmEdgeVoice() {
+  // NO warm-up synthesis any more (2026-12-18 evening live call: silent
+  // first line, first audio 5.0 s / 9.2 s, 6.3 s mid-line gap, Edge 1006
+  // failures at 20:19-20:20 IST). A warm-up is a real extra connection
+  // to Microsoft from this one IP; aborting it API-side did not kill the
+  // sidecar's upstream connection, so warm-up/hedge orphans ran parallel
+  // to the real synthesis and deepened the throttling they meant to
+  // prevent. The only connections now are real spoken parts, one at a
+  // time (ttsQueue + sidecar single-flight).
 }
 
 export async function endCall(userId, callId) {
@@ -458,17 +437,38 @@ export function firstSpeakableChunk(seen) {
   // well under a second) until the chunk is ~3 s of speech; a reply that
   // really is only the opener is spoken whole when generation ends.
   const sentence = /^(.{6,80}?[.!?।]["')\]]?)\s/u.exec(text);
-  if (sentence && sentence[1].length >= 20) return sentence[1];
-  const clause = /^(.{30,80}?[,;:—])\s/u.exec(text);
-  if (clause && clause[1].split(/\s+/).length >= 5) return clause[1];
-  if (text.length >= 56) {
+  if (sentence && sentence[1].length >= 14) return sentence[1];
+  const clause = /^(.{24,80}?[,;:—])\s/u.exec(text);
+  if (clause && clause[1].split(/\s+/).length >= 4) return clause[1];
+  if (text.length >= 44) {
     // Short opener + more words, or a long unpunctuated run: cut at a
     // sentence/clause boundary inside the window, else a word boundary.
-    const window = text.slice(0, 72);
+    const window = text.slice(0, 60);
     const boundary = Math.max(window.lastIndexOf('. '), window.lastIndexOf('। '), window.lastIndexOf(', '));
-    if (boundary >= 36) return text.slice(0, boundary + 1).trim();
-    const cut = text.lastIndexOf(' ', 56);
-    if (cut >= 36) return text.slice(0, cut);
+    if (boundary >= 28) return text.slice(0, boundary + 1).trim();
+    const cut = text.lastIndexOf(' ', 44);
+    if (cut >= 28) return text.slice(0, cut);
+  }
+  return null;
+}
+
+/**
+ * Subsequent streaming chunks: a finished sentence/clause once enough
+ * words exist that its synthesis can overlap the previous chunk's
+ * playback. Emitting sentence-by-sentence while the model still writes
+ * (instead of first-chunk + rest-after-generation) is what closes the
+ * mid-line gap: rest synthesis no longer starts only after the whole
+ * reply exists.
+ */
+export function nextSpeakableChunk(seen) {
+  const text = String(seen ?? '');
+  const sentence = /^(.{20,200}?[.!?।]["')\]]?)\s/u.exec(text);
+  if (sentence) return sentence[1];
+  const clause = /^(.{40,200}?[,;:—])\s/u.exec(text);
+  if (clause && clause[1].split(/\s+/).length >= 6) return clause[1];
+  if (text.length >= 110) {
+    const cut = text.lastIndexOf(' ', 90);
+    if (cut >= 50) return text.slice(0, cut);
   }
   return null;
 }
@@ -586,16 +586,28 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       reasoningEffort: 'minimal',
     };
     let firstSentence = null;
-    let seen = '';
+    let spokenPrefix = ''; // exact reply prefix already handed to TTS
     const attempt = async (attemptOpts) => {
       if (!onSentence) return chatCompletions({ ...attemptOpts, stream: false });
+      // Per-attempt stream state: a retry must not append to the failed
+      // attempt's partial text (that garbled the chunk boundaries).
+      let seen = '';
+      let emitted = 0;
       const onDelta = (delta) => {
-        if (firstSentence) return;
         seen += delta;
-        const chunk = firstSpeakableChunk(seen);
-        if (chunk) {
-          firstSentence = chunk;
-          onSentence(firstSentence);
+        // Sentence pipeline: every finished chunk goes to TTS while the
+        // model keeps writing — synthesis overlaps generation AND the
+        // previous chunk's playback, instead of rest-synthesis starting
+        // only after the whole reply exists (6.3 s gap live 20:19 IST).
+        for (;;) {
+          const restText = seen.slice(emitted);
+          const chunk = emitted === 0 ? firstSpeakableChunk(restText) : nextSpeakableChunk(restText);
+          if (!chunk) break;
+          const at = restText.indexOf(chunk);
+          emitted += at + chunk.length;
+          spokenPrefix = seen.slice(0, emitted).trim();
+          firstSentence ??= chunk;
+          onSentence(chunk);
         }
       };
       try {
@@ -667,15 +679,23 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       // Streamed like the main reply: the first clause is spoken while the
       // rest is still being written (no serial wait after the tool ran).
       let followSeen = '';
+      let followEmitted = 0;
       const follow = await chatCompletions({
         ...(userId && { meter: { userId, kind: 'voice', free } }),
         model: pickModel('fast'), temperature: 0.4, maxTokens: 800, reasoningEffort: 'minimal',
         stream: Boolean(onSentence),
         onDelta: onSentence ? (delta) => {
-          if (firstSentence) return;
           followSeen += delta;
-          const chunk = firstSpeakableChunk(followSeen);
-          if (chunk) { firstSentence = chunk; onSentence(chunk); }
+          for (;;) {
+            const restText = followSeen.slice(followEmitted);
+            const chunk = followEmitted === 0 && !firstSentence
+              ? firstSpeakableChunk(restText)
+              : nextSpeakableChunk(restText) ?? (followEmitted === 0 ? firstSpeakableChunk(restText) : null);
+            if (!chunk) break;
+            followEmitted += restText.indexOf(chunk) + chunk.length;
+            firstSentence ??= chunk;
+            onSentence(chunk);
+          }
         } : undefined,
         messages: [
           ...messages,
@@ -684,7 +704,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       }).catch(() => null);
       const said = String(follow?.content ?? '').trim()
         || result.done || result.error || (result.ok ? 'Ho gaya bhai.' : 'Ye abhi nahi ho paaya bhai.');
-      return { reply: said.slice(0, 600), action: null, accountAction: { action: args.action, ok: result.ok } };
+      return { reply: said.slice(0, 600), action: null, accountAction: { action: args.action, ok: result.ok }, spokenPrefix: followSeen.slice(0, followEmitted).trim() };
     }
     if (call && userId && (call.name === 'request_platform_connect' || call.name === 'request_vault_secret')) {
       if (stale()) return { reply: firstSentence ?? '', action: null, stale: true };
@@ -696,7 +716,7 @@ export async function voiceReply({ history = [], text, lang = null, userId = nul
       }
       if (out?.alreadyConnected) return { reply: res.content?.trim() || 'That platform is already linked.', action: null };
     }
-    return { reply: String(res.content ?? '').trim() || voiceFallbackLine(language.code, history.length), action: null };
+    return { reply: String(res.content ?? '').trim() || voiceFallbackLine(language.code, history.length), action: null, spokenPrefix };
   } catch (err) {
     if (err.code === 'budget_exceeded') return { reply: err.message, action: null };
     logger.debug({ err: err.message }, 'call reply failed');
@@ -1178,9 +1198,6 @@ export function attachVoiceServer(httpServer) {
       }
       if (msg.type === 'user_speaking') {
         // Speech in progress (not finished yet): it is not silence.
-        // Warm the voice NOW, while the user is still talking, so the
-        // reply lands on a warm connection (gap-throttled).
-        warmEdgeVoice({ minGapMs: 3_000 });
         idle?.userSpoke();
         if (!busy && !speaking) idle?.pause();
         return;
@@ -1271,7 +1288,7 @@ export function attachVoiceServer(httpServer) {
      * client types one reply as one line (the first sentence and the rest
      * arrive as two captions for the same turn) and never re-types it.
      */
-    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null, onSent = null, onFirstAudio = null, finalPart = true, turn = null, silentOnly = false, continuationOfSpoken = false } = {}) {
+    async function speak(text, { langCode = lang.code, isStale = null, lineId = null, voiceId: turnVoiceId = null, onSent = null, onFirstAudio = null, finalPart = true, turn = null, silentOnly = false, continuationOfSpoken = false, lineGate = null } = {}) {
       const stale = () => isStale?.() ?? false;
       let sent = false; // any confirmed caption or audio frame went out
       let sentNotified = false;
@@ -1341,24 +1358,17 @@ export function attachVoiceServer(httpServer) {
           // previous part covers it), first part bounded by a 12 s
           // first-audio deadline so a throttled provider captions
           // honestly instead of 21 s of dead air.
+          // NO hedge: aborting a slow attempt API-side did not kill the
+          // sidecar's upstream connection, so the "replacement" ran
+          // parallel to the orphan from this one IP and deepened Edge
+          // throttling (1006s + silent line, live 20:19 IST). One real
+          // connection at a time; retries are sequential with backoff
+          // (voiceLine.js) and the sidecar itself is single-flight.
           const synthPart = (chunk, i) => synthPartWithRetry(async (c, attempt, attemptSignal) => {
-            if (i === 0 && attempt === 0 && provider.synthesizeHedged) {
-              const buffers = [];
-              const out = await provider.synthesizeHedged(c, {
-                voice: serverVoice, lang: langCode,
-                // Hedge at 6 s replaces a throttled connection with a
-                // fresh same-voice one; attemptSignal (12 s first-audio
-                // deadline) bounds the whole thing — never 23 s again.
-                timeoutMs: 7000,
-                callState: callEdgeState, hedgeDelaysMs: [0, 6000],
-                signal: attemptSignal, scope: callId, generation,
-                onChunk: (b) => buffers.push(Buffer.from(b)),
-              }).catch(() => null);
-              return out && buffers.length ? { buffer: Buffer.concat(buffers), mimeType: 'audio/mpeg' } : null;
-            }
+            if (lineGate?.failed) return null; // earlier part of this line died: never speak a later part alone
             return provider.synthesize(c, {
               voice: serverVoice, lang: langCode,
-              timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, i === 0 ? 6000 : 8000),
+              timeoutMs: Math.max(config.EDGE_TTS_TIMEOUT_MS, i === 0 ? 11000 : 8000), // cold first byte can take 10 s; late voice beats silent caption, 12 s line deadline bounds it
               signal: attemptSignal, priority: i === 0 ? 0 : 1, scope: callId, generation,
             }).catch(() => null);
           }, chunk, i, { startedAt, signal, isStale: stale });
@@ -1384,6 +1394,7 @@ export function attachVoiceServer(httpServer) {
           });
           deliveredParts = result.delivered;
           complete = result.complete;
+          if (!complete && lineGate && !stale() && !signal.aborted) lineGate.failed = true;
           if (complete) {
             ttsPath = { provider: provider.id, voice: serverVoice };
             sendAudioEnd();
@@ -1781,20 +1792,13 @@ export function attachVoiceServer(httpServer) {
       busy = true;
       send({ type: 'state', state: 'thinking' });
       turnTiming?.mark('llmStart');
-      // Warm the Edge voice while the model thinks, so the reply's first
-      // sentence does not pay the cold-start cost (see warmEdgeVoice).
-      // Always (no gap): the call-start warm-up is stale by the first
-      // reply - the user speaks, STT runs and the model thinks, ~6-10 s -
-      // and the 15 s gap used to skip this warm-up, so the first reply
-      // went out cold and Microsoft closed the connection (live,
-      // 2026-12-07, call_Vaw70d-ciu5HbvVk turn 1).
-      warmEdgeVoice({ minGapMs: 3_000 });
       // Stream the reply and speak its first sentence as soon as it exists,
       // while the model is still writing the rest: first audio in ~1 s of
       // model time instead of after the whole reply.
       let firstSentence = '';
-      let preSpeak = null;
+      const chunkSpeaks = []; // streamed chunks, synthesis overlapping generation
       let preSentPromise = null;
+      const lineGate = { failed: false }; // a dead part stops later parts speaking alone
       // The turn's voice, decided ONCE here: both the first chunk and
       // the rest speak with it — no re-decision per speak() call.
       const turnVoiceId = voiceForLanguage(voiceId, turnLang.code);
@@ -1807,7 +1811,7 @@ export function attachVoiceServer(httpServer) {
         timing.mark('firstAudioSent');
         logger.info({ callId, ...timing.summary() }, 'call turn timing');
       };
-      const { reply, action, card, stale: replyStale } = await voiceReply({
+      const { reply, action, card, stale: replyStale, spokenPrefix = '' } = await voiceReply({
         isStale,
         turnKey: `${callId}:${myTurn}`,
         history: [...chatContext, ...history],
@@ -1821,13 +1825,15 @@ export function attachVoiceServer(httpServer) {
         brief,
         onSentence: (sentence) => {
           turnTiming?.mark('llmFirstClause');
-          if (!preSpeak && !isStale()) {
-            firstSentence = sentence;
-            preSentPromise = new Promise((resolve) => {
-              preSpeak = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio, finalPart: false, turn: myTurn });
-              preSpeak.catch(() => resolve(false)); // a failed speak must never hang the turn
-            });
-          }
+          if (isStale()) return;
+          firstSentence ||= sentence;
+          const idx = chunkSpeaks.length;
+          let resolveSent;
+          const sentPromise = new Promise((resolve) => { resolveSent = resolve; });
+          if (idx === 0) preSentPromise = sentPromise;
+          const p = speak(sentence, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolveSent, onFirstAudio: logFirstAudio, finalPart: false, turn: myTurn, continuationOfSpoken: idx > 0, lineGate });
+          p.catch(() => resolveSent(false)); // a failed speak must never hang the turn
+          chunkSpeaks.push(p);
         },
       });
       // Wait only until the first chunk is SENT (synthesized), not until it
@@ -1835,23 +1841,20 @@ export function attachVoiceServer(httpServer) {
       // plays, so there is no silent gap between them. (The old code
       // awaited the whole first-sentence playback, then started making
       // the rest's audio — a multi-second pause mid-reply.)
-      const preSent = preSpeak ? await preSentPromise : false;
-      // If the first part already settled (silent-full or incomplete:
-      // no playback to wait for), its result decides how the rest is
-      // handled. Still playing = it spoke, rest continues normally.
-      const preResult = preSpeak ? await Promise.race([preSpeak, Promise.resolve(null)]) : null;
-      const preSpoke = preResult ? preResult.deliveredParts > 0 : preSent;
-      const preSilent = Boolean(preResult && preResult.sent && preResult.deliveredParts === 0);
-      const pre = preSpeak ? { sent: preSent } : null;
+      const preSent = chunkSpeaks.length ? await preSentPromise : false;
+      const preResults = (await Promise.all(chunkSpeaks.map((p) => Promise.race([p, Promise.resolve(null)])))).filter(Boolean);
+      const preSpoke = preResults.length ? preResults.some((r) => r.deliveredParts > 0) : preSent;
+      const preSilent = Boolean(lineGate.failed && !preSpoke);
+      const pre = chunkSpeaks.length ? { sent: preSent } : null;
       if (replyStale && !preSent) {
-        if (preSpeak) send({ type: 'audio_end', lineId, cancelled: true }); // held line must close, never hang
+        if (chunkSpeaks.length) send({ type: 'audio_end', lineId, cancelled: true }); // held line must close, never hang
         busy = false; return;
       } // tool turn superseded: nothing executed, nothing spoken
       if (isStale() || ws.readyState !== 1) {
         // The pre-speak part was finalPart:false, so no audio_end has
         // gone out for this line yet: close it here or the client
         // stays stuck in "speaking" for a line that will never finish.
-        if (preSpeak) send({ type: 'audio_end', lineId, cancelled: true });
+        if (chunkSpeaks.length) send({ type: 'audio_end', lineId, cancelled: true });
         // Barge-in after the first chunk went out: the user heard part
         // of this reply, so it is saved (whole, as generated) and kept in
         // history — never silently dropped as if it was never said. Only
@@ -1869,7 +1872,7 @@ export function attachVoiceServer(httpServer) {
         // Speak before saving (same as the normal path): the live line
         // exists before the saved copy arrives, so a short goodbye never
         // types once in the bubble and again as the live line.
-        const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
+        const rest = pre && spokenPrefix && reply.startsWith(spokenPrefix) ? reply.slice(spokenPrefix.length).trim() : (pre && !spokenPrefix ? reply : reply);
         if (pre && !rest) send({ type: 'audio_end', lineId });
         await hangUp('user_asked', reply, turnLang.code, { speakLine: pre ? rest || null : reply, lineId, silentOnly: preSilent, continuationOfSpoken: Boolean(pre && preSpoke && rest) });
         await userSaved;
@@ -1887,19 +1890,19 @@ export function attachVoiceServer(httpServer) {
       // The first chunk already went out: speak only the rest of the reply.
       // Its synthesis overlaps the first chunk's playback (the client
       // queues the audio), and the saves below overlap both.
-      const rest = pre && firstSentence && reply.startsWith(firstSentence) ? reply.slice(firstSentence.length).trim() : reply;
-      if (!rest && preSpeak) send({ type: 'audio_end', lineId }); // first part was the whole line: close it
+      const rest = pre && spokenPrefix && reply.startsWith(spokenPrefix) ? reply.slice(spokenPrefix.length).trim() : (pre && !spokenPrefix ? reply : reply);
+      if (!rest && chunkSpeaks.length) send({ type: 'audio_end', lineId }); // streamed chunks were the whole line: close it
       let restSpeak = null;
       const restSent = rest
         ? await new Promise((resolve) => {
-            restSpeak = speak(rest, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio, turn: myTurn, silentOnly: preSilent, continuationOfSpoken: Boolean(pre && preSpoke) });
+            restSpeak = speak(rest, { langCode: turnLang.code, isStale, lineId, voiceId: turnVoiceId, onSent: resolve, onFirstAudio: logFirstAudio, turn: myTurn, silentOnly: preSilent, continuationOfSpoken: Boolean(pre && preSpoke), lineGate });
             restSpeak.catch(() => resolve(false));
           })
         : preSent;
       const anySent = Boolean(preSent || restSent);
       if (isStale() && !anySent) {
         history.splice(history.indexOf(entry), 1);
-        await Promise.allSettled([preSpeak, restSpeak].filter(Boolean));
+        await Promise.allSettled([...chunkSpeaks, restSpeak].filter(Boolean));
         return;
       }
       // A reply any frame of which was sent is heard (at least partly):
@@ -1912,7 +1915,7 @@ export function attachVoiceServer(httpServer) {
       // this call (bytes sent, fallbacks, client playback failures).
       await userData(authed.userId).calls.patch(callId, { transcript: history, audioBytesSent, audioFallbacks, playbackFailures }).catch(() => {});
       // Only now wait for playback to actually finish before listening again.
-      const settled = await Promise.allSettled([preSpeak, restSpeak].filter(Boolean));
+      const settled = await Promise.allSettled([...chunkSpeaks, restSpeak].filter(Boolean));
       // Spoken-so-far commit: if the line was cut off or incomplete,
       // history (what the model believes it said) keeps only the words
       // actually heard — the saved hunt copy keeps the full reply.
@@ -1921,7 +1924,7 @@ export function attachVoiceServer(httpServer) {
       const wasInterrupted = results.some((r) => r?.interrupted);
       if (wasIncomplete || wasInterrupted) {
         const playedMs = lastPlayback?.lineId === lineId ? lastPlayback.playedMs : null;
-        const heard = playedMs != null ? spokenSoFar(reply, playedMs) : (preSpoke ? firstSentence : '');
+        const heard = playedMs != null ? spokenSoFar(reply, playedMs) : (preSpoke ? (spokenPrefix || firstSentence) : '');
         if (heard && heard.length < reply.length) entry.text = heard;
       }
       if (isStale() && !anySent) {

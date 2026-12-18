@@ -71,28 +71,15 @@ test('which voice the server speaks with: Andrew for everyone by default; a user
   assert.equal(edgeVoiceFor('kokoro:am_michael'), null);
 });
 
-test('warm-up: fires when cold, never beside/after a recent success', async () => {
+test('warm-up: never synthesizes (extra connections deepened Edge throttling)', async () => {
   config.EDGE_TTS_URL = sidecarUrl;
   mode = 'ok';
   resetWarmEdgeVoice();
   warmups.length = 0;
   warmEdgeVoice();
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(warmups.length, 1, 'first warm-up fires');
-  warmEdgeVoice(); // within the 2-minute call-start gap: no second warm-up
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(warmups.length, 1, 'throttled');
-  // 2026-12-18: a warm-up is a real connection to Microsoft. Firing one
-  // during a call ran beside the reply's own synthesis and the parallel
-  // burst from this IP got throttled (1006 after ~11.5 s; live first
-  // audio 13-25 s). After a recent success the path is warm: no warm-up,
-  // whatever the gap says.
   warmEdgeVoice({ minGapMs: 0 });
   await new Promise((r) => setTimeout(r, 300));
-  assert.equal(warmups.length, 1, 'no warm-up after a recent success');
-  warmEdgeVoice({ minGapMs: 15_000 });
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(warmups.length, 1, 'still no warm-up');
+  assert.equal(warmups.length, 0, 'no warm-up connection ever');
 });
 
 test('edgeSpeech: mp3 on success; null on error or when slower than the timeout (fallback)', async () => {

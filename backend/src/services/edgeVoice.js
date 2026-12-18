@@ -64,14 +64,15 @@ export function setEdgeFetch(fn) {
 }
 
 // Circuit breaker: Edge down must not cost every turn a 12-22 s silence.
-// Three consecutive whole-part failures (after retries) open it for 8 s;
+// Six consecutive failures (two whole parts with retries) open it for a 2.5 s cooldown;
 // calls then caption at once (still never a substitute voice) and the
 // next turn after the window probes again.
 let edgeFailures = 0;
 let edgeOpenUntil = 0;
 export function resetEdgeCircuit() { edgeFailures = 0; edgeOpenUntil = 0; }
 export function edgeCircuitOpen() { return Date.now() < edgeOpenUntil; }
-function edgeFailed() { edgeFailures += 1; if (edgeFailures >= 3) edgeOpenUntil = Date.now() + 8_000; }
+// Short cooldown: next turn probes again, recovery is never blocked long.
+function edgeFailed() { edgeFailures += 1; if (edgeFailures >= 6) edgeOpenUntil = Date.now() + 2_500; }
 let lastEdgeOkAt = 0;
 function edgeOk() { edgeFailures = 0; edgeOpenUntil = 0; lastEdgeOkAt = Date.now(); }
 /** True when a synthesis succeeded recently: the connection path is warm, a warm-up would only add load. */
@@ -98,7 +99,12 @@ export async function edgeSpeech(text, { voice = config.EDGE_TTS_VOICE, lang = '
   if (!release) return null;
   try {
     if (signal?.aborted) return null;
-    return await edgeSpeechNow(say, { voice, timeoutMs, signal });
+    const out = await edgeSpeechNow(say, { voice, timeoutMs, signal });
+    // Direct synthesis failures count toward the circuit too: the call
+    // path no longer hedges, so without this the breaker never opened
+    // and every turn paid the full throttled wait (live 20:19 IST).
+    if (!out && !signal?.aborted) edgeFailed();
+    return out;
   } finally {
     release();
   }
@@ -236,7 +242,6 @@ export async function edgeSpeechHedgedStream(text, { voice = config.EDGE_TTS_VOI
     if (_retry && Date.now() - startedAt < 4000) {
       return edgeSpeechHedgedStream(text, { voice, lang, timeoutMs, callState, hedgeDelaysMs: [0], onChunk, signal, scope, generation, _retry: false });
     }
-    edgeFailed();
     return null;
   }
   edgeOk();
@@ -285,6 +290,5 @@ export async function edgeSpeechHedged(text, { voice = config.EDGE_TTS_VOICE, la
   for (const c of controllers) c.abort();
   signal?.removeEventListener?.('abort', onOuterAbort);
   if (winner) edgeOk();
-  else if (!signal?.aborted) edgeFailed();
   return winner;
 }
