@@ -42,6 +42,7 @@ import { runDifferential } from './differential.js';
 import { discoverApiSurface } from './apiDiscovery.js';
 import { runBatchSweep } from './differentialBatch.js';
 import { runProbeInput, PROBE_FAMILIES } from './probeInput.js';
+import { createCanary, listCanaries } from './oobCanary.js';
 import {
   applyBlindOutcomeIn, authzSummary, closeAuthzCellsIn, discoverFromAssetsIn,
   publicAuthzView, registerActorIn, syncLeadsIn, upsertResourceIn,
@@ -344,7 +345,7 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'analyze_js', 'discover_params'],
   injection: [...WORKER_BASE_TOOLS,
     'http_fetch', 'browser_open', 'discover_params', 'analyze_js', 'probe_input',
-    'differential_test', 'run_command', 'run_script', 'write_script'],
+    'differential_test', 'oob_canary', 'run_command', 'run_script', 'write_script'],
   logic: [...WORKER_BASE_TOOLS,
     'http_fetch', 'differential_test', 'browser_open', 'discover_params', 'analyze_js', 'business_logic'],
   headers: [...WORKER_BASE_TOOLS,
@@ -354,10 +355,10 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'wayback_urls', 'github_recon', 'analyze_js', 'run_command'],
   api: [...WORKER_BASE_TOOLS,
     'http_fetch', 'differential_test', 'differential_sweep', 'probe_input', 'discover_params', 'discover_api', 'analyze_js',
-    'browser_open', 'http_probe', 'run_command'],
+    'browser_open', 'http_probe', 'oob_canary', 'run_command'],
   general: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open', 'port_scan',
-    'analyze_js', 'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'probe_input', 'wayback_urls'],
+    'analyze_js', 'discover_params', 'discover_api', 'differential_test', 'differential_sweep', 'probe_input', 'oob_canary', 'wayback_urls'],
 });
 
 /** Allowlist for one pool worker (family + intent-kind additions). */
@@ -1451,6 +1452,29 @@ export function buildTools(ctx) {
         });
       },
       { action: true },
+    ),
+
+    tool(
+      'oob_canary',
+      'Out-of-band canary for blind bugs (SSRF, XXE, blind XSS, command injection with no output channel). action=create mints an unguessable URL on B0SS own API origin — embed it in a payload sent to the IN-SCOPE target via http_fetch/probe_input (the canary host is never a target itself), with a label naming the probe. action=check lists this hunt canaries and their hits (time, method, path suffix, query keys, user-agent, source tag). A hit proves something fetched the URL only your payload knew; correlate label/timing, rule out your own fetch, then confirm via verify_finding. Canaries expire in 7 days.',
+      obj(
+        {
+          action: { type: 'string', enum: ['create', 'check'], description: 'create | check' },
+          label: str('Probe label, e.g. "ssrf-avatar-url" (create: names the canary; check: filter by it)'),
+        },
+        ['action'],
+      ),
+      async ({ action, label }) => {
+        if (action === 'create') return { ok: true, ...(await createCanary(userId, chatId, { label })) };
+        const canaries = await listCanaries(userId, chatId, { label });
+        return {
+          ok: true, canaries,
+          hitCount: canaries.reduce((n, c) => n + c.hitCount, 0),
+          note: canaries.some((c) => c.hitCount)
+            ? 'Hits recorded — correlate label/timing/sourceTag with your payload, rule out your own fetch, then verify_finding. A hit alone is not a confirmed finding.'
+            : 'No hits yet. Blind payloads can fire late (stored XSS, async jobs) — check again after other work.',
+        };
+      },
     ),
 
     tool(

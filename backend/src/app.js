@@ -31,6 +31,7 @@ import { voiceRoutes } from './routes/voice.js';
 import { adminRoutes } from './routes/admin.js';
 import { platformStateFresh } from './services/platformState.js';
 import { adminAnalyticsRoutes } from './routes/adminAnalytics.js';
+import { canaryRoutes } from './routes/canary.js';
 
 export function createApp() {
   const app = express();
@@ -85,6 +86,7 @@ export function createApp() {
   const v1 = express.Router();
   v1.use(limits.global());
   v1.use(platformStateFresh()); // admin list + Test/Production mode, cached ~15 s
+  v1.use(canaryRoutes()); // OOB canary receiver, no session (token is the secret)
   v1.use(signedRoutes()); // signature-checked downloads, no session
   v1.use(exportDownloadRoutes());
   v1.use(authRoutes()); // has its own per-route auth

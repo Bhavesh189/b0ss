@@ -181,7 +181,7 @@ export const PLAYBOOKS = [
     checks: [
       { id: 'separator-detection', title: 'Separator detection', method: 'http_fetch: try ;, |, &&, $() and backticks with a harmless marker command (echo B0SSMARKER) where the app plausibly runs a shell. A marker in the output confirms it.', tools: ['http_fetch'] },
       { id: 'blind-timing', title: 'Blind timing confirmation', method: 'http_fetch: inject sleep 5 or ping -c 5 127.0.0.1 as the command. A consistent ~5s delay confirms blind injection without any output channel.', tools: ['http_fetch'] },
-      { id: 'blind-oob', title: 'Blind out-of-band confirmation', method: 'http_fetch: inject a curl/wget to a URL you control. A hit on your server confirms injection without any output channel.', tools: ['http_fetch'] },
+      { id: 'blind-oob', title: 'Blind out-of-band confirmation', method: 'oob_canary create (label the probe), embed the canary URL in the payload via http_fetch, then oob_canary check. A hit only your payload could know confirms blind execution/fetch without any output channel; correlate timing and rule out your own fetch.', tools: ['oob_canary', 'http_fetch'] },
       { id: 'argument-injection', title: 'Argument injection', method: 'http_fetch: pass extra flags (--help, -oProxyCommand) where user input becomes a command argument. A flag the app did not intend being honoured is the finding.', tools: ['http_fetch'] },
     ],
   },
