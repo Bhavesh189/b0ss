@@ -509,7 +509,7 @@ export function parseRetryAfterMs(value, now = Date.now()) {
 /** Tools whose identical repeat can safely reuse the settled result. */
 export const CACHEABLE_TOOLS = new Set([
   'http_probe', 'dns_lookup', 'tls_check', 'subdomain_enum', 'wayback_urls',
-  'github_recon', 'analyze_js', 'discover_params', 'get_playbook', 'web_search',
+  'github_recon', 'analyze_js', 'discover_params', 'discover_api', 'get_playbook', 'web_search',
 ]);
 
 export function isCacheableCall(name, args = {}) {

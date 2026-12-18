@@ -278,6 +278,7 @@ function targetOf(name, args) {
     case 'http_fetch':
     case 'browser_open':
     case 'analyze_js':
+    case 'discover_api':
     case 'differential_test':
       return args?.url ?? '';
     case 'http_probe':
@@ -317,6 +318,7 @@ function targetHost(name, args) {
     case 'http_fetch':
     case 'browser_open':
     case 'analyze_js':
+    case 'discover_api':
     case 'differential_test':
       return hostOf(args?.url);
     case 'http_probe':
@@ -508,7 +510,7 @@ export function signalCategories(act) {
   const headers = act?.headerNames ?? [];
   const bodyKeys = act?.bodyKeys ?? [];
   const cats = new Set();
-  if (['http_fetch', 'http_probe', 'browser_open', 'analyze_js', 'discover_params'].includes(tool)) cats.add('baseline');
+  if (['http_fetch', 'http_probe', 'browser_open', 'analyze_js', 'discover_params', 'discover_api'].includes(tool)) cats.add('baseline');
   if (SPECIALIZED_TOOLS.has(tool)) cats.add('specialized');
   if (tool === 'differential_test') { cats.add('differential'); cats.add('auth'); }
   if (tool === 'business_logic') { cats.add('state'); cats.add('input'); cats.add('auth'); cats.add('auth-surface'); }

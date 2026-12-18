@@ -221,7 +221,7 @@ const TOOL_RESULT_KIND = {
   http_fetch: 'fetch', browser_open: 'fetch', differential_test: 'fetch',
   subdomain_enum: 'recon', wayback_urls: 'recon', dns_lookup: 'recon',
   port_scan: 'recon', discover_params: 'recon', web_search: 'recon',
-  analyze_js: 'analysis', github_recon: 'analysis', run_command: 'analysis',
+  analyze_js: 'analysis', discover_api: 'analysis', github_recon: 'analysis', run_command: 'analysis',
   run_script: 'analysis', file_read: 'analysis',
 };
 

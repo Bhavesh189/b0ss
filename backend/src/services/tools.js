@@ -39,6 +39,7 @@ import { captureHttpEvidence, readEvidence, evidenceRef, performRetest, redactUr
 import { runBlindCheck, blindGuidance, BLIND_CONTROLS } from './blindCheck.js';
 import { withHuntGraph, addNodeIn, closeHypothesisIn, reopenHypothesisIn, loadGraph, openHypotheses, closeFrontierCells, frontierStatus, normalizeActor } from './huntGraph.js';
 import { runDifferential } from './differential.js';
+import { discoverApiSurface } from './apiDiscovery.js';
 import {
   applyBlindOutcomeIn, authzSummary, closeAuthzCellsIn, discoverFromAssetsIn,
   publicAuthzView, registerActorIn, syncLeadsIn, upsertResourceIn,
@@ -303,16 +304,16 @@ export function restoreHuntRuntime(userId, chatId, snapshot) {
 export const TARGET_FACING_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
-  'discover_params', 'run_command', 'run_script', 'differential_test',
+  'discover_params', 'discover_api', 'run_command', 'run_script', 'differential_test',
   'record_reproduction', 'business_logic',
 ]);
 /** Self-governed: they pass the governor into scopeCheckedFetch per hop. */
-const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test', 'business_logic']);
+const SELF_GOVERNED_TOOLS = new Set(['http_fetch', 'differential_test', 'business_logic', 'discover_api']);
 /** Scope-checked tools whose cached result must re-verify scope before reuse. */
 const SCOPE_CHECKED_TOOLS = new Set([
   'http_fetch', 'http_probe', 'dns_lookup', 'subdomain_enum', 'port_scan',
   'tls_check', 'browser_open', 'analyze_js', 'github_recon', 'wayback_urls',
-  'discover_params', 'differential_test', 'record_reproduction',
+  'discover_params', 'discover_api', 'differential_test', 'record_reproduction',
 ]);
 
 /**
@@ -335,7 +336,7 @@ const WORKER_BASE_TOOLS = [
 export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
   recon: [...WORKER_BASE_TOOLS,
     'dns_lookup', 'subdomain_enum', 'http_probe', 'tls_check', 'http_fetch', 'port_scan',
-    'analyze_js', 'github_recon', 'wayback_urls', 'discover_params', 'web_search', 'run_command'],
+    'analyze_js', 'github_recon', 'wayback_urls', 'discover_params', 'discover_api', 'web_search', 'run_command'],
   auth: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'differential_test', 'browser_open',
     'analyze_js', 'discover_params'],
@@ -350,11 +351,11 @@ export const WORKER_TOOL_ALLOWLISTS = Object.freeze({
     'dns_lookup', 'subdomain_enum', 'http_probe', 'http_fetch', 'tls_check', 'port_scan',
     'wayback_urls', 'github_recon', 'analyze_js', 'run_command'],
   api: [...WORKER_BASE_TOOLS,
-    'http_fetch', 'differential_test', 'discover_params', 'analyze_js',
+    'http_fetch', 'differential_test', 'discover_params', 'discover_api', 'analyze_js',
     'browser_open', 'http_probe', 'run_command'],
   general: [...WORKER_BASE_TOOLS,
     'http_fetch', 'http_probe', 'dns_lookup', 'tls_check', 'browser_open', 'port_scan',
-    'analyze_js', 'discover_params', 'differential_test', 'wayback_urls'],
+    'analyze_js', 'discover_params', 'discover_api', 'differential_test', 'wayback_urls'],
 });
 
 /** Allowlist for one pool worker (family + intent-kind additions). */
@@ -2078,6 +2079,38 @@ export function buildTools(ctx) {
           } catch {
             /* duplicates never fail the recon */
           }
+        }
+        return { ...out, leadsStored: stored };
+      },
+      { action: true },
+    ),
+
+    tool(
+      'discover_api',
+      'Discover the API surface of an in-scope origin in code: probes a short fixed list of same-origin OpenAPI/Swagger spec locations and GraphQL introspection (read-only), or — when the URL is a .js bundle — follows its sourceMappingURL (scope-checked) and extracts endpoint templates from the source map. Endpoint strings are normalised to route templates (/api/users/{id}) so the same route is one lead, with object-id slots named for A/B testing. Every request and redirect hop is scope-checked and noise-governed; spec-declared servers are reported, never followed. Discovered operations are leads, not findings.',
+      obj({
+        url: str('In-scope origin/page URL, or a same-scope .js bundle URL for source-map discovery'),
+        maxRequests: { type: 'integer', description: 'Request budget (default 12, max 20)' },
+      }, ['url']),
+      async ({ url, maxRequests }) => {
+        await scopeTarget(url, 'GET');
+        const runtime = huntRuntimeFor(userId, chatId, ctx);
+        const out = await discoverApiSurface(url, {
+          assertScope: hopScope('GET'),
+          transport: (target, opts) => rawHttpTransport(target, { ...opts, maxBytes: 1024 * 1024, timeoutMs: 15000 }),
+          governor: runtime.governor,
+          maxRequests,
+        });
+        const { addLead } = await import('./huntLeads.js');
+        let stored = 0;
+        for (const t of out.templates ?? []) {
+          let full;
+          try { full = new URL(t.template, out.origin).toString(); } catch { continue; }
+          if (hostOf(full) !== hostOf(url)) continue;
+          try {
+            await addLead(userId, chatId, { kind: 'endpoint', target: full, detail: `API template via ${t.via}${t.slots?.length ? ` (slots: ${t.slots.map((x) => x.name).join(', ')})` : ''}`, source: 'discover_api' });
+            stored += 1;
+          } catch { /* duplicates never fail discovery */ }
         }
         return { ...out, leadsStored: stored };
       },
