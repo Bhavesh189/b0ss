@@ -19,6 +19,7 @@ import { errorMessage } from '../utils/errors';
 import { goToSafeUrl } from '../utils/url';
 import { formatBytes } from '../utils/format';
 import { displayChatTitle } from '../features/chat/chatTitle';
+import { fileRows, groupFiles, prependFile, removeFile } from '../features/library/fileRows';
 import './LibraryPage.css';
 import { handleTabListKeyDown } from '../utils/tabKeys';
 
@@ -26,7 +27,7 @@ const SEARCH_DELAY_MS = 300;
 const CATEGORIES = ['all', 'report', 'log', 'screenshot', 'image', 'export', 'evidence', 'note'];
 
 // Short badge text per file kind; the colour comes from --file-<kind> in CSS
-const KIND_BADGES = { pdf: 'PDF', doc: 'DOC', sheet: 'XLS', slides: 'PPT', video: 'VID', image: 'IMG', audio: 'AUD', other: 'FILE' };
+const KIND_BADGES = Object.assign(Object.create(null), { pdf: 'PDF', doc: 'DOC', sheet: 'XLS', slides: 'PPT', video: 'VID', image: 'IMG', audio: 'AUD', other: 'FILE' });
 
 function useDebouncedValue(value, delayMs) {
   const [debounced, setDebounced] = useState(value);
@@ -71,21 +72,23 @@ export default function LibraryPage() {
     [searchQuery, category],
   );
 
-  // Files grouped by the hunt that made them (newest group first); uploads last.
-  const groups = useMemo(() => {
-    const titles = new Map((chats.items ?? []).map((c) => [c.id, displayChatTitle(c.title)]));
-    const byKey = new Map();
-    for (const file of files.items) {
-      const key = file.chatId ? `hunt:${file.chatId}` : file.source === 'agent' ? 'other' : 'uploads';
-      if (!byKey.has(key)) {
-        const title = file.chatId ? titles.get(file.chatId) || t('library.unknownHunt') : key === 'uploads' ? t('library.uploads') : t('library.otherFiles');
-        byKey.set(key, { key, chatId: file.chatId ?? null, title, files: [] });
-      }
-      byKey.get(key).files.push(file);
-    }
-    const list = [...byKey.values()];
-    return [...list.filter((g) => g.chatId), ...list.filter((g) => !g.chatId)];
-  }, [files.items, chats.items]);
+  // Rows are coerced before render (fileRows): a junk payload row can
+  // never crash grouping or reach React as a child. Files grouped by
+  // the hunt that made them (hunt groups first); uploads last.
+  const rows = useMemo(() => fileRows(files.items), [files.items]);
+  const groups = useMemo(
+    () =>
+      groupFiles(rows, chats.items).map((group) => ({
+        ...group,
+        title:
+          group.bucket === 'hunt'
+            ? displayChatTitle(group.title) || t('library.unknownHunt')
+            : group.bucket === 'uploads'
+              ? t('library.uploads')
+              : t('library.otherFiles'),
+      })),
+    [rows, chats.items],
+  );
 
   const upload = (fileList) => {
     Array.from(fileList ?? []).forEach((file) => {
@@ -101,7 +104,7 @@ export default function LibraryPage() {
           onProgress: (progress) => setUploads((current) => current.map((item) => (item.key === key ? { ...item, progress } : item))),
         })
         .then((uploaded) => {
-          files.setItems((current) => [uploaded, ...current]);
+          files.setItems((current) => prependFile(current, uploaded));
           toast.success(t('library.uploaded', { name: file.name }));
         })
         .catch(() => toast.error(t('chat.uploadFailed', { name: file.name })))
@@ -115,7 +118,7 @@ export default function LibraryPage() {
     setIsDeleting(true);
     try {
       await api.library.remove(fileToDelete.id);
-      files.setItems((current) => current.filter((file) => file.id !== fileToDelete.id));
+      files.setItems((current) => removeFile(current, fileToDelete.id));
       toast.success(t('library.deleted'));
       setFileToDelete(null);
     } catch (error) {
@@ -183,14 +186,17 @@ export default function LibraryPage() {
 
           {uploads.length > 0 && (
             <ul className="library-uploads" aria-live="polite">
-              {uploads.map((item) => (
-                <li key={item.key} className="library-upload">
-                  <span className="library-upload__name">{item.name}</span>
-                  <span className="library-upload__bar" role="progressbar" aria-valuenow={Math.round(item.progress * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={t('chat.uploading')}>
-                    <span style={{ width: `${item.progress * 100}%` }} />
-                  </span>
-                </li>
-              ))}
+              {uploads.map((item) => {
+                const pct = Number.isFinite(item.progress) ? Math.min(100, Math.max(0, Math.round(item.progress * 100))) : 0;
+                return (
+                  <li key={item.key} className="library-upload">
+                    <span className="library-upload__name">{item.name}</span>
+                    <span className="library-upload__bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={t('chat.uploading')}>
+                      <span style={{ width: `${pct}%` }} />
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           )}
 
@@ -206,7 +212,7 @@ export default function LibraryPage() {
                 : { icon: 'library', title: t('library.emptyTitle'), description: t('library.emptyBody'), action: uploadButton }
             }
           >
-            {(grouped ? groups : [{ key: 'all', title: null, files: files.items }]).map((group) => (
+            {(grouped ? groups : [{ key: 'all', title: null, files: rows }]).map((group) => (
               <section key={group.key} className="library-group" aria-label={group.title ?? t('library.group.all')}>
                 {group.title && (
                   <header className="library-group__head">
@@ -221,7 +227,7 @@ export default function LibraryPage() {
                 )}
                 <ul className="library-list">
                   {group.files.map((file) => (
-                    <FileRow key={file.id} file={file} onPreview={setPreviewFile} onDownload={download} onDelete={setFileToDelete} />
+                    <FileRow key={file.key} file={file} onPreview={setPreviewFile} onDownload={download} onDelete={setFileToDelete} />
                   ))}
                 </ul>
               </section>
@@ -261,13 +267,17 @@ export default function LibraryPage() {
 }
 
 function FileRow({ file, onPreview, onDownload, onDelete }) {
+  // file is a coerced fileRow: kind/category whitelisted, name a string.
+  // Without a usable id the row stays listed but its actions are off,
+  // so junk never reaches the download/delete API.
+  const usable = Boolean(file.id);
   return (
     <li className="library-item">
-      <span className="library-item__badge" style={{ '--badge-color': `var(--file-${KIND_BADGES[file.kind] ? file.kind : 'other'})` }} aria-hidden="true">
-        {KIND_BADGES[file.kind] ?? KIND_BADGES.other}
+      <span className="library-item__badge" style={{ '--badge-color': `var(--file-${file.kind})` }} aria-hidden="true">
+        {KIND_BADGES[file.kind]}
       </span>
       <span className="library-item__main">
-        {file.previewable ? (
+        {file.previewable && usable ? (
           <button type="button" className="library-item__name library-item__name--button" onClick={() => onPreview(file)}>
             {file.name}
           </button>
@@ -280,9 +290,9 @@ function FileRow({ file, onPreview, onDownload, onDelete }) {
           {formatBytes(file.size)} · {formatRelativeDate(file.updatedAt)}
         </span>
       </span>
-      {file.previewable && <IconButton className="library-item__preview" icon="file" size={16} label={t('library.preview', { name: file.name })} onClick={() => onPreview(file)} />}
-      <IconButton icon="download" size={16} label={t('library.download', { name: file.name })} onClick={() => onDownload(file)} />
-      <IconButton icon="trash" size={16} label={t('library.deleteFile', { name: file.name })} onClick={() => onDelete(file)} />
+      {file.previewable && usable && <IconButton className="library-item__preview" icon="file" size={16} label={t('library.preview', { name: file.name })} onClick={() => onPreview(file)} />}
+      <IconButton icon="download" size={16} label={t('library.download', { name: file.name })} disabled={!usable} onClick={() => onDownload(file)} />
+      <IconButton icon="trash" size={16} label={t('library.deleteFile', { name: file.name })} disabled={!usable} onClick={() => onDelete(file)} />
     </li>
   );
 }

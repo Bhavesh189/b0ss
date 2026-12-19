@@ -18,12 +18,13 @@ import { errors } from '../lib/errors.js';
 import { id } from '../lib/crypto.js';
 import { baseScore } from '../lib/cvss.js';
 import { userData } from '../storage/userData.js';
+import { isoOrNull } from '../lib/pagination.js';
 import { readEvents } from '../storage/eventLog.js';
 
 export const NODE_TYPES = ['asset', 'endpoint', 'tech', 'finding'];
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 export const RELATIONS = ['hosts', 'exposes', 'uses', 'leads_to', 'chains_with', 'affects'];
-const SEV_RANK = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+const SEV_RANK = Object.assign(Object.create(null), { info: 0, low: 1, medium: 2, high: 3, critical: 4 });
 const MAX_NODES = 2000;
 
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
@@ -74,8 +75,8 @@ export function toNode(n) {
     cvssVector: isFinding ? n.cvssVector ?? null : null,
     cvssScore: isFinding ? n.cvssScore ?? null : null,
     cvssSeverity: isFinding ? n.cvssSeverity ?? null : null,
-    createdAt: n.createdAt,
-    updatedAt: n.updatedAt ?? n.createdAt,
+    createdAt: isoOrNull(n.createdAt),
+    updatedAt: isoOrNull(n.updatedAt) ?? isoOrNull(n.createdAt),
   };
 }
 

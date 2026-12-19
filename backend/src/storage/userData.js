@@ -35,6 +35,28 @@ const cache = new Map();
 const isCollectionDoc = (doc) => Boolean(doc) && typeof doc === 'object'
   && !Array.isArray(doc) && Array.isArray(doc.items);
 
+/**
+ * Every row is an object with a non-empty string `id` — that is the
+ * invariant every caller relies on (`row.id`, sort keys, get/patch).
+ * A legacy/imported/torn row that breaks it (null, primitive, array,
+ * missing/numeric id) must not brick the whole collection: it is
+ * dropped here, valid rows keep their order, and duplicate ids keep
+ * the first row — the one get/patch/remove already resolved to, so
+ * lists and lookups agree. Whole-document corruption still
+ * quarantines via readJsonGuarded; this is row-level recovery only.
+ */
+const isRow = (row) => Boolean(row) && typeof row === 'object' && !Array.isArray(row)
+  && typeof row.id === 'string' && row.id.length > 0;
+
+function cleanItems(items) {
+  const seen = new Set();
+  return items.filter((row) => {
+    if (!isRow(row) || seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  });
+}
+
 async function readCollectionFile(file) {
   // A quarantined collection must fail closed, never read as empty —
   // the file is gone (moved aside), so the marker check comes first.
@@ -43,7 +65,8 @@ async function readCollectionFile(file) {
   if (!stat) return { items: [] };
   const hit = cache.get(file);
   if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return structuredClone(hit.value);
-  const value = await getStore().readJsonGuarded(file, { items: [] }, { validate: isCollectionDoc });
+  const raw = await getStore().readJsonGuarded(file, { items: [] }, { validate: isCollectionDoc });
+  const value = { ...raw, items: cleanItems(raw.items) };
   cache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, value });
   return structuredClone(value);
 }
@@ -80,7 +103,13 @@ export class Collection {
       // overwrite the remains of a torn collection with {items: []}.
       const doc = await s.readJsonGuarded(this.file, { items: [] }, { validate: isCollectionDoc });
       const before = JSON.stringify(doc);
+      // Mutators see only valid rows, and whatever they leave behind is
+      // cleaned again before persisting — junk never reaches disk, and
+      // a write self-heals a file that already contained junk rows
+      // (the before/after compare sees the cleanup as a change).
+      doc.items = cleanItems(doc.items);
       const result = await mutator(doc.items);
+      doc.items = cleanItems(doc.items);
       // Skip the whole-document rewrite when nothing changed (read-only
       // patches, no-op removes) — disk + fsync saved on the 1 GB VM.
       if (JSON.stringify(doc) !== before) await s.writeJsonFile(this.file, doc);
@@ -90,6 +119,8 @@ export class Collection {
   }
 
   async insert(item) {
+    // Refuse loudly instead of storing a row every reader would drop.
+    if (!isRow(item)) throw errors.validation('A collection row needs a string id', { field: 'id' });
     await this.update((items) => {
       items.push(item);
     });

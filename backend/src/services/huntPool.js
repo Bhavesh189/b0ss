@@ -52,7 +52,7 @@ export const POOL_CAPS = Object.freeze({
 });
 
 /** Step budget by lane: recon is mapping, verify needs proof legs. */
-export const STEP_BUDGETS = Object.freeze({ recon: 8, test: 12, verify: 16 });
+export const STEP_BUDGETS = Object.freeze(Object.assign(Object.create(null), { recon: 8, test: 12, verify: 16 }));
 
 export const WORKER_STATUSES = ['queued', 'running', 'review', 'retired'];
 export const RETIRE_REASONS = [
@@ -66,11 +66,11 @@ export function toolBudgetForLane(lane) {
   return (STEP_BUDGETS[lane] ?? STEP_BUDGETS.test) * 2;
 }
 
-const KIND_WEIGHT = {
+const KIND_WEIGHT = Object.assign(Object.create(null), {
   'browse-first': 110, flow: 74, logic: 84,
   blind: 100, chain: 92, verify: 86, 'authz-cell': 80, lead: 74,
   hypothesis: 68, 'frontier-cell': 60, coverage: 52, 'recon-widen': 40, report: 30,
-};
+});
 const VERIFY_KINDS = new Set(['verify', 'blind', 'chain']);
 const RECON_KINDS = new Set(['recon-widen', 'browse-first']);
 const RECON_FAMILIES = new Set(['recon', 'info-disclosure', 'cloud']);

@@ -28,6 +28,7 @@
 import { errors } from '../lib/errors.js';
 import { canonicalHost, hashValue } from './huntGraph.js';
 import { matchesDenyRef } from '../lib/scopeMatch.js';
+import { parseRetryAfterMs, RETRY_AFTER_CAP_MS } from '../lib/retryAfter.js';
 
 // ---------------------------------------------------------------------------
 // 1. Untrusted-output framing (lib/untrusted.js; re-exported for callers)
@@ -488,19 +489,8 @@ export class NoiseGovernor {
   }
 }
 
-/** Parse a Retry-After header (seconds or HTTP date) to ms, or null. */
-/** Absolute Retry-After ceiling (30 min): target headers never park longer. */
-export const RETRY_AFTER_CAP_MS = 1800000;
-
-export function parseRetryAfterMs(value, now = Date.now()) {
-  if (value == null) return null;
-  const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(RETRY_AFTER_CAP_MS, Math.round(seconds * 1000));
-  }
-  const date = Date.parse(String(value));
-  return Number.isNaN(date) ? null : Math.min(RETRY_AFTER_CAP_MS, Math.max(0, date - now));
-}
+/** Retry-After parsing lives in lib/retryAfter.js; re-exported for callers. */
+export { parseRetryAfterMs, RETRY_AFTER_CAP_MS };
 
 // ---------------------------------------------------------------------------
 // 3. Duplicate tool-call cache

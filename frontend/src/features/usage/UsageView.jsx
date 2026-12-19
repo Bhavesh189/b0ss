@@ -5,6 +5,7 @@ import { ROUTES } from '../../config/app';
 import { t } from '../../i18n';
 import { formatShortDate } from '../../utils/date';
 import { formatTokens, formatUsd } from '../../utils/tokens';
+import { usageView } from './usageRows';
 import './UsageView.css';
 
 /*
@@ -14,8 +15,9 @@ import './UsageView.css';
   (Settings → Usage).
 */
 export default function UsageView({ tokens, compact = false }) {
-  if (!tokens) return null;
-  const { percentUsed, usedThisMonth, available, balance, free, unlimited, daily = [], hunts = [], caps, costThisMonth } = tokens;
+  const view = usageView(tokens);
+  if (!view) return null;
+  const { percentUsed, usedThisMonth, available, balance, free, unlimited, daily, hunts, capsLifetime, costThisMonth } = view;
   const tone = unlimited ? 'ok' : percentUsed >= 90 ? 'danger' : percentUsed >= 70 ? 'warn' : 'ok';
 
   return (
@@ -58,11 +60,11 @@ export default function UsageView({ tokens, compact = false }) {
             <dt>{t('usage.bought')}</dt>
             <dd>{formatTokens(balance)}</dd>
           </div>
-          {caps?.lifetime && (
+          {capsLifetime && (
             <div>
               <dt>{t('usage.freeCap')}</dt>
               <dd>
-                {formatTokens(caps.lifetime.used)} <small>/ {formatTokens(caps.lifetime.cap)}</small>
+                {formatTokens(capsLifetime.used)} <small>/ {formatTokens(capsLifetime.cap)}</small>
               </dd>
             </div>
           )}
@@ -91,10 +93,14 @@ export default function UsageView({ tokens, compact = false }) {
             ) : (
               <ul className="usage-hunts">
                 {hunts.map((hunt) => (
-                  <li key={hunt.chatId}>
-                    <Link to={ROUTES.chat(hunt.chatId)} className="usage-hunts__title">
-                      {hunt.title || t('usage.untitled')}
-                    </Link>
+                  <li key={hunt.key}>
+                    {hunt.chatId ? (
+                      <Link to={ROUTES.chat(hunt.chatId)} className="usage-hunts__title">
+                        {hunt.title || t('usage.untitled')}
+                      </Link>
+                    ) : (
+                      <span className="usage-hunts__title">{hunt.title || t('usage.untitled')}</span>
+                    )}
                     <span className="usage-hunts__date">{formatShortDate(hunt.lastAt)}</span>
                     <span className="usage-hunts__tokens">{formatTokens(hunt.tokens)}</span>
                     <span className="usage-hunts__cost">{formatUsd(hunt.costUsd)}</span>
@@ -117,7 +123,7 @@ function DailyChart({ days }) {
   return (
     <div className="usage-chart" role="img" aria-label={t('usage.chartLabel', { total: formatTokens(total) })}>
       {days.map((day) => (
-        <span key={day.date} className="usage-chart__col" title={`${day.date}: ${day.tokens.toLocaleString('en-IN')} tokens · ${formatUsd(day.costUsd)}`}>
+        <span key={day.key} className="usage-chart__col" title={`${day.date}: ${day.tokens.toLocaleString('en-IN')} tokens · ${formatUsd(day.costUsd)}`}>
           <span className="usage-chart__bar" style={{ height: `${Math.round((day.tokens / max) * 100)}%` }} />
         </span>
       ))}

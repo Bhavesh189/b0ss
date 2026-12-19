@@ -15,7 +15,7 @@
 const ltr = (text) => ({ dir: 'ltr', text });
 const rtl = (text) => ({ dir: 'rtl', text });
 
-export const TEST_MODE_MESSAGES = {
+export const TEST_MODE_MESSAGES = Object.assign(Object.create(null), {
   en: ltr('B0SS is in testing right now. Your test messages have been used; more messages will open at launch. Thank you for trying B0SS.'),
   hinglish: ltr('B0SS abhi testing mein hai. Aapke test messages use ho chuke hain; launch par aur messages khul jayenge. B0SS try karne ke liye dhanyavaad.'),
   hi: ltr('B0SS अभी परीक्षण (टेस्टिंग) में है। आपके टेस्ट संदेश उपयोग हो चुके हैं; लॉन्च पर और संदेश खुल जाएंगे। B0SS आज़माने के लिए धन्यवाद।'),
@@ -44,7 +44,7 @@ export const TEST_MODE_MESSAGES = {
   zh: ltr('B0SS 目前正在测试中。您的测试消息已使用；正式上线时将开放更多消息。感谢您试用 B0SS。'),
   'zh-Hant': ltr('B0SS 目前正在測試中。您的測試訊息已使用；正式上線時將開放更多訊息。感謝您試用 B0SS。'),
   ne: ltr('B0SS अहिले परीक्षणमा छ। तपाईंको परीक्षण सन्देश प्रयोग भइसकेको छ; सुरुवातमा थप सन्देशहरू खुल्नेछन्। B0SS प्रयोग गरेर हेर्नुभएकोमा धन्यवाद।'),
-};
+});
 
 /** { language, dir, text } for the user's saved language, English when unknown. */
 export function testModeMessage(language) {

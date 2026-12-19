@@ -8,6 +8,7 @@ import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
 import { formatMoney, formatTokens } from '../../utils/tokens';
+import { safeUpiUrl } from '../../utils/url';
 
 /*
   Pay by UPI (India). No payment gateway:
@@ -48,6 +49,9 @@ export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr =
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(order?.status === 'pending_review');
   const clean = utr.replace(/\s+/g, '');
+  // Only a well-formed upi://pay intent reaches the QR / app link; a
+  // tampered order falls back to the plain UPI ID shown below.
+  const upiLink = safeUpiUrl(order?.upiLink);
 
   const submit = async () => {
     if (!/^\d{12}$/.test(clean)) {
@@ -124,11 +128,13 @@ export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr =
             <li>{t('wallet.upi.step1')}</li>
             <li>{t('wallet.upi.step2')}</li>
           </ol>
-          <div className="upi-pay__qr-wrap">
-            <UpiQr value={order.upiLink} />
-          </div>
-          {isPhone() && (
-            <a className="button button--primary button--md upi-pay__app" href={order.upiLink}>
+          {upiLink && (
+            <div className="upi-pay__qr-wrap">
+              <UpiQr value={upiLink} />
+            </div>
+          )}
+          {isPhone() && upiLink && (
+            <a className="button button--primary button--md upi-pay__app" href={upiLink}>
               {t('wallet.upi.openApp')}
             </a>
           )}

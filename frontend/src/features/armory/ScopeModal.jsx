@@ -4,13 +4,15 @@ import { ErrorState } from '../../components/StateMessage';
 import { useAsync } from '../../hooks/useAsync';
 import { t } from '../../i18n';
 import { api } from '../../services';
+import { scopeRows } from './armoryRows';
 import SeverityChip from './SeverityChip';
-import { safeUrl } from '../../utils/url';
 
-// The full in / out of scope list of one program (GET /armory/programs/:id)
+// The full in / out of scope list of one program (GET /armory/programs/:id).
+// `program` is a coerced armoryRows row with a usable id (the list
+// disables junk rows); scope rows are coerced here.
 export default function ScopeModal({ program, onClose }) {
-  const detail = useAsync(() => (program ? api.armory.getProgram(program.id) : Promise.resolve(null)), [program?.id]);
-  const scopes = detail.data?.scopes ?? [];
+  const detail = useAsync(() => (program?.idUsable ? api.armory.getProgram(program.id) : Promise.resolve(null)), [program?.id]);
+  const scopes = scopeRows(detail.data?.scopes);
 
   return (
     <Modal isOpen={Boolean(program)} onClose={onClose} title={program ? t('armory.scopeTitle', { name: program.name }) : ''} size="lg">
@@ -31,7 +33,7 @@ export default function ScopeModal({ program, onClose }) {
             </thead>
             <tbody>
               {scopes.map((scope) => (
-                <tr key={scope.id} className={scope.inScope ? '' : 'is-out'}>
+                <tr key={scope.key} className={scope.inScope ? '' : 'is-out'}>
                   <td>
                     <span className="mono">{scope.identifier}</span>
                     {!scope.inScope && <span className="tag">{t('armory.outOfScopeLabel')}</span>}
@@ -46,8 +48,8 @@ export default function ScopeModal({ program, onClose }) {
               ))}
             </tbody>
           </table>
-          {program?.url && /^https:\/\//.test(program.url) && (
-            <a className="settings-link" href={safeUrl(program.url) ?? undefined} target="_blank" rel="noopener noreferrer">
+          {program?.url && (
+            <a className="settings-link" href={program.url} target="_blank" rel="noopener noreferrer">
               {t('armory.openOnPlatform', { platform: program.platform })}
             </a>
           )}

@@ -40,7 +40,7 @@ function entry(name, dir, freeLead, balanceLead, tail, sep = ' ', googleLead = n
   };
 }
 
-export const RECHARGE_MESSAGES = {
+export const RECHARGE_MESSAGES = Object.assign(Object.create(null), {
   // ── English (fallback) ────────────────────────────────────────────────
   en: entry('English', 'ltr',
     'Your free message has been used.',
@@ -571,7 +571,7 @@ export const RECHARGE_MESSAGES = {
     'Mesaj gratis ou a deja itilize.',
     'Balans bous ou a fini.',
     'Pou w kontinye itilize B0SS, tanpri rechaje bous ou. Mèsi paske ou chwazi B0SS.'),
-};
+});
 
 /** Language codes whose script is written right to left. */
 export const RTL_LANGUAGES = new Set(['ar', 'ur', 'fa', 'he', 'ps', 'sd', 'ks', 'ckb', 'ug', 'yi']);

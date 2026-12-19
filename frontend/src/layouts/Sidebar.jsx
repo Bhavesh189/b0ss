@@ -15,6 +15,7 @@ import { formatRelativeDate } from '../utils/date';
 import AccountMenu from './AccountMenu';
 import { displayChatTitle } from '../features/chat/chatTitle';
 import NotificationsBell from './NotificationsBell';
+import { matchesHuntSearch } from './huntSearch';
 import {
   EDGE_DRAG_START_PX,
   EDGE_HOLD_MS,
@@ -455,8 +456,9 @@ function useSwipeToClose(ref, onClose) {
 */
 function RecentHunts({ chats, onClose, searchable = false }) {
   const [query, setQuery] = useState('');
-  const q = query.trim().toLowerCase();
-  const visible = q ? chats.items.filter((chat) => (chat.title || t('chat.untitled')).toLowerCase().includes(q)) : chats.items;
+  const visible = query.trim()
+    ? chats.items.filter((chat) => matchesHuntSearch(chat.title || t('chat.untitled'), query))
+    : chats.items;
   const search = searchable && chats.items.length > 0 && (
     <label className="hunts-search" data-anim="search">
       <Icon name="search" size={15} />

@@ -23,16 +23,16 @@ import { readEvents } from '../storage/eventLog.js';
 import { safeFetch } from './scope.js';
 
 export const AGENT_CREDIT = 'B0SS';
-const PRIORITY = { critical: 'P1', high: 'P2', medium: 'P3', low: 'P4', none: 'P5' };
-const PLATFORM_NAME = { hackerone: 'HackerOne', bugcrowd: 'Bugcrowd' };
+const PRIORITY = Object.assign(Object.create(null), { critical: 'P1', high: 'P2', medium: 'P3', low: 'P4', none: 'P5' });
+const PLATFORM_NAME = Object.assign(Object.create(null), { hackerone: 'HackerOne', bugcrowd: 'Bugcrowd' });
 
 // Hunt step kinds -> public, detail-free wording.
-const STEP_WORDS = {
+const STEP_WORDS = Object.assign(Object.create(null), {
   recon: 'Mapped the attack surface',
   scanning: 'Scanned the in-scope assets',
   searching: 'Researched the target',
   writing: 'Wrote up the finding',
-};
+});
 
 // Platform milestones from activity types (H1 "activity-bug-triaged", Bugcrowd state changes).
 const MILESTONES = [

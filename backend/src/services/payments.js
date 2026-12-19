@@ -28,9 +28,12 @@ import { tokenPacks } from '../config/pricing.js';
 import { paymentMessage } from '../config/paymentMessages.js';
 import { AppError, errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
-import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { decodeCursor, encodeCursor, parseLimit } from '../lib/pagination.js';
+import { Types } from '../db/mongo.js';
 import { WalletTransaction, Topup } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
+import { safePictureUrl } from '../lib/pictureUrl.js';
+import { publicAvatarUrl } from './files.js';
 import { fxRates } from './fx.js';
 
 export const PAYMENT_REGIONS = Object.freeze(['IN']);
@@ -180,9 +183,42 @@ function packName(packId) {
   return tokenPacks().find((p) => p.id === packId)?.name ?? 'Token pack';
 }
 
+/**
+ * Cursor position for the payment lists: `<ISO date>|<_id>`, newest
+ * first. The position is applied in the database query (with _id as
+ * the tiebreak in both sort and filter), so a page costs one page of
+ * rows however long the history grows, rows sharing a timestamp page
+ * exactly once, and no older row sits beyond an in-memory fetch cap.
+ * A tampered cursor is a validation error, never a silent first page.
+ */
+function cursorPosition(cursor) {
+  if (!cursor) return null;
+  const after = decodeCursor(cursor);
+  const sep = typeof after === 'string' ? after.lastIndexOf('|') : -1;
+  const at = sep > 0 ? new Date(after.slice(0, sep)) : new Date(NaN);
+  const id = sep > 0 ? after.slice(sep + 1) : '';
+  if (Number.isNaN(at.getTime()) || !/^[a-f0-9]{24}$/i.test(id)) {
+    throw errors.validation('Invalid cursor', { field: 'cursor' });
+  }
+  return { at, id: new Types.ObjectId(id) };
+}
+
+const afterCursor = (field, pos) => ({
+  $or: [{ [field]: { $lt: pos.at } }, { [field]: pos.at, _id: { $lt: pos.id } }],
+});
+
 export async function listTransactions(userId, { cursor, limit }) {
-  const items = await WalletTransaction.find({ userId }).sort({ createdAt: -1 }).lean();
-  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (t) => `${t.createdAt.toISOString()}|${t._id}`, compare: newestFirst });
+  const size = parseLimit(limit);
+  const pos = cursorPosition(cursor);
+  const filter = pos ? { userId, ...afterCursor('createdAt', pos) } : { userId };
+  // One extra row tells us whether a next page exists.
+  const rows = await WalletTransaction.find(filter).sort({ createdAt: -1, _id: -1 }).limit(size + 1).lean();
+  const page = {
+    items: rows.slice(0, size),
+    nextCursor: rows.length > size
+      ? encodeCursor(`${rows[size - 1].createdAt.toISOString()}|${rows[size - 1]._id}`)
+      : null,
+  };
   const topupIds = page.items.map((t) => t.topupId).filter(Boolean);
   const refs = topupIds.length ? await Topup.find({ _id: { $in: topupIds } }, { providerOrderId: 1 }).lean() : [];
   const refOf = new Map(refs.map((r) => [String(r._id), r.providerOrderId]));
@@ -196,12 +232,12 @@ export async function listTransactions(userId, { cursor, limit }) {
 // Admin -> Payments
 // ---------------------------------------------------------------------------
 
-const ADMIN_FILTERS = {
+const ADMIN_FILTERS = Object.assign(Object.create(null), {
   pending: { status: 'pending_review' },
   approved: { status: 'succeeded', provider: 'manual_upi' },
   rejected: { status: 'rejected' },
   all: { provider: 'manual_upi', status: { $in: ['pending_review', 'succeeded', 'rejected'] } },
-};
+});
 
 const escapeRe = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -216,7 +252,9 @@ async function searchFilter(q) {
   const users = await User.find({ $or: [{ email: re }, { googleEmail: re }, { name: re }] }, { _id: 1 }).limit(200).lean();
   const or = [{ providerOrderId: re }, { utr: re }];
   if (users.length) or.push({ userId: { $in: users.map((u) => u._id) } });
-  if (/^[a-f0-9]{24}$/i.test(term)) or.push({ userId: term });
+  // ObjectId, not the raw string: the list query is an aggregation
+  // $match, which (unlike find) does not cast hex strings for us.
+  if (/^[a-f0-9]{24}$/i.test(term)) or.push({ userId: new Types.ObjectId(term) });
   return { $or: or };
 }
 
@@ -224,9 +262,26 @@ export async function adminListPayments({ status = 'pending', cursor, limit, q }
   const search = await searchFilter(q);
   const base = search ? ADMIN_FILTERS.all : ADMIN_FILTERS[status] ?? ADMIN_FILTERS.pending;
   const filter = search ? { $and: [base, search] } : base;
-  const rows = await Topup.find(filter).sort({ submittedAt: -1, createdAt: -1 }).limit(1000).lean();
-  const page = pageArray(rows, { cursor, limit: parseLimit(limit), keyOf: (t) => `${(t.submittedAt ?? t.createdAt).toISOString()}|${t._id}`, compare: newestFirst });
-  const users = await User.find({ _id: { $in: page.items.map((t) => t.userId) } }, { name: 1, email: 1, googleEmail: 1, avatarUrl: 1 }).lean();
+  const size = parseLimit(limit);
+  const pos = cursorPosition(cursor);
+  // Sort and cursor share one key — effective date (submittedAt, else
+  // createdAt for legacy rows) then _id — applied in the database, so
+  // every matching payment is reachable however many newer ones exist.
+  const pipeline = [
+    { $match: filter },
+    { $addFields: { _eff: { $ifNull: ['$submittedAt', '$createdAt'] } } },
+    ...(pos ? [{ $match: afterCursor('_eff', pos) }] : []),
+    { $sort: { _eff: -1, _id: -1 } },
+    { $limit: size + 1 },
+  ];
+  const rows = await Topup.aggregate(pipeline);
+  const page = {
+    items: rows.slice(0, size),
+    nextCursor: rows.length > size
+      ? encodeCursor(`${rows[size - 1]._eff.toISOString()}|${rows[size - 1]._id}`)
+      : null,
+  };
+  const users = await User.find({ _id: { $in: page.items.map((t) => t.userId) } }, { name: 1, email: 1, googleEmail: 1, avatarKey: 1, googlePictureUrl: 1 }).lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
   const counts = Object.fromEntries(
     await Promise.all(['pending', 'approved', 'rejected'].map(async (k) => [k, await Topup.countDocuments(ADMIN_FILTERS[k])])),
@@ -239,7 +294,10 @@ export async function adminListPayments({ status = 'pending', cursor, limit, q }
         packName: packName(t.packId),
         reviewedBy: t.reviewedBy ?? null,
         reviewNote: t.reviewNote ?? null,
-        user: u ? { id: String(u._id), name: u.name ?? null, email: u.googleEmail || u.email || null, avatarUrl: u.avatarUrl ?? null } : null,
+        // Same avatar rule as every other screen: uploaded avatar first
+        // (signed URL), else the sanitised Google picture. There is no
+        // raw avatarUrl field on User — never pass one through.
+        user: u ? { id: String(u._id), name: u.name ?? null, email: u.googleEmail || u.email || null, avatarUrl: u.avatarKey ? publicAvatarUrl(u) : safePictureUrl(u.googlePictureUrl) } : null,
       };
     }),
     nextCursor: page.nextCursor,

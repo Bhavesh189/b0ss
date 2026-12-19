@@ -184,14 +184,15 @@ export function validateSandboxArgs(command, args = [], opts = {}) {
 /** Noise caps per scanner binary: one run_command must not fire thousands
  * of requests at an LLM-chosen rate past the governor. Caps are code, not
  * playbook prose; over-cap values are refused with the allowed maximum. */
-export const SCANNER_RATE_CAPS = Object.freeze({
-  ffuf: { '-rate': 10, '-t': 10, '-p': null },
-  nuclei: { '-rl': 10, '-rate-limit': 10, '-c': 10, '-concurrency': 10, '-bs': 10, '-bulk-size': 10 },
-  katana: { '-rl': 10, '-rate-limit': 10, '-c': 10, '-concurrency': 10, '-p': 5, '-parallelism': 5 },
-  httpx: { '-rl': 10, '-rate-limit': 10, '-t': 10, '-threads': 10 },
-  dalfox: { '--worker': 5 },
-  subfinder: { '-t': 10 },
-  nmap: { '--max-rate': 50, '--min-rate': 0 },
+const rateCaps = (caps) => Object.freeze(Object.assign(Object.create(null), caps));
+export const SCANNER_RATE_CAPS = rateCaps({
+  ffuf: rateCaps({ '-rate': 10, '-t': 10, '-p': null }),
+  nuclei: rateCaps({ '-rl': 10, '-rate-limit': 10, '-c': 10, '-concurrency': 10, '-bs': 10, '-bulk-size': 10 }),
+  katana: rateCaps({ '-rl': 10, '-rate-limit': 10, '-c': 10, '-concurrency': 10, '-p': 5, '-parallelism': 5 }),
+  httpx: rateCaps({ '-rl': 10, '-rate-limit': 10, '-t': 10, '-threads': 10 }),
+  dalfox: rateCaps({ '--worker': 5 }),
+  subfinder: rateCaps({ '-t': 10 }),
+  nmap: rateCaps({ '--max-rate': 50, '--min-rate': 0 }),
 });
 
 export function validateScannerRate(command, args = []) {

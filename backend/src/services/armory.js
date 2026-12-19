@@ -13,7 +13,10 @@
 import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { encryptJson, decryptJson, maskSecret } from '../lib/crypto.js';
-import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { decodeCursor, encodeCursor, parseLimit } from '../lib/pagination.js';
+import { Types } from '../db/mongo.js';
+import { readBoundedJson, readBoundedText } from '../lib/boundedBody.js';
+import { parseRetryAfterMs } from '../lib/retryAfter.js';
 import { ArmoryCredential, ArmoryProgram, ArmoryReport, PlatformLogin } from '../db/models/secrets.js';
 import { logger } from '../lib/logger.js';
 
@@ -71,6 +74,19 @@ export function platformDef(platformId) {
 // Platform HTTP clients
 // ---------------------------------------------------------------------------
 
+// A sync page is 100 programs/reports and can carry long policy text, so
+// the success cap is generous — but finite: the platform is a third party
+// and an unbounded res.text() inside the 20 s timeout could balloon the
+// 1 GB VM. Error details are small; cap them tighter.
+export const PLATFORM_MAX_BYTES = 16 * 1024 * 1024;
+const PLATFORM_ERROR_MAX_BYTES = 256 * 1024;
+
+/** Test hook (same pattern as setOAuthFetch/setFxFetch): stub the platform. */
+let platformFetchImpl = (...args) => fetch(...args);
+export function setPlatformFetch(fn) {
+  platformFetchImpl = fn ?? ((...args) => fetch(...args));
+}
+
 export async function platformFetch(base, path, { auth, query = {}, retries = 3, method = 'GET', body = undefined, returnErrors = false } = {}) {
   const url = new URL(path, base.endsWith('/') ? base : `${base}/`);
   for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) url.searchParams.set(k, v);
@@ -78,7 +94,7 @@ export async function platformFetch(base, path, { auth, query = {}, retries = 3,
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let res;
     try {
-      res = await fetch(url, {
+      res = await platformFetchImpl(url, {
         method,
         headers: { Accept: 'application/json', ...(body !== undefined && { 'Content-Type': 'application/json' }), ...(auth ?? {}) },
         ...(body !== undefined && { body: JSON.stringify(body) }),
@@ -89,21 +105,38 @@ export async function platformFetch(base, path, { auth, query = {}, retries = 3,
       break;
     }
     if (res.status === 429) {
-      const wait = Number(res.headers.get('retry-after') ?? 5) * 1000;
-      if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, Math.min(wait, 30000)));
+      await res.body?.cancel?.().catch(() => {}); // free the socket before retrying
+      // Retry-After may be an HTTP-date; Number() on it (or on junk) is
+      // NaN, which setTimeout treats as ~0 — instant hammer-retries
+      // against a platform that just asked us to slow down, and a NaN /
+      // negative / years-long value relayed to our own client. Parse it
+      // properly (capped at 30 min), default 5 s, floor 1 s so a "0"
+      // never becomes a hammer either.
+      const waitMs = Math.max(1000, parseRetryAfterMs(res.headers.get('retry-after')) ?? 5000);
+      if (attempt < retries && waitMs <= 30000) {
+        await new Promise((r) => setTimeout(r, waitMs));
         continue;
       }
-      throw errors.rateLimited(Math.ceil(wait / 1000));
+      // Platform asked for longer than we will park a request: surface
+      // the honest (capped) wait now instead of retrying early into
+      // another 429.
+      throw errors.rateLimited(Math.ceil(waitMs / 1000));
     }
     // Writes (report submission) need the platform's own error text so the user knows why.
     if (returnErrors && !res.ok && res.status !== 401) {
-      const detail = await res.json().catch(() => null);
+      const detail = await readBoundedJson(res, PLATFORM_ERROR_MAX_BYTES);
       return { __error: true, status: res.status, detail };
     }
-    if (res.status === 401 || res.status === 403) throw errors.platformUnauthorized(url.hostname);
-    if (!res.ok) throw errors.platformUnreachable(url.hostname);
-    const text = await res.text();
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel?.().catch(() => {});
+      throw errors.platformUnauthorized(url.hostname);
+    }
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      throw errors.platformUnreachable(url.hostname);
+    }
+    const text = await readBoundedText(res, PLATFORM_MAX_BYTES);
+    if (text === null) throw errors.platformUnreachable(url.hostname);
     try {
       return JSON.parse(text);
     } catch {
@@ -490,11 +523,57 @@ function toProgram(p) {
   };
 }
 
-export async function listPrograms(userId, { platform, cursor, limit }) {
+/**
+ * Cursor position for the program/report lists: `<ISO date>|<_id>`,
+ * newest first, with an empty date for legacy rows that carry no
+ * updatedAt (they sort after every dated row). The position is applied
+ * in the database query with _id as the tiebreak in both sort and
+ * filter — one platform sync stamps many rows with the same updatedAt,
+ * and sorting by updatedAt alone returned those ties in _id-ascending
+ * index order, so the cursor re-served rows it had already shown and
+ * pagination looped. A page also costs one page of rows now, however
+ * many programs/reports are synced. A tampered cursor is a validation
+ * error, never a silent first page.
+ */
+function cursorPosition(cursor) {
+  if (!cursor) return null;
+  const after = decodeCursor(cursor);
+  const sep = typeof after === 'string' ? after.lastIndexOf('|') : -1;
+  const datePart = sep >= 0 ? after.slice(0, sep) : null;
+  const at = datePart ? new Date(datePart) : null;
+  const id = sep >= 0 ? after.slice(sep + 1) : '';
+  if (sep < 0 || (at && Number.isNaN(at.getTime())) || !/^[a-f0-9]{24}$/i.test(id)) {
+    throw errors.validation('Invalid cursor', { field: 'cursor' });
+  }
+  return { at, id: new Types.ObjectId(id) };
+}
+
+// Rows strictly after the cursor position in (updatedAt desc, _id desc)
+// order. { updatedAt: null } also matches rows missing the field.
+const afterCursor = (pos) => (pos.at
+  ? { $or: [{ updatedAt: { $lt: pos.at } }, { updatedAt: pos.at, _id: { $lt: pos.id } }, { updatedAt: null }] }
+  : { updatedAt: null, _id: { $lt: pos.id } });
+
+async function pageList(Model, userId, { platform, cursor, limit }) {
+  const size = parseLimit(limit);
+  const pos = cursorPosition(cursor);
   const filter = { userId };
   if (platform) filter.platform = platform;
-  const items = await ArmoryProgram.find(filter).sort({ updatedAt: -1 }).lean();
-  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (p) => `${p.updatedAt?.toISOString() ?? ''}|${p._id}`, compare: newestFirst });
+  const query = pos ? { $and: [filter, afterCursor(pos)] } : filter;
+  // One extra row tells us whether a next page exists.
+  const rows = await Model.find(query).sort({ updatedAt: -1, _id: -1 }).limit(size + 1).lean();
+  const items = rows.slice(0, size);
+  const last = items[items.length - 1];
+  return {
+    items,
+    nextCursor: rows.length > size
+      ? encodeCursor(`${last.updatedAt?.toISOString() ?? ''}|${last._id}`)
+      : null,
+  };
+}
+
+export async function listPrograms(userId, { platform, cursor, limit }) {
+  const page = await pageList(ArmoryProgram, userId, { platform, cursor, limit });
   return { items: page.items.map(toProgram), nextCursor: page.nextCursor };
 }
 
@@ -525,10 +604,7 @@ function toReport(r) {
 }
 
 export async function listReports(userId, { platform, cursor, limit }) {
-  const filter = { userId };
-  if (platform) filter.platform = platform;
-  const items = await ArmoryReport.find(filter).sort({ updatedAt: -1 }).lean();
-  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (r) => `${r.updatedAt?.toISOString() ?? ''}|${r._id}`, compare: newestFirst });
+  const page = await pageList(ArmoryReport, userId, { platform, cursor, limit });
   return { items: page.items.map(toReport), nextCursor: page.nextCursor };
 }
 

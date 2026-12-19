@@ -12,7 +12,7 @@
  * fire for every user; a block is rare, so three languages is the honest
  * scope for this round.)
  */
-const MESSAGES = {
+const MESSAGES = Object.assign(Object.create(null), {
   en: {
     dir: 'ltr',
     text: 'Your account has been paused for a security check. Your restore request is already with our Support team, and they will review it shortly. If you would like to add anything, please write to us from Settings → Help & Support. Thank you for your patience.',
@@ -25,7 +25,7 @@ const MESSAGES = {
     dir: 'ltr',
     text: 'Aapka account security check ke liye temporarily pause kar diya gaya hai. Aapki restore request pehle se hi hamari Support team ke paas hai, aur woh jald hi iski review karenge. Agar aap kuch aur batana chahte hain, to kripya Settings → Help & Support se humein likhein. Aapke dhairya ke liye dhanyavaad.',
   },
-};
+});
 
 /** The predefined blocked notice: { language, dir, text }. English fallback. */
 export function blockedMessage(language) {

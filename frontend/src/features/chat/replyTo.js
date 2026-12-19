@@ -10,13 +10,17 @@
     once it was pulled past SWIPE_REPLY_PX.
 */
 
+import { truncateText } from '../../utils/format.js';
+
 /** Same limit as the server (REPLY_SNIPPET_CHARS). */
 export const REPLY_SNIPPET_CHARS = 160;
 
 /** Whitespace collapsed to one line, cut to `max` characters with an ellipsis. */
 export function quoteSnippet(text, max = REPLY_SNIPPET_CHARS) {
   const line = String(text ?? '').replace(/\s+/g, ' ').trim();
-  return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
+  // Grapheme-safe: the cut must not split a flag emoji or a Devanagari
+  // akshar and leave � / a matra-less letter in the quote.
+  return truncateText(line, max);
 }
 
 /** The quote a new reply carries (shown above the composer, then on the sent message). */

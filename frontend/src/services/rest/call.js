@@ -10,6 +10,7 @@ import { pickDeviceVoice } from '../../features/call/voiceChoice';
 import { speakable, speechChunks } from '../../features/voiceEngine/speakable';
 import { createLatencyGuard, preferHindiOverUrdu } from '../../features/voiceEngine/deviceGate';
 import * as engine from '../../features/voiceEngine/voiceEngine';
+import { capText } from '../../utils/format.js';
 
 const AUDIO_CHUNK_MS = 250;
 const LEVEL_MS = 50;
@@ -722,7 +723,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
         serverListeningShown = false;
         // What the live bubble showed: the server keeps it if Whisper's final text
         // comes back in another language (Hindi shown live, English after send).
-        const live = `${liveText.finals} ${liveText.interim}`.trim().slice(0, 2000);
+        const live = capText(`${liveText.finals} ${liveText.interim}`.trim(), 2000);
         const liveLang = heardLang || null;
         liveText = { finals: '', interim: '' }; // the next turn's live words start fresh
         liveWords?.restart(); // late words of this turn never start a second bubble
@@ -802,7 +803,7 @@ export function createCallApi(http, { voiceSocketUrl }) {
               if (recorder?.state === 'paused') recorder.resume();
             } else if (!specPaused && endOfTurn.speculative(now) && recorder?.state === 'recording') {
               specPaused = true;
-              const live = `${liveText.finals} ${liveText.interim}`.trim().slice(0, 2000);
+              const live = capText(`${liveText.finals} ${liveText.interim}`.trim(), 2000);
               // Pause FIRST, then send spec_eot after pending chunks
               // flush: the snapshot must include the tail, not race it.
               recorder.pause();

@@ -20,7 +20,7 @@ export default function PlatformLoginModal({ platform, onClose, onSaved }) {
   const [reveal, setReveal] = useState(false);
   const [error, setError] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
-  const isComplete = username.trim() && password;
+  const isComplete = Boolean(platform?.idUsable) && username.trim() && password;
 
   const close = () => {
     setUsername('');
@@ -31,6 +31,7 @@ export default function PlatformLoginModal({ platform, onClose, onSaved }) {
   };
 
   const submit = async () => {
+    if (!platform?.idUsable) return;
     setIsSaving(true);
     setError(null);
     try {

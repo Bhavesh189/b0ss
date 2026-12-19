@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { useAsync } from '../../hooks/useAsync';
 import { api } from '../../services';
+import { linkedPlatforms, markPlatformUnlinked, replacePlatform } from './armoryRows';
 
 /*
   Loads the platform list and keeps it fresh after connect / test / unlink.
@@ -10,23 +11,15 @@ export function useArmoryPlatforms() {
   const platforms = useAsync(() => api.armory.listPlatforms(), []);
   const { setData } = platforms;
 
-  const replace = useCallback(
-    (updated) => setData((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current),
-    [setData],
-  );
+  // Folds and the linked list go through armoryRows: the cached
+  // payload is never trusted to be an array of well-formed rows.
+  const replace = useCallback((updated) => setData((current) => replacePlatform(current, updated)), [setData]);
 
   const markUnlinked = useCallback(
-    (platformId) =>
-      setData((current) =>
-        current?.map((item) =>
-          item.id === platformId
-            ? { ...item, status: 'disconnected', account: null, maskedKey: null, connectedAt: null, lastSyncedAt: null, counts: null }
-            : item,
-        ),
-      ),
+    (platformId) => setData((current) => markPlatformUnlinked(current, platformId)),
     [setData],
   );
 
-  const linked = platforms.data?.filter((item) => item.status !== 'disconnected' && item.availability === 'available') ?? [];
+  const linked = linkedPlatforms(platforms.data);
   return { ...platforms, replace, markUnlinked, linked };
 }

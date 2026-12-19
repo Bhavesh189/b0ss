@@ -29,7 +29,7 @@ const STATUSES = [
   { id: 'rejected', label: 'Rejected' },
   { id: 'all', label: 'All' },
 ];
-const STATUS_LABEL = { pending_review: 'Pending', succeeded: 'Approved', rejected: 'Rejected' };
+const STATUS_LABEL = Object.assign(Object.create(null), { pending_review: 'Pending', succeeded: 'Approved', rejected: 'Rejected' });
 
 export function PaymentsTab() {
   const [status, setStatus] = useState('pending');

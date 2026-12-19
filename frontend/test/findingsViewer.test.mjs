@@ -97,3 +97,36 @@ test('i18n: findings tab, calculator, report and severity keys exist', () => {
   }
   assert.match(en.warRoom.findings.emptyBody, /No findings yet|show up here/i);
 });
+
+test('cvss vectors: prototype-named metrics are junk, never a crash', () => {
+  // The vector is typed/pasted by the user and parsed on every render;
+  // ALLOWED was a plain object, so ALLOWED['constructor'] resolved
+  // through Object.prototype and .has threw, taking the War Room down.
+  for (const key of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(looseParseVector(`CVSS:3.1/AV:N/${key}:x`), null, key);
+    assert.deepEqual(parsePartialVector(`CVSS:3.1/AV:N/${key}:x`), { AV: 'N' }, key);
+  }
+  assert.deepEqual(parsePartialVector('constructor:x'), {});
+});
+
+test('setMetricInVector: a junk metric or value cannot smuggle extra metrics', () => {
+  assert.equal(setMetricInVector('CVSS:3.1/AV:N', 'AV', 'N/AC:L'), 'CVSS:3.1/AV:N');
+  assert.equal(setMetricInVector('CVSS:3.1/AV:N', 'constructor', 'x'), 'CVSS:3.1/AV:N');
+  assert.equal(setMetricInVector('CVSS:3.1/AV:N', 'AV', 'X'), 'CVSS:3.1/AV:N');
+  assert.equal(setMetricInVector('', 'AV', ''), 'CVSS:3.1/');
+});
+
+test('draftReportMarkdown: crafted fields stay on their own line, junk never crashes', () => {
+  const md = draftReportMarkdown({
+    label: 'Real title\n# INJECTED HEADING',
+    severity: 'high\r\n- Severity: critical',
+    target: 'example.com\n## Fake section',
+    evidence: 'line one\nline two',
+  });
+  assert.ok(md.startsWith('# Real title # INJECTED HEADING\n'));
+  assert.doesNotMatch(md, /^# INJECTED/m);
+  assert.doesNotMatch(md, /^## Fake/m);
+  assert.match(md, /line one\nline two/); // evidence keeps its lines
+  assert.match(draftReportMarkdown(null), /# Finding/);
+  assert.match(draftReportMarkdown({ label: ['junk'], severity: {} }), /# Finding/);
+});

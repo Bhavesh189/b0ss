@@ -29,7 +29,18 @@ export function useAsync(loader, deps = []) {
       error: null,
     }));
 
-    load()
+    // Return the run's promise so pollers (pollWhenVisible) can tell a
+    // run is in flight and not overlap it. A loader that throws before
+    // returning a promise, or returns a plain value, lands in the same
+    // then/catch below instead of escaping run() and leaving isLoading
+    // stuck true forever.
+    let result;
+    try {
+      result = load();
+    } catch (error) {
+      result = Promise.reject(error);
+    }
+    return Promise.resolve(result)
       .then((data) => {
         if (id !== requestId.current) return;
         dataOwner.current = load;

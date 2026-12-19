@@ -77,3 +77,22 @@ test('callfix-v2: a bubble that becomes revealed mid-animation is revealed on re
   assert.equal(isRevealed({ key: 'msg_callfix2', text: 'Haan, samajh gaya. Hunt shuru kar raha hoon.  ' }), true, 'whitespace-normalised match');
   assert.equal(isRevealed({ key: 'msg_other2', text: 'Something new entirely.' }), false, 'a different reply still animates');
 });
+
+test('a long unbroken token never reveals half a grapheme (flag, family, Devanagari)', () => {
+  const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  for (const text of [
+    `${'x'.repeat(20)}${'🇮🇳'.repeat(10)} end`,
+    `${'a'.repeat(17)}${'👨‍👩‍👧‍👦'.repeat(5)} end`,
+    `${'किताब'.repeat(10)} end`,
+    `https://example.com/${'🇮🇳'.repeat(8)}`,
+  ]) {
+    const boundaries = new Set([0, text.length]);
+    for (const part of seg.segment(text)) boundaries.add(part.index);
+    const { cuts } = run(text);
+    for (const cut of cuts) {
+      assert.ok(boundaries.has(cut), `cut ${cut} splits a grapheme in ${JSON.stringify(text.slice(0, 30))}…`);
+      assert.ok(!/[\uD800-\uDBFF]$/.test(text.slice(0, cut)), 'no lone surrogate shown');
+    }
+    assert.equal(cuts.at(-1), text.length, 'still reveals the whole reply');
+  }
+});

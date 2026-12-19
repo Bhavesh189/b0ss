@@ -20,6 +20,11 @@ test('detectLanguage', () => {
     'do it to me': 'en',
     'Main page has a bug': 'en',
     'இந்த தளத்தை ஸ்கேன் செய்': 'ta',
+    // Kanji + kana is Japanese, not Chinese (kanji alone would be zh).
+    '今日は世界のテストです': 'ja',
+    '東京の天気を教えてください': 'ja',
+    'ｶﾀｶﾅのテスト': 'ja',
+    '你好世界这是一个测试': 'zh',
   };
   for (const [text, code] of Object.entries(cases)) assert.equal(detectLanguage(text)?.code, code, text);
   assert.equal(detectLanguage('ok'), null, 'too short: caller falls back');

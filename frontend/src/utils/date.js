@@ -1,4 +1,4 @@
-import { t } from '../i18n';
+import { t } from '../i18n/index.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOCALE = 'en-IN';
@@ -7,31 +7,51 @@ function startOfDay(date) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
-function daysBetween(isoString, now = new Date()) {
-  return Math.round((startOfDay(now) - startOfDay(new Date(isoString))) / DAY_MS);
+// Only a real timestamp counts: junk, null and '' must not become
+// "Invalid Date" on screen or silently land on the epoch (new Date(null)).
+function parseDate(isoString) {
+  if (typeof isoString !== 'string' || !isoString) return null;
+  const date = new Date(isoString);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
-// "Today", "Yesterday", or a short date like "28 Nov"
+function daysBetween(isoString, now = new Date()) {
+  const date = parseDate(isoString);
+  if (!date || Number.isNaN(now?.getTime?.())) return NaN;
+  return Math.round((startOfDay(now) - startOfDay(date)) / DAY_MS);
+}
+
+// "Today", "Yesterday", "Tomorrow", or a short date like "28 Nov".
+// Future dates (a schedule's next run) must never read as "Today".
 export function formatRelativeDate(isoString, now = new Date()) {
   const days = daysBetween(isoString, now);
-  if (days <= 0) return t('chat.today');
+  if (Number.isNaN(days)) return '';
+  if (days === 0) return t('chat.today');
   if (days === 1) return t('chat.yesterday');
-  return formatShortDate(isoString);
+  if (days === -1) return t('chat.tomorrow');
+  return formatShortDate(isoString, now);
 }
 
-export function formatShortDate(isoString) {
-  const date = new Date(isoString);
-  const sameYear = date.getFullYear() === new Date().getFullYear();
+export function formatShortDate(isoString, now = new Date()) {
+  const date = parseDate(isoString);
+  if (!date) return '';
+  const sameYear = date.getFullYear() === now.getFullYear();
   return date.toLocaleDateString(LOCALE, { day: 'numeric', month: 'short', ...(!sameYear && { year: 'numeric' }) });
 }
 
 export function formatTime(isoString) {
-  return new Date(isoString).toLocaleTimeString(LOCALE, { hour: 'numeric', minute: '2-digit' });
+  const date = parseDate(isoString);
+  if (!date) return '';
+  return date.toLocaleTimeString(LOCALE, { hour: 'numeric', minute: '2-digit' });
 }
 
 export function formatDuration(totalSeconds) {
-  const minutes = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
-  const seconds = String(totalSeconds % 60).padStart(2, '0');
+  // Call timer: junk/negative/fractional seconds must never render as
+  // "NaN:NaN" / "-1:-5" / "00:59.9" on the call screen.
+  const n = typeof totalSeconds === 'number' || typeof totalSeconds === 'string' ? Number(totalSeconds) : NaN;
+  const whole = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  const minutes = String(Math.floor(whole / 60)).padStart(2, '0');
+  const seconds = String(whole % 60).padStart(2, '0');
   return `${minutes}:${seconds}`;
 }
 

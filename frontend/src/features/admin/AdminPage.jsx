@@ -12,6 +12,7 @@ import { FeedTab } from './AdminFeed';
 import { HealthTab, PlatformTab } from './AdminPlatform';
 import './AdminPage.css';
 import { handleTabListKeyDown } from '../../utils/tabKeys';
+import { truncateText } from '../../utils/format';
 
 /*
   /admin — the owner's dashboard. Tabs:
@@ -33,7 +34,7 @@ function TabError({ error, reset }) {
   return (
     <div className="admin-card" role="alert">
       <p className="admin-card__error">
-        <Icon name="alert" size={15} /> This tab could not load ({String(error?.message || 'unknown error').slice(0, 120)}).
+        <Icon name="alert" size={15} /> This tab could not load ({truncateText(error?.message || 'unknown error', 120)}).
       </p>
       <button type="button" className="admin-tab-retry" onClick={reset}>Try again</button>
     </div>

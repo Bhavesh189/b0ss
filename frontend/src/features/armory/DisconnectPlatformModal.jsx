@@ -11,6 +11,7 @@ export default function DisconnectPlatformModal({ platform, onClose, onDisconnec
   const [isWorking, setIsWorking] = useState(false);
 
   const confirm = async () => {
+    if (!platform?.idUsable) return;
     setIsWorking(true);
     try {
       await api.armory.disconnect(platform.id);
@@ -35,7 +36,7 @@ export default function DisconnectPlatformModal({ platform, onClose, onDisconnec
           <Button variant="ghost" onClick={onClose}>
             {t('common.cancel')}
           </Button>
-          <Button variant="danger" onClick={confirm} isLoading={isWorking}>
+          <Button variant="danger" onClick={confirm} isLoading={isWorking} disabled={!platform?.idUsable}>
             {t('armory.disconnect')}
           </Button>
         </>

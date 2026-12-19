@@ -14,7 +14,7 @@ const { request, auth, signup, signupAdmin } = t;
 
 const {
   accountPrompt, budgetedLines, compactToolResult, epochSummaryFromGraph,
-  foldHistoryHead, schemaCostAudit, trimSchemaDescription, CONTEXT_BUDGETS,
+  foldHistoryHead, schemaCostAudit, trimSchemaDescription, compactToolSchema, CONTEXT_BUDGETS,
 } = await import('../src/services/contextCost.js');
 const {
   NoiseGovernor, clampGovernorConfig, parseRetryAfterMs, RETRY_AFTER_CAP_MS,
@@ -256,7 +256,31 @@ test('schema audit: family bounds, safety sentences survive trimming', () => {
   assert.match(verify.function.description, /evidence-verified \(the only confirmed class\)/);
   const fetchTool = schemas.find((s) => s.function.name === 'http_fetch');
   assert.match(fetchTool.function.description, /ONLY for in-scope targets/);
-  assert.ok(trimSchemaDescription('Short.').length <= 360);
+  assert.match(fetchTool.function.description, /State-changing methods/);
+  assert.ok(trimSchemaDescription('Short.').length <= CONTEXT_BUDGETS.schemaDescriptionChars);
+  // A long safety sentence rides truncated instead of vanishing while a
+  // short usage sentence takes its place.
+  const packed = trimSchemaDescription(
+    'Fetch a URL and read the full response body, headers, redirect chain and timing for careful inspection during the hunt. '
+    + "Never use this on another user's data or for destructive changes outside your own test accounts and objects, and never repeat it blindly. "
+    + 'TRACE works.',
+    { maxChars: 200 },
+  );
+  assert.ok(packed.length <= 200);
+  assert.match(packed, /Never use this/);
+  // Empty required is dropped (identical semantics); non-empty required
+  // and additionalProperties:false guidance survive compaction.
+  const compacted = compactToolSchema({
+    name: 'x', description: 'Does x.',
+    parameters: { type: 'object', properties: { a: { type: 'string' } }, required: [], additionalProperties: false },
+  });
+  assert.equal('required' in compacted.function.parameters, false);
+  assert.equal(compacted.function.parameters.additionalProperties, false);
+  const keptRequired = compactToolSchema({
+    name: 'x', description: 'Does x.',
+    parameters: { type: 'object', properties: {}, required: ['a'], additionalProperties: false },
+  });
+  assert.deepEqual(keptRequired.function.parameters.required, ['a']);
 });
 
 test('governor status: own hosts only, aggregate counts, no other-tenant leak', () => {

@@ -25,6 +25,23 @@ test('viewerKind: extension first, then MIME type', () => {
   assert.equal(viewerKind('image.svg'), 'code'); // SVG is shown as source, never rendered
 });
 
+test('viewerKind: MIME parameters and stray whitespace never lose the preview', () => {
+  // Stored MIME types can carry Content-Type parameters (upload part header,
+  // older records): "application/pdf; charset=binary" is still a PDF.
+  assert.equal(viewerKind('notes', 'text/markdown; charset=utf-8'), 'markdown');
+  assert.equal(viewerKind('report', 'application/pdf; charset=binary'), 'pdf');
+  assert.equal(viewerKind('shot', 'image/png; charset=binary'), 'image');
+  assert.equal(viewerKind('clip', 'video/mp4; codecs="avc1.42E01E"'), 'video');
+  assert.equal(viewerKind('shot', ' Image/JPEG ; charset=binary'), 'image');
+  assert.equal(typeLabel('report', 'application/pdf; charset=binary'), 'PDF');
+  assert.deepEqual(previewPlan({ name: 'shot', mimeType: 'image/png; charset=binary', size: 100 }), { load: 'full' });
+  // Parameters must not smuggle a different type past the allow-list.
+  assert.equal(viewerKind('x', 'image/pngx; charset=binary'), 'binary');
+  assert.equal(viewerKind('x', 'image/svg+xml; charset=utf-8'), 'binary'); // SVG source only via extension
+  assert.equal(viewerKind('x', ';image/png'), 'binary');
+  assert.equal(viewerKind('x', null), 'binary');
+});
+
 test('labels: language and short type', () => {
   assert.deepEqual(languageOf('a.ts'), { label: 'TypeScript', lang: 'js' });
   assert.equal(languageOf('a.txt'), null);
@@ -53,6 +70,26 @@ test('asMarkdown: Markdown as written, everything else fenced (fence never break
   assert.equal(asMarkdown('print(1)\n', 'x.py'), '```py\nprint(1)\n```');
   assert.equal(asMarkdown('a ``` b', 'n.txt'), '````txt\na ``` b\n````');
   assert.equal(asMarkdown('plain', 'README'), '```\nplain\n```');
+});
+
+test('crafted file names cannot break the Markdown fence or blow up the type chip', () => {
+  // Extension is agent/target-controlled: newline/backticks in it must not
+  // inject Markdown outside the fence when the copy is pasted somewhere.
+  assert.equal(asMarkdown('hello', 'x.py\n# INJECTED heading'), '```\nhello\n```');
+  assert.equal(asMarkdown('hello', 'x.```js'), '```\nhello\n```');
+  assert.equal(asMarkdown('hello', 'x.py\r\n```\n# INJECTED'), '```\nhello\n```');
+  assert.equal(asMarkdown('hello', `x.${'a'.repeat(100)}`), '```\nhello\n```');
+  // Real language tags still ride the fence; CRLF body ends clean.
+  assert.equal(asMarkdown('print(1)\r\n', 'x.py'), '```py\nprint(1)\n```');
+  assert.equal(asMarkdown('int main(){}', 'x.c++'), '```c++\nint main(){}\n```');
+  // Image matched by MIME with a junk/huge extension: chip stays short.
+  assert.equal(typeLabel(`a.${'x'.repeat(200)}`, 'image/png'), 'Image');
+  assert.equal(typeLabel('a.png', 'image/png'), 'PNG');
+  assert.equal(typeLabel('shot', 'image/jpeg'), 'Image');
+  // Binary chip: alphanumeric tag only, never newlines/control/emoji halves.
+  assert.equal(typeLabel('a.zip\nEVIL'), 'ZIPEVI'); // newline stripped, capped at 6
+  assert.equal(typeLabel('a.😀😀😀'), 'File');
+  assert.equal(typeLabel('a.tar.gz'), 'GZ');
 });
 
 test('libraryLink: Library -> All files at the folder, file picked out', () => {
@@ -93,4 +130,19 @@ test('highlight: tokens round-trip and mark the obvious things', () => {
   assert.deepEqual(highlight('', 'js'), []);
   assert.equal(join(highlight('\n\n\n', 'sql')), '\n\n\n');
   assert.equal(join(highlight('SELECT * FROM t -- x\n', 'sql')), 'SELECT * FROM t -- x\n');
+});
+
+test('prototype-named extensions are binary, never code with an undefined label', () => {
+  for (const name of ['payload.constructor', 'dump.__proto__', 'evidence/x.CONSTRUCTOR']) {
+    assert.equal(viewerKind(name, 'application/octet-stream'), 'binary', name);
+    assert.equal(languageOf(name), null, name);
+    assert.equal(typeof typeLabel(name), 'string', name);
+    assert.ok(typeLabel(name).length > 0, name);
+    assert.deepEqual(previewPlan({ name, size: 5_000_000 }), { load: 'none', reason: 'unsupported' }, name);
+  }
+  // A real text MIME still wins for such a name, and real code is untouched.
+  assert.equal(viewerKind('notes.constructor', 'text/plain'), 'text');
+  assert.equal(typeLabel('notes.constructor', 'text/plain'), 'Text');
+  assert.equal(viewerKind('exploit.py'), 'code');
+  assert.equal(typeLabel('scan.log'), 'Log');
 });

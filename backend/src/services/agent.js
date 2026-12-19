@@ -27,7 +27,7 @@ import { agentMemoryBlock, postHuntPersist } from './agentMemory.js';
 import { hypothesisBlock, reflectPrompt, readHypotheses } from './reasoningLoop.js';
 import { isInScope, resolveScope } from './scope.js';
 import { enqueueJob, saveCheckpoint, loadCheckpoint, cancelJobsForChat, chatRunning, chatBusy, resumeJobDoc, acquireSpawnSlots, bindSpawnSlots, releaseSpawnSlots } from './jobs.js';
-import { appendEvent, readEvents, tailEvents, lastSeq } from '../storage/eventLog.js';
+import { appendEvent, readEvents, tailEvents, lastSeq, clampAfterSeq } from '../storage/eventLog.js';
 import { getChatRecord, addMessage, allMessages, truncateFrom, touchChat, searchMessages, createChat, takeReactionNotes, setAgentReaction, resolveReplyTo, userTurnContent, setMessageAttachments, setMessageChoices } from './chats.js';
 import { filesFromToolCall, addTurnFiles, buildMessageAttachments } from './messageFiles.js';
 import { resolveAttachments } from './files.js';
@@ -5128,29 +5128,37 @@ export function streamHuntEvents(userId, chatId, afterSeq, res, expectedJobId = 
     tail?.stop();
   });
   // Replay first, then follow — the tail starts after the last replayed event,
-  // otherwise the client would see every event twice.
-  readEvents(userId, chatId, afterSeq).then((events) => {
-    let done = false;
-    let lastDelivered = afterSeq;
-    for (const e of events) {
-      lastDelivered = Math.max(lastDelivered, e.seq);
-      if (isOtherTerminal(e)) continue;
-      send(e);
-      // The newest event decides: a hunt that paused on a card (`waiting`) and
-      // then carried on must still be followed.
-      done = TERMINAL_EVENTS.has(e.type) ? true : e.type === 'approval' || e.type === 'reaction' ? done : false;
-    }
-    if (done || closed) return finish();
-    tail = tailEvents(userId, chatId, lastDelivered, (event) => {
-      if (isOtherTerminal(event)) return;
-      send(event);
-      if (TERMINAL_EVENTS.has(event.type)) finish();
+  // otherwise the client would see every event twice. The cursor is clamped
+  // to the log's latest seq first: a future/Infinity `after` would otherwise
+  // replay nothing and swallow every live event behind tail dedupe.
+  lastSeq(userId, chatId).catch(() => 0)
+    .then((latest) => {
+      const startSeq = clampAfterSeq(afterSeq, latest);
+      return readEvents(userId, chatId, startSeq).then((events) => ({ events, startSeq }));
+    })
+    .then(({ events, startSeq }) => {
+      let done = false;
+      let lastDelivered = startSeq;
+      for (const e of events) {
+        lastDelivered = Math.max(lastDelivered, e.seq);
+        if (isOtherTerminal(e)) continue;
+        send(e);
+        // The newest event decides: a hunt that paused on a card (`waiting`) and
+        // then carried on must still be followed.
+        done = TERMINAL_EVENTS.has(e.type) ? true : e.type === 'approval' || e.type === 'reaction' ? done : false;
+      }
+      if (done || closed) return finish();
+      tail = tailEvents(userId, chatId, lastDelivered, (event) => {
+        if (isOtherTerminal(event)) return;
+        send(event);
+        if (TERMINAL_EVENTS.has(event.type)) finish();
+      });
+    }).catch(() => {
+      // Never hang: a storage error ends the stream with a clean JSON error event.
+      const seq = Number.isFinite(afterSeq) && afterSeq > 0 ? Math.floor(afterSeq) + 1 : 1;
+      send({ type: 'error', seq, data: { error: { code: 'server', message: 'The hunt stream could not be read. Please refresh.' } } });
+      finish();
     });
-  }).catch(() => {
-    // Never hang: a storage error ends the stream with a clean JSON error event.
-    send({ type: 'error', seq: afterSeq + 1, data: { error: { code: 'server', message: 'The hunt stream could not be read. Please refresh.' } } });
-    finish();
-  });
   // If nothing is running, close with a (non-persisted) done so the client doesn't hang.
   setTimeout(async () => {
     if (closed) return;

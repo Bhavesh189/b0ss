@@ -86,3 +86,17 @@ test('depth helpers: lists capped, counts coerced, strings bounded', () => {
   assert.ok(options.labels[0].length <= 120);
   assert.equal(options.quarantined, 1);
 });
+
+test('depth string caps never split a grapheme', () => {
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const browse = browseRows({
+    browseFirst: {
+      required: true,
+      hosts: [{ asset: `${'a'.repeat(159)}किताब`, status: `${'s'.repeat(39)}🇮🇳x`, flowKinds: [] }],
+    },
+  });
+  assert.ok(browse.hosts[0].asset.length <= 160);
+  assert.ok(browse.hosts[0].asset.includes('कि') || !browse.hosts[0].asset.includes('क'),
+    `akshar whole or dropped: ${browse.hosts[0].asset.slice(-4)}`);
+  assert.ok(!lone.test(browse.hosts[0].status), 'no lone surrogate in status cap');
+});

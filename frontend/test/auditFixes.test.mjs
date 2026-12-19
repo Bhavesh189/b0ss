@@ -83,5 +83,6 @@ test('markdown: a GFM table renders as a table, not raw pipes', async () => {
   // Inline markup still works inside table cells.
   const bold = renderToString(h(Markdown, { text: '| A | B |\n|---|---|\n| **x** | [y](https://example.com) |' }));
   assert.match(bold, /<strong>x<\/strong>/);
-  assert.match(bold, /href="https:\/\/example\.com"/);
+  // Href is URL-normalised by safeMarkdownUrl and carries the real host.
+  assert.match(bold, /href="https:\/\/example\.com\/" title="example\.com"/);
 });

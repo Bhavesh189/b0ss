@@ -5,29 +5,68 @@
   Expected wire format (see docs/API_CONTRACT.md):
     event: delta
     data: {"text":"Hello"}
+
+  One event is capped (MAX_EVENT_CHARS): a stream that never sends the
+  blank-line separator — a wedged proxy, a malformed upstream — must not
+  grow the tab's memory without bound on a phone during a long hunt.
+  The cap is far above any real event (a full reply / tool step is
+  kilobytes), and complete events are drained as they arrive, so a long
+  stream of normal events never trips it. On any failure — oversize,
+  a throwing onEvent, a dropped body — the reader is cancelled so the
+  connection actually closes instead of downloading in the background
+  while the caller believes the stream already failed.
 */
-export async function readEventStream(response, onEvent) {
+export const MAX_EVENT_CHARS = 4_000_000;
+
+export async function readEventStream(response, onEvent, { maxEventChars = MAX_EVENT_CHARS } = {}) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let finished = false;
 
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    // Events are separated by a blank line
-    let boundary;
-    while ((boundary = buffer.search(/\r?\n\r?\n/)) !== -1) {
-      const rawEvent = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary).replace(/^\r?\n\r?\n/, '');
-      const event = parseEvent(rawEvent);
-      if (event) onEvent(event);
+      // Events are separated by a blank line
+      let boundary;
+      while ((boundary = buffer.search(/\r?\n\r?\n/)) !== -1) {
+        const rawEvent = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary).replace(/^\r?\n\r?\n/, '');
+        if (rawEvent.length > maxEventChars) {
+          throw Object.assign(new Error('Event stream sent an oversized event'), { code: 'stream_event_too_large' });
+        }
+        const event = parseEvent(rawEvent);
+        if (event) onEvent(event);
+      }
+
+      if (buffer.length > maxEventChars) {
+        throw Object.assign(new Error('Event stream sent an oversized event'), { code: 'stream_event_too_large' });
+      }
     }
-  }
 
-  const last = parseEvent(buffer);
-  if (last) onEvent(last);
+    // Flush any multi-byte character split across the final chunks
+    buffer += decoder.decode();
+    if (buffer.length > maxEventChars) {
+      throw Object.assign(new Error('Event stream sent an oversized event'), { code: 'stream_event_too_large' });
+    }
+    const last = parseEvent(buffer);
+    if (last) onEvent(last);
+    finished = true;
+  } finally {
+    if (!finished) {
+      // Best effort: tell the server/proxy we are gone. A cancel that
+      // itself fails must never mask the original error.
+      try {
+        await reader.cancel();
+      } catch {
+        // already closed / errored
+      }
+    }
+    reader.releaseLock?.();
+  }
 }
 
 function parseEvent(rawEvent) {
@@ -43,7 +82,11 @@ function parseEvent(rawEvent) {
   const rawData = dataLines.join('\n');
   try {
     const data = JSON.parse(rawData);
-    return { type: data.type ?? type, ...data };
+    // Only a plain object carries event fields. A JSON string/number/
+    // array/null is malformed here — spreading it would sprinkle index
+    // keys (or a non-string `type`) into what consumers switch on.
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return { type, text: rawData };
+    return { ...data, type: typeof data.type === 'string' && data.type ? data.type : type };
   } catch {
     return { type, text: rawData };
   }

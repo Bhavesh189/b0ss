@@ -24,6 +24,11 @@
  */
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
+import { readBoundedBuffer } from '../lib/boundedBody.js';
+
+/** Speech-audio cap, same as stt.js (a 200-char wav is well under 1 MiB):
+ *  a misbehaving provider must not balloon the 1 GB VM in one call turn. */
+const GROQ_AUDIO_MAX_BYTES = 16 * 1024 * 1024;
 
 /** Verified from Groq's docs — do not change without re-checking them. */
 export const GROQ_TTS_MODEL = 'canopylabs/orpheus-v1-english';
@@ -184,15 +189,16 @@ export async function groqSpeech(text, { timeoutMs = 15000 } = {}) {
   if (!res) return null;
   recordGroqTtsRequest();
   if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {});
     logger.debug({ status: res.status, voice: GROQ_TTS_VOICE }, 'groq tts unavailable');
     if (res.status === 429) restUntil = Date.now() + GROQ_TTS_REST_MS_429;
     else if (res.status === 400) restUntil = Date.now() + GROQ_TTS_REST_MS_400;
     else if (res.status >= 500) restUntil = Date.now() + GROQ_TTS_REST_MS_5XX;
     return null;
   }
-  const buffer = Buffer.from(await res.arrayBuffer().catch(() => Buffer.alloc(0)));
-  if (buffer.length < 200) {
-    logger.debug({ bytes: buffer.length, voice: GROQ_TTS_VOICE }, 'groq tts returned no audio');
+  const buffer = await readBoundedBuffer(res, GROQ_AUDIO_MAX_BYTES);
+  if (!buffer || buffer.length < 200) {
+    logger.debug({ bytes: buffer?.length ?? 0, voice: GROQ_TTS_VOICE }, 'groq tts returned no audio');
     return null;
   }
   return { buffer, mimeType: res.headers?.get?.('content-type') || 'audio/wav', voice: GROQ_TTS_VOICE };

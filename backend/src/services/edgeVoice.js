@@ -20,6 +20,12 @@
  */
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
+import { readBoundedBuffer } from '../lib/boundedBody.js';
+
+/** Speech-audio cap, same as stt.js: a 3000-char line is ~1-2 MiB of mp3;
+ *  a sidecar streaming past this is broken, and buffering it whole would
+ *  balloon the 1 GB VM inside one call turn. Over-cap = failure (null). */
+export const EDGE_AUDIO_MAX_BYTES = 16 * 1024 * 1024;
 import { pronounce } from './speakable.js';
 import { createSingleFlightQueue } from './ttsQueue.js';
 
@@ -126,7 +132,14 @@ async function edgeSpeechNow(say, { voice, timeoutMs, signal }) {
     });
     clearTimeout(firstByte);
     if (!res?.ok) {
+      await res?.body?.cancel?.().catch(() => {});
       logger.debug({ status: res?.status, voice }, 'edge tts unavailable');
+      return null;
+    }
+    const declared = Number(res.headers?.get?.('content-length') ?? 0);
+    if (Number.isFinite(declared) && declared > EDGE_AUDIO_MAX_BYTES) {
+      await res.body?.cancel?.().catch(() => {});
+      logger.debug({ declared, voice }, 'edge tts audio over cap');
       return null;
     }
     // Stream the body with a stall timer: headers arriving then silence
@@ -143,11 +156,16 @@ async function edgeSpeechNow(say, { voice, timeoutMs, signal }) {
         if (read.done) break;
         if (!read.value?.length) continue;
         if (firstByteMs === null) firstByteMs = Date.now() - startedAt;
-        chunks.push(Buffer.from(read.value));
         bytes += read.value.length;
+        if (bytes > EDGE_AUDIO_MAX_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error('edge tts audio over cap');
+        }
+        chunks.push(Buffer.from(read.value));
       }
     } else {
-      const buffer = Buffer.from(await res.arrayBuffer());
+      const buffer = await readBoundedBuffer(res, EDGE_AUDIO_MAX_BYTES);
+      if (!buffer) return null;
       chunks.push(buffer);
       bytes = buffer.length;
       firstByteMs = Date.now() - startedAt;

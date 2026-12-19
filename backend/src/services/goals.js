@@ -16,34 +16,48 @@
  */
 import { errors } from '../lib/errors.js';
 import { id } from '../lib/crypto.js';
-import { newestFirst } from '../lib/pagination.js';
+import { newestFirst, isoOrNull, cursorDateKey } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 
 export const GOAL_STATUSES = ['open', 'in_progress', 'paused', 'done'];
 const MAX_OPEN_GOALS = 50;
 
 // Goals saved before this round used other status names.
-const LEGACY_STATUS = { 'on-track': 'open', 'needs-attention': 'open' };
+const LEGACY_STATUS = Object.assign(Object.create(null), { 'on-track': 'open', 'needs-attention': 'open' });
+
+const strCap = (v, cap) => (typeof v === 'string' ? v.slice(0, cap) : '');
+
+function toCreatedBy(cb) {
+  const kind = ['user', 'agent', 'subagent'].includes(cb?.kind) ? cb.kind : 'user';
+  const fallback = kind === 'agent' ? 'B0SS' : kind === 'subagent' ? 'Sub-agent' : 'You';
+  const out = { kind, label: strCap(cb?.label, 80) || fallback };
+  if (typeof cb?.jobId === 'string') out.jobId = cb.jobId;
+  return out;
+}
 
 export function toGoal(g) {
+  // Junk fields in a valid-id row read safe (caps match create/update
+  // limits, junk dates null, progress clamped); string statuses keep the
+  // legacy/passthrough contract, junk status reads 'open'.
+  const createdAt = isoOrNull(g.createdAt);
   return {
     id: g.id,
-    title: g.title,
-    reason: g.reason ?? '',
-    target: g.target ?? '',
-    nextStep: g.nextStep ?? '',
-    status: LEGACY_STATUS[g.status] ?? g.status ?? 'open',
-    progress: g.progress ?? 0,
-    dueDate: g.dueDate ?? null,
-    runAt: g.runAt ?? null,
-    chatId: g.chatId ?? null,
-    outcome: g.outcome ?? '',
-    createdBy: g.createdBy ?? { kind: 'user', label: 'You' },
-    lastRunAt: g.lastRunAt ?? null,
-    runCount: g.runCount ?? 0,
-    createdAt: g.createdAt,
-    updatedAt: g.updatedAt ?? g.createdAt,
-    completedAt: g.completedAt ?? null,
+    title: strCap(g.title, 200),
+    reason: strCap(g.reason, 1000),
+    target: strCap(g.target, 300),
+    nextStep: strCap(g.nextStep, 500),
+    status: typeof g.status === 'string' ? (LEGACY_STATUS[g.status] ?? g.status) : 'open',
+    progress: Number.isFinite(g.progress) ? Math.min(100, Math.max(0, g.progress)) : 0,
+    dueDate: isoOrNull(g.dueDate),
+    runAt: isoOrNull(g.runAt),
+    chatId: typeof g.chatId === 'string' ? g.chatId : null,
+    outcome: strCap(g.outcome, 2000),
+    createdBy: toCreatedBy(g.createdBy),
+    lastRunAt: isoOrNull(g.lastRunAt),
+    runCount: Number.isFinite(g.runCount) ? Math.max(0, Math.floor(g.runCount)) : 0,
+    createdAt,
+    updatedAt: isoOrNull(g.updatedAt) ?? createdAt,
+    completedAt: isoOrNull(g.completedAt),
   };
 }
 
@@ -54,23 +68,38 @@ export function creatorFromJob(job) {
   return { kind: 'agent', label: 'B0SS', jobId: String(job._id) };
 }
 
-function parseRunAt({ runAt, inMinutes }, now = new Date()) {
+// Same horizon the scheduler enforces on the run row (366 days). It must
+// be checked here, before any write: createGoal inserts the goal before
+// attachRun asks the scheduler, and updateGoal cancels the old schedule
+// first — a late refusal left a stored goal behind on create (retries
+// piled up duplicates) and a dead scheduleId on update.
+const MAX_RUN_AHEAD_MS = 366 * 24 * 3600 * 1000;
+
+export function parseRunAt({ runAt, inMinutes }, now = new Date()) {
   if (inMinutes !== undefined && inMinutes !== null && inMinutes !== '') {
     const mins = Number(inMinutes);
     if (!Number.isFinite(mins) || mins < 1) throw errors.validation('inMinutes must be at least 1', { field: 'inMinutes' });
-    return new Date(now.getTime() + mins * 60_000);
+    const when = new Date(now.getTime() + mins * 60_000);
+    if (when.getTime() - now.getTime() > MAX_RUN_AHEAD_MS) {
+      throw errors.validation('Goals can be scheduled at most a year ahead', { field: 'inMinutes' });
+    }
+    return when;
   }
   if (!runAt) return null;
   const when = new Date(runAt);
   if (Number.isNaN(when.getTime())) throw errors.validation('runAt must be an ISO date-time', { field: 'runAt' });
   if (when.getTime() < now.getTime() + 30_000) throw errors.validation('runAt must be in the future', { field: 'runAt' });
+  if (when.getTime() - now.getTime() > MAX_RUN_AHEAD_MS) {
+    throw errors.validation('Goals can be scheduled at most a year ahead', { field: 'runAt' });
+  }
   return when;
 }
 
 export async function listGoals(userId, { status } = {}) {
   let items = (await userData(userId).goals.all()).map(toGoal);
   if (status) items = items.filter((g) => g.status === status);
-  items.sort((a, b) => newestFirst(a.createdAt, b.createdAt));
+  // Junk createdAt sorts last (epoch sentinel), never pins on top.
+  items.sort((a, b) => newestFirst(cursorDateKey(a.createdAt, a.id), cursorDateKey(b.createdAt, b.id)));
   return { items };
 }
 
@@ -127,6 +156,10 @@ export async function createGoal(userId, input, { createdBy = { kind: 'user', la
 /** Field changes plus pause/resume. Pausing also pauses the goal's scheduled run. */
 export async function updateGoal(userId, goalId, changes) {
   const goal = await getGoal(userId, goalId);
+  // Validate the new run time before any schedule is paused/cancelled
+  // below, so a refused reschedule leaves the old run untouched.
+  const hasRunChange = changes.runAt !== undefined || changes.inMinutes !== undefined;
+  const when = hasRunChange ? parseRunAt(changes) : undefined;
   const patch = { updatedAt: new Date().toISOString() };
   for (const k of ['title', 'reason', 'target', 'nextStep', 'dueDate', 'progress', 'outcome']) {
     if (changes[k] !== undefined) patch[k] = changes[k];
@@ -147,8 +180,7 @@ export async function updateGoal(userId, goalId, changes) {
       } else if (goal.status === 'paused') await updateSchedule(userId, goal.scheduleId, { status: 'active' }).catch(() => {});
     }
   }
-  if (changes.runAt !== undefined || changes.inMinutes !== undefined) {
-    const when = parseRunAt(changes);
+  if (hasRunChange) {
     Object.assign(patch, await attachRun(userId, { ...goal, title: patch.title ?? goal.title }, when));
     if (when && (patch.status ?? goal.status) === 'done') patch.status = 'open';
   }

@@ -13,6 +13,7 @@ import { errorMessage } from '../../utils/errors';
 import { formatBytes } from '../../utils/format';
 import TypingIndicator from './TypingIndicator';
 import RechargeCard from '../recharge/RechargeCard';
+import { noticeView } from '../recharge/rechargeNotice';
 import { ReactionBadge, ReactionPicker, useLongPress } from './Reactions';
 import { QuotedMessage, mergeHandlers, useSwipeToReply } from './ReplyQuote';
 import { canQuote } from './replyTo';
@@ -181,6 +182,8 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
   // Post-call summary: a small chip on the side, expandable on click
   // (Bhavesh) instead of a big full-width text block.
   const callSummary = !message.isStreaming && !message.notice ? parseCallSummary(message.content, message.kind ?? null) : null;
+  // Persisted notice fields are junk-checked before they reach dir/lang.
+  const noticeAttrs = message.notice ? noticeView(message.notice) : null;
   const [summaryOpen, setSummaryOpen] = useState(false);
   const canReact = Boolean(onReact) && !message.isStreaming && !message.error && !String(message.id).startsWith('tmp') && !String(message.id).startsWith('reply_');
   const canReply = Boolean(onReply) && canQuote(message) && !message.notice;
@@ -239,7 +242,7 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
               </span>
             ) : message.notice?.kind === 'recharge' || message.notice?.kind === 'blocked' ? (
               // Predefined text in the user's language (RTL where needed), never Markdown.
-              <p className="message__notice" dir={message.notice.dir || 'auto'} lang={message.notice.language === 'hinglish' ? 'hi-Latn' : message.notice.language || undefined}>
+              <p className="message__notice" dir={noticeAttrs.dir} lang={noticeAttrs.lang}>
                 {message.content}
               </p>
             ) : (
@@ -284,7 +287,7 @@ function AssistantMessage({ message, groupClass, showOrb, assistantName, canRege
         {message.error?.code === 'budget_exceeded' && (
           <div className="message__error message__error--budget" role="alert">
             <Icon name="wallet" size={16} />
-            <span>{message.error.message}</span>
+            <span>{errorMessage(message.error)}</span>
             {message.error.details?.action === 'buy_tokens' ? (
               <Link to={ROUTES.settingsSection('wallet')} className="message__error-action">
                 <Button size="sm" variant="primary">{t('usage.buy')}</Button>

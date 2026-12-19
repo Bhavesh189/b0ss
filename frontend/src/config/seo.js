@@ -25,19 +25,19 @@ export const DEFAULT_META = Object.freeze({
 });
 
 // Page titles for the legal pages (the static HTML uses these too)
-export const LEGAL_TITLES = Object.freeze({
+export const LEGAL_TITLES = Object.freeze(Object.assign(Object.create(null), {
   privacy: 'Privacy Policy',
   terms: 'Terms of Service',
   supplemental: 'Supplemental Terms',
   'acceptable-use': 'Acceptable Use Policy',
-});
+}));
 
-const LEGAL_DESCRIPTIONS = Object.freeze({
+const LEGAL_DESCRIPTIONS = Object.freeze(Object.assign(Object.create(null), {
   privacy: 'What data B0SS collects, why, how long it is kept and your rights under India’s DPDP Act.',
   terms: 'The terms for using B0SS, the autonomous AI bug bounty agent by HackWithAI.',
   supplemental: 'Extra terms for B0SS payments, credits, AI providers and hosting.',
   'acceptable-use': 'B0SS only tests targets you are authorised to test. What is and is not allowed.',
-});
+}));
 
 // Public, indexable pages: exactly what goes in sitemap.xml
 export const PUBLIC_PATHS = Object.freeze(['/', ...LEGAL_PAGES.map((page) => `/legal/${page}`)]);
@@ -52,10 +52,10 @@ export const PRIVATE_PREFIXES = Object.freeze([
 ]);
 
 // Short titles for private screens (only shown in the browser tab)
-const PRIVATE_TITLES = Object.freeze({
+const PRIVATE_TITLES = Object.freeze(Object.assign(Object.create(null), {
   '/chat': 'Hunt', '/call': 'Call', '/goals': 'Goals', '/feed': 'Feed', '/armory': 'Armory', '/library': 'Library',
   '/war-room': 'War Room', '/spaces': 'War Room', '/usage': 'Usage', '/admin': 'Admin', '/settings': 'Settings',
-});
+}));
 
 const titled = (name) => `${name} · ${SITE_NAME}`;
 

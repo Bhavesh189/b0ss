@@ -28,3 +28,16 @@ test('device label is short and non-identifying', () => {
   assert.equal(deviceLabel('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36'), 'Chrome on Android');
   assert.equal(deviceLabel(''), 'Browser');
 });
+
+test('field caps never split a grapheme (no lone surrogate sent to server)', () => {
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const [v] = pickReportedVoices([{
+    name: `${'a'.repeat(119)}🇮🇳 voice`,
+    lang: `${'e'.repeat(19)}🇮🇳`,
+    voiceURI: `${'u'.repeat(299)}🇮🇳`,
+  }]);
+  assert.ok(v.name.length <= 120 && !lone.test(v.name), `name: ${JSON.stringify(v.name.slice(-4))}`);
+  assert.ok(v.lang.length <= 20 && !lone.test(v.lang));
+  assert.ok(v.voiceURI.length <= 300 && !lone.test(v.voiceURI));
+  assert.ok(!v.name.endsWith('…'), 'data cap adds no ellipsis');
+});

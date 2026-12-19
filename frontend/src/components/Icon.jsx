@@ -164,7 +164,7 @@ const WarRoomRadar = makeSvg(
   'warroom',
 );
 
-const ICONS = {
+const ICONS = Object.assign(Object.create(null), {
   alert: AlertCircle,
   armory: CrossedSwords,
   calendarClock: CalendarClock,
@@ -255,7 +255,7 @@ const ICONS = {
   voice: AudioLines,
   wallet: Wallet,
   wifiOff: WifiOff,
-};
+});
 
 export default function Icon({ name, size = 20, strokeWidth = 1.75, className = '', title }) {
   const Component = ICONS[name] ?? Sparkles;

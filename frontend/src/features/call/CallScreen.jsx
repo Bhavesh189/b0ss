@@ -40,7 +40,7 @@ import { OutputPicker, ProximityShield, useCallDevice } from './CallDeviceContro
 import './CallScreen.css';
 
 // Call phases the avatar can show directly; anything else (connecting, ended) is idle
-const AVATAR_STATE = { speaking: 'speaking', listening: 'listening', thinking: 'thinking' };
+const AVATAR_STATE = Object.assign(Object.create(null), { speaking: 'speaking', listening: 'listening', thinking: 'thinking' });
 const MOVE_MS = 520;
 
 const prefersReducedMotion = () => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);

@@ -102,6 +102,16 @@ export async function recordCanaryHit(token, {
 } = {}) {
   if (!/^[A-Za-z0-9_-]{16,80}$/.test(String(token ?? ''))) return false;
   const id = tokenHash(token);
+  // Unknown/expired tokens cost a read, never a write. This receiver is
+  // unauthenticated, so rewriting (lock + tmp + fsync + rename) the whole
+  // registry for every junk token would let anyone churn the VM's disk
+  // and queue real hits behind junk writes. The pre-check needs no lock:
+  // a canary URL is disclosed only after createCanary has written it, so
+  // a genuine hit can never race ahead of the mint. Expired rows linger
+  // until the next create/known hit prunes them; listCanaries already
+  // filters them out, and the locked path below re-checks expiry.
+  const existing = await readRegistry().catch(() => null);
+  if (!existing?.some((c) => c.id === id && c.expiresAt > now)) return false;
   let known = false;
   await mutateRegistry((items) => {
     const alive = pruneExpired(items, now);

@@ -9,6 +9,7 @@ import { api } from '../services';
 import { formatShortDate } from '../utils/date';
 import { errorMessage } from '../utils/errors';
 import { safeUrl } from '../utils/url';
+import { feedView, mergeFeedItem } from '../features/feed/feedRows';
 import './FeedPage.css';
 
 /*
@@ -20,15 +21,11 @@ import './FeedPage.css';
 */
 export default function FeedPage() {
   const feed = useAsync(() => api.feed.list({ limit: 50 }), []);
-  const items = feed.data?.items ?? [];
-  const mine = feed.data?.mine ?? [];
+  // Rows are coerced before render: a junk payload field must never
+  // crash the Feed or reach React as a child (see features/feed).
+  const { items, mine, awaitingDisclosure } = feedView(feed.data);
 
-  const setMineItem = (next) =>
-    feed.setData((current) => ({
-      ...current,
-      mine: current.mine.map((m) => (m.id === next.id ? { ...m, ...next } : m)),
-      items: next.optedOut ? current.items.filter((i) => i.id !== next.id) : current.items.some((i) => i.id === next.id) || next.hiddenByAdmin ? current.items : [{ ...next, mine: true }, ...current.items],
-    }));
+  const setMineItem = (next) => feed.setData((current) => mergeFeedItem(current, next));
 
   return (
     <div className="page page--narrow">
@@ -40,11 +37,11 @@ export default function FeedPage() {
         onRetry={feed.reload}
         isEmpty={items.length === 0 && mine.length === 0}
         skeleton={{ count: 2, height: 200 }}
-        empty={{ title: t('feed.emptyTitle'), description: feed.data?.awaitingDisclosure ? `${t('feed.emptyBody')} ${t('feed.awaiting', { count: feed.data.awaitingDisclosure })}` : t('feed.emptyBody') }}
+        empty={{ title: t('feed.emptyTitle'), description: awaitingDisclosure ? `${t('feed.emptyBody')} ${t('feed.awaiting', { count: awaitingDisclosure })}` : t('feed.emptyBody') }}
       >
         <div className="feed-list stagger">
           {items.map((item) => (
-            <FeedItem key={item.id} item={item} />
+            <FeedItem key={item.key} item={item} />
           ))}
         </div>
 
@@ -56,12 +53,12 @@ export default function FeedPage() {
 
 function FeedItem({ item }) {
   const [open, setOpen] = useState(false);
-  const steps = item.timeline ?? [];
+  const steps = item.timeline;
   return (
     <article className="feed-bug">
       <div className="feed-bug__meta">
         <span className={`feed-bug__sev feed-bug__sev--${item.severity}`}>{item.priority}</span>
-        <span className="feed-bug__program">{item.program || item.platformName}</span>
+        <span className="feed-bug__program">{item.program}</span>
         <span aria-hidden="true">·</span>
         <span>{t('feed.disclosed', { date: formatShortDate(item.disclosedAt) })}</span>
       </div>
@@ -75,8 +72,8 @@ function FeedItem({ item }) {
           </button>
           {open && (
             <ol className="feed-bug__timeline">
-              {steps.map((s, i) => (
-                <li key={`${s.label}-${i}`}>
+              {steps.map((s) => (
+                <li key={s.key}>
                   <span className="feed-bug__step">{s.label}</span>
                   {s.at && <time dateTime={s.at}>{formatShortDate(s.at)}</time>}
                 </li>
@@ -116,11 +113,11 @@ function MyDisclosures({ items, onChange }) {
       <p className="feed-mine__hint">{t('feed.yoursHint')}</p>
       <ul className="feed-mine__list">
         {items.map((item) => (
-          <li key={item.id} className="feed-mine__row">
+          <li key={item.key} className="feed-mine__row">
             <span className="feed-mine__main">
               <span className="feed-mine__name">{item.title}</span>
               <span className="feed-mine__sub">
-                {item.priority} · {item.program || item.platformName}
+                {item.priority} · {item.program}
                 {item.hiddenByAdmin && ` · ${t('feed.hiddenByAdmin')}`}
               </span>
             </span>

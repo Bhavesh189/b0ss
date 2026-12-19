@@ -7,13 +7,13 @@ import { ROUTES } from '../../config/app.js';
 //   focuses it instead of navigating anywhere.
 export const ONBOARDING_STEP_ORDER = Object.freeze(['account', 'platform', 'hunt', 'finding', 'wallet']);
 
-export const ONBOARDING_STEP_ICONS = Object.freeze({
+export const ONBOARDING_STEP_ICONS = Object.freeze(Object.assign(Object.create(null), {
   account: 'user',
   platform: 'armory',
   hunt: 'scope',
   finding: 'bug',
   wallet: 'wallet',
-});
+}));
 
 export function stepDestination(stepId, { isGuest }) {
   switch (stepId) {

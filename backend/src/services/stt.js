@@ -22,7 +22,21 @@
  */
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
+import { readBoundedBuffer, readBoundedJson } from '../lib/boundedBody.js';
 import { detectLanguage } from './language.js';
+
+/*
+  Provider replies are bounded like every other outbound read: the VM has
+  1 GB of RAM and a misbehaving STT/TTS endpoint must never balloon it
+  inside one call turn. A verbose_json transcript for one utterance is
+  kilobytes; 4 MiB is generous headroom. A spoken line is capped at
+  LIMITS.ttsChars (1000) chars, ~1-2 MiB of mp3; 16 MiB never clips a
+  real line. Over-cap reads cancel the stream and surface as the same
+  provider error / null the caller already handles.
+*/
+const STT_MAX_BYTES = 4 * 1024 * 1024;
+const TTS_MAX_BYTES = 16 * 1024 * 1024;
+const cancelBody = (res) => res?.body?.cancel?.().catch(() => {});
 
 /*
   Style prompt = script/style hint ONLY, never a command the user might
@@ -34,11 +48,11 @@ import { detectLanguage } from './language.js';
   phantom words came from this prompt, not from a missing provider.
   Keep these lines declarative, everyday, and free of B0SS commands.
 */
-const STYLE_PROMPT = {
+const STYLE_PROMPT = Object.assign(Object.create(null), {
   hinglish: 'Haan bhai, main theek hoon. Kal subah baat karte hain, abhi thoda kaam hai.',
   hi: 'हाँ भाई, मैं ठीक हूँ। कल सुबह बात करते हैं, अभी थोड़ा काम है।',
   en: 'Yes, I am fine. We will talk tomorrow morning, I have some work right now.',
-};
+});
 /** Words Whisper should spell right on a B0SS call (prompt hint, never forced). */
 const VOCAB = 'B0SS, HackerOne, Bugcrowd, bug bounty, recon, subdomain, XSS, IDOR, SSRF, API, scope, report';
 /** The vocab as a word set, for spotting a transcript that only echoes the prompt. */
@@ -112,9 +126,9 @@ const TINY_CLIP_HALLUCINATIONS = [/^(you|bye[.!]*|\.+|…)$/i];
 */
 const HINDI_LOOKALIKES = new Set(['urdu', 'turkish', 'arabic', 'persian', 'punjabi', 'nepali', 'sindhi', 'pashto', 'azerbaijani', 'uzbek', 'malay', 'indonesian', 'tagalog', 'swahili', 'spanish', 'marathi', 'bengali', 'gujarati', 'tamil', 'telugu', 'kannada', 'malayalam', 'odia', 'assamese', 'maithili', 'bhojpuri', 'sinhala', 'kashmiri', 'dogri', 'santali', 'konkani', 'manipuri', 'ur', 'tr', 'ar', 'fa', 'pa', 'ne', 'sd', 'ps', 'az', 'uz', 'ms', 'id', 'tl', 'sw', 'es', 'mr', 'bn', 'gu', 'ta', 'te', 'kn', 'ml', 'or', 'as', 'mai', 'bho', 'si', 'ks', 'doi', 'sat', 'kok', 'mni']);
 /** Whisper language names / codes for the user's languages we always accept. */
-const NAME_OF = { en: 'english', hi: 'hindi', hinglish: 'hindi', ur: 'urdu' };
+const NAME_OF = Object.assign(Object.create(null), { en: 'english', hi: 'hindi', hinglish: 'hindi', ur: 'urdu' });
 /** Whisper's reported name -> ISO code, so a detected language can be compared with the account's code. */
-const CODE_OF_NAME = { urdu: 'ur', turkish: 'tr', arabic: 'ar', persian: 'fa', punjabi: 'pa', nepali: 'ne', sindhi: 'sd', pashto: 'ps', azerbaijani: 'az', uzbek: 'uz', malay: 'ms', indonesian: 'id', tagalog: 'tl', swahili: 'sw', spanish: 'es', marathi: 'mr', bengali: 'bn', gujarati: 'gu', tamil: 'ta', telugu: 'te', kannada: 'kn', malayalam: 'ml', odia: 'or', assamese: 'as', maithili: 'mai', bhojpuri: 'bho', sinhala: 'si', kashmiri: 'ks', dogri: 'doi', santali: 'sat', konkani: 'kok', manipuri: 'mni', english: 'en', hindi: 'hi' };
+const CODE_OF_NAME = Object.assign(Object.create(null), { urdu: 'ur', turkish: 'tr', arabic: 'ar', persian: 'fa', punjabi: 'pa', nepali: 'ne', sindhi: 'sd', pashto: 'ps', azerbaijani: 'az', uzbek: 'uz', malay: 'ms', indonesian: 'id', tagalog: 'tl', swahili: 'sw', spanish: 'es', marathi: 'mr', bengali: 'bn', gujarati: 'gu', tamil: 'ta', telugu: 'te', kannada: 'kn', malayalam: 'ml', odia: 'or', assamese: 'as', maithili: 'mai', bhojpuri: 'bho', sinhala: 'si', kashmiri: 'ks', dogri: 'doi', santali: 'sat', konkani: 'kok', manipuri: 'mni', english: 'en', hindi: 'hi' });
 
 export function sttProvider() {
   if (config.STT_PROVIDER === 'openai' && config.STT_BASE_URL && config.STT_API_KEY) return 'openai';
@@ -229,13 +243,14 @@ async function openaiOnce(buffer, { mimeType, language, prompt, model, deadlineA
     return { error: 'network' };
   }
   if (!res?.ok) {
+    await cancelBody(res); // error detail is never read: don't hold the socket
     logger.debug({ status: res?.status, model }, 'stt provider error');
     if (res?.status === 429) resting.set(model, Date.now() + REST_MS[429]);
     else if (res?.status >= 500) resting.set(model, Date.now() + REST_MS[5]);
     return { error: res?.status === 429 ? 'limit' : 'provider', status: res?.status };
   }
-  const data = await res.json().catch(() => null);
-  if (!data) return { error: 'provider' };
+  const data = await readBoundedJson(res, STT_MAX_BYTES);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { error: 'provider' };
   // verbose_json segments carry no_speech_prob: Whisper's own silence
   // signal, the server-side energy gate for clips that are only noise.
   const segments = Array.isArray(data.segments) ? data.segments : [];
@@ -371,16 +386,17 @@ export async function transcribeAudio(buffer, { mimeType = 'audio/webm', userLan
   if (!provider || !buffer?.length) return null;
   mimeType = sniffAudioMimeType(buffer, mimeType);
   if (provider === 'legacy') {
-    const res = await fetch(`${config.STT_URL.replace(/\/$/, '')}/transcribe`, {
+    const res = await fetchImpl(`${config.STT_URL.replace(/\/$/, '')}/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': mimeType },
       body: buffer,
       signal: AbortSignal.timeout(Math.max(500, deadlineAt - Date.now())),
     }).catch(() => null);
-    if (!res?.ok) return { error: 'provider' };
-    const data = await res.json().catch(() => null);
-    const text = cleanTranscript(data?.text, { audioBytes: buffer.length });
-    return { text, language: data?.language ?? null };
+    if (!res?.ok) { await cancelBody(res); return { error: 'provider' }; }
+    const data = await readBoundedJson(res, STT_MAX_BYTES);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return { error: 'provider' };
+    const text = cleanTranscript(data.text, { audioBytes: buffer.length });
+    return { text, language: data.language ?? null };
   }
   // The style prompt is in the language being transcribed: when the live
   // bubble already showed Hindi, an English prompt (from an 'en' account)
@@ -454,12 +470,14 @@ export const serverTtsConfigured = () => Boolean(config.TTS_PROVIDER === 'openai
 /** OpenAI-compatible POST <base>/audio/speech -> { buffer, mimeType } or null. */
 export async function serverSpeech(text, { voice = config.TTS_VOICE, speed = 1 } = {}) {
   if (!serverTtsConfigured() || !String(text ?? '').trim()) return null;
-  const res = await fetch(`${config.TTS_BASE_URL.replace(/\/$/, '')}/audio/speech`, {
+  const res = await fetchImpl(`${config.TTS_BASE_URL.replace(/\/$/, '')}/audio/speech`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${config.TTS_API_KEY}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: config.TTS_MODEL, voice, input: text, response_format: 'mp3', speed }),
     signal: AbortSignal.timeout(30000),
   }).catch(() => null);
-  if (!res?.ok) return null;
-  return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: res.headers.get('content-type') || 'audio/mpeg' };
+  if (!res?.ok) { await cancelBody(res); return null; }
+  const buffer = await readBoundedBuffer(res, TTS_MAX_BYTES);
+  if (!buffer?.length) return null; // over-cap or empty: no audio, caption fallback speaks
+  return { buffer, mimeType: res.headers.get('content-type') || 'audio/mpeg' };
 }

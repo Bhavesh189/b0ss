@@ -28,15 +28,31 @@
  */
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
+import { readBoundedBuffer, readBoundedJson } from '../lib/boundedBody.js';
+
+/** Speech-audio cap, same as stt.js: a 3000-char line is ~1-2 MiB of mp3;
+ *  buffering a misbehaving provider whole would balloon the 1 GB VM.
+ *  Google wraps the audio in base64 JSON, so its reply cap is larger and
+ *  the decoded audio is checked against the same 16 MiB. */
+export const TTS_AUDIO_MAX_BYTES = 16 * 1024 * 1024;
+const GOOGLE_TTS_JSON_MAX_BYTES = 24 * 1024 * 1024;
 import { pronounce } from './speakable.js';
 import { edgeConfigured, edgeSpeech, edgeSpeechHedgedStream } from './edgeVoice.js';
 import { createSingleFlightQueue } from './ttsQueue.js';
 
 const xmlEscape = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** Buffered complete read with stall guard; null on any truncation. */
+/** Buffered complete read with stall guard; null on any truncation/over-cap. */
 async function readComplete(res, { startedAt }) {
-  if (!res?.ok) return null;
+  if (!res?.ok) {
+    await res?.body?.cancel?.().catch(() => {});
+    return null;
+  }
+  const declared = Number(res.headers?.get?.('content-length') ?? 0);
+  if (Number.isFinite(declared) && declared > TTS_AUDIO_MAX_BYTES) {
+    await res.body?.cancel?.().catch(() => {});
+    return null;
+  }
   const chunks = [];
   let bytes = 0;
   let firstByteMs = null;
@@ -52,11 +68,16 @@ async function readComplete(res, { startedAt }) {
         if (read.done) break;
         if (!read.value?.length) continue;
         if (firstByteMs === null) firstByteMs = Date.now() - startedAt;
-        chunks.push(Buffer.from(read.value));
         bytes += read.value.length;
+        if (bytes > TTS_AUDIO_MAX_BYTES) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(Buffer.from(read.value));
       }
     } else {
-      const buffer = Buffer.from(await res.arrayBuffer());
+      const buffer = await readBoundedBuffer(res, TTS_AUDIO_MAX_BYTES);
+      if (!buffer) return null;
       chunks.push(buffer);
       bytes = buffer.length;
       firstByteMs = Date.now() - startedAt;
@@ -146,11 +167,14 @@ export const googleProvider = {
         }),
         signal: signal ? AbortSignal.any([AbortSignal.timeout(Math.max(timeoutMs * 2, 8000)), signal]) : AbortSignal.timeout(Math.max(timeoutMs * 2, 8000)),
       }).catch((err) => { logger.debug({ err: err?.message }, 'google tts failed'); return null; });
-      if (!res?.ok) return null;
-      const data = await res.json().catch(() => null);
-      if (!data?.audioContent) return null;
+      if (!res?.ok) {
+        await res?.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      const data = await readBoundedJson(res, GOOGLE_TTS_JSON_MAX_BYTES);
+      if (typeof data?.audioContent !== 'string' || !data.audioContent) return null;
       const buffer = Buffer.from(data.audioContent, 'base64');
-      if (buffer.length < 200) return null;
+      if (buffer.length < 200 || buffer.length > TTS_AUDIO_MAX_BYTES) return null;
       return { buffer, mimeType: 'audio/mpeg', firstByteMs: Date.now() - startedAt, bytes: buffer.length };
     } finally {
       release();

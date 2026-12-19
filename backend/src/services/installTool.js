@@ -10,8 +10,14 @@
  *
  * Rules:
  *  - URL host allow-list only (npm / PyPI / Go proxy / GitHub release
- *    hosts). Anything else is refused before any fetch.
- *  - Size cap 50 MB (Content-Length checked first, bytes counted after).
+ *    hosts), https only, no embedded credentials. Anything else is
+ *    refused before any fetch, and every redirect hop is re-validated
+ *    the same way — an allow-listed URL must not bounce the download
+ *    (which later runs in the sandbox) to an arbitrary or plaintext host.
+ *  - Size cap 50 MB (Content-Length checked first, then the body is
+ *    streamed and aborted the moment it passes the cap — a chunked
+ *    response with no Content-Length cannot balloon memory first).
+ *    Registry metadata gets the same treatment (timeout + bounded read).
  *  - Checksum verified when one is published/supplied: a supplied
  *    `checksum`, or registry metadata integrity (npm sha512 / PyPI sha256).
  *    A published checksum that does not match refuses the install.
@@ -75,6 +81,33 @@ export function isAllowedInstallHost(host, extraAllowedHosts = []) {
   return INSTALL_ALLOWED_HOSTS.includes(h) || extraAllowedHosts.map((x) => String(x).toLowerCase()).includes(h);
 }
 
+/**
+ * One download URL, fully checked: parseable, allow-listed host, no
+ * embedded credentials, https — plaintext http only for a host the
+ * caller explicitly extra-allowed (tests' local stub server; the
+ * production tool path never passes extra hosts).
+ */
+export function validateInstallUrl(raw, extraAllowedHosts = []) {
+  let url;
+  try {
+    url = new URL(String(raw ?? ''));
+  } catch {
+    return { ok: false, error: 'Refused: download url is not a valid URL' };
+  }
+  const host = url.hostname.toLowerCase();
+  if (!isAllowedInstallHost(host, extraAllowedHosts)) {
+    return { ok: false, error: `Refused: downloads are only allowed from registry.npmjs.org, pypi.org, files.pythonhosted.org, proxy.golang.org and GitHub release hosts — not ${host || '(no host)'}` };
+  }
+  if (url.username || url.password) {
+    return { ok: false, error: 'Refused: download url must not carry embedded credentials' };
+  }
+  const extraAllowed = extraAllowedHosts.map((x) => String(x).toLowerCase()).includes(host);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && extraAllowed)) {
+    return { ok: false, error: `Refused: downloads must use https, not ${url.protocol.replace(':', '')} — a plaintext download could be tampered with in transit` };
+  }
+  return { ok: true, url: url.toString() };
+}
+
 /** Name for an install, from an explicit name or the URL's last segment. */
 export function toolNameFromUrl(url, explicitName) {
   if (explicitName) return validateToolName(explicitName);
@@ -96,30 +129,131 @@ function parseChecksum(raw) {
   return { algo: m[1].length === 64 ? 'sha256' : 'sha512', hex: m[1] };
 }
 
-async function fetchBytes(url, fetchFn, { timeoutMs = 120_000 } = {}) {
+export const MAX_INSTALL_REDIRECTS = 5;
+/** Registry metadata cap: generous for big PyPI docs, still bounded. */
+export const MAX_REGISTRY_BYTES = 16 * 1024 * 1024;
+
+const headerOf = (res, name) => {
+  try {
+    return res.headers?.get?.(name) ?? null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * fetch with redirects followed by hand: fetch's default following
+ * would happily bounce an allow-listed URL to any host over any
+ * scheme, voiding the allow-list. Every hop is re-validated; a hop
+ * off the list (or down to plaintext) is refused and never fetched.
+ */
+async function fetchAllowed(url, fetchFn, { signal, headers, extraAllowedHosts = [] } = {}) {
+  let current = url;
+  for (let hop = 0; hop <= MAX_INSTALL_REDIRECTS; hop += 1) {
+    const checked = validateInstallUrl(current, extraAllowedHosts);
+    if (!checked.ok) throw new Error(checked.error);
+    const res = await fetchFn(checked.url, { signal, headers, redirect: 'manual' });
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    const location = headerOf(res, 'location');
+    if (!location) return res;
+    // Drain/cancel the redirect body so the connection is not held.
+    try { await res.body?.cancel?.(); } catch { /* already closed */ }
+    if (hop === MAX_INSTALL_REDIRECTS) {
+      throw new Error(`Refused: download redirected more than ${MAX_INSTALL_REDIRECTS} times`);
+    }
+    current = new URL(location, checked.url).toString();
+  }
+  throw new Error('Refused: too many download redirects');
+}
+
+/**
+ * Bounded body read: stream and abort the moment the cap is passed,
+ * so a chunked response with no (or a lying) Content-Length cannot
+ * fill the 1 GB VM before the size check runs. Falls back to
+ * arrayBuffer() for stub responses with no readable stream.
+ */
+async function readBounded(res, maxBytes, oversizeError) {
+  const declared = Number(headerOf(res, 'content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel?.().catch(() => {}); // refused unread; free the socket
+    throw oversizeError(declared);
+  }
+  if (res.body?.getReader) {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw oversizeError(total);
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks);
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) throw oversizeError(buf.length);
+    return buf;
+  }
+  if (typeof res.json === 'function') {
+    // Json-only stub: the declared-length refusal above already ran;
+    // measure the parsed payload so the cap still binds what we keep.
+    const text = JSON.stringify(await res.json()) ?? 'null';
+    const buf = Buffer.from(text, 'utf8');
+    if (buf.length > maxBytes) throw oversizeError(buf.length);
+    return buf;
+  }
+  throw new Error('Refused: response body cannot be read');
+}
+
+const installOversize = (bytes) => Object.assign(
+  new Error(`Refused: download is ${Math.round(bytes / 1024 / 1024)} MB, over the ${MAX_INSTALL_BYTES / 1024 / 1024} MB install cap`),
+  { code: 'INSTALL_OVERSIZE' },
+);
+
+async function fetchBytes(url, fetchFn, { timeoutMs = 120_000, extraAllowedHosts = [] } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetchFn(url, { signal: ctrl.signal, headers: { 'User-Agent': 'B0SS-Hunter/1.0 (tool install)' } });
-    if (!res.ok) throw new Error(`Download failed: HTTP ${res.status} for ${url}`);
-    const len = Number(res.headers?.get?.('content-length'));
-    if (Number.isFinite(len) && len > MAX_INSTALL_BYTES) {
-      throw Object.assign(new Error(`Refused: download is ${Math.round(len / 1024 / 1024)} MB, over the ${MAX_INSTALL_BYTES / 1024 / 1024} MB install cap`), { code: 'INSTALL_OVERSIZE' });
+    const res = await fetchAllowed(url, fetchFn, {
+      signal: ctrl.signal,
+      headers: { 'User-Agent': 'B0SS-Hunter/1.0 (tool install)' },
+      extraAllowedHosts,
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {}); // error body never read
+      throw new Error(`Download failed: HTTP ${res.status} for ${url}`);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_INSTALL_BYTES) {
-      throw Object.assign(new Error(`Refused: download is ${Math.round(buf.length / 1024 / 1024)} MB, over the ${MAX_INSTALL_BYTES / 1024 / 1024} MB install cap`), { code: 'INSTALL_OVERSIZE' });
-    }
-    return { bytes: buf, contentType: res.headers?.get?.('content-type') ?? '' };
+    const buf = await readBounded(res, MAX_INSTALL_BYTES, installOversize);
+    return { bytes: buf, contentType: headerOf(res, 'content-type') ?? '' };
   } finally {
     clearTimeout(timer);
   }
 }
 
 async function fetchJson(url, fetchFn) {
-  const res = await fetchFn(url, { headers: { Accept: 'application/json', 'User-Agent': 'B0SS-Hunter/1.0 (tool install)' } });
-  if (!res.ok) throw new Error(`Registry lookup failed: HTTP ${res.status} for ${url}`);
-  return res.json();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30_000);
+  try {
+    const res = await fetchAllowed(url, fetchFn, {
+      signal: ctrl.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'B0SS-Hunter/1.0 (tool install)' },
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {}); // error body never read
+      throw new Error(`Registry lookup failed: HTTP ${res.status} for ${url}`);
+    }
+    const buf = await readBounded(res, MAX_REGISTRY_BYTES, (bytes) => new Error(
+      `Refused: registry metadata is ${Math.round(bytes / 1024 / 1024)} MB, over the ${MAX_REGISTRY_BYTES / 1024 / 1024} MB cap`,
+    ));
+    return JSON.parse(buf.toString('utf8'));
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -129,7 +263,10 @@ async function fetchJson(url, fetchFn) {
  */
 export async function resolvePackage(pkg, fetchFn) {
   const spec = String(pkg ?? '').trim();
-  const npm = spec.match(/^npm:([@a-z0-9][@a-z0-9._/-]*)(?:@(.+))?$/i);
+  // Name is [@scope/]name — '@' only as the scope lead, or the greedy
+  // name class swallows '@<version>' and every pinned install fetches
+  // '<name>%40<version>/latest' instead of the pinned release.
+  const npm = spec.match(/^npm:((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)(?:@(.+))?$/i);
   if (npm) {
     const [, name, version = 'latest'] = npm;
     const meta = await fetchJson(`https://registry.npmjs.org/${encodeURIComponent(name).replace(/%2F/g, '/')}/${encodeURIComponent(version)}`, fetchFn);
@@ -261,10 +398,9 @@ export async function installTool(userId, { url, package: pkg, name, checksum, p
       publishedChecksum = resolved.checksum;
       source = resolved.source;
     }
-    const host = new URL(downloadUrl).hostname.toLowerCase();
-    if (!isAllowedInstallHost(host, extraAllowedHosts)) {
-      return { ok: false, error: `Refused: downloads are only allowed from registry.npmjs.org, pypi.org, files.pythonhosted.org, proxy.golang.org and GitHub release hosts — not ${host}` };
-    }
+    const checkedUrl = validateInstallUrl(downloadUrl, extraAllowedHosts);
+    if (!checkedUrl.ok) return { ok: false, error: checkedUrl.error };
+    downloadUrl = checkedUrl.url;
     const want = checksum ? parseChecksum(checksum) : null;
     if (want?.error) return { ok: false, error: want.error };
     const expect = want ?? (publishedChecksum ? parseChecksum(publishedChecksum) : null);
@@ -272,7 +408,7 @@ export async function installTool(userId, { url, package: pkg, name, checksum, p
     const named = toolNameFromUrl(downloadUrl, name);
     if (!named.ok) return { ok: false, error: named.error };
     const toolName = named.name;
-    const { bytes, contentType } = await fetchBytes(downloadUrl, fetchFn);
+    const { bytes, contentType } = await fetchBytes(downloadUrl, fetchFn, { extraAllowedHosts });
     // Checksum first: a tampered archive is refused for tampering, not for
     // being an archive. (Archives themselves are refused below — they are
     // not unpacked yet — so npm/pypi tarballs verify but do not install.)

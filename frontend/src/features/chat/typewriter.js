@@ -16,6 +16,7 @@
     for users who asked their system for reduced motion.
 */
 import { useEffect, useRef, useState } from 'react';
+import { graphemeCut } from '../../utils/format.js';
 
 export const MIN_CHARS_PER_SEC = 70; // natural typing pace for short replies
 export const FINISH_WITHIN_MS = 2200; // a long reply is fully shown in ~2.2 s
@@ -46,7 +47,10 @@ export function revealStep(pos, text, dtMs) {
   const gap = Math.max(back.lastIndexOf(' '), back.lastIndexOf('\n'), back.lastIndexOf('\t'));
   if (gap !== -1) cut = Math.max(0, cut - WORD_LOOKBACK) + gap;
   else if (cut <= WORD_LOOKBACK) cut = 0; // still inside the very first word
-  return { pos: next, shown: cut };
+  // A word longer than the lookback is cut mid-way; that cut must still
+  // land on a grapheme boundary, or a flag/family emoji flashes as a
+  // lone surrogate and a Devanagari akshar loses its matra mid-typing.
+  return { pos: next, shown: graphemeCut(full, cut) };
 }
 
 /** True when the user prefers reduced motion (no typing animation at all). */

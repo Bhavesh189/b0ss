@@ -8,6 +8,7 @@ import { t } from '../../i18n';
 import { api } from '../../services';
 import { formatRelativeDate } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
+import { scheduleRows, replaceSchedule, removeSchedule } from './scheduleRows.js';
 
 /*
   Hunts the agent runs on a schedule (GET /schedules). New schedules are
@@ -16,10 +17,10 @@ import { errorMessage } from '../../utils/errors';
 */
 export default function ScheduledHunts() {
   const schedules = useAsync(() => api.schedules.list(), []);
-  const items = schedules.data?.items ?? [];
+  const items = scheduleRows(schedules.data?.items);
 
-  const replace = (updated) => schedules.setData((current) => ({ ...current, items: current.items.map((item) => (item.id === updated.id ? updated : item)) }));
-  const drop = (id) => schedules.setData((current) => ({ ...current, items: current.items.filter((item) => item.id !== id) }));
+  const replace = (updated) => schedules.setData((current) => ({ ...current, items: replaceSchedule(current?.items, updated) }));
+  const drop = (id) => schedules.setData((current) => ({ ...current, items: removeSchedule(current?.items, id) }));
 
   return (
     <AsyncContent
@@ -32,7 +33,7 @@ export default function ScheduledHunts() {
     >
       <ul className="list-card">
         {items.map((schedule) => (
-          <ScheduleRow key={schedule.id} schedule={schedule} onChanged={replace} onRemoved={drop} />
+          <ScheduleRow key={schedule.key} schedule={schedule} onChanged={replace} onRemoved={drop} />
         ))}
       </ul>
     </AsyncContent>
@@ -61,7 +62,7 @@ function ScheduleRow({ schedule, onChanged, onRemoved }) {
       <div className="list-row__main">
         <p className="list-row__title">{schedule.title}</p>
         <p className="list-row__meta">
-          <span className="mono">{schedule.cadenceLabel ?? schedule.cron}</span>
+          <span className="mono">{schedule.cadence}</span>
           {schedule.nextRunAt && !isPaused && <span>{t('schedules.next', { when: formatRelativeDate(schedule.nextRunAt) })}</span>}
           {isPaused && <span>{t('schedules.paused')}</span>}
         </p>
@@ -69,13 +70,13 @@ function ScheduleRow({ schedule, onChanged, onRemoved }) {
       <IconButton
         icon={isPaused ? 'play' : 'stop'}
         label={isPaused ? t('schedules.resume') : t('schedules.pause')}
-        disabled={isBusy}
+        disabled={isBusy || !schedule.id}
         onClick={() => run(async () => onChanged(await api.schedules.update(schedule.id, { status: isPaused ? 'active' : 'paused' })))}
       />
       <IconButton
         icon="trash"
         label={t('common.delete')}
-        disabled={isBusy}
+        disabled={isBusy || !schedule.id}
         onClick={() =>
           run(async () => {
             await api.schedules.remove(schedule.id);

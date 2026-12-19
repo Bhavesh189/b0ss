@@ -68,12 +68,12 @@ export const MANAGER_CAPS = Object.freeze({
 });
 
 /** Verification-class strength; a claim may never exceed what was earned. */
-export const CLASS_RANK = Object.freeze({
+export const CLASS_RANK = Object.freeze(Object.assign(Object.create(null), {
   suspected: 1,
   'legacy-verified': 2,
   'evidence-candidate': 3,
   'evidence-verified': 4,
-});
+}));
 
 /** Tools that actually test a target (consulting/recon-index tools do not). */
 export const TESTING_TOOLS = new Set([
@@ -131,11 +131,11 @@ export const RECON_ONLY_TOOLS = new Set([
   'dns_lookup', 'tls_check', 'port_scan', 'subdomain_enum',
 ]);
 
-const FAMILY_ALIASES = {
+const FAMILY_ALIASES = Object.assign(Object.create(null), {
   api: 'api-exposure', auth: 'access-control', logic: 'business-logic',
   headers: 'headers-config', ssrf: 'ssrf-redirect', redirect: 'ssrf-redirect',
   files: 'file-handling', file: 'file-handling',
-};
+});
 
 /**
  * Whether one delta entry is family-relevant testing for this intent

@@ -5,6 +5,8 @@ import { useToast } from './ToastContext';
 import { useAuth } from './AuthContext';
 import { t } from '../i18n';
 import { onLiveEvent } from '../services/liveSync';
+import { createSettingsSaver } from './settingsSaver';
+import { cleanSettingValue, sanitizeAppearance, sanitizeSettings } from './appearance';
 
 const SettingsContext = createContext(null);
 const SAVE_DELAY_MS = 400;
@@ -12,11 +14,10 @@ const SAVE_DELAY_MS = 400;
 // A small render cache read by the inline script in index.html, so the
 // saved mode and colour theme apply before React loads (no flash).
 const APPEARANCE_CACHE_KEY = 'b0ss.appearance';
-const APPEARANCE_KEYS = ['theme', 'colorTheme', 'fontSize', 'sidebarWidth', 'sidebarCollapsed'];
 
 function readAppearanceCache() {
   try {
-    return JSON.parse(localStorage.getItem(APPEARANCE_CACHE_KEY)) ?? {};
+    return sanitizeAppearance(JSON.parse(localStorage.getItem(APPEARANCE_CACHE_KEY)));
   } catch {
     return {};
   }
@@ -24,7 +25,7 @@ function readAppearanceCache() {
 
 function writeAppearanceCache(settings) {
   try {
-    const subset = Object.fromEntries(APPEARANCE_KEYS.map((key) => [key, settings[key]]));
+    const subset = sanitizeAppearance(settings);
     localStorage.setItem(APPEARANCE_CACHE_KEY, JSON.stringify(subset));
   } catch {
     // Storage blocked: the theme still applies, it just isn't cached for the next load
@@ -56,8 +57,21 @@ export function SettingsProvider({ children }) {
   const { status: authStatus } = useAuth();
   const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...readAppearanceCache() }));
   const [isLoaded, setIsLoaded] = useState(false);
-  const pending = useRef({});
-  const saveTimer = useRef(null);
+  // Latest auth status for the saver, which reads it at flush time: a
+  // change queued while auth was loading still saves once signed in.
+  const authStatusRef = useRef(authStatus);
+  authStatusRef.current = authStatus;
+  const saverRef = useRef(null);
+  const makeSaver = () => createSettingsSaver({
+    delayMs: SAVE_DELAY_MS,
+    canSave: () => authStatusRef.current === 'signed-in',
+    save: (changes, { keepalive }) => api.settings.update(changes, { keepalive }),
+    onError: (error) => {
+      // Before the backend is live, changes still apply on this device; nothing to alarm anyone about
+      if (error?.code !== 'not_live') toast.error(t('settings.saveFailed'));
+    },
+  });
+  if (!saverRef.current) saverRef.current = makeSaver();
   const mode = useResolvedMode(settings.theme);
 
   // Only fetch server settings once signed in. Before that, /settings would
@@ -70,7 +84,7 @@ export function SettingsProvider({ children }) {
     }
     api.settings
       .get()
-      .then((loaded) => setSettings((current) => ({ ...current, ...loaded })))
+      .then((loaded) => setSettings((current) => ({ ...current, ...sanitizeSettings(loaded) })))
       .catch(() => {})
       .finally(() => setIsLoaded(true));
   }, [authStatus]);
@@ -80,8 +94,10 @@ export function SettingsProvider({ children }) {
   useEffect(() => {
     if (authStatus !== 'signed-in') return undefined;
     const apply = (incoming) => {
-      const local = pending.current;
-      const merged = Object.fromEntries(Object.entries(incoming ?? {}).filter(([key]) => !(key in local)));
+      // Queued and in-flight keys are this device's newer word; an echo
+      // must not overwrite them before the server confirms our save.
+      const local = new Set(saverRef.current.pendingKeys());
+      const merged = Object.fromEntries(Object.entries(sanitizeSettings(incoming)).filter(([key]) => !local.has(key)));
       setSettings((current) => ({ ...current, ...merged }));
     };
     return onLiveEvent((event) => {
@@ -100,27 +116,38 @@ export function SettingsProvider({ children }) {
 
   useEffect(() => writeAppearanceCache(settings), [settings]);
 
-  const flush = useCallback(() => {
-    const changes = pending.current;
-    pending.current = {};
-    if (Object.keys(changes).length === 0) return;
-    // Nothing to save server-side before sign-in; the change still applies locally
-    if (authStatus !== 'signed-in') return;
-    api.settings.update(changes).catch((error) => {
-      // Before the backend is live, changes still apply on this device; nothing to alarm anyone about
-      if (error?.code !== 'not_live') toast.error(t('settings.saveFailed'));
-    });
-  }, [toast, authStatus]);
+  // A change made just before the tab closes or hides must still reach
+  // the server: flush with keepalive so the request outlives the page.
+  // Without this the 400 ms debounce window silently ate the change and
+  // the next load reverted it.
+  useEffect(() => {
+    // StrictMode remounts effects in dev: the cleanup disposed the saver,
+    // so a disposed one is replaced instead of silently eating changes.
+    if (saverRef.current.disposed) saverRef.current = makeSaver();
+    const saver = saverRef.current;
+    const flushOnHide = () => saver.flush({ keepalive: true });
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushOnHide();
+    };
+    window.addEventListener('pagehide', flushOnHide);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushOnHide);
+      document.removeEventListener('visibilitychange', onVisibility);
+      flushOnHide();
+      saver.dispose();
+    };
+  }, []);
 
-  const updateSetting = useCallback(
-    (key, value) => {
-      setSettings((current) => ({ ...current, [key]: value }));
-      pending.current[key] = value;
-      clearTimeout(saveTimer.current);
-      saveTimer.current = setTimeout(flush, SAVE_DELAY_MS);
-    },
-    [flush],
-  );
+  const updateSetting = useCallback((key, value) => {
+    // Every value is held to the known-good set at the door too, so a
+    // bad value can neither render nor be saved/cached. (voiceId null
+    // is a real value — the server default voice — not a rejection.)
+    const next = cleanSettingValue(key, value);
+    if (next === undefined) return;
+    setSettings((current) => ({ ...current, [key]: next }));
+    saverRef.current.queue(key, next);
+  }, []);
 
   const value = useMemo(() => ({ settings, mode, isLoaded, updateSetting }), [settings, mode, isLoaded, updateSetting]);
 

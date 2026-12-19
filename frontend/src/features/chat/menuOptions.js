@@ -18,6 +18,7 @@
     selected keeps the browser's own menu (copy link, paste, …).
   - markdownToText(): "Copy text" gives clean text without Markdown marks.
 */
+import { capText } from '../../utils/format.js';
 
 /**
  * @param {object} message
@@ -77,8 +78,11 @@ export function markdownToText(md) {
   // Fenced code: keep the code, drop the fences / language tag
   s = s.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => code.replace(/\n$/, ''));
   s = s.replace(/`([^`\n]+)`/g, '$1');
-  s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
-  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)');
+  // '[' excluded from link text and '(' from the URL, same as the renderer:
+  // otherwise bracket spam makes each '[' rescan to end of text (quadratic)
+  // and "Copy text" freezes the tab on a crafted message.
+  s = s.replace(/!\[([^\[\]]*)\]\([^)(]*\)/g, '$1');
+  s = s.replace(/\[([^\[\]]+)\]\(([^)(]+)\)/g, '$1 ($2)');
   s = s.replace(/^#{1,6}[ \t]+/gm, '');
   s = s.replace(/^[ \t]{0,3}>[ \t]?/gm, '');
   s = s.replace(/^([ \t]*)[-*+][ \t]+\[( |x|X)\][ \t]+/gm, '$1');
@@ -96,7 +100,21 @@ export function markdownToText(md) {
 
 /** File name for "Save to Library": first words of the reply, safe for any OS. */
 export function libraryFileName(text, now = new Date()) {
-  const words = markdownToText(text).replace(/[^\p{L}\p{N}\s-]+/gu, ' ').trim().split(/\s+/).slice(0, 6).join('-').toLowerCase();
-  const stamp = now.toISOString().slice(0, 16).replace(/[:T]/g, '-');
-  return `${(words || 'b0ss-reply').slice(0, 60).replace(/-+$/, '')}-${stamp}.md`;
+  // Combining marks (\p{M}) stay: they ARE the matra/virama of a Hindi
+  // word, and stripping them saved किताब हिन्दी as क-त-ब-ह-न-द. A mark
+  // with no base letter (start of a word) is dropped instead.
+  const words = markdownToText(text)
+    .replace(/[^\p{L}\p{M}\p{N}\s-]+/gu, ' ')
+    .trim()
+    .split(/\s+/)
+    .map((word) => word.replace(/^[\p{M}-]+/u, '').replace(/-+$/, ''))
+    .filter(Boolean)
+    .slice(0, 6)
+    .join('-')
+    .toLowerCase();
+  const at = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const stamp = at.toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  // capText, not slice: the cap must not split an astral letter or
+  // leave a Hindi akshar without its matra at the boundary.
+  return `${capText(words || 'b0ss-reply', 60).replace(/-+$/, '')}-${stamp}.md`;
 }

@@ -1,50 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPagedListController } from './pagedList.js';
 
 /*
   Cursor-paginated list. `loader({ cursor })` must return { items, nextCursor }.
 
     const files = usePagedList((page) => api.library.list({ ...page, query }), [query]);
     files.items, files.hasMore, files.loadMore(), files.reload(), files.setItems(...)
+
+  All race/shape handling lives in pagedList.js: one request in flight,
+  loadMore never double-fires or appends a stale cursor's page onto a
+  reload, loading flags always clear, malformed pages land in `error`.
 */
 export function usePagedList(loader, deps = []) {
   const [state, setState] = useState({ items: [], nextCursor: null, isLoading: true, isLoadingMore: false, error: null });
-  const requestId = useRef(0);
+  const controllerRef = useRef(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createPagedListController(setState);
+  }
+  const controller = controllerRef.current;
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const load = useCallback(loader, deps);
 
-  const reload = useCallback(() => {
-    const id = ++requestId.current;
-    setState((current) => ({ ...current, isLoading: true, error: null }));
-    load({ cursor: null })
-      .then((page) => id === requestId.current && setState({ items: page.items, nextCursor: page.nextCursor, isLoading: false, isLoadingMore: false, error: null }))
-      .catch((error) => id === requestId.current && setState((current) => ({ ...current, items: [], isLoading: false, error })));
-  }, [load]);
-
   useEffect(() => {
-    reload();
-    return () => {
-      requestId.current += 1;
-    };
-  }, [reload]);
+    controller.start(load);
+    return () => controller.dispose();
+  }, [controller, load]);
 
-  const loadMore = useCallback(() => {
-    if (!state.nextCursor || state.isLoadingMore) return;
-    const id = requestId.current;
-    setState((current) => ({ ...current, isLoadingMore: true }));
-    load({ cursor: state.nextCursor })
-      .then(
-        (page) =>
-          id === requestId.current &&
-          setState((current) => ({ ...current, items: [...current.items, ...page.items], nextCursor: page.nextCursor, isLoadingMore: false })),
-      )
-      .catch((error) => id === requestId.current && setState((current) => ({ ...current, isLoadingMore: false, error })));
-  }, [load, state.nextCursor, state.isLoadingMore]);
-
-  const setItems = useCallback(
-    (update) => setState((current) => ({ ...current, items: typeof update === 'function' ? update(current.items) : update })),
-    [],
-  );
+  const reload = useCallback(() => controller.reload(), [controller]);
+  const loadMore = useCallback(() => controller.loadMore(), [controller]);
+  const setItems = useCallback((update) => controller.setItems(update), [controller]);
 
   return {
     items: state.items,

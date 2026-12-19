@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 const Recognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
 
-const langByReplyLanguage = { en: 'en-IN', hi: 'hi-IN', hinglish: 'en-IN' };
+const langByReplyLanguage = Object.assign(Object.create(null), { en: 'en-IN', hi: 'hi-IN', hinglish: 'en-IN' });
 
 /*
   Browser dictation (Web Speech API). onText receives the final transcript.

@@ -62,6 +62,22 @@ export async function appendEvent(userId, chatId, type, data, meta = {}, {
   });
 }
 
+/**
+ * A resume cursor can never sit ahead of the log: a stale client (seq
+ * from another chat, a reset log) or a huge digit string that Number()
+ * turned into Infinity would replay nothing and then swallow every
+ * live event too, because tail dedupe compares real seqs against the
+ * future cursor. Clamp to the latest seq, like the user-events stream.
+ * Junk/negative cursors restart from the beginning.
+ */
+export function clampAfterSeq(afterSeq, latestSeq) {
+  const latest = Number.isInteger(latestSeq) && latestSeq > 0 ? latestSeq : 0;
+  const after = Number(afterSeq);
+  if (Number.isNaN(after) || after <= 0) return 0;
+  if (!Number.isFinite(after) || after > latest) return latest;
+  return Math.floor(after);
+}
+
 export async function readEvents(userId, chatId, afterSeq = 0) {
   const events = await getStore().readLines(files(userId, chatId).log);
   return events.filter((e) => e.seq > afterSeq);

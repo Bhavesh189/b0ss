@@ -15,7 +15,7 @@
  */
 import { id, encryptJson, decryptJson } from '../lib/crypto.js';
 import { errors } from '../lib/errors.js';
-import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { pageArray, newestFirst, parseLimit, isoOrNull, cursorDateKey } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { VaultSecret } from '../db/models/secrets.js';
 import { Job } from '../db/models/ops.js';
@@ -39,8 +39,8 @@ export function toApproval(a) {
     action: a.action ?? null,
     kind,
     status: a.status,
-    createdAt: a.createdAt,
-    decidedAt: a.decidedAt ?? null,
+    createdAt: isoOrNull(a.createdAt),
+    decidedAt: isoOrNull(a.decidedAt),
     reason: a.reason ?? null,
     ...(kind === 'connect' && { platform: a.platform, platformName: a.platformName ?? a.platform, needsGoogle: Boolean(a.needsGoogle) }),
     ...(kind === 'vault' && { vaultId: a.vaultId ?? null, fields: a.fields ?? ['username', 'password'], allowedHosts: a.allowedHosts ?? [] }),
@@ -65,8 +65,9 @@ export async function listApprovals(userId, { status, chatId, cursor, limit }) {
   let items = await userData(userId).approvals.all();
   if (status && status !== 'all') items = items.filter((a) => a.status === status);
   if (chatId) items = items.filter((a) => a.chatId === chatId);
-  items.sort((a, b) => newestFirst(`${a.createdAt}|${a.id}`, `${b.createdAt}|${b.id}`));
-  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (a) => `${a.createdAt}|${a.id}`, compare: newestFirst });
+  const key = (a) => cursorDateKey(a.createdAt, a.id); // junk date pages last, never pins
+  items.sort((a, b) => newestFirst(key(a), key(b)));
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: key, compare: newestFirst });
   return { items: page.items.map(toApproval), nextCursor: page.nextCursor };
 }
 
@@ -211,7 +212,7 @@ export async function resolveVaultRef(userId, ref, host) {
 // ---- notifications ----------------------------------------------------------
 
 export function toNotification(n) {
-  return { id: n.id, type: n.type, title: n.title, chatId: n.chatId ?? null, read: n.read, createdAt: n.createdAt };
+  return { id: n.id, type: n.type, title: n.title, chatId: n.chatId ?? null, read: n.read, createdAt: isoOrNull(n.createdAt) };
 }
 
 export async function notify(userId, { type = 'info', title, chatId = null }) {
@@ -223,8 +224,9 @@ export async function notify(userId, { type = 'info', title, chatId = null }) {
 
 export async function listNotifications(userId, { cursor, limit }) {
   const items = await userData(userId).notifications.all();
-  items.sort((a, b) => newestFirst(`${a.createdAt}|${a.id}`, `${b.createdAt}|${b.id}`));
-  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (n) => `${n.createdAt}|${n.id}`, compare: newestFirst });
+  const key = (n) => cursorDateKey(n.createdAt, n.id); // junk date pages last, never pins
+  items.sort((a, b) => newestFirst(key(a), key(b)));
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: key, compare: newestFirst });
   const unreadCount = items.filter((n) => !n.read).length;
   return { items: page.items.map(toNotification), nextCursor: page.nextCursor, unreadCount };
 }

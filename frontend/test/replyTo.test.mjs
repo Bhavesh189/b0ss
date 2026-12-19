@@ -46,3 +46,22 @@ test('swipeOffset / isReplySwipe: threshold and rubber band', () => {
   assert.equal(isReplySwipe(SWIPE_REPLY_PX - 1), false);
   assert.equal(isReplySwipe(SWIPE_REPLY_PX), true);
 });
+
+test('quoteSnippet: cut never splits an emoji, flag or Devanagari akshar', () => {
+  // A raw slice(0, 159) left a lone surrogate half of the flag on screen
+  // (rendered as �) and stripped the matra off कि.
+  const flag = quoteSnippet(`${'a'.repeat(158)}🇮🇳${'b'.repeat(10)}`);
+  assert.ok(flag.length <= 160 && flag.endsWith('…'));
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(flag), 'no lone surrogate');
+  const hindi = quoteSnippet(`${'a'.repeat(158)}किताब ${'b'.repeat(10)}`);
+  assert.ok(hindi.includes('कि') || !hindi.includes('क'), `akshar kept whole or dropped: ${hindi.slice(-8)}`);
+  const family = quoteSnippet(`${'a'.repeat(150)}👨‍👩‍👧‍👦${'b'.repeat(20)}`);
+  assert.ok(!family.includes('‍…') && family.endsWith('…'), 'no dangling ZWJ before ellipsis');
+  assert.equal(quoteSnippet('hello', 0), '');
+  assert.equal(quoteSnippet('hello', 1), '…');
+  assert.equal(quoteSnippet('hello', NaN), '');
+});
+
+test('truncateText via quoteSnippet: Infinity means no cut', () => {
+  assert.equal(quoteSnippet('hello world', Infinity), 'hello world');
+});

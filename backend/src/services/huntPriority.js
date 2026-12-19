@@ -24,7 +24,7 @@
 // ---------------------------------------------------------------------------
 
 /** Frontier risk family -> { severity potential, base cost }. */
-export const FRONTIER_FAMILY_PRIORITY = Object.freeze({
+export const FRONTIER_FAMILY_PRIORITY = Object.freeze(Object.assign(Object.create(null), {
   injection: { severity: 38, cost: 10 },
   'access-control': { severity: 36, cost: 6 },
   'auth-session': { severity: 34, cost: 7 },
@@ -37,13 +37,13 @@ export const FRONTIER_FAMILY_PRIORITY = Object.freeze({
   general: { severity: 14, cost: 6 },
   'info-disclosure': { severity: 12, cost: 3 },
   'headers-config': { severity: 6, cost: 2 },
-});
+}));
 
 /**
  * Playbook severity potential overrides — all 42 playbooks. A playbook not
  * in this table falls back to its frontier family's severity.
  */
-export const PLAYBOOK_SEVERITY = Object.freeze({
+export const PLAYBOOK_SEVERITY = Object.freeze(Object.assign(Object.create(null), {
   sqli: 38, 'command-injection': 38,
   'idor-access-control': 36, injection: 36, ssti: 36,
   'insecure-deserialization': 36, 'api-bola': 36, 'broken-function-auth': 36,
@@ -63,10 +63,10 @@ export const PLAYBOOK_SEVERITY = Object.freeze({
   'open-redirect': 12,
   clickjacking: 10,
   'logging-monitoring': 8,
-});
+}));
 
 /** Playbook base cost (explicit, 2..10) before expensive-tool additions. */
-export const PLAYBOOK_COST = Object.freeze({
+export const PLAYBOOK_COST = Object.freeze(Object.assign(Object.create(null), {
   'headers-cors-cookies': 3, 'auth-session': 6, 'idor-access-control': 5,
   xss: 6, ssrf: 7, 'open-redirect': 3, injection: 9, 'info-disclosure': 5,
   'subdomain-takeover': 6, 'business-logic': 7, sqli: 8, nosqli: 8, xxe: 7,
@@ -80,10 +80,10 @@ export const PLAYBOOK_COST = Object.freeze({
   'api-broken-auth': 6, 'api-excessive-data-exposure': 4, 'api-rate-limit': 4,
   'api-mass-assignment': 6, 'api-improper-assets': 5,
   'api-unsafe-consumption': 7, 'broken-function-auth': 5,
-});
+}));
 
 /** Playbook -> canonical frontier family (signal matching + actor matrix). */
-const PLAYBOOK_FAMILY = Object.freeze({
+const PLAYBOOK_FAMILY = Object.freeze(Object.assign(Object.create(null), {
   'headers-cors-cookies': 'headers-config', clickjacking: 'headers-config',
   'security-misconfiguration': 'headers-config',
   'auth-session': 'auth-session', jwt: 'auth-session', oauth: 'auth-session',
@@ -105,10 +105,10 @@ const PLAYBOOK_FAMILY = Object.freeze({
   'file-upload': 'file-handling', 'directory-traversal': 'file-handling',
   'graphql-api': 'api-exposure', websockets: 'api-exposure',
   'api-broken-auth': 'api-exposure', 'api-excessive-data-exposure': 'api-exposure',
-});
+}));
 
 /** Actor fit (0..8) per canonical family: who can actually reach the bug. */
-const ACTOR_MATRIX = Object.freeze({
+const ACTOR_MATRIX = Object.freeze(Object.assign(Object.create(null), {
   'access-control': { unauth: 7, A: 5, B: 8 },
   'auth-session': { unauth: 8, A: 6, B: 4 },
   injection: { unauth: 8, A: 7, B: 7 },
@@ -120,16 +120,16 @@ const ACTOR_MATRIX = Object.freeze({
   'info-disclosure': { unauth: 8, A: 5, B: 5 },
   'headers-config': { unauth: 4, A: 4, B: 4 },
   general: { unauth: 6, A: 6, B: 6 },
-});
+}));
 
 /** Severity cap -> severity points ceiling. Unknown cap: no ceiling. */
-const CAP_POINTS = Object.freeze({ critical: 38, high: 30, medium: 20, low: 10, info: 2 });
+const CAP_POINTS = Object.freeze(Object.assign(Object.create(null), { critical: 38, high: 30, medium: 20, low: 10, info: 2 }));
 
 /** Expensive tools add to a playbook's cost, capped at +3 in total. */
-const EXPENSIVE_TOOLS = Object.freeze({
+const EXPENSIVE_TOOLS = Object.freeze(Object.assign(Object.create(null), {
   nuclei: 1.5, ffuf: 1, dalfox: 1, katana: 1, subdomain_enum: 1,
   port_scan: 1, browser_open: 0.5,
-});
+}));
 
 /** The fixed reason vocabulary. Nothing outside this set is ever emitted. */
 export const PRIORITY_REASONS = Object.freeze([
@@ -142,7 +142,7 @@ export const PRIORITY_REASONS = Object.freeze([
   'governor-backoff', 'ageing-lead',
 ]);
 
-const ACTOR_ORDER = { unauth: 0, A: 1, B: 2 };
+const ACTOR_ORDER = Object.assign(Object.create(null), { unauth: 0, A: 1, B: 2 });
 const LIST_CAP = 200;
 const SUBMISSION_CAP = 50;
 
@@ -629,7 +629,7 @@ function familyFactor(signalFamily, candidateFamily, candidatePlaybook) {
   return 0.35;
 }
 
-const severityBonus = (sev) => ({ critical: 4, high: 3, medium: 2, low: 1, info: 0, none: 0 }[sev] ?? 0);
+const severityBonus = (sev) => (Object.assign(Object.create(null), { critical: 4, high: 3, medium: 2, low: 1, info: 0, none: 0 })[sev] ?? 0);
 
 /**
  * Positive signals for a candidate, deduplicated by
@@ -645,7 +645,7 @@ function signalPoints(ctx, cand) {
   for (const lead of ctx.boardLeads) {
     if (!hostMatch(lead.host)) continue;
     if (['refuted', 'dropped'].includes(lead.status)) continue;
-    const base = { escalated: 9, chained: 8, assigned: 7, open: 6, confirmed: 10 }[lead.status] ?? 0;
+    const base = Object.assign(Object.create(null), { escalated: 9, chained: 8, assigned: 7, open: 6, confirmed: 10 })[lead.status] ?? 0;
     if (!base) continue;
     const value = (base + (lead.hasEvidence ? 3 : 0) + severityBonus(lead.severityGuess))
       * familyFactor(lead.playbookId ?? lead.family, cand.family, cand.playbookId);
@@ -654,7 +654,7 @@ function signalPoints(ctx, cand) {
   for (const lead of ctx.extractedLeads) {
     if (lead.status !== 'open' || !hostMatch(lead.host)) continue;
     if (cand.selfLeadId && lead.id === cand.selfLeadId) continue;
-    const kindBase = { 'api-key': 10, endpoint: 8, param: 7, hypothesis: 6, comment: 5, url: 4 }[lead.kind] ?? 4;
+    const kindBase = Object.assign(Object.create(null), { 'api-key': 10, endpoint: 8, param: 7, hypothesis: 6, comment: 5, url: 4 })[lead.kind] ?? 4;
     const priorityBonus = lead.priority === 1 ? 3 : lead.priority === 2 ? 1.5 : 0;
     const exactPath = cand.path && cand.path !== '/' && lead.path === cand.path;
     const value = exactPath ? kindBase + priorityBonus + 3 : (kindBase + priorityBonus) * 0.55;
@@ -669,7 +669,7 @@ function signalPoints(ctx, cand) {
   }
   for (const f of ctx.findings) {
     if (!hostMatch(f.host)) continue;
-    const base = { 'evidence-verified': 12, 'evidence-candidate': 10, 'legacy-verified': 8, suspected: 5 }[f.verificationClass] ?? 5;
+    const base = Object.assign(Object.create(null), { 'evidence-verified': 12, 'evidence-candidate': 10, 'legacy-verified': 8, suspected: 5 })[f.verificationClass] ?? 5;
     const value = (base + severityBonus(f.severity))
       * familyFactor(f.family, cand.family, cand.playbookId);
     push(value, 'finding-chain', `finding|${f.host}|${f.family ?? ''}|${f.path}`);
@@ -747,7 +747,7 @@ function penaltyPoints(ctx, cand, econ) {
       if (['duplicate', 'not-applicable'].includes(s.platformState)) programBad += 1;
     }
     if (!hostMatch(s.host) && !sameProgram) continue;
-    const base = { duplicate: 6, 'not-applicable': 5, informative: 3, spam: 6 }[s.platformState] ?? 0;
+    const base = Object.assign(Object.create(null), { duplicate: 6, 'not-applicable': 5, informative: 3, spam: 6 })[s.platformState] ?? 0;
     if (base) push(base * decay(ctx, s.at, 90), 'submission-history', `submission|${s.host || s.programId}|${s.platformState}`);
   }
   if (programTotal >= 3 && programBad > 0) {
@@ -922,14 +922,14 @@ export function scoreCoverageItem(item, context) {
   }
 }
 
-const LEAD_KIND_PRIORITY = Object.freeze({
+const LEAD_KIND_PRIORITY = Object.freeze(Object.assign(Object.create(null), {
   'api-key': { severity: 30, cost: 4, family: 'info-disclosure' },
   endpoint: { severity: 24, cost: 5, family: 'api-exposure' },
   param: { severity: 26, cost: 6, family: 'injection' },
   comment: { severity: 18, cost: 3, family: 'info-disclosure' },
   url: { severity: 14, cost: 4, family: 'general' },
   hypothesis: { severity: 20, cost: 6, family: 'general' },
-});
+}));
 
 /**
  * Score one extracted lead. The priority score carries kind/priority signal
@@ -958,7 +958,7 @@ export function scoreExtractedLead(lead, context) {
       inlineAsset: l.assetMeta ?? null,
     }, ctx);
     // The lead itself is a signal: kind + explicit priority.
-    const kindSignal = { 'api-key': 10, endpoint: 8, param: 7, hypothesis: 6, comment: 5, url: 4 }[kind] ?? 4;
+    const kindSignal = Object.assign(Object.create(null), { 'api-key': 10, endpoint: 8, param: 7, hypothesis: 6, comment: 5, url: 4 })[kind] ?? 4;
     const prioritySignal = l.priority === 1 ? 3 : l.priority === 2 ? 1.5 : 0;
     const signal = Math.min(16, Math.max(result.breakdown.signal, kindSignal + prioritySignal)
       + (result.breakdown.signal > 0 ? 0.25 * Math.min(result.breakdown.signal, kindSignal) : 0));

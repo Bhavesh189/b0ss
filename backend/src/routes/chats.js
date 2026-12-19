@@ -159,7 +159,7 @@ export function chatRoutes() {
   }));
 
   // Resume: replay events after `after`, then follow live.
-  r.get('/chats/:chatId/events', validate({ params: idParam, query: z.object({ after: z.string().regex(/^\d+$/).optional() }) }), asyncHandler(async (req, res) => {
+  r.get('/chats/:chatId/events', validate({ params: idParam, query: z.object({ after: z.string().regex(/^\d{1,15}$/).optional() }) }), asyncHandler(async (req, res) => {
     await chats.getChatRecord(req.userId, req.params.chatId);
     streamHuntEvents(req.userId, req.params.chatId, Number(req.query.after ?? 0), res);
   }));

@@ -61,7 +61,11 @@ export function parseDuckDuckGo(html, count = 5) {
     if (!a) continue;
     let url = a[1].replace(/&amp;/g, '&');
     const uddg = url.match(/[?&]uddg=([^&]+)/);
-    if (uddg) url = decodeURIComponent(uddg[1]);
+    // A malformed escape in one redirect skips that result; it must
+    // never throw and kill the whole parse.
+    if (uddg) {
+      try { url = decodeURIComponent(uddg[1]); } catch { continue; }
+    }
     if (url.startsWith('//')) url = `https:${url}`;
     if (!/^https?:\/\//.test(url) || /duckduckgo\.com\/y\.js/.test(url)) continue; // skip ads
     const snip = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/);
@@ -368,8 +372,25 @@ const ENDPOINT_RE = /['"`](\/(?:api|v1|v2|v3|graphql|auth|admin|internal|debug|p
 const FETCH_CALL_RE = /(?:fetch|axios\.(?:get|post|put|patch|delete)|(?:\$\.ajax|XMLHttpRequest))\s*\(\s*['"`]([^'"`]{1,200})['"`]/g;
 const COMMENT_HINT_RE = /(TODO|FIXME|HACK|XXX|api[_-]?key|secret|password|token|debug|admin|internal|http)/i;
 
-function lineNo(text, index) {
-  return text.slice(0, index).split('\n').length;
+/**
+ * Line lookup over one text: newline offsets computed once, then a
+ * binary search per match. The old slice+split per match was quadratic
+ * on a match-dense bundle — a crafted 2 MB page (the analyzeJs cap)
+ * took ~4.4 s in this function alone, times page + scripts + inline.
+ */
+function lineIndex(text) {
+  const offsets = [];
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) offsets.push(i);
+  return (index) => {
+    let lo = 0;
+    let hi = offsets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid] < index) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo + 1;
+  };
 }
 
 function dedupe(items, key = (x) => `${x.value}`) {
@@ -389,35 +410,48 @@ function dedupe(items, key = (x) => `${x.value}`) {
  */
 export function extractJsArtefacts(text, { where = 'script' } = {}) {
   const src = String(text ?? '');
+  const lineNo = lineIndex(src);
+  // Hard caps per category, far above what callers keep (analyzeJs
+  // slices to 50/20/10/30/20): a crafted bundle must not make us
+  // collect — and dedupe-key — hundreds of thousands of artefacts,
+  // and a secret/source-map value is evidence, not a megabyte string.
+  const CAPS = { endpoints: 1000, secrets: 500, sourceMaps: 200, routes: 1000, comments: 100 };
   const endpoints = [];
   for (const re of [ENDPOINT_RE, FETCH_CALL_RE]) {
+    if (endpoints.length >= CAPS.endpoints) break;
     re.lastIndex = 0;
     for (const m of src.matchAll(re)) {
+      if (endpoints.length >= CAPS.endpoints) break;
       const value = (m[1] ?? '').trim();
-      if (value.length > 3) endpoints.push({ value, where: `${where}:${lineNo(src, m.index ?? 0)}` });
+      if (value.length > 3) endpoints.push({ value, where: `${where}:${lineNo(m.index ?? 0)}` });
     }
   }
   const secrets = [];
   for (const { name, re } of SECRET_PATTERNS) {
+    if (secrets.length >= CAPS.secrets) break;
     re.lastIndex = 0;
     for (const m of src.matchAll(re)) {
-      const value = (m[1] ?? m[0]).trim();
-      if (value.length >= 4) secrets.push({ pattern: name, value, where: `${where}:${lineNo(src, m.index ?? 0)}` });
+      if (secrets.length >= CAPS.secrets) break;
+      const value = (m[1] ?? m[0]).trim().slice(0, 512);
+      if (value.length >= 4) secrets.push({ pattern: name, value, where: `${where}:${lineNo(m.index ?? 0)}` });
     }
   }
   const sourceMaps = [];
   for (const m of src.matchAll(/[#*]\s*sourceMappingURL=(\S+)/g)) {
-    sourceMaps.push({ value: m[1].trim(), where: `${where}:${lineNo(src, m.index ?? 0)}` });
+    if (sourceMaps.length >= CAPS.sourceMaps) break;
+    sourceMaps.push({ value: m[1].trim().slice(0, 512), where: `${where}:${lineNo(m.index ?? 0)}` });
   }
   const routes = [];
   HIDDEN_ROUTE_RE.lastIndex = 0;
   for (const m of src.matchAll(HIDDEN_ROUTE_RE)) {
-    routes.push({ value: m[0].trim(), where: `${where}:${lineNo(src, m.index ?? 0)}` });
+    if (routes.length >= CAPS.routes) break;
+    routes.push({ value: m[0].trim(), where: `${where}:${lineNo(m.index ?? 0)}` });
   }
   const comments = [];
   for (const m of src.matchAll(/<!--([\s\S]{0,300}?)-->|\/\/([^\n]{0,200})|\/\*([\s\S]{0,300}?)\*\//g)) {
+    if (comments.length >= CAPS.comments) break;
     const body = (m[1] ?? m[2] ?? m[3] ?? '').trim();
-    if (body && COMMENT_HINT_RE.test(body)) comments.push({ value: body.slice(0, 200), where: `${where}:${lineNo(src, m.index ?? 0)}` });
+    if (body && COMMENT_HINT_RE.test(body)) comments.push({ value: body.slice(0, 200), where: `${where}:${lineNo(m.index ?? 0)}` });
   }
   return {
     endpoints: dedupe(endpoints),

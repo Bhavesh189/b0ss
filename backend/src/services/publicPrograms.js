@@ -228,7 +228,7 @@ async function readVdp({ url }) {
   };
 }
 
-const READERS = { hackerone: readHackerOne, bugcrowd: readBugcrowd, yeswehack: readYesWeHack, intigriti: readIntigriti, vdp: readVdp };
+const READERS = Object.assign(Object.create(null), { hackerone: readHackerOne, bugcrowd: readBugcrowd, yeswehack: readYesWeHack, intigriti: readIntigriti, vdp: readVdp });
 
 /**
  * Reads + verifies one program link. Returns

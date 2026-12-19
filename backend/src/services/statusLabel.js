@@ -15,6 +15,8 @@
  * Vault / approval tools only ever use a fixed phrase.
  */
 
+import { redactSecrets, isSecretPathSegment } from '../lib/redact.js';
+
 export const STATUS_LABEL_MAX = 60;
 
 const SECRET_WORDS = /(pass(word)?|passwd|secret|token|api[-_]?key|apikey|auth|bearer|cookie|session|private[-_]?key|credential)/i;
@@ -32,6 +34,28 @@ export function redact(value) {
       return url.replace(/[?#].*$/, '').replace(/\/\/[^@/]+@/, '//');
     }
   });
+  // Credential headers carry their secret past the first token
+  // ("Cookie: a=…; b=…", Digest response=…): mask the whole value.
+  text = text.replace(/\b(set-cookie|cookie|proxy-authorization|authorization)(\s*:\s*)[^\n]*/gi, '$1$2…');
+  // Bare userinfo without a scheme ("admin:pass@host", curl -u) — the URL
+  // pass above only sees scheme URLs.
+  text = text.replace(/\b([\w.+-]+):([^\s/@:]+)@/g, '$1:…@');
+  text = text.replace(/(--user|-u)(\s+|=)([^\s:]+):\S+/g, '$1$2$3:…');
+  // Secret path segments ("/reset/<token>") in the host/path text left
+  // above and in bare paths, via the shared segment rules so readable
+  // routes ("/password/reset", "/orders") stay readable.
+  text = text.replace(/[^\s"']*\/[^\s"']*/g, (token) => {
+    const parts = token.split('/');
+    let prev = '';
+    return parts.map((part) => {
+      if (!part) return part;
+      let decoded = part;
+      try { decoded = decodeURIComponent(part); } catch { /* keep raw */ }
+      const secret = isSecretPathSegment(decoded, prev);
+      prev = decoded;
+      return secret ? '…' : part;
+    }).join('/');
+  });
   // key=value / key: value pairs whose key sounds secret.
   text = text.replace(/\b([\w.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/g, (all, key, sep) => (SECRET_WORDS.test(key) ? `${key}${sep}…` : all));
   // "Bearer xyz", "-p xyz", "--password xyz"
@@ -41,6 +65,10 @@ export function redact(value) {
   text = text.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '…');
   text = text.replace(/\b(gh[pousr]_|github_pat_|sk-|sk_live_|sk_test_|rk_live_|xox[abpr]-|AKIA|AIza)[\w-]{6,}/g, '…');
   text = text.replace(/\b[A-Za-z0-9+_-]{32,}={0,2}/g, '…');
+  // Shared layer last: JSON-quoted keys ({"password":"…"}), PEM blocks,
+  // more token shapes, and the server's own exact secret values — the
+  // label-only rules above missed all of those.
+  text = redactSecrets(text).split('[redacted]').join('…');
   return text.replace(/\s+/g, ' ').trim();
 }
 
@@ -78,7 +106,7 @@ function commandTitle(command) {
   const [bin, ...rest] = cmd.split(' ');
   const name = (bin ?? '').split('/').pop();
   const target = rest.reverse().find((part) => /[a-z0-9-]+\.[a-z]{2,}|\d+\.\d+\.\d+\.\d+/i.test(part) && !part.startsWith('-'));
-  const known = {
+  const known = Object.assign(Object.create(null), {
     nmap: 'Scanning ports',
     masscan: 'Scanning ports',
     naabu: 'Scanning ports',
@@ -98,16 +126,17 @@ function commandTitle(command) {
     python3: 'Running a script',
     python: 'Running a script',
     node: 'Running a script',
-  };
+  });
   const verb = known[name];
   if (verb) return target ? `${verb} on ${hostOf(target)}` : verb;
   return name ? `Running ${name}${target ? ` on ${hostOf(target)}` : ''}` : 'Running a command';
 }
 
-const platformName = (p) => ({ hackerone: 'HackerOne', bugcrowd: 'Bugcrowd' })[String(p ?? '').toLowerCase()] ?? '';
+const PLATFORM_NAMES = Object.assign(Object.create(null), { hackerone: 'HackerOne', bugcrowd: 'Bugcrowd' });
+const platformName = (p) => PLATFORM_NAMES[String(p ?? '').toLowerCase()] ?? '';
 
 /** Tool → [state, label builder]. */
-const TOOLS = {
+const TOOLS = Object.assign(Object.create(null), {
   web_search: ['searching', (a) => `Searching ${redact(a.query)}`],
   differential_test: ['scanning', (a) => `A/B testing ${pageOf(a.url)}`],
   http_fetch: ['searching', (a) => `${a.method && a.method !== 'GET' ? `Sending ${a.method} to` : 'Fetching'} ${pageOf(a.url)}`],
@@ -160,7 +189,7 @@ const TOOLS = {
   add_graph_node: ['recon', (a) => (a.type === 'finding' ? `Logging finding: ${redact(a.label)}` : `Mapping ${redact(a.label)}`)],
   link_findings: ['thinking', () => 'Linking findings'],
   propose_chain: ['writing', (a) => (a.title ? `Chaining: ${redact(a.title)}` : 'Proposing a bug chain')],
-};
+});
 
 /**
  * Tools that are not real "work" steps (an emoji reaction). The agent loop

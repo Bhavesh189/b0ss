@@ -27,19 +27,20 @@ export default function PreviewModal({ file, onClose, onDownload, loaders = libr
     setState({ loading: true, text: null, url: null, truncated: false, error: null });
     const load = file.kind === 'image' ? loaders.url(file).then(({ url }) => ({ url })) : file.kind === 'pdf' ? Promise.resolve({}) : loaders.text(file).then(({ text, truncated }) => ({ text, truncated }));
     load
-      .then((res) => active && setState({ loading: false, text: res.text ?? null, url: res.url ?? null, truncated: Boolean(res.truncated), error: null }))
+      .then((res) => active && setState({ loading: false, text: typeof res.text === 'string' ? res.text : null, url: typeof res.url === 'string' ? res.url : null, truncated: res.truncated === true, error: null }))
       .catch((error) => active && setState({ loading: false, text: null, url: null, truncated: false, error }));
     return () => {
       active = false;
     };
   }, [file, loaders]);
 
-  const isMarkdown = /\.md$/i.test(file?.name ?? '');
+  const fileName = typeof file?.name === 'string' ? file.name : '';
+  const isMarkdown = /\.md$/i.test(fileName);
   return (
     <Modal
       isOpen={Boolean(file)}
       onClose={onClose}
-      title={file?.name ?? ''}
+      title={fileName}
       size="lg"
       footer={
         <>
@@ -56,7 +57,7 @@ export default function PreviewModal({ file, onClose, onDownload, loaders = libr
         {state.loading && <Spinner />}
         {state.error && <p className="library-preview__note">{errorMessage(state.error)}</p>}
         {!state.loading && !state.error && file?.kind === 'pdf' && <p className="library-preview__note">{t('library.noPreview')}</p>}
-        {state.url && safeUrl(state.url) && <img className="library-preview__img" src={safeUrl(state.url)} alt={file?.name ?? ''} />}
+        {state.url && safeUrl(state.url) && <img className="library-preview__img" src={safeUrl(state.url)} alt={fileName} />}
         {state.text !== null && (isMarkdown ? <div className="library-preview__md"><Markdown text={state.text} /></div> : <pre className="library-preview__pre">{state.text}</pre>)}
         {state.truncated && <p className="library-preview__note">{t('library.truncated')}</p>}
       </div>

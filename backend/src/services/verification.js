@@ -581,11 +581,11 @@ function mediaRelPath(manifest, file) {
   return `../evidence/${manifest.chatId}/media/${manifest.id}/${file}`;
 }
 
-const CAPTURE_METHOD_LABEL = {
+const CAPTURE_METHOD_LABEL = Object.assign(Object.create(null), {
   'playwright-recordVideo': 'continuous screen recording (webm)',
   'frame-sequence-ffmpeg': 'frame-sequence recording encoded from key-step frames (webm, not continuous video)',
   'frame-sequence': 'key-step frame sequence (no video file)',
-};
+});
 
 /** Elite media block for one finding section (code-generated only). */
 function findingMediaBlock(r, cls, mediaInfo) {

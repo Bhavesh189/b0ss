@@ -88,31 +88,66 @@ export async function streamUserEvents(userId, afterSeq, res) {
   }
   openStreams.set(key, open + 1);
 
-  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   let closed = false;
   let cursor = 0;
   let pumping = false;
   let again = false;
+  let poll = null;
+  let beat = null;
+  let onLocal = null;
+
+  // Cleanup is registered before any await: a client that disconnects
+  // during setup, or a DB error while setting up, must free the slot —
+  // otherwise 8 failed opens lock the user out with 429 until restart
+  // and the poll/heartbeat intervals leak for the life of the process.
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (onLocal) bus.off(key, onLocal);
+    if (poll) clearInterval(poll);
+    if (beat) clearInterval(beat);
+    const n = (openStreams.get(key) ?? 1) - 1;
+    if (n <= 0) openStreams.delete(key);
+    else openStreams.set(key, n);
+  };
+  res.on('close', cleanup);
 
   const write = (type, data, seq) => {
     if (closed || res.writableEnded) return;
-    res.write(`event: ${type}\n`);
-    res.write(`data: ${JSON.stringify({ seq, ...data })}\n\n`);
+    try {
+      res.write(`event: ${type}\n`);
+      // seq last: event data must never override the resume cursor.
+      res.write(`data: ${JSON.stringify({ ...data, seq })}\n\n`);
+    } catch {
+      cleanup();
+    }
   };
 
-  const latest = await latestUserSeq(userId);
-  if (afterSeq === null || afterSeq === undefined || Number.isNaN(afterSeq)) {
-    cursor = latest;
-  } else {
-    cursor = Math.min(afterSeq, latest);
-    const oldest = await UserEvent.findOne({ userId }).sort({ seq: 1 }).lean();
-    // Missed events that already expired: tell the client to refetch everything.
-    if (cursor < latest && (!oldest || oldest.seq > cursor + 1)) {
-      write('resync', {}, latest);
+  let latest;
+  let resync = false;
+  try {
+    latest = await latestUserSeq(userId);
+    if (afterSeq === null || afterSeq === undefined || Number.isNaN(afterSeq)) {
       cursor = latest;
+    } else {
+      cursor = Math.min(afterSeq, latest);
+      const oldest = await UserEvent.findOne({ userId }).sort({ seq: 1 }).lean();
+      // Missed events that already expired: tell the client to refetch everything.
+      if (cursor < latest && (!oldest || oldest.seq > cursor + 1)) {
+        resync = true;
+        cursor = latest;
+      }
     }
+  } catch (err) {
+    cleanup();
+    throw err;
   }
+  if (closed) return; // disconnected during setup; slot already freed
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  if (closed) return; // close raced the headers; cleanup already ran
+  if (resync) write('resync', {}, latest);
   write('hello', { latest }, cursor);
+  if (closed) return; // a failed first write already cleaned up
 
   const pump = async () => {
     if (closed) return;
@@ -137,25 +172,19 @@ export async function streamUserEvents(userId, afterSeq, res) {
     }
   };
 
-  const onLocal = () => pump();
+  onLocal = () => pump();
   bus.on(key, onLocal);
-  const poll = setInterval(pump, POLL_MS);
-  const beat = setInterval(() => {
-    if (!closed && !res.writableEnded) res.write(': ping\n\n');
+  poll = setInterval(pump, POLL_MS);
+  beat = setInterval(() => {
+    if (!closed && !res.writableEnded) {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        cleanup();
+      }
+    }
   }, HEARTBEAT_MS);
   pump();
-
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    bus.off(key, onLocal);
-    clearInterval(poll);
-    clearInterval(beat);
-    const n = (openStreams.get(key) ?? 1) - 1;
-    if (n <= 0) openStreams.delete(key);
-    else openStreams.set(key, n);
-  };
-  res.on('close', cleanup);
 }
 
 /** Removes a user's sync events (Reset B0SS / account deletion). */

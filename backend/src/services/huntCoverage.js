@@ -584,7 +584,7 @@ export function activityRelevantToPlaybook(playbookId, act) {
 }
 
 /** Frontier risk family -> signal categories its tests must carry. */
-export const FAMILY_SIGNAL_CATEGORIES = Object.freeze({
+export const FAMILY_SIGNAL_CATEGORIES = Object.freeze(Object.assign(Object.create(null), {
   'auth-session': ['auth', 'auth-surface', 'differential', 'state'],
   'access-control': ['differential', 'auth', 'object', 'auth-surface'],
   injection: ['input', 'header-mutation', 'specialized', 'candidate-proof'],
@@ -598,7 +598,7 @@ export const FAMILY_SIGNAL_CATEGORIES = Object.freeze({
   recon: ['specialized', 'baseline'],
   cloud: ['specialized', 'baseline'],
   general: ['baseline', 'input', 'auth', 'differential', 'state', 'specialized'],
-});
+}));
 
 /** Whether one recorded activity is relevant testing for a risk family. */
 export function activityRelevantToFamily(family, act) {

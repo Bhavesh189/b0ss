@@ -12,6 +12,7 @@ import { errorMessage } from '../../utils/errors';
 import { formatMoney, formatTokens } from '../../utils/tokens';
 import { approxInCurrency, detectRegion, localCurrency } from '../../utils/region';
 import { announceUsageChanged } from '../usage/useTokenUsage';
+import { regionAllowed, transactionRows, walletView } from '../wallet/walletRows';
 import { SettingsGroup, SettingsNote, SettingsSectionHeader } from './SettingsBlocks';
 import UpiPayDialog from './UpiPayDialog';
 
@@ -28,12 +29,15 @@ export default function WalletSection() {
   const transactions = useAsync(() => api.wallet.listTransactions({ limit: 20 }), []);
   const usage = useAsync(() => api.auth.getUsage().catch(() => null), []);
   const data = wallet.data;
+  const view = walletView(data);
   const region = useMemo(() => detectRegion(), []);
-  const inIndia = (data?.paymentRegions ?? ['IN']).includes(region);
+  const inIndia = regionAllowed(data?.paymentRegions, region);
   const currency = useMemo(() => localCurrency(region), [region]);
   // Test mode closes top-ups for normal users (server refuses them too).
-  const testClosed = data?.platformMode === 'test' && data?.topupsOpen === false;
-  const paymentsReady = Boolean(data?.paymentsAvailable) && !testClosed;
+  const testClosed = Boolean(view?.testClosed);
+  const paymentsReady = Boolean(view?.paymentsAvailable) && !testClosed;
+  const packs = view?.packs ?? [];
+  const history = transactionRows(transactions.data?.items);
   const freeLeft = usage.data?.tokens?.free?.remaining;
 
   const refresh = () => {
@@ -54,7 +58,7 @@ export default function WalletSection() {
           {wallet.isLoading ? (
             <Skeleton count={1} height={40} />
           ) : (
-            <span className="wallet-balance__amount">{formatTokens(data?.tokens ?? data?.credits ?? 0)}</span>
+            <span className="wallet-balance__amount">{formatTokens(view?.tokens ?? 0)}</span>
           )}
           <span className="wallet-balance__unit">
             {t('wallet.tokens')}
@@ -73,8 +77,8 @@ export default function WalletSection() {
             <strong>{t('wallet.abroad.title')}</strong> {t('wallet.abroad.body')}
           </SettingsNote>
         )}
-        {data?.packs?.length > 0 && (
-          <PackGrid packs={data.packs} disabled={!paymentsReady} abroad={!inIndia} region={region} currency={currency} fx={data.fx} onPurchased={refresh} />
+        {packs.length > 0 && (
+          <PackGrid packs={packs} disabled={!paymentsReady} abroad={!inIndia} region={region} currency={currency} fx={view?.fx} onPurchased={refresh} />
         )}
         {paymentsReady && inIndia && (
           <p className="wallet-secure-note">
@@ -82,13 +86,13 @@ export default function WalletSection() {
             {t('wallet.upiNote')}
           </p>
         )}
-        {!inIndia && data?.fx && <p className="wallet-secure-note">{t('wallet.approxNote', { currency })}</p>}
+        {!inIndia && view?.fx && <p className="wallet-secure-note">{t('wallet.approxNote', { currency })}</p>}
       </SettingsGroup>
 
       <SettingsGroup title={t('wallet.history')}>
         {transactions.isLoading ? (
           <Skeleton count={3} height={44} />
-        ) : !transactions.data?.items?.length ? (
+        ) : !history.length ? (
           <SettingsNote>{t('wallet.noTransactions')}</SettingsNote>
         ) : (
           <div className="data-table-wrap">
@@ -102,8 +106,8 @@ export default function WalletSection() {
                 </tr>
               </thead>
               <tbody>
-                {transactions.data.items.map((item) => (
-                  <tr key={item.id}>
+                {history.map((item) => (
+                  <tr key={item.key}>
                     <td>{formatShortDate(item.createdAt)}</td>
                     <td>
                       {item.description}
@@ -154,7 +158,7 @@ function PackGrid({ packs, disabled, abroad, region, currency, fx, onPurchased }
               <span className="topup__unit">{t('wallet.tokens')}</span>
               <span className="topup__price">{formatMoney(pack.price)}</span>
               {approx && <span className="topup__approx">≈ {approx}</span>}
-              <span className="topup__rate">{t('wallet.perToken', { price: formatMoney({ amount: Math.round((pack.price.amount / pack.tokens) * 1_000_000), currency: pack.price.currency }) })}</span>
+              <span className="topup__rate">{t('wallet.perToken', { price: formatMoney({ amount: pack.perTokenAmount, currency: pack.price.currency }) })}</span>
               {abroad ? (
                 <Button variant="secondary" disabled>
                   {t('wallet.abroad.button')}

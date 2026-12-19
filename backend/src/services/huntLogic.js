@@ -270,7 +270,7 @@ function logicOf(graphOrLogic) {
 // Workflow model: defaults, declaration normalisation
 // ---------------------------------------------------------------------------
 
-const DEFAULT_STATES = {
+const DEFAULT_STATES = Object.assign(Object.create(null), {
   checkout: ['cart', 'checkout', 'paid', 'shipped', 'delivered'],
   order: ['pending', 'paid', 'shipped', 'delivered'],
   cart: ['cart', 'checkout', 'paid'],
@@ -281,7 +281,7 @@ const DEFAULT_STATES = {
   wallet: ['funded', 'spent'],
   refund: ['paid', 'refund-requested', 'refunded'],
   generic: [],
-};
+});
 
 function defaultInvariants(kind) {
   const inv = [];
@@ -528,7 +528,7 @@ export function generateAbuseCases(wf) {
   };
   const seq = sequenceTransitions(wf);
   if (!seq.length) {
-    const skeleton = {
+    const skeleton = Object.assign(Object.create(null), {
       checkout: ['skip-step', 'parameter-tamper', 'coupon-reuse', 'race-double-submit', 'cross-account-hijack'],
       cart: ['parameter-tamper', 'negative-value', 'coupon-stacking', 'huge-value'],
       payment: ['parameter-tamper', 'replay', 'race-double-submit', 'cross-account-hijack'],
@@ -539,7 +539,7 @@ export function generateAbuseCases(wf) {
       wallet: ['negative-value', 'race-double-submit'],
       refund: ['refund-after-use', 'replay'],
       generic: ['skip-step', 'replay'],
-    }[wf.kind] ?? ['skip-step', 'replay'];
+    })[wf.kind] ?? ['skip-step', 'replay'];
     for (const kind of skeleton) {
       push(kind, `${kind} on discovered ${wf.kind} flow ${wf.pattern ?? wf.host} (declare transitions first)`,
         [], { needsDeclaration: true, requiresActors: kind === 'cross-account-hijack' ? ['A', 'B'] : ['A'] });
@@ -686,9 +686,9 @@ function admitCases(logic, wf, generated, at) {
 // Derivation from browse-first flows + declaration
 // ---------------------------------------------------------------------------
 
-const FLOW_TO_WORKFLOW = {
+const FLOW_TO_WORKFLOW = Object.assign(Object.create(null), {
   cart: 'cart', checkout: 'checkout', payment: 'payment',
-};
+});
 
 /**
  * Derive workflow skeletons from tool-backed browse flows. Claimed
@@ -1580,7 +1580,9 @@ function csrfFromResponse(headers, json) {
     if (/x-csrf|x-xsrf/i.test(k) && v) return String(v);
     if (/^set-cookie$/i.test(k)) {
       const m = String(v).match(/(?:csrf|xsrf)[^=]*=([^;]+)/i);
-      if (m) return decodeURIComponent(m[1]);
+      // Malformed escape in the cookie value: keep it raw, never throw
+      // out of the workflow step.
+      if (m) { try { return decodeURIComponent(m[1]); } catch { return m[1]; } }
     }
   }
   for (const key of ['csrfToken', 'csrf_token', '_csrf', 'xsrfToken']) {

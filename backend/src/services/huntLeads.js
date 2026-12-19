@@ -29,7 +29,7 @@ export const LEAD_KINDS = ['endpoint', 'api-key', 'param', 'comment', 'url', 'hy
 export const LEAD_STATUSES = ['open', 'followed', 'dropped'];
 
 /** Most promising first: a leaked key or a concrete endpoint beats a comment hint. */
-const KIND_PRIORITY = { 'api-key': 1, endpoint: 1, param: 2, comment: 2, url: 3, hypothesis: 2 };
+const KIND_PRIORITY = Object.assign(Object.create(null), { 'api-key': 1, endpoint: 1, param: 2, comment: 2, url: 3, hypothesis: 2 });
 
 const leadsStore = (userId, chatId) => userData(userId).huntLeads(chatId);
 

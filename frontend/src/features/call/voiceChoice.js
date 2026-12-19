@@ -32,7 +32,7 @@ const MALE_RE = new RegExp(`\\b(${MALE_NAMES.join('|')})\\b`, 'i');
 const QUALITY = [/natural/i, /neural/i, /google/i, /premium|enhanced/i, /microsoft/i];
 
 // Locales that can say a reply in each language, best first
-const LOCALE_FOR = { en: ['en-US', 'en-GB', 'en-IN', 'en'], hi: ['hi-IN', 'hi'], hinglish: ['hi-IN', 'en-IN', 'en'] };
+const LOCALE_FOR = Object.assign(Object.create(null), { en: ['en-US', 'en-GB', 'en-IN', 'en'], hi: ['hi-IN', 'hi'], hinglish: ['hi-IN', 'en-IN', 'en'] });
 
 const langOf = (voice) => String(voice?.lang ?? '').toLowerCase().replace('_', '-');
 const isMicrosoft = (voice) => /microsoft/i.test(voice?.name ?? '');
@@ -50,21 +50,21 @@ const isGoogle = (voice) => /^google\b/i.test(voice?.name ?? '') || /google/i.te
 const natural = (name, locale) => (voice) => isNatural(voice) && named(voice, name) && inLocale(voice, locale);
 
 // Step 1: named Natural voices, best first
-const NATURAL = {
+const NATURAL = Object.assign(Object.create(null), {
   en: [natural('Andrew', 'en-US'), natural('Brian', 'en-US'), natural('Guy', 'en-US'), natural('Mark', 'en-US')],
   hinglish: [natural('Madhur', 'hi-IN'), natural('Prabhat', 'en-IN'), natural('Swara', 'hi-IN'), natural('Andrew', 'en-US'), natural('Brian', 'en-US'), natural('Guy', 'en-US')],
   hi: [natural('Madhur', 'hi-IN'), natural('Swara', 'hi-IN')],
-};
+});
 
 // Step 3: B0SS's local default voices
-const LOCAL = {
+const LOCAL = Object.assign(Object.create(null), {
   en: [microsoft('Mark', 'en-US'), microsoft('Guy', 'en-US'), microsoft('Andrew', 'en-US')],
   hinglish: [microsoft('Madhur', 'hi-IN'), microsoft('Mark', 'en-US'), microsoft('Prabhat', 'en-IN'), microsoft('Guy', 'en-US')],
   hi: [microsoft('Madhur', 'hi-IN')],
-};
+});
 
 // Used only after every Hindi-capable voice for Hindi replies
-const LAST_RESORT = { hi: [microsoft('Prabhat', 'en-IN'), microsoft('Mark', 'en-US')] };
+const LAST_RESORT = Object.assign(Object.create(null), { hi: [microsoft('Prabhat', 'en-IN'), microsoft('Mark', 'en-US')] });
 
 const qualityScore = (voice) => {
   const index = QUALITY.findIndex((re) => re.test(voice.name ?? ''));

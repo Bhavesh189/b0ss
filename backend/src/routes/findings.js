@@ -9,7 +9,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../lib/errors.js';
 import { validate } from '../middleware/validate.js';
-import { parseLimit, parseBoundedLimit, pageArray, newestFirst } from '../lib/pagination.js';
+import { parseLimit, parseBoundedLimit, pageArray, newestFirst, cursorDateKey } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { baseScore } from '../lib/cvss.js';
 import { toNode, SEVERITIES } from '../services/warroom.js';
@@ -38,11 +38,12 @@ export function findingsRoutes() {
     if (severity) items = items.filter((n) => (n.severity ?? 'info') === severity);
     if (target) items = items.filter((n) => n.target === target);
     if (chatId) items = items.filter((n) => n.chatId === chatId);
-    items.sort((a, b) => newestFirst(`${a.createdAt}|${a.id}`, `${b.createdAt}|${b.id}`));
+    const key = (n) => cursorDateKey(n.createdAt, n.id); // junk date pages last, never pins
+    items.sort((a, b) => newestFirst(key(a), key(b)));
     const page = pageArray(items, {
       cursor,
       limit: parseLimit(limit),
-      keyOf: (n) => `${n.createdAt}|${n.id}`,
+      keyOf: key,
       compare: newestFirst,
     });
     // Canonical counts: War Room nodes split by confirmed/suspected, plus —

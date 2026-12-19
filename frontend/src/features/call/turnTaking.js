@@ -362,12 +362,12 @@ export function readRecognitionResults(results, from = 0) {
   Hindi-English speech far better than en-IN (which mangled Hindi words into
   English), and writes Hindi words in Devanagari, the way they were spoken.
 */
-export const RECOGNITION_LANG = {
+export const RECOGNITION_LANG = Object.assign(Object.create(null), {
   en: 'en-IN', hi: 'hi-IN', hinglish: 'hi-IN', bn: 'bn-IN', ta: 'ta-IN', te: 'te-IN', mr: 'mr-IN', gu: 'gu-IN',
   kn: 'kn-IN', ml: 'ml-IN', pa: 'pa-IN', ur: 'ur-IN', or: 'or-IN', ne: 'ne-NP', es: 'es-ES', fr: 'fr-FR',
   de: 'de-DE', pt: 'pt-BR', it: 'it-IT', ru: 'ru-RU', ar: 'ar-SA', ja: 'ja-JP', ko: 'ko-KR', zh: 'zh-CN',
   id: 'id-ID', tr: 'tr-TR', vi: 'vi-VN', th: 'th-TH', nl: 'nl-NL', pl: 'pl-PL',
-};
+});
 
 export function recognitionLang(code) {
   const c = String(code ?? 'en').toLowerCase();

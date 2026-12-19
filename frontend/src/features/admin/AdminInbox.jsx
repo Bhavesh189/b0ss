@@ -11,6 +11,7 @@ import Avatar from '../../components/Avatar';
 import Button from '../../components/Button';
 import { api } from '../../services';
 import { formatRelativeDate } from '../../utils/date';
+import { safeMailtoUrl } from '../../utils/url';
 import { ErrorLine } from './AdminAnalytics';
 import './AdminInbox.css';
 import { handleTabListKeyDown } from '../../utils/tabKeys';
@@ -151,11 +152,7 @@ export function InboxTab() {
                       Mark unread
                     </Button>
                   )}
-                  {item.user?.email && (
-                    <a className="inbox-item__reply" href={`mailto:${item.user.email}?subject=${encodeURIComponent(`Re: ${item.title || 'your B0SS feedback'}`)}`}>
-                      Reply by email
-                    </a>
-                  )}
+                  <ReplyLink item={item} />
                 </div>
               </div>
             )}
@@ -169,5 +166,19 @@ export function InboxTab() {
         </Button>
       )}
     </section>
+  );
+}
+
+// The account email comes from the API and lands inside a mailto href, so
+// it goes through safeMailtoUrl: a junk address that would prefill
+// bcc/body headers or add recipients simply gets no reply link (the
+// address is still shown as text above).
+function ReplyLink({ item }) {
+  const href = safeMailtoUrl(item.user?.email, `Re: ${item.title || 'your B0SS feedback'}`);
+  if (!href) return null;
+  return (
+    <a className="inbox-item__reply" href={href}>
+      Reply by email
+    </a>
   );
 }

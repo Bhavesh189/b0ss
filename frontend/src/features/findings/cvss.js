@@ -15,7 +15,14 @@ export const CVSS_METRICS = [
   { key: 'A', label: 'Availability', values: [['N', 'None'], ['L', 'Low'], ['H', 'High']] },
 ];
 
-const ALLOWED = Object.fromEntries(CVSS_METRICS.map((m) => [m.key, new Set(m.values.map(([v]) => v))]));
+// Null-prototype: the vector is typed/pasted by the user and parsed on
+// every render, so a metric named "constructor"/"__proto__" must be plain
+// junk — on a normal object it resolved through Object.prototype and
+// ALLOWED[key].has threw, taking the whole War Room down.
+const ALLOWED = Object.assign(
+  Object.create(null),
+  Object.fromEntries(CVSS_METRICS.map((m) => [m.key, new Set(m.values.map(([v]) => v))])),
+);
 
 /**
  * Loose client-side check: is this a complete CVSS:3.1 base vector?
@@ -44,7 +51,10 @@ export function looseParseVector(input) {
  */
 export function setMetricInVector(input, metricKey, value) {
   const current = looseParseVector(input) ?? parsePartialVector(input);
-  const next = { ...current, [metricKey]: value };
+  // Only a real metric with a spec value may be set: anything else (a
+  // value like "N/AC:L") would smuggle extra metrics into the string
+  // that is then sent to the server as the user's vector.
+  const next = ALLOWED[metricKey]?.has(value) ? { ...current, [metricKey]: value } : current;
   const parts = CVSS_METRICS.filter((m) => next[m.key]).map((m) => `${m.key}:${next[m.key]}`);
   return `CVSS:3.1/${parts.join('/')}`;
 }
@@ -61,20 +71,34 @@ export function parsePartialVector(input) {
   return out;
 }
 
+// One field, one line: finding fields come from the API (and ultimately
+// from hunted pages), so a label carrying "\n# …" must not inject its own
+// heading/sections into the draft the user copies or downloads. Evidence
+// is the body and keeps its lines.
+const oneLine = (value) =>
+  typeof value === 'string' || typeof value === 'number'
+    ? String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+    : '';
+
 /** A draft report built only from the finding's own fields — labelled as such. */
 export function draftReportMarkdown(finding) {
+  const f = finding && typeof finding === 'object' ? finding : {};
+  const cvssVector = oneLine(f.cvssVector);
+  const target = oneLine(f.target);
+  const status = oneLine(f.status);
+  const chatId = oneLine(f.chatId);
   const lines = [
-    `# ${finding.label}`,
+    `# ${oneLine(f.label) || 'Finding'}`,
     '',
-    `- Severity: ${finding.severity ?? 'info'}`,
-    finding.cvssVector ? `- CVSS: ${finding.cvssVector} — ${finding.cvssScore ?? ''} (${finding.cvssSeverity ?? ''})` : '- CVSS: not scored yet',
-    finding.target ? `- Target: ${finding.target}` : null,
-    finding.status ? `- Status: ${finding.status}` : null,
-    finding.chatId ? `- Hunt: ${finding.chatId}` : null,
+    `- Severity: ${oneLine(f.severity) || 'info'}`,
+    cvssVector ? `- CVSS: ${cvssVector} — ${oneLine(f.cvssScore)} (${oneLine(f.cvssSeverity)})` : '- CVSS: not scored yet',
+    target ? `- Target: ${target}` : null,
+    status ? `- Status: ${status}` : null,
+    chatId ? `- Hunt: ${chatId}` : null,
     '',
     '## Evidence',
     '',
-    finding.evidence || 'No evidence recorded.',
+    typeof f.evidence === 'string' && f.evidence ? f.evidence : 'No evidence recorded.',
     '',
   ];
   return lines.filter((l) => l !== null).join('\n');

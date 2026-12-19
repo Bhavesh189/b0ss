@@ -20,6 +20,9 @@ import { User } from '../db/models/account.js';
 import { config } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { safePictureUrl } from '../lib/pictureUrl.js';
+import { csvCell } from '../lib/csv.js';
+
+export { csvCell };
 
 export const ACTIVITY_TYPES = [
   'signup',
@@ -80,12 +83,12 @@ function cleanMeta(meta) {
   return Object.keys(out).length ? out : undefined;
 }
 
-const COUNTERS = {
+const COUNTERS = Object.assign(Object.create(null), {
   login: (now) => ({ $inc: { loginCount: 1 }, $set: { lastLoginAt: now, lastActiveAt: now } }),
   signup: (now) => ({ $set: { lastActiveAt: now } }),
   message_sent: (now) => ({ $inc: { messageCount: 1 }, $set: { lastActiveAt: now } }),
   hunt_started: (now) => ({ $inc: { huntCount: 1 }, $set: { lastActiveAt: now } }),
-};
+});
 
 /**
  * Records one activity event. Never throws.
@@ -344,12 +347,8 @@ export async function adminActivity({ page = 1, limit = 50, type = '', from = nu
   return { items: events.map((e) => eventRow(e, users)), page: current, limit: size, total, pages: Math.max(1, Math.ceil(total / size)) };
 }
 
-/** CSV cell: quoted, and guarded against spreadsheet formula injection. */
-export function csvCell(value) {
-  let text = value === null || value === undefined ? '' : String(value);
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-  return `"${text.replace(/"/g, '""')}"`;
-}
+/* csvCell lives in lib/csv.js (shared with the usage export) and is
+   re-exported above: quoted, guarded against formula injection. */
 
 /** CSV export: all users, then the monthly signups table. */
 export async function adminExportCsv({ now = new Date() } = {}) {

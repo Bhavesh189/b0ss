@@ -6,11 +6,11 @@ import * as engine from '../features/voiceEngine/voiceEngine';
 import { pronounce } from '../features/voiceEngine/speakable';
 
 const DEVICE_PREFIX = 'device:';
-const PREVIEW_TEXT = {
+const PREVIEW_TEXT = Object.assign(Object.create(null), {
   en: "Hi, I'm B0SS. Point me at an in-scope target and I'll get to work.",
   hi: 'नमस्ते, मैं B0SS हूँ। एक in-scope target दीजिए, मैं काम शुरू करता हूँ।',
   hinglish: 'Hi, main B0SS hoon. Ek in-scope target do, main kaam shuru karta hoon.',
-};
+});
 
 /** The short sample spoken by "Play sample", in the user's reply language. */
 export const sampleText = (language) => PREVIEW_TEXT[language] ?? PREVIEW_TEXT.en;

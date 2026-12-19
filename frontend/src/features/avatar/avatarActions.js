@@ -15,7 +15,7 @@
 */
 
 /** Scenes, keyed by name. `computer`: laptop out. `pose`: arm/hand set-up. */
-export const SCENES = {
+export const SCENES = Object.assign(Object.create(null), {
   idle: { computer: false, pose: 'stand' },
   listening: { computer: false, pose: 'listen' },
   speaking: { computer: false, pose: 'talk' },
@@ -34,10 +34,10 @@ export const SCENES = {
   // Outros: played once when work ends, then back to idle.
   done: { computer: true, pose: 'type', typing: 0, rate: 0 },
   error: { computer: true, pose: 'type', typing: 0, rate: 0 },
-};
+});
 
 /** Backend tool name → scene. */
-const TOOL_SCENES = {
+const TOOL_SCENES = Object.assign(Object.create(null), {
   web_search: 'search',
   http_fetch: 'browse',
   browser_open: 'browse',
@@ -70,10 +70,10 @@ const TOOL_SCENES = {
   create_goal: 'schedule',
   done: 'done',
   error: 'error',
-};
+});
 
 /** Coarse avatar state → scene (used when no tool name is known). */
-const STATE_SCENES = {
+const STATE_SCENES = Object.assign(Object.create(null), {
   idle: 'idle',
   listening: 'listening',
   speaking: 'speaking',
@@ -82,7 +82,7 @@ const STATE_SCENES = {
   scanning: 'terminal',
   recon: 'recon',
   writing: 'write',
-};
+});
 
 /** Resolve the scene name for a state + optional tool/action name. */
 export function sceneFor(state, action) {
@@ -98,7 +98,7 @@ export function outroFor(action) {
   return action === 'error' ? 'error' : 'done';
 }
 
-export const OUTRO_MS = { done: 1300, error: 1700 };
+export const OUTRO_MS = Object.assign(Object.create(null), { done: 1300, error: 1700 });
 
 /**
  * Tool steps that mean "a bug was found": the agent only writes a report or

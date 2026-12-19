@@ -1,4 +1,5 @@
-import { t } from '../i18n';
+import { t } from '../i18n/index.js';
+import { truncateText } from './format.js';
 
 const keyByCode = {
   network: 'errors.network',
@@ -16,10 +17,14 @@ const keyByCode = {
   recharge_required: 'errors.rechargeRequired',
 };
 
-// Human message for any error the service layer throws
+// Human message for any error the service layer throws. Codes and
+// messages arrive from API payloads and stored chat messages, so junk
+// shapes must never crash the screen showing the error: a code like
+// "constructor" must not resolve through Object.prototype into t(),
+// and a non-string message must not reach React as a child.
 export function errorMessage(error) {
-  if (!error) return '';
-  const key = keyByCode[error.code];
+  if (!error || typeof error !== 'object') return error ? t('errors.generic') : '';
+  const key = Object.hasOwn(keyByCode, error.code) ? keyByCode[error.code] : null;
   if (key) return t(key);
   // These codes carry a message written for people, so show it as is
   const showsServerMessage = [
@@ -41,7 +46,11 @@ export function errorMessage(error) {
     'region_unavailable',
     'test_mode',
   ];
-  return showsServerMessage.includes(error.code) && error.message ? error.message : t('errors.generic');
+  if (!showsServerMessage.includes(error.code)) return t('errors.generic');
+  const message = typeof error.message === 'string' ? error.message.trim() : '';
+  if (!message) return t('errors.generic');
+  // A human sentence, not a payload dump: cap what a toast/alert shows.
+  return truncateText(message, 500);
 }
 
 export const isAbortError = (error) => error?.code === 'aborted' || error?.name === 'AbortError';

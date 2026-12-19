@@ -212,6 +212,8 @@ const scheduleSchema = new Schema(
     nextRunAt: { type: Date, default: null },
     lastRunAt: { type: Date, default: null },
     runCount: { type: Number, default: 0 },
+    fireFailures: { type: Number, default: 0 }, // consecutive fire() throws; dead-letters to paused
+    busyRetries: { type: Number, default: 0 }, // consecutive busy-hunt waits; backs off, pauses after ~a day
     lastError: { type: String, default: null },
     createdByJobId: { type: Schema.Types.ObjectId, default: null },
     leaseOwner: { type: String, default: null },

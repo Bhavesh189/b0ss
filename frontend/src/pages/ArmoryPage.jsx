@@ -49,7 +49,7 @@ export default function ArmoryPage() {
             <select className="input input--select armory-toolbar__filter" value={platform} onChange={(event) => setPlatform(event.target.value)} aria-label={t('armory.filterAll')}>
               <option value="all">{t('armory.filterAll')}</option>
               {linked.map((item) => (
-                <option key={item.id} value={item.id}>
+                <option key={item.key} value={item.id}>
                   {item.name}
                 </option>
               ))}

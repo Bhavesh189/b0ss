@@ -9,7 +9,7 @@ import http from 'node:http';
 const TOKEN = 'x'.repeat(40);
 let relayServer;
 let directServer;
-let relayMode = 'ok'; // ok | 429 | 503 | hang
+let relayMode = 'ok'; // ok | 429 | 503 | hang | slow-health | slow-health-down
 const relayHits = [];
 const directHits = [];
 
@@ -27,7 +27,17 @@ function fakeProvider(name, hits, decide) {
 before(async () => {
   relayServer = fakeProvider('relay', relayHits, (req, res) => {
     if (req.headers['x-relay-token'] !== TOKEN) return res.writeHead(401).end();
-    if (req.url.endsWith('/health')) return res.writeHead(relayMode === 'hang' ? 503 : 200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+    if (req.url.endsWith('/health')) {
+      const status = relayMode === 'hang' || relayMode === 'slow-health-down' ? 503 : 200;
+      const send = () => res.writeHead(status, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+      if (relayMode.startsWith('slow-health')) return setTimeout(send, 80);
+      return send();
+    }
+    if (relayMode === 'stall-stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'first' } }] })}\n\n`);
+      return undefined; // headers + one delta, then silence (laptop slept)
+    }
     if (relayMode === '429') return res.writeHead(429).end('{"error":"quota"}');
     if (relayMode === '503') return res.writeHead(503).end('{"error":"busy"}');
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -68,6 +78,36 @@ test('relay up -> the relay answers, with the relay token and not the direct key
   assert.equal(directHits.length, 0);
 });
 
+test('parallel callers share ONE health probe (no stampede on cache expiry)', async () => {
+  const { resetRelayCache, relayStatus } = await import('../src/services/llm.js');
+  const healthHits = () => relayHits.filter((h) => h.path.endsWith('/health')).length;
+
+  // Slow healthy relay: 25 concurrent callers (fresh ones included) must
+  // produce exactly one /health request, not 25.
+  resetRelayCache();
+  relayMode = 'slow-health';
+  let before = healthHits();
+  const up = await Promise.all([
+    ...Array.from({ length: 20 }, () => relayStatus()),
+    ...Array.from({ length: 5 }, () => relayStatus({ fresh: true })),
+  ]);
+  assert.ok(up.every((s) => s === 'up'));
+  assert.equal(healthHits() - before, 1, 'one probe for the whole parallel wave');
+  // Within the TTL a second wave probes zero more times.
+  await Promise.all(Array.from({ length: 10 }, () => relayStatus()));
+  assert.equal(healthHits() - before, 1, 'cached within TTL');
+
+  // Same for a slow failing relay: one probe, everyone sees down, and the
+  // down verdict is cached (no retry stampede either).
+  resetRelayCache();
+  relayMode = 'slow-health-down';
+  before = healthHits();
+  const down = await Promise.all(Array.from({ length: 25 }, () => relayStatus()));
+  assert.ok(down.every((s) => s === 'down'));
+  assert.equal(healthHits() - before, 1, 'one probe for the failing wave');
+  relayMode = 'ok';
+});
+
 test('relay 429 -> falls back to the direct key in the same call', async () => {
   const { resetRelayCache } = await import('../src/services/llm.js');
   resetRelayCache();
@@ -90,6 +130,28 @@ test('relay 503 -> direct', async () => {
   resetRelayCache();
   relayMode = '503';
   assert.equal((await ask()).route, 'direct');
+});
+
+test('relay stalls mid-stream -> timed out, marked down, next call direct', async () => {
+  const { resetRelayCache, chatCompletions } = await import('../src/services/llm.js');
+  const { reloadConfig } = await import('../src/config/env.js');
+  process.env.AI_STREAM_IDLE_TIMEOUT_MS = '300';
+  reloadConfig();
+  resetRelayCache();
+  relayMode = 'stall-stream';
+  const askStream = () => chatCompletions({ messages: [{ role: 'user', content: 'hi' }], stream: true, onDelta: () => {} });
+  await assert.rejects(askStream(), (err) => err.provider === true && /timed out/i.test(err.message));
+  const relayChatHits = relayHits.filter((h) => h.path.endsWith('/chat/completions')).length;
+  const res = await askStream();
+  assert.equal(res.route, 'direct', 'stalled relay is skipped on the next call');
+  assert.equal(
+    relayHits.filter((h) => h.path.endsWith('/chat/completions')).length,
+    relayChatHits,
+    'no second stall on the marked-down relay',
+  );
+  delete process.env.AI_STREAM_IDLE_TIMEOUT_MS;
+  reloadConfig();
+  relayMode = 'ok';
 });
 
 test('relay unreachable -> direct; health says down', async () => {

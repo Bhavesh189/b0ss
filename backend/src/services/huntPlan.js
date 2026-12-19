@@ -68,7 +68,7 @@ export const TERMINAL_STATUSES = ['done', 'dropped'];
 export const ACTIVE_STATUSES = INTENT_STATUSES.filter((s) => !TERMINAL_STATUSES.includes(s));
 
 /** The lifecycle table. transitionIntent is the only way to move. */
-export const INTENT_TRANSITIONS = Object.freeze({
+export const INTENT_TRANSITIONS = Object.freeze(Object.assign(Object.create(null), {
   queued: ['assigned', 'blocked', 'deferred', 'dropped'],
   assigned: ['running', 'blocked', 'deferred', 'dropped'],
   running: ['review', 'blocked', 'deferred', 'dropped'],
@@ -80,7 +80,7 @@ export const INTENT_TRANSITIONS = Object.freeze({
   deferred: ['queued', 'blocked', 'dropped'],
   done: [],
   dropped: [],
-});
+}));
 
 /**
  * Bounded sizes — a plan must never grow without limit (quota + RAM).
@@ -99,7 +99,7 @@ export const PLAN_CAPS = Object.freeze({
 export const DEFAULT_MAX_ATTEMPTS = 3;
 
 /** Deterministic cost estimates per kind (planning hints, not spend caps). */
-const ESTIMATES = {
+const ESTIMATES = Object.assign(Object.create(null), {
   'browse-first': { estTokens: 6000, estRequests: 12 },
   flow: { estTokens: 5000, estRequests: 6 },
   logic: { estTokens: 7000, estRequests: 10 },
@@ -113,13 +113,13 @@ const ESTIMATES = {
   blind: { estTokens: 5000, estRequests: 4 },
   chain: { estTokens: 8000, estRequests: 8 },
   report: { estTokens: 6000, estRequests: 0 },
-};
+});
 
-const KIND_BASE_PRIORITY = {
+const KIND_BASE_PRIORITY = Object.assign(Object.create(null), {
   'browse-first': 99, flow: 72, logic: 84,
   blind: 95, chain: 88, verify: 82, 'authz-cell': 75, lead: 68,
   hypothesis: 62, 'frontier-cell': 55, coverage: 48, 'recon-widen': 35, report: 25,
-};
+});
 
 // ---------------------------------------------------------------------------
 // Small pure helpers (no huntGraph import: huntGraph imports this module)
@@ -730,7 +730,7 @@ export function transitionIntent(planOrIntent, intentIdOrTo, toOrOpts = {}, mayb
 // ---------------------------------------------------------------------------
 
 const TESTING_TOOLS = ['http_fetch', 'http_probe', 'differential_test', 'browser_open', 'run_command', 'analyze_js', 'discover_params'];
-const SEVERITY_PRIORITY = { critical: 92, high: 82, medium: 70, low: 58, info: 45 };
+const SEVERITY_PRIORITY = Object.assign(Object.create(null), { critical: 92, high: 82, medium: 70, low: 58, info: 45 });
 
 function findingClass(f) {
   // Derived from proof legs, never from a claimed verificationClass:
@@ -787,7 +787,7 @@ function anchorOf(target) {
  * stable; generateIntents ranks by priorityScore (stable within a score, so
  * frontier/coverage priorityContext order survives).
  */
-const FLOW_INTENT_MAP = {
+const FLOW_INTENT_MAP = Object.assign(Object.create(null), {
   auth: { family: 'auth-session', playbookId: 'auth-session', mutation: 'test the discovered auth flow session handling changing one variable at a time (fixation, logout invalidation, credential stuffing defences within program rules)' },
   'password-reset': { family: 'auth-session', playbookId: 'auth-session', mutation: 'test the discovered password-reset flow token entropy expiry reuse and host-header handling changing one variable at a time' },
   search: { family: 'injection', playbookId: 'injection', mutation: 'test the discovered search flow input handling with benign markers then injection families changing one variable at a time' },
@@ -806,7 +806,7 @@ const FLOW_INTENT_MAP = {
   redirect: { family: 'ssrf-redirect', playbookId: 'open-redirect', mutation: 'test the discovered redirect flow destination validation with an example.invalid target changing one variable at a time' },
   'import-export': { family: 'file-handling', playbookId: 'file-upload', mutation: 'test the discovered import export flow file parsing and object access with a harmless test file changing one variable at a time' },
   settings: { family: 'access-control', playbookId: 'idor-access-control', mutation: 'differential-test the discovered settings flow object access as unauth A and B changing only the actor' },
-};
+});
 
 function candidatePartials(sources) {
   const out = [];

@@ -1,24 +1,18 @@
 /**
- * Control tokens for the laptop server controller (Admin page).
+ * Who counts as an admin.
  *
- * The controller on Bhavesh's laptop can start/stop the B0SS containers, so it
- * must not accept normal access tokens. Admins get a separate JWT:
- *   - signed with a key DERIVED from JWT_SECRET (HMAC "b0ss-control-token-v1"),
- *     so an access token can never pass as a control token and vice versa
- *   - iss "b0ss", aud "b0ss-control", typ "control", carries the admin email
- * The controller re-checks the email against its own ADMIN_EMAILS list.
+ * There used to be a separate "control token" JWT here for a laptop server
+ * controller (start/stop the B0SS containers from the Admin page). The route
+ * that minted it was removed (admin.test.js asserts it 404s), but the signer
+ * stayed behind as dead code — and it was a trap: it had no admin check of
+ * its own and carried the plain, unverified account email, so wiring it up
+ * behind any weaker gate would have minted a 14-day server-control token
+ * naming the owner's address for a squatter account that merely registered
+ * with that email. Dead credential-minting code is pure risk, so the signer
+ * is gone; if a controller ever returns, it must mint from googleEmail
+ * behind isAdminUser, never from the plain email.
  */
-import crypto from 'node:crypto';
-import jwt from 'jsonwebtoken';
-import { config } from '../config/env.js';
-import { jwtSecret } from '../middleware/auth.js';
 import { isAdminEmail } from '../services/platformState.js';
-
-export const CONTROL_AUDIENCE = 'b0ss-control';
-
-export function controlSigningKey(secret = jwtSecret()) {
-  return crypto.createHmac('sha256', secret).update('b0ss-control-token-v1').digest();
-}
 
 /**
  * Admin = the account's *Google-verified* email is an owner (ADMIN_EMAILS) or
@@ -32,15 +26,4 @@ export function controlSigningKey(secret = jwtSecret()) {
 export function isAdminUser(user) {
   if (!user || user.isGuest || !user.googleSub || !user.googleEmail) return false;
   return isAdminEmail(user.googleEmail);
-}
-
-export function signControlToken(user) {
-  const ttl = config.CONTROL_TOKEN_TTL_SECONDS;
-  const token = jwt.sign({ sub: String(user._id), email: String(user.email).toLowerCase(), typ: 'control' }, controlSigningKey(), {
-    algorithm: 'HS256',
-    expiresIn: ttl,
-    issuer: 'b0ss',
-    audience: CONTROL_AUDIENCE,
-  });
-  return { token, expiresAt: new Date(Date.now() + ttl * 1000).toISOString() };
 }

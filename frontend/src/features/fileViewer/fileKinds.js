@@ -28,7 +28,10 @@ const extOf = (name = '') => {
 };
 
 // extension -> [label, highlighter language]
-const CODE = {
+// Null-prototype maps: the extension comes from a file name (agent/target
+// evidence), so "x.constructor" / "x.__proto__" must not resolve through
+// Object.prototype and pose as a code file with an undefined label.
+const CODE = Object.assign(Object.create(null), {
   js: ['JavaScript', 'js'], mjs: ['JavaScript', 'js'], cjs: ['JavaScript', 'js'], jsx: ['JavaScript', 'js'],
   ts: ['TypeScript', 'js'], tsx: ['TypeScript', 'js'],
   json: ['JSON', 'json'], har: ['JSON', 'json'],
@@ -38,15 +41,17 @@ const CODE = {
   css: ['CSS', 'css'], scss: ['CSS', 'css'],
   yml: ['YAML', 'sh'], yaml: ['YAML', 'sh'], toml: ['TOML', 'sh'], ini: ['INI', 'sh'], env: ['Config', 'sh'],
   sql: ['SQL', 'sql'], graphql: ['GraphQL', 'c'],
-};
-const TEXT = { txt: 'Text', log: 'Log', csv: 'CSV', tsv: 'TSV', out: 'Text', conf: 'Text' };
+});
+const TEXT = Object.assign(Object.create(null), { txt: 'Text', log: 'Log', csv: 'CSV', tsv: 'TSV', out: 'Text', conf: 'Text' });
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
 const VIDEO = new Set(['webm', 'mp4']); // elite report media recordings
 
 /** @returns {'markdown'|'code'|'text'|'image'|'pdf'|'video'|'binary'} */
 export function viewerKind(name, mimeType = '') {
   const ext = extOf(name);
-  const mime = String(mimeType).toLowerCase();
+  // A stored MIME type may carry Content-Type parameters ("application/pdf;
+  // charset=binary" from an upload header) — the type is what precedes ';'.
+  const mime = String(mimeType ?? '').toLowerCase().split(';', 1)[0].trim();
   if (ext === 'md' || ext === 'markdown' || mime === 'text/markdown') return 'markdown';
   if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
   if (IMAGE.has(ext) || /^image\/(png|jpeg|gif|webp)$/.test(mime)) return 'image';
@@ -68,11 +73,16 @@ export function typeLabel(name, mimeType = '') {
   const ext = extOf(name);
   if (kind === 'markdown') return 'Markdown';
   if (kind === 'pdf') return 'PDF';
-  if (kind === 'image') return ext ? ext.toUpperCase().replace('JPEG', 'JPG') : 'Image';
+  // An image matched by MIME can carry any extension at all ("a.<200 chars>"
+  // with image/png) — only a real image extension names the chip.
+  if (kind === 'image') return IMAGE.has(ext) ? ext.toUpperCase().replace('JPEG', 'JPG') : 'Image';
   if (kind === 'video') return 'Video';
   if (kind === 'code') return languageOf(name).label;
   if (kind === 'text') return TEXT[ext] ?? 'Text';
-  return ext ? ext.toUpperCase().slice(0, 6) : 'File';
+  // The extension is agent/target-controlled: keep the chip to a short
+  // alphanumeric tag (no newlines/control chars breaking the chip layout).
+  const tag = ext.replace(/[^a-z0-9]/g, '').toUpperCase().slice(0, 6);
+  return tag || 'File';
 }
 
 /** Is this a text-like file (Copy / Copy as Markdown make sense)? */
@@ -94,11 +104,16 @@ export function previewPlan({ name, mimeType, size }) {
 export function asMarkdown(text, name) {
   const body = String(text ?? '');
   if (viewerKind(name) === 'markdown') return body;
-  const lang = extOf(name) || '';
+  // The fence info string comes from the file name (agent/target-controlled):
+  // a crafted extension with a newline or backticks would break out of the
+  // fence and inject Markdown into whatever the copy is pasted into. Only a
+  // plain short language tag survives; anything else fences bare.
+  const rawLang = extOf(name);
+  const lang = /^[a-z0-9][a-z0-9+#-]{0,15}$/.test(rawLang) ? rawLang : '';
   // A fence longer than any run of backticks inside, so the block can't break
   const longest = Math.max(2, ...[...body.matchAll(/`+/g)].map((m) => m[0].length));
   const fence = '`'.repeat(longest + 1);
-  return `${fence}${lang}\n${body.replace(/\n$/, '')}\n${fence}`;
+  return `${fence}${lang}\n${body.replace(/\r?\n$/, '')}\n${fence}`;
 }
 
 /** Library -> All files, opened at the file's folder with the file picked out. */

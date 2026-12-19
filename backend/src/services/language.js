@@ -19,8 +19,12 @@ const SCRIPTS = [
   { code: 'ml', name: 'Malayalam', re: /[\u0D00-\u0D7F]/g },
   { code: 'ur', name: 'Urdu / Arabic script', re: /[\u0600-\u06FF]/g },
   { code: 'ru', name: 'Russian (Cyrillic)', re: /[\u0400-\u04FF]/g },
+  // Kana before Han: kanji are shared with Chinese, so a normal Japanese
+  // sentence (kanji + kana) hit the Chinese rule first and was answered in
+  // Chinese. Hiragana/katakana (incl. halfwidth) occur only in Japanese,
+  // so their presence decides; pure-Han text still reads as Chinese.
+  { code: 'ja', name: 'Japanese', re: /[\u3040-\u30FF\uFF66-\uFF9D]/g },
   { code: 'zh', name: 'Chinese', re: /[\u4E00-\u9FFF]/g },
-  { code: 'ja', name: 'Japanese', re: /[\u3040-\u30FF]/g },
   { code: 'ko', name: 'Korean', re: /[\uAC00-\uD7AF]/g },
 ];
 
@@ -43,17 +47,42 @@ const HINGLISH_WORDS = new Set(
 // One of these alone is enough in a short message ("theek hai", "nahi").
 const STRONG_HINDI = new Set('hai hain nahi nahin haan kya kyu kyun kaise accha acha theek thik bhai yaar bolo batao chahiye kaat karo kardo mujhe muje mene maine bolio'.split(' '));
 
+// Dictionary lookups keyed by stored/Whisper values must not resolve
+// through Object.prototype ("constructor" made the code a function).
+const own = (obj, key) => (Object.hasOwn(obj, key) ? obj[key] : undefined);
+
 const NAMES = { en: 'English', hi: 'Hindi (Devanagari script)', hinglish: 'Hinglish (Hindi in Roman script, casual)' };
 
 /** Returns { code, name } for the message, or null when it can't tell. */
 export function detectLanguage(text) {
   const s = String(text ?? '').trim();
   if (!s) return null;
-  for (const { code, name, re } of SCRIPTS) {
-    const hits = s.match(re)?.length ?? 0;
-    if (hits >= 2 || (hits >= 1 && s.length <= 4)) return { code, name };
-  }
   const words = s.toLowerCase().match(/[a-z']+/g) ?? [];
+  // A script must be a real share of the message, not just present: two
+  // Devanagari characters used to flip a whole English sentence that
+  // merely quoted a Hindi word ("Explain what नमस्ते means…") into a
+  // Hindi reply. Kana still decides Japanese over shared kanji, so a
+  // qualifying kana count wins before the dominant-script pick.
+  const counted = SCRIPTS.map((script) => ({ ...script, hits: s.match(script.re)?.length ?? 0 }));
+  const qualifies = (hits) => hits >= 2 || (hits >= 1 && s.length <= 4);
+  // Japanese counts kana + kanji together, so it beats the Chinese rule
+  // on shared kanji but not a dominant other script quoting a Japanese
+  // word. A script with no qualifying kana is not Japanese at all.
+  const hanHits = counted.find((script) => script.code === 'zh').hits;
+  const candidate = counted
+    .map((script) => ({ ...script, weight: script.code === 'ja' ? script.hits + hanHits : script.hits }))
+    .filter((script) => qualifies(script.hits))
+    .sort((a, b) => b.weight - a.weight)[0];
+  if (candidate) {
+    // Words carrying the script (Japanese words may be kanji + kana in
+    // one token) against Latin words: at least ~a third of the message
+    // being in the script means the user is writing in it, English tech
+    // terms and URLs mixed in included. Below that it is a quotation
+    // inside a Roman-script message, which the rules below judge.
+    const tokenRe = candidate.code === 'ja' ? /[\u3040-\u30FF\u4E00-\u9FFF\uFF66-\uFF9D]/ : new RegExp(candidate.re.source);
+    const scriptWords = s.split(/\s+/).filter((token) => tokenRe.test(token)).length;
+    if (scriptWords * 10 >= (scriptWords + words.length) * 3) return { code: candidate.code, name: candidate.name };
+  }
   if (!words.length) return null;
   const hindiHits = words.filter((w) => HINGLISH_WORDS.has(w)).length;
   const strong = words.some((w) => STRONG_HINDI.has(w));
@@ -67,7 +96,7 @@ export function detectLanguage(text) {
 
 /** Language for a reply: detected from the user's text, else the saved setting. */
 export function replyLanguageFor(text, fallbackSetting = 'en') {
-  return detectLanguage(text) ?? { code: fallbackSetting, name: NAMES[fallbackSetting] ?? NAMES.en };
+  return detectLanguage(text) ?? { code: fallbackSetting, name: own(NAMES, fallbackSetting) ?? NAMES.en };
 }
 
 /** Whisper's reported language name -> ISO code (the names it actually returns). */
@@ -81,7 +110,8 @@ const STT_CODE_OF_NAME = {
 export function sttLanguageCode(name) {
   const s = String(name ?? '').trim().toLowerCase();
   if (!s) return null;
-  if (STT_CODE_OF_NAME[s]) return STT_CODE_OF_NAME[s];
+  const named = own(STT_CODE_OF_NAME, s);
+  if (named) return named;
   if (/^[a-z]{2,3}$/.test(s)) return s;
   return null;
 }
@@ -107,7 +137,7 @@ export function turnLanguageFor({ text, sttLanguage = null } = {}) {
       ? { code: 'hi', name: NAMES.hi }
       : { code: 'hinglish', name: NAMES.hinglish };
   }
-  return { code, name: NAMES[code] ?? code };
+  return { code, name: own(NAMES, code) ?? code };
 }
 
 /** Short call lines, in the caller's current language. */
@@ -131,6 +161,7 @@ const CALL_LINES = {
 };
 
 export function callLine(kind, code) {
-  const lines = CALL_LINES[kind];
-  return lines[code] ?? lines.en;
+  const lines = own(CALL_LINES, kind);
+  if (!lines) return '';
+  return own(lines, code) ?? lines.en;
 }

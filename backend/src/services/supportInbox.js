@@ -15,7 +15,7 @@ import { safePictureUrl } from '../lib/pictureUrl.js';
 import { publicAvatarUrl } from './files.js';
 
 export const INBOX_TYPES = ['feedback', 'issue', 'abuse'];
-const MODELS = { feedback: Feedback, issue: Issue, abuse: AbuseRequest };
+const MODELS = Object.assign(Object.create(null), { feedback: Feedback, issue: Issue, abuse: AbuseRequest });
 
 /** Files a restore-access request for a blocked account (dedupe: one open per user). */
 export async function createAbuseRequest(userId, { reason, deviceHash = null, accountsOnDevice = 1 } = {}) {

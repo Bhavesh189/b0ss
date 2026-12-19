@@ -47,7 +47,9 @@ function parseJson(raw, fallback) {
 }
 
 export function priceTable() {
-  return { ...DEFAULT_PRICES, ...parseJson(config.AI_PRICE_TABLE, {}) };
+  // Null-prototype: a model id of "constructor"/"__proto__" must price as
+  // unknown, never resolve through Object.prototype and throw on destructure.
+  return Object.assign(Object.create(null), DEFAULT_PRICES, parseJson(config.AI_PRICE_TABLE, {}));
 }
 
 /** Normalises a model id: "meta/muse-spark-1.3:low" -> "muse-spark-1.3". */
@@ -63,7 +65,8 @@ function baseModel(model) {
 export function findPrice(model) {
   const table = priceTable();
   const id = baseModel(model);
-  const key = table[id] ? id : Object.keys(table).filter((k) => id.startsWith(k)).sort((a, b) => b.length - a.length)[0] ?? null;
+  const usable = (k) => Array.isArray(table[k]) && table[k].every((v) => Number.isFinite(v));
+  const key = usable(id) ? id : Object.keys(table).filter((k) => usable(k) && id.startsWith(k)).sort((a, b) => b.length - a.length)[0] ?? null;
   const [input, output, cached] = key ? table[key] : UNKNOWN_MODEL_PRICE;
   return { key, input, output, cachedInput: Number.isFinite(cached) ? cached : input, known: Boolean(key) };
 }

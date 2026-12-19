@@ -24,14 +24,36 @@ export function isChunkLoadError(error) {
   return CHUNK_ERROR.test(`${error.name ?? ''} ${error.message ?? error}`);
 }
 
+// In-page copy of the last reload stamp. sessionStorage is the guard that
+// survives the reload itself, but it can be missing (blocked cookies) or
+// throw on read/write (private-mode quota) — then this still stops several
+// failing chunks on the same page from each firing a reload.
+let lastReloadAt = null;
+
 /**
  * Reload once to pick up the new build. Returns false (and does nothing) if
- * we already reloaded for this reason a moment ago.
+ * we already reloaded for this reason a moment ago. Never throws: this runs
+ * on the error path, and a storage failure must not replace the recovery
+ * with a blank screen.
  */
 export function reloadForNewVersion({ storage = safeSession(), now = Date.now(), reload = () => window.location.reload() } = {}) {
-  const last = storage?.getItem(RELOAD_KEY);
-  if (last !== null && last !== undefined && now - Number(last) < RELOAD_COOLDOWN_MS) return false;
-  storage?.setItem(RELOAD_KEY, String(now));
+  let stored = null;
+  try {
+    stored = Number(storage?.getItem(RELOAD_KEY));
+  } catch {
+    // storage unreadable: fall back to the in-page stamp below
+  }
+  // Only a stamp in the recent past blocks. Junk (NaN), a missing value and
+  // a future stamp (clock moved backwards) must not disable recovery.
+  for (const last of [stored, lastReloadAt]) {
+    if (Number.isFinite(last) && last > 0 && now - last >= 0 && now - last < RELOAD_COOLDOWN_MS) return false;
+  }
+  lastReloadAt = now;
+  try {
+    storage?.setItem(RELOAD_KEY, String(now));
+  } catch {
+    // stamp kept in memory only; the reload still happens
+  }
   reload();
   return true;
 }
@@ -54,6 +76,6 @@ function safeSession() {
   try {
     return window.sessionStorage;
   } catch {
-    return null; // storage blocked: reloadForNewVersion still works, just without the loop guard
+    return null; // storage blocked: the in-page stamp still guards this page
   }
 }

@@ -25,6 +25,18 @@ import { Schedule } from '../db/models/ops.js';
 
 const LEASE_MS = 60_000;
 const MAX_REMINDER_AHEAD_MS = 366 * 24 * 3600 * 1000;
+// A fire() that keeps throwing (corrupt row, persistent downstream error)
+// backs off 5→10→20→40→60 minutes and dead-letters to paused on the 8th
+// consecutive failure instead of retrying every 5 minutes forever. A
+// successful fire or a manual resume resets the count.
+const MAX_FIRE_FAILURES = 8;
+const fireBackoffMs = (failures) => Math.min(60, 5 * 2 ** (failures - 1)) * 60_000;
+// A busy hunt is not a failure — the run waits for it — but waiting must
+// still be bounded: back off 1→2→4→8→16→30 minutes and pause + notify on
+// the 48th consecutive busy wait (~22 h), instead of polling every minute
+// forever behind a wedged hunt and then firing arbitrarily late.
+const MAX_BUSY_RETRIES = 48;
+const busyBackoffMs = (retries) => Math.min(30, 2 ** (retries - 1)) * 60_000;
 
 // ---------------------------------------------------------------------------
 // Cron helpers
@@ -226,8 +238,11 @@ export async function createGoalRun(userId, { goalId, title, at, chatId = null }
 export async function updateSchedule(userId, sid, changes, now = new Date()) {
   const row = await Schedule.findOne({ userId, sid });
   if (!row || ['done', 'cancelled'].includes(row.status)) throw errors.notFound('Schedule');
-  if (changes.title !== undefined) row.title = changes.title;
-  if (changes.prompt !== undefined) row.prompt = changes.prompt;
+  changes = changes && typeof changes === 'object' ? changes : {};
+  // Same caps as create: an over-long edit truncates instead of failing
+  // Mongoose maxlength validation as a 500.
+  if (changes.title !== undefined) row.title = String(changes.title).slice(0, 200);
+  if (changes.prompt !== undefined) row.prompt = String(changes.prompt).slice(0, 4000);
   if (row.kind === 'cron' && (changes.cron !== undefined || changes.timezone !== undefined)) {
     const cron = changes.cron ?? row.cron;
     const tz = changes.timezone ?? row.timezone;
@@ -239,8 +254,14 @@ export async function updateSchedule(userId, sid, changes, now = new Date()) {
   if (changes.status === 'paused') row.status = 'paused';
   if (changes.status === 'active' && row.status === 'paused') {
     row.status = 'active';
+    row.fireFailures = 0;
+    row.busyRetries = 0;
+    row.lastError = null;
     // Resuming never back-fires missed runs: the next run is the next one from now.
     if (row.kind === 'cron') row.nextRunAt = nextCronRun(row.cron, row.timezone, now);
+    // A dead-lettered one-time run has no nextRunAt left; fire it on the
+    // next tick after resume instead of leaving it active-but-never-due.
+    else if (!row.nextRunAt) row.nextRunAt = now;
   }
   await row.save();
   return toSchedule(row);
@@ -272,6 +293,45 @@ async function claimDue(ownerId, now) {
   );
 }
 
+/** Pauses a claimed schedule, pauses a linked goal, and tells the user why. */
+async function pauseClaimed(row, ownerId, { set, goalReason, notifyTitle }) {
+  await Schedule.updateOne(
+    { _id: row._id, leaseOwner: ownerId },
+    { $set: { status: 'paused', nextRunAt: null, leaseOwner: null, leaseUntil: null, ...set } },
+  );
+  if (row.kind === 'goal' && row.goalId) {
+    const { userData } = await import('../storage/userData.js');
+    await userData(String(row.userId)).goals.patch(row.goalId, { status: 'paused', pausedReason: goalReason, updatedAt: new Date().toISOString() }).catch(() => null);
+  }
+  try {
+    const { notify } = await import('./agentCore.js');
+    await notify(String(row.userId), { type: 'schedule_paused', title: notifyTitle, chatId: row.chatId });
+  } catch { /* the pause itself is the record; notice is best-effort */ }
+}
+
+/**
+ * Records one consecutive fire failure: backoff retry, or dead-letter to
+ * paused on the MAX_FIRE_FAILURES-th. Used by the tick's throw path and by
+ * transient gate errors, which used to retry every 5 minutes forever
+ * because fire() returned instead of throwing.
+ */
+async function recordFireFailure(row, ownerId, now, lastError) {
+  const failures = Math.max(0, Number.isFinite(row.fireFailures) ? row.fireFailures : 0) + 1;
+  if (failures >= MAX_FIRE_FAILURES) {
+    await pauseClaimed(row, ownerId, {
+      set: { fireFailures: failures, lastError },
+      goalReason: 'fire_failed',
+      notifyTitle: `Paused "${row.title || 'schedule'}": it kept failing to start, resume it when ready`,
+    });
+    return { failures, deadLettered: true };
+  }
+  await Schedule.updateOne(
+    { _id: row._id, leaseOwner: ownerId },
+    { $set: { nextRunAt: new Date(now.getTime() + fireBackoffMs(failures)), fireFailures: failures, lastError, leaseOwner: null, leaseUntil: null } },
+  );
+  return { failures, deadLettered: false };
+}
+
 /** Fires one claimed schedule. Returns { fired, jobId?, skipped? }. */
 async function fire(row, ownerId, now) {
   const { startSystemTurn } = await import('./agent.js');
@@ -290,11 +350,13 @@ async function fire(row, ownerId, now) {
     await assertCanReply(userId);
   } catch (err) {
     // Only a real gate refusal pauses the schedule. A transient DB error
-    // must not permanently stop it with a misleading recharge notice:
-    // release the lease and retry in a few minutes.
+    // must not permanently stop it with a misleading recharge notice — but
+    // it still counts as a fire failure, so a persistent error backs off
+    // and dead-letters instead of retrying every 5 minutes forever.
     if (!['recharge_required', 'account_blocked'].includes(err?.code)) {
-      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { nextRunAt: new Date(now.getTime() + 5 * 60000), lastError: 'transient_retry', ...release } });
-      return { fired: false, skipped: 'transient_retry' };
+      const lastError = `transient_retry: ${String(err?.message ?? err).slice(0, 280)}`;
+      const { failures, deadLettered } = await recordFireFailure(row, ownerId, now, lastError);
+      return { fired: false, skipped: 'transient_retry', failures, ...(deadLettered && { deadLettered }) };
     }
     await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { status: 'paused', lastError: 'recharge_required', ...release } });
     if (row.kind === 'goal' && row.goalId) {
@@ -354,20 +416,32 @@ async function fire(row, ownerId, now) {
   } catch (err) {
     if (err?.code === 11000) {
       // This exact run was already enqueued (a previous worker died mid-fire).
-      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { ...advance, lastRunAt: runAt, ...release, chatId } });
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { ...advance, lastRunAt: runAt, fireFailures: 0, busyRetries: 0, ...release, chatId } });
       return { fired: false, skipped: 'duplicate' };
     }
     if (err?.code === 'already_running') {
-      // The hunt is busy right now: retry in a minute instead of piling up.
-      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { nextRunAt: new Date(now.getTime() + 60_000), ...release } });
-      return { fired: false, skipped: 'busy' };
+      // The hunt is busy right now: wait for it with growing backoff
+      // instead of piling up — but bounded (see MAX_BUSY_RETRIES), so a
+      // wedged hunt pauses the schedule with a notice instead of making
+      // it poll every minute forever and fire arbitrarily late.
+      const retries = Math.max(0, Number.isFinite(row.busyRetries) ? row.busyRetries : 0) + 1;
+      if (retries >= MAX_BUSY_RETRIES) {
+        await pauseClaimed(row, ownerId, {
+          set: { busyRetries: retries, lastError: 'busy_timeout' },
+          goalReason: 'busy_timeout',
+          notifyTitle: `Paused "${row.title || 'schedule'}": its hunt stayed busy for about a day, resume it when ready`,
+        });
+        return { fired: false, skipped: 'busy', busyRetries: retries, deadLettered: true };
+      }
+      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { nextRunAt: new Date(now.getTime() + busyBackoffMs(retries)), busyRetries: retries, lastError: 'busy', ...release } });
+      return { fired: false, skipped: 'busy', busyRetries: retries };
     }
     throw err;
   }
 
   await Schedule.updateOne(
     { _id: row._id, leaseOwner: ownerId },
-    { $set: { ...advance, lastRunAt: now, lastError: null, chatId, ...release }, $inc: { runCount: 1 } },
+    { $set: { ...advance, lastRunAt: now, lastError: null, fireFailures: 0, busyRetries: 0, chatId, ...release }, $inc: { runCount: 1 } },
   );
   if (row.kind === 'goal') {
     const { markGoalRunning } = await import('./goals.js');
@@ -401,9 +475,11 @@ export async function schedulerTick({ now = new Date(), ownerId = `sched-${crypt
       results.push({ id: row.sid, ...(await fire(row, ownerId, now)) });
     } catch (err) {
       logger.warn({ err: err.message, schedule: row.sid }, 'schedule fire failed');
-      // Back off 5 minutes, keep the schedule.
-      await Schedule.updateOne({ _id: row._id, leaseOwner: ownerId }, { $set: { nextRunAt: new Date(now.getTime() + 5 * 60_000), lastError: String(err.message ?? err).slice(0, 300), leaseOwner: null, leaseUntil: null } });
-      results.push({ id: row.sid, fired: false, error: err.message });
+      // Dead-letter after MAX_FIRE_FAILURES instead of retrying forever,
+      // and tell the user. Resuming (updateSchedule) resets the count.
+      const lastError = `fire_failed: ${String(err.message ?? err).slice(0, 280)}`;
+      const { failures, deadLettered } = await recordFireFailure(row, ownerId, now, lastError);
+      results.push({ id: row.sid, fired: false, error: err.message, failures, ...(deadLettered && { deadLettered }) });
     }
   }
   return results;

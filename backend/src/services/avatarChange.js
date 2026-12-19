@@ -50,6 +50,7 @@ import { processAvatarImage } from './avatarImage.js';
 import { assertWithinBudget, monthlyFreeLeft, recordUsage } from './metering.js';
 import { publishUserEvent } from './userEvents.js';
 import { logger } from '../lib/logger.js';
+import { readBoundedJson } from '../lib/boundedBody.js';
 import { generateProceduralAvatars } from './avatarProcedural.js';
 
 export const B0SS_NAME = 'B0SS';
@@ -149,33 +150,14 @@ async function callImageProvider(description, count) {
     throw new AppError(502, 'image_gen_unreachable', `The image provider could not be reached (${err.message})`);
   });
   if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {}); // error body never read
     throw new AppError(502, 'image_gen_failed', `The image provider refused the request (HTTP ${res.status})`);
   }
-  // Bounded read (Cycle 27): a misbehaving/compromised provider must
-  // not OOM the 1GB VM with an unbounded JSON/b64 payload.
-  const declared = Number(res.headers?.get?.('content-length') ?? 0);
-  if (declared > AVATAR_CAPS.providerResponseBytes) {
-    throw new AppError(502, 'image_gen_failed', 'The image provider returned an oversized response');
-  }
-  let body = null;
-  if (res.body?.getReader) {
-    const reader = res.body.getReader();
-    const chunks = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.length;
-      if (total > AVATAR_CAPS.providerResponseBytes) {
-        await reader.cancel().catch(() => {});
-        throw new AppError(502, 'image_gen_failed', 'The image provider returned an oversized response');
-      }
-      chunks.push(Buffer.from(value));
-    }
-    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
-  } else {
-    body = await res.json().catch(() => null);
-  }
+  // Bounded read (Cycle 27, shared helper): a misbehaving/compromised
+  // provider must not OOM the 1GB VM with an unbounded JSON/b64 payload;
+  // declared-oversize and over-cap bodies are cancelled unread and read
+  // as no usable image data below.
+  const body = await readBoundedJson(res, AVATAR_CAPS.providerResponseBytes);
   const items = (Array.isArray(body?.data) ? body.data : []).slice(0, count);
   const buffers = items
     .filter((item) => typeof item?.b64_json === 'string'

@@ -8,14 +8,16 @@ import { formatRelativeDate } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
 import PlatformLogo from './PlatformLogo';
 
-const STATUS_KEY = {
+const STATUS_KEY = Object.assign(Object.create(null), {
   connected: 'armory.statusConnected',
   disconnected: 'armory.statusDisconnected',
   syncing: 'armory.statusSyncing',
   error: 'armory.statusError',
-};
+});
 
-// One platform: status, account, last sync and the link / test / unlink actions
+// One platform: status, account, last sync and the link / test / unlink actions.
+// `platform` is a coerced armoryRows row; actions stay disabled
+// without a usable id so junk never reaches the API.
 export default function PlatformCard({ platform, onConnect, onDisconnect, onUpdated, onAddLogin, onLoginRemoved }) {
   const toast = useToast();
   const [isTesting, setIsTesting] = useState(false);
@@ -24,6 +26,7 @@ export default function PlatformCard({ platform, onConnect, onDisconnect, onUpda
 
   const [isRemoving, setIsRemoving] = useState(false);
   const removeLogin = async () => {
+    if (!platform.idUsable) return;
     setIsRemoving(true);
     try {
       await api.armory.deleteLogin(platform.id);
@@ -37,6 +40,7 @@ export default function PlatformCard({ platform, onConnect, onDisconnect, onUpda
   };
 
   const test = async () => {
+    if (!platform.idUsable) return;
     setIsTesting(true);
     try {
       const updated = await api.armory.test(platform.id);
@@ -111,11 +115,11 @@ export default function PlatformCard({ platform, onConnect, onDisconnect, onUpda
             {platform.login.agentLogin === 'coming_soon' && <span className="tag platform-card__login-soon">{t('armory.loginAgentSoon')}</span>}
           </div>
           {platform.login.saved ? (
-            <Button size="sm" variant="ghost" onClick={removeLogin} isLoading={isRemoving}>
+            <Button size="sm" variant="ghost" onClick={removeLogin} isLoading={isRemoving} disabled={!platform.idUsable}>
               {t('armory.loginRemove')}
             </Button>
           ) : (
-            <Button size="sm" variant="ghost" onClick={() => onAddLogin?.(platform)}>
+            <Button size="sm" variant="ghost" onClick={() => onAddLogin?.(platform)} disabled={!platform.idUsable}>
               {t('armory.loginAdd')}
             </Button>
           )}
@@ -126,15 +130,15 @@ export default function PlatformCard({ platform, onConnect, onDisconnect, onUpda
         <div className="platform-card__actions">
           {isLinked ? (
             <>
-              <Button size="sm" icon={<Icon name="refresh" size={15} />} onClick={test} isLoading={isTesting}>
+              <Button size="sm" icon={<Icon name="refresh" size={15} />} onClick={test} isLoading={isTesting} disabled={!platform.idUsable}>
                 {t('armory.test')}
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => onDisconnect(platform)}>
+              <Button size="sm" variant="ghost" onClick={() => onDisconnect(platform)} disabled={!platform.idUsable}>
                 {t('armory.disconnect')}
               </Button>
             </>
           ) : (
-            <Button size="sm" variant="primary" icon={<Icon name="link" size={15} />} onClick={() => onConnect(platform)}>
+            <Button size="sm" variant="primary" icon={<Icon name="link" size={15} />} onClick={() => onConnect(platform)} disabled={!platform.idUsable}>
               {t('armory.connectPlatform', { platform: platform.name })}
             </Button>
           )}

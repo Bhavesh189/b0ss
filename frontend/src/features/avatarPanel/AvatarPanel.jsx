@@ -286,7 +286,7 @@ export function AgentTitle({ name }) {
   );
 }
 
-const STEP_STATUS = { active: 'avatarPanel.stepRunning', done: 'avatarPanel.stepDone', error: 'avatarPanel.stepFailed', stopped: 'avatarPanel.stepStopped' };
+const STEP_STATUS = Object.assign(Object.create(null), { active: 'avatarPanel.stepRunning', done: 'avatarPanel.stepDone', error: 'avatarPanel.stepFailed', stopped: 'avatarPanel.stepStopped' });
 
 /** Every step of this hunt as a card (oldest first); nothing when there are none yet. */
 export function StepLog() {

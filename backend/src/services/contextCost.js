@@ -48,8 +48,15 @@ export const CONTEXT_BUDGETS = Object.freeze({
   agentMemoryChars: 4000,
   toolResultChars: 4000,
   epochSummaryChars: 2400,
-  schemaDescriptionChars: 360,
-  schemaPropertyChars: 80,
+  // Per-tool share of the fixed schema budgets (parent <=70000 chars,
+  // each worker family <=27000, audited in context-governor tests): as
+  // the tool count grew to 89, 360/80 put the parent at 72833 and the
+  // general/api families over their bound too. 280/52 keeps first +
+  // safety sentences (trimmer priority) with headroom on both bounds;
+  // property descriptions were already hard-truncated at 80, so the
+  // tighter property cap loses no intact text.
+  schemaDescriptionChars: 280,
+  schemaPropertyChars: 52,
 });
 
 /** Same estimator as llm.estimateTokens (chars/4) — labelled estimate. */
@@ -209,21 +216,21 @@ export function budgetedLines(lines, { maxChars = 2000, retrievalHint = null, la
 // ---------------------------------------------------------------------------
 
 /** Per-tool-type char caps for what the model reads (was flat 8000). */
-export const TOOL_RESULT_CAPS = Object.freeze({
+export const TOOL_RESULT_CAPS = Object.freeze(Object.assign(Object.create(null), {
   fetch: 4200, // http_fetch / browser_open: status+headers+body head
   recon: 3600, // lists of hosts/urls/params
   analysis: 4800, // analyze_js / github_recon findings
   record: 2600, // code acks / list echoes
   default: 4000,
-});
+}));
 
-const TOOL_RESULT_KIND = {
+const TOOL_RESULT_KIND = Object.assign(Object.create(null), {
   http_fetch: 'fetch', browser_open: 'fetch', differential_test: 'fetch', differential_sweep: 'analysis', probe_input: 'analysis', oob_canary: 'record',
   subdomain_enum: 'recon', wayback_urls: 'recon', dns_lookup: 'recon',
   port_scan: 'recon', discover_params: 'recon', web_search: 'recon',
   analyze_js: 'analysis', discover_api: 'analysis', github_recon: 'analysis', run_command: 'analysis',
   run_script: 'analysis', file_read: 'analysis',
-};
+});
 
 export function toolResultCap(name) {
   return TOOL_RESULT_CAPS[TOOL_RESULT_KIND[name] ?? 'default'] ?? TOOL_RESULT_CAPS.default;
@@ -445,10 +452,15 @@ export function trimSchemaDescription(text, { maxChars = CONTEXT_BUDGETS.schemaD
     .sort((a, b) => strength(b) - strength(a));
   let truncatedSafety = null;
   for (const sentence of safety) {
-    if (!add(sentence) && !truncatedSafety && maxChars - used >= 90) {
+    // Room threshold is low on purpose: at 90 a long safety sentence
+    // vanished entirely and a short usage sentence ("TRACE is
+    // supported") took its place — the rule must ride truncated
+    // rather than not at all.
+    if (!add(sentence) && !truncatedSafety && maxChars - used >= 48) {
       const room = maxChars - used - 2;
       const cut = sentence.slice(0, room);
-      const clause = cut.lastIndexOf(';') > 60 ? cut.slice(0, cut.lastIndexOf(';')) : cut;
+      const boundary = Math.max(cut.lastIndexOf(';'), cut.lastIndexOf(' — '), cut.lastIndexOf(', '));
+      const clause = boundary > room * 0.55 ? cut.slice(0, boundary) : cut.slice(0, cut.lastIndexOf(' ') > 0 ? cut.lastIndexOf(' ') : room);
       truncatedSafety = `${clause.trim()}…`;
       used += truncatedSafety.length + 1;
     }
@@ -464,6 +476,10 @@ function trimParameterDescriptions(node, depth = 0) {
   if (Array.isArray(node)) return node.map((v) => trimParameterDescriptions(v, depth + 1));
   const out = {};
   for (const [k, v] of Object.entries(node)) {
+    // An empty required list is semantically identical to no required
+    // key in JSON Schema; dropping it is free chars on every such tool.
+    // additionalProperties:false stays — it is model guidance, not noise.
+    if (k === 'required' && Array.isArray(v) && v.length === 0) continue;
     if (k === 'description' && typeof v === 'string') {
       out[k] = trimSchemaDescription(v, { maxChars: CONTEXT_BUDGETS.schemaPropertyChars });
     } else {

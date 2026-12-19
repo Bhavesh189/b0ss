@@ -17,11 +17,11 @@ import { callLine } from './language.js';
 const DEVANAGARI_DIGITS = { '०': '0', '१': '1', '२': '2', '३': '3', '४': '4', '५': '5', '६': '6', '७': '7', '८': '8', '९': '9' };
 
 /** Hindi number words people actually say for a time ("paanch baje", "das minute baad"). */
-const HINDI_NUMBERS = {
+const HINDI_NUMBERS = Object.assign(Object.create(null), {
   ek: 1, do: 2, teen: 3, chaar: 4, char: 4, paanch: 5, panch: 5, chhe: 6, chah: 6,
   saat: 7, saath: 7, aath: 8, nau: 9, nauu: 9, das: 10, gyarah: 11, baarah: 12,
   pandrah: 15, bees: 20, pachchis: 25, tees: 30, paintees: 35, chalis: 40, paintalis: 45, pachaas: 50,
-};
+});
 
 /** Lowercase, Devanagari digits -> ASCII, punctuation -> spaces, one space between words. */
 export function normalizeCommand(text) {
@@ -54,7 +54,7 @@ function numberBefore(words, at) {
   return null;
 }
 
-const DAYPART_HOUR = { subah: [5, 11], dopahar: [12, 16], shaam: [17, 20], sham: [17, 20], raat: [21, 23] };
+const DAYPART_HOUR = Object.assign(Object.create(null), { subah: [5, 11], dopahar: [12, 16], shaam: [17, 20], sham: [17, 20], raat: [21, 23] });
 const IST = 'Asia/Kolkata';
 /** IST is UTC+5:30, fixed: the user's clock time, whatever zone the server runs in. */
 const IST_OFFSET_MS = (5 * 60 + 30) * 60_000;

@@ -84,6 +84,23 @@ export function pageArray(sorted, { cursor, limit, keyOf, compare }) {
   return { items, nextCursor: hasMore ? encodeCursor(keyOf(items[items.length - 1])) : null };
 }
 
+/**
+ * A stored timestamp only counts when it is a real ISO date string.
+ * Junk (object, number, "zzzz") stringified into a sort key sorts ahead
+ * of every real date ("[object Object]|id" > "2026-…|id") and pins the
+ * row on top forever; as the epoch sentinel it pages last instead
+ * (an empty date would not: "|id" also sorts ahead of "2026-…|id").
+ */
+export function isoOrNull(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}([T ].*)?$/.test(value)) return null;
+  return Number.isNaN(Date.parse(value)) ? null : value;
+}
+
+/** Sort/cursor key `${isoDate}|${id}`; junk dates use the epoch sentinel. */
+export function cursorDateKey(value, id) {
+  return `${isoOrNull(value) ?? '0000-01-01T00:00:00.000Z'}|${id}`;
+}
+
 /** Comparator for "newest first" keys of the form `${isoDate}|${id}`. */
 export const newestFirst = (a, b) => (a < b ? 1 : a > b ? -1 : 0);
 export const oldestFirst = (a, b) => (a > b ? 1 : a < b ? -1 : 0);

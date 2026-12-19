@@ -31,6 +31,7 @@ import { isAdminUser } from '../lib/controlToken.js';
 import { rechargeRequiredError } from './messageGate.js';
 import { isTestMode } from './platformState.js';
 import { logger } from '../lib/logger.js';
+import { neutraliseCsvFormula } from '../lib/csv.js';
 import { User } from '../db/models/account.js';
 import { UsageEvent, UsageCounter } from '../db/models/billing.js';
 import { Job } from '../db/models/ops.js';
@@ -143,17 +144,24 @@ export async function recordUsage({
 }) {
   if (!dbReady()) return null;
   try {
-    const p = Math.max(0, Math.round(promptTokens || 0));
-    const c = Math.max(0, Math.round(completionTokens || 0));
-    const cached = Math.min(p, Math.max(0, Math.round(cachedTokens || 0)));
-    const reasoning = Math.max(0, Math.round(reasoningTokens || 0));
+    // A non-finite or absurd count from a provider payload must not poison
+    // the deduction below: Infinity in the pipeline update throws, and the
+    // catch would then lose the whole record (no charge, no event).
+    const count = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(50_000_000, Math.max(0, Math.round(n))) : 0;
+    };
+    const p = count(promptTokens);
+    const c = count(completionTokens);
+    const cached = Math.min(p, count(cachedTokens));
+    const reasoning = count(reasoningTokens);
     const tokens = p + c;
     // Price at the time of the call, stored on the event (prices can change later).
     const price = findPrice(model);
     const usd = usageReported ? costUsd(model, p, c, cached) : 0;
     // What the user's balance is charged: real tokens, or the estimate when the
     // provider sent no usage (a missing field must not make a call free).
-    const billable = usageReported ? tokens : Math.max(0, Math.round(estimatedTokens || 0));
+    const billable = usageReported ? tokens : count(estimatedTokens);
     let freeTokens = 0;
     let paidTokens = 0;
     if (userId) {
@@ -164,7 +172,10 @@ export async function recordUsage({
       // Floor at zero: one call bigger than the balance (or parallel
       // workers passing the pre-check) must not drive credits negative
       // and silently eat the next top-up.
-      if (paidTokens > 0) await User.updateOne({ _id: userId }, [{ $set: { credits: { $max: [0, { $subtract: [{ $ifNull: ['$credits', 0] }, paidTokens] }] } } }]);
+      // updatePipeline is required by Mongoose for an array update; without
+      // it this threw on EVERY paid call and the catch below silently lost
+      // the charge, the counters and the event (free allowance never drained).
+      if (paidTokens > 0) await User.updateOne({ _id: userId }, [{ $set: { credits: { $max: [0, { $subtract: [{ $ifNull: ['$credits', 0] }, paidTokens] }] } } }], { updatePipeline: true });
       const inc = { tokens, freeTokens, costUsd: usd, calls: 1 };
       await Promise.all([bump(userId, dayKey(), inc), bump(userId, monthKey(), inc), bump(userId, 'all', inc)]);
     }
@@ -545,10 +556,8 @@ export async function adminUsageCsv({ days = 30 } = {}) {
   const rows = await usagePerUser({ since, limit: 10_000 });
   const head = ['user_id', 'name', 'email', 'admin', 'calls', 'usage_not_reported_calls', 'prompt_tokens', 'cached_tokens', 'completion_tokens', 'reasoning_tokens', 'total_tokens', 'cost_usd', 'balance_tokens', 'last_call_at'];
   const cell = (v) => {
-    let t = v === null || v === undefined ? '' : String(v);
-    // CSV/formula injection guard for spreadsheet apps.
-    if (/^[=+\-@\t\r]/.test(t)) t = `'${t}`;
-    return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    const t = neutraliseCsvFormula(v === null || v === undefined ? '' : String(v));
+    return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
   };
   const lines = rows.map((r) => [r.userId, r.name, r.email, r.isAdmin ? 'yes' : 'no', r.calls, r.unreportedCalls, r.promptTokens, r.cachedTokens, r.completionTokens, r.reasoningTokens, r.tokens, r.costUsd.toFixed(r.costUsd < 1 ? 4 : 2), r.balance, r.lastAt].map(cell).join(','));
   return [head.join(','), ...lines].join('\n') + '\n';

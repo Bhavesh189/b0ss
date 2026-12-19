@@ -32,8 +32,56 @@ const PATTERNS = [
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, // Slack
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, // AWS access key id
   /\b(?:glpat-|hf_|npm_)[A-Za-z0-9_-]{20,}\b/g, // GitLab / HuggingFace / npm
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,10000}?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, // PEM private keys
 ];
+
+// PEM private keys are handled by redactPemPrivateKeys below, not a
+// pattern here: a bounded [\s\S]{0,N} body fails OPEN — a key longer
+// than N (or unterminated in a long response) matches nothing and the
+// whole key reaches logs/evidence verbatim.
+const PEM_BEGIN = '-----BEGIN ';
+const PEM_END = '-----END ';
+// Label window only ("RSA ", "OPENSSH ", padded spaces): checking a
+// bounded slice per marker keeps the scan single-pass even on text
+// full of BEGIN markers, while the key body itself has no size cap.
+const PEM_LABEL_RE = /^-----BEGIN [A-Z ]{0,4000}PRIVATE KEY-----/;
+const PEM_END_LABEL_RE = /^-----END [A-Z ]{0,4000}PRIVATE KEY-----/;
+
+/**
+ * Masks every PEM private key at any size. A key with no END marker is
+ * masked to the end of the text (fail closed — the rest may be key
+ * material); non-private blocks (certificates) stay readable.
+ */
+function redactPemPrivateKeys(text) {
+  if (!text.includes(PEM_BEGIN)) return text;
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    const begin = text.indexOf(PEM_BEGIN, pos);
+    if (begin === -1) return out + text.slice(pos);
+    const head = PEM_LABEL_RE.exec(text.slice(begin, begin + 4096));
+    if (!head) {
+      // BEGIN CERTIFICATE and friends: keep the text, scan on past it.
+      out += text.slice(pos, begin + PEM_BEGIN.length);
+      pos = begin + PEM_BEGIN.length;
+      continue;
+    }
+    out += `${text.slice(pos, begin)}[redacted]`;
+    // Skip to just past the matching END marker, if there is one.
+    let scan = begin + head[0].length;
+    pos = text.length;
+    for (;;) {
+      const end = text.indexOf(PEM_END, scan);
+      if (end === -1) break;
+      const tail = PEM_END_LABEL_RE.exec(text.slice(end, end + 4096));
+      if (tail) {
+        pos = end + tail[0].length;
+        break;
+      }
+      scan = end + PEM_END.length;
+    }
+    if (pos >= text.length) return out;
+  }
+}
 
 function exactSecrets() {
   return SECRET_ENV_KEYS.map((k) => process.env[k]).filter((v) => typeof v === 'string' && v.length >= 8);
@@ -42,7 +90,7 @@ function exactSecrets() {
 /** Returns the text with secrets masked as [redacted]. */
 export function redactSecrets(text) {
   if (typeof text !== 'string' || !text) return text;
-  let out = text;
+  let out = redactPemPrivateKeys(text);
   for (const v of exactSecrets()) if (out.includes(v)) out = out.split(v).join('[redacted]');
   for (const re of PATTERNS) {
     out = out.replace(re, (m, ...groups) => {
@@ -54,15 +102,29 @@ export function redactSecrets(text) {
   return out;
 }
 
-/** Deep copy of a value with every string redacted (objects/arrays up to depth 6). */
-export function redactDeep(value, depth = 0) {
+/**
+ * Deep copy of a value with every string redacted (objects/arrays up to
+ * depth 6). Past the cap the subtree is replaced, NEVER returned raw —
+ * a credential buried deeper than the cap used to leak verbatim, and a
+ * circular structure came back still circular (JSON.stringify in the
+ * logging path throws). Shared non-circular references redact fully in
+ * every place they appear.
+ */
+export function redactDeep(value, depth = 0, seen = new WeakSet()) {
   if (typeof value === 'string') return redactSecrets(value);
-  if (!value || typeof value !== 'object' || depth > 6) return value;
+  if (!value || typeof value !== 'object') return value;
   if (value instanceof Error) return { name: value.name, message: redactSecrets(value.message), code: value.code };
-  if (Array.isArray(value)) return value.map((v) => redactDeep(v, depth + 1));
-  const out = {};
-  for (const [k, v] of Object.entries(value)) out[k] = redactDeep(v, depth + 1);
-  return out;
+  if (depth > 6) return '[truncated]';
+  if (seen.has(value)) return '[circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((v) => redactDeep(v, depth + 1, seen));
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactDeep(v, depth + 1, seen);
+    return out;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -172,16 +234,26 @@ export function maskServerSecrets(value, depth = 0) {
     for (const v of secrets) if (out.includes(v)) out = out.split(v).join('[redacted]');
     return out;
   };
-  const walk = (v, d) => {
+  const walk = (v, d, seen) => {
     if (typeof v === 'string') return mask(v);
-    if (!v || typeof v !== 'object' || d > 8) return v;
-    if (Array.isArray(v)) return v.map((x) => walk(x, d + 1));
+    if (!v || typeof v !== 'object') return v;
     if (v instanceof Date || Buffer.isBuffer(v)) return v;
-    const out = {};
-    for (const [k, x] of Object.entries(v)) out[k] = walk(x, d + 1);
-    return out;
+    // Past the cap: replace, never return the raw subtree (a server
+    // secret buried deeper used to reach the agent verbatim); cycles
+    // collapse instead of coming back still circular.
+    if (d > 8) return '[truncated]';
+    if (seen.has(v)) return '[circular]';
+    seen.add(v);
+    try {
+      if (Array.isArray(v)) return v.map((x) => walk(x, d + 1, seen));
+      const out = {};
+      for (const [k, x] of Object.entries(v)) out[k] = walk(x, d + 1, seen);
+      return out;
+    } finally {
+      seen.delete(v);
+    }
   };
-  return walk(value, depth);
+  return walk(value, depth, new WeakSet());
 }
 
 // ---------------------------------------------------------------------------
@@ -193,7 +265,7 @@ export function maskServerSecrets(value, depth = 0) {
 const SENSITIVE_KEY_RE = /(authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|passwd|credential|vaultref|session|private[_-]?key|otp|csrf|xsrf)/i;
 // Header names that carry credentials even when the key test above misses.
 const SENSITIVE_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth.*|.*token.*|.*secret.*|.*session.*|.*password.*)$/i;
-const SENSITIVE_QUERY_RE = /^(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|token|secret|password|passwd|session|sessionid|key|sig|signature|code|otp|credential|client[_-]?secret)$/i;
+const SENSITIVE_QUERY_RE = /^(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|auth|authorization|bearer|jwt|token|secret|password|passwd|pwd|pass|session|sessionid|key|private[_-]?key|sig|signature|code|otp|credential|client[_-]?secret)$/i;
 
 /** URL string with userinfo and sensitive query values masked. */
 export function redactUrlString(raw) {
@@ -205,6 +277,28 @@ export function redactUrlString(raw) {
     url.password = '';
     for (const key of [...url.searchParams.keys()]) {
       if (SENSITIVE_QUERY_RE.test(key)) url.searchParams.set(key, '[redacted]');
+    }
+    // Hash fragments carry credentials too: OAuth implicit flow
+    // (#access_token=...) and SPA hash routes (#/reset/<token>).
+    if (url.hash.length > 1) {
+      const frag = url.hash.slice(1);
+      if (frag.startsWith('/')) {
+        let prev = '';
+        url.hash = frag.split('/').map((part) => {
+          if (!part) return part;
+          let decoded = part;
+          try { decoded = decodeURIComponent(part); } catch { /* keep raw */ }
+          const secret = isSecretPathSegment(decoded, prev);
+          prev = decoded;
+          return secret ? '__b0ss_secret__' : part;
+        }).join('/');
+      } else if (frag.includes('=')) {
+        const params = new URLSearchParams(frag);
+        for (const key of [...params.keys()]) {
+          if (SENSITIVE_QUERY_RE.test(key)) params.set(key, '__b0ss_secret__');
+        }
+        url.hash = params.toString();
+      }
     }
     // Path segments carry credentials too (/reset/<token>): mask them in
     // the same pass so no caller can forget (Cycle 17).
@@ -266,34 +360,44 @@ function redactBodyString(text) {
  * secrets masked, secret shapes masked in every string. Non-secret content
  * (the payload the agent sent, target data) is preserved.
  */
-export function redactForLog(value, depth = 0) {
+export function redactForLog(value, depth = 0, seen = new WeakSet()) {
   if (typeof value === 'string') {
     if (/^https?:\/\//i.test(value.trim())) return redactUrlString(value.trim());
     return redactBodyString(value);
   }
-  if (!value || typeof value !== 'object' || depth > 8) return value;
+  if (!value || typeof value !== 'object') return value;
   if (value instanceof Error) return { name: value.name, message: redactBodyString(value.message), code: value.code };
   if (value instanceof Date || Buffer.isBuffer(value)) return value;
-  if (Array.isArray(value)) return value.map((v) => redactForLog(v, depth + 1));
-  const out = {};
-  // Browser fill/type steps (browser_open / record_reproduction): the
-  // typed value may be a password/OTP/payload secret — never log it,
-  // whatever the selector says.
-  const isFillStep = ['fill', 'type'].includes(String(value.action ?? '').toLowerCase());
-  for (const [k, v] of Object.entries(value)) {
-    if (isFillStep && k === 'value' && typeof v === 'string') {
-      out[k] = '[redacted]';
-    } else if (/^headers$/i.test(k) && v && typeof v === 'object') {
-      out[k] = redactHeadersForLog(v);
-    } else if (SENSITIVE_KEY_RE.test(k) || SENSITIVE_HEADER_RE.test(k)) {
-      out[k] = '[redacted]';
-    } else if (typeof v === 'string' && /^(url|uri|target|href|location)$/i.test(k)) {
-      out[k] = redactUrlString(v);
-    } else if (typeof v === 'string' && /^(body|data|payload)$/i.test(k)) {
-      out[k] = redactBodyString(v);
-    } else {
-      out[k] = redactForLog(v, depth + 1);
+  // Past the cap: replace, never return the raw subtree (a credential
+  // buried deeper used to be logged verbatim); cycles collapse instead
+  // of coming back still circular and crashing JSON.stringify.
+  if (depth > 8) return '[truncated]';
+  if (seen.has(value)) return '[circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((v) => redactForLog(v, depth + 1, seen));
+    const out = {};
+    // Browser fill/type steps (browser_open / record_reproduction): the
+    // typed value may be a password/OTP/payload secret — never log it,
+    // whatever the selector says.
+    const isFillStep = ['fill', 'type'].includes(String(value.action ?? '').toLowerCase());
+    for (const [k, v] of Object.entries(value)) {
+      if (isFillStep && k === 'value' && typeof v === 'string') {
+        out[k] = '[redacted]';
+      } else if (/^headers$/i.test(k) && v && typeof v === 'object') {
+        out[k] = redactHeadersForLog(v);
+      } else if (SENSITIVE_KEY_RE.test(k) || SENSITIVE_HEADER_RE.test(k)) {
+        out[k] = '[redacted]';
+      } else if (typeof v === 'string' && /^(url|uri|target|href|location)$/i.test(k)) {
+        out[k] = redactUrlString(v);
+      } else if (typeof v === 'string' && /^(body|data|payload)$/i.test(k)) {
+        out[k] = redactBodyString(v);
+      } else {
+        out[k] = redactForLog(v, depth + 1, seen);
+      }
     }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  return out;
 }

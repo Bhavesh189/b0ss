@@ -10,6 +10,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
+import { safeUrl } from '../../utils/url';
 import MemoryPanel from './MemoryPanel';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
 import { useSettingsAction } from './useSettingsAction';
@@ -34,8 +35,12 @@ export default function DataSection() {
         await new Promise((resolve) => setTimeout(resolve, EXPORT_POLL_MS));
         job = await api.data.getExport(job.exportId);
       }
-      if (!job.downloadUrl) throw new Error(t('data.exportPending'));
-      const link = Object.assign(document.createElement('a'), { href: job.downloadUrl, download: 'b0ss-export.json' });
+      // Same gate as every other API download: this link is auto-clicked,
+      // so a tampered javascript:/data:/http value must never reach it.
+      // The signed https URL (and the mock's same-origin blob:) pass.
+      const downloadUrl = safeUrl(job.downloadUrl);
+      if (!downloadUrl) throw new Error(t('data.exportPending'));
+      const link = Object.assign(document.createElement('a'), { href: downloadUrl, download: 'b0ss-export.json' });
       link.click();
     }, t('data.exportReady'));
     setIsExporting(false);

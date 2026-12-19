@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Button from '../../components/Button';
 import GoogleButton, { isGoogleSignInAvailable } from '../../components/auth/GoogleButton';
@@ -13,6 +13,8 @@ import { formatMoney, formatTokens } from '../../utils/tokens';
 import { detectRegion } from '../../utils/region';
 import UpiPayDialog from '../settings/UpiPayDialog';
 import { announceUsageChanged } from '../usage/useTokenUsage';
+import { regionAllowed, walletView } from '../wallet/walletRows';
+import { noticeView } from './rechargeNotice';
 import './RechargeCard.css';
 
 /*
@@ -29,16 +31,23 @@ import './RechargeCard.css';
   variant="inline"   inside a B0SS message bubble
   variant="composer" in place of the input box
 */
-export default function RechargeCard({ notice = null, variant = 'composer', hideBody = false, className = '' }) {
+export default function RechargeCard({ notice = null, variant: variantProp = 'composer', hideBody: hideBodyProp = false, className: classNameProp = '' }) {
   const { user, continueWithGoogle } = useAuth();
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
+  // Several inline cards can sit in one chat history: ids must not repeat.
+  const titleId = `recharge-title-${useId().replace(/:/g, '')}`;
+  const variant = variantProp === 'inline' ? 'inline' : 'composer';
+  const hideBody = hideBodyProp === true;
+  const className = typeof classNameProp === 'string' ? classNameProp : '';
+  // The notice is server/persisted data: only render-safe fields reach React.
+  const view = noticeView(notice);
+  const localized = view.localized;
 
   // Test mode (Admin panel): one message per account, nothing to buy or link.
-  const isTesting = notice?.variant === 'testing' || (!notice?.variant && user?.platformMode === 'test' && !user?.isAdmin);
-  const isBalance = (notice?.variant ?? (user?.rechargedAt ? 'balance' : 'free')) === 'balance';
+  const isTesting = view.variant === 'testing' || (!view.variant && user?.platformMode === 'test' && !user?.isAdmin);
+  const isBalance = (view.variant || (user?.rechargedAt ? 'balance' : 'free')) === 'balance';
   const needsAccount = Boolean(user?.isGuest);
-  const localized = notice?.text && notice?.language && notice.language !== 'en' ? notice : null;
 
   const onCredential = async (credential) => {
     setIsSaving(true);
@@ -53,13 +62,13 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
   };
 
   if (isTesting) {
-    const text = notice?.text && notice?.language && notice.language !== 'en' ? notice : null;
+    const text = localized;
     return (
-      <section className={`recharge-card recharge-card--${variant} recharge-card--testing ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
+      <section className={`recharge-card recharge-card--${variant} recharge-card--testing ${className}`.trim()} aria-labelledby={titleId} data-testid="recharge-card">
         <div className="recharge-card__text">
-          <h2 id={`recharge-title-${variant}`} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>{t('recharge.testingTitle')}</h2>
+          <h2 id={titleId} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>{t('recharge.testingTitle')}</h2>
           {hideBody ? null : text ? (
-            <p className="recharge-card__body" dir={text.dir} lang={text.language === 'hinglish' ? 'hi-Latn' : text.language}>{text.text}</p>
+            <p className="recharge-card__body" dir={text.dir} lang={text.lang}>{text.text}</p>
           ) : (
             <p className="recharge-card__body">{t('recharge.testingBody')}</p>
           )}
@@ -70,13 +79,13 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
 
   // Guest token cap (Bhavesh, 2026-12-03): free tokens used up. Google only —
   // no packs, no email signup: signing in with Google is what unlocks more.
-  if (notice?.variant === 'google_required') {
+  if (view.variant === 'google_required') {
     return (
-      <section className={`recharge-card recharge-card--${variant} recharge-card--google ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
+      <section className={`recharge-card recharge-card--${variant} recharge-card--google ${className}`.trim()} aria-labelledby={titleId} data-testid="recharge-card">
         <div className="recharge-card__text">
-          <h2 id={`recharge-title-${variant}`} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>{t('recharge.googleTitle')}</h2>
+          <h2 id={titleId} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>{t('recharge.googleTitle')}</h2>
           {hideBody ? null : localized ? (
-            <p className="recharge-card__body" dir={localized.dir} lang={localized.language === 'hinglish' ? 'hi-Latn' : localized.language}>
+            <p className="recharge-card__body" dir={localized.dir} lang={localized.lang}>
               {localized.text}
             </p>
           ) : (
@@ -100,15 +109,15 @@ export default function RechargeCard({ notice = null, variant = 'composer', hide
   }
 
   return (
-    <section className={`recharge-card recharge-card--${variant} ${className}`.trim()} aria-labelledby={`recharge-title-${variant}`} data-testid="recharge-card">
+    <section className={`recharge-card recharge-card--${variant} ${className}`.trim()} aria-labelledby={titleId} data-testid="recharge-card">
       <div className="recharge-card__text">
         {/* Inside a B0SS reply (hideBody) the bubble already says this in the
             user's language: no second English line, only a screen-reader label */}
-        <h2 id={`recharge-title-${variant}`} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>
+        <h2 id={titleId} className={hideBody ? 'visually-hidden' : 'recharge-card__title'}>
           {isBalance ? t('recharge.balanceTitle') : t('recharge.freeTitle')}
         </h2>
         {hideBody ? null : localized ? (
-          <p className="recharge-card__body" dir={localized.dir} lang={localized.language === 'hinglish' ? 'hi-Latn' : localized.language}>
+          <p className="recharge-card__body" dir={localized.dir} lang={localized.lang}>
             {localized.text}
           </p>
         ) : (
@@ -151,15 +160,17 @@ function InlinePacks() {
   const [busyId, setBusyId] = useState(null);
   const [order, setOrder] = useState(null);
   const data = wallet.data;
-  const inIndia = (data?.paymentRegions ?? ['IN']).includes(region);
-  const ready = Boolean(data?.paymentsAvailable) && !(data?.platformMode === 'test' && data?.topupsOpen === false);
+  const view = walletView(data);
+  const packs = view?.packs ?? [];
+  const inIndia = regionAllowed(data?.paymentRegions, region);
+  const ready = Boolean(view?.paymentsAvailable) && !view?.testClosed;
   const walletLink = (
     <Link to={ROUTES.settingsSection('wallet')} className="recharge-card__link">
       <Button variant="secondary" size="sm">{t('recharge.cta')}</Button>
     </Link>
   );
   if (wallet.isLoading) return null;
-  if (!data?.packs?.length || !ready || !inIndia) return walletLink;
+  if (!packs.length || !ready || !inIndia) return walletLink;
 
   const buy = async (pack) => {
     setBusyId(pack.id);
@@ -175,9 +186,9 @@ function InlinePacks() {
   return (
     <>
       <div className="recharge-packs" role="list" aria-label={t('wallet.topUp')}>
-        {data.packs.map((pack) => (
+        {packs.map((pack) => (
           <button
-            key={pack.id}
+            key={pack.key}
             type="button"
             role="listitem"
             className={`recharge-pack ${pack.badge ? 'recharge-pack--featured' : ''}`}

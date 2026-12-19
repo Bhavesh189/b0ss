@@ -393,7 +393,11 @@ function objectIdentity(target) {
     const url = new URL(String(target).includes('://') ? String(target) : `https://${target}`);
     const parts = [];
     for (const seg of url.pathname.split('/').filter(Boolean)) {
-      if (OBJECT_SEGMENT_RE.test(decodeURIComponent(seg))) parts.push(`seg:${hashValue(seg).slice(0, 16)}`);
+      // A malformed escape (%zz) keeps its raw text: one bad segment must
+      // not zero the whole identity and merge distinct objects.
+      let decoded = seg;
+      try { decoded = decodeURIComponent(seg); } catch { /* keep raw */ }
+      if (OBJECT_SEGMENT_RE.test(decoded)) parts.push(`seg:${hashValue(seg).slice(0, 16)}`);
     }
     for (const [k, v] of [...url.searchParams.entries()].sort()) {
       if (OBJECT_PARAM_RE.test(k)) parts.push(`${k}:${hashValue(v).slice(0, 16)}`);
@@ -428,12 +432,12 @@ function recordFingerprint(record) {
   });
 }
 
-const CLASS_STRENGTH = Object.freeze({
+const CLASS_STRENGTH = Object.freeze(Object.assign(Object.create(null), {
   'evidence-verified': 4,
   'evidence-candidate': 3,
   'legacy-verified': 2,
   suspected: 1,
-});
+}));
 
 const STRENGTH = (r) => (r?.kind === 'finding' ? (CLASS_STRENGTH[verificationClass(r)] ?? 1) : 0);
 

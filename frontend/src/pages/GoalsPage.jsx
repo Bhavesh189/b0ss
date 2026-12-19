@@ -15,11 +15,13 @@ import { api } from '../services';
 import { formatShortDate, formatTime } from '../utils/date';
 import { errorMessage } from '../utils/errors';
 import ScheduledHunts from '../features/goals/ScheduledHunts';
+import { goalRows, replaceGoal, removeGoal, prependGoal } from '../features/goals/goalRows';
 import './GoalsPage.css';
 import { handleTabListKeyDown } from '../utils/tabKeys';
 
 export default function GoalsPage() {
   const goals = useAsync(() => api.goals.list(), []);
+  const rows = goalRows(goals.data);
   const [isCreating, setIsCreating] = useState(false);
   const [tab, setTab] = useState('goals'); // 'goals' | 'scheduled'
 
@@ -48,17 +50,17 @@ export default function GoalsPage() {
         isLoading={goals.isLoading}
         error={goals.error}
         onRetry={goals.reload}
-        isEmpty={goals.data?.length === 0}
+        isEmpty={rows.length === 0}
         skeleton={{ count: 3, height: 120 }}
         empty={{ icon: 'goal', title: t('goals.emptyTitle'), description: t('goals.emptyBody'), action: newGoalButton }}
       >
         <div className="goal-list stagger">
-          {goals.data?.map((goal) => (
+          {rows.map((goal) => (
             <GoalCard
-              key={goal.id}
+              key={goal.key}
               goal={goal}
-              onChange={(next) => goals.setData((current) => current.map((g) => (g.id === next.id ? next : g)))}
-              onRemove={(goalId) => goals.setData((current) => current.filter((g) => g.id !== goalId))}
+              onChange={(next) => goals.setData((current) => replaceGoal(current, next))}
+              onRemove={(goalId) => goals.setData((current) => removeGoal(current, goalId))}
             />
           ))}
         </div>
@@ -68,7 +70,7 @@ export default function GoalsPage() {
       <NewGoalModal
         isOpen={isCreating}
         onClose={() => setIsCreating(false)}
-        onCreated={(goal) => goals.setData((current) => [goal, ...(current ?? [])])}
+        onCreated={(goal) => goals.setData((current) => prependGoal(current, goal))}
       />
     </div>
   );
@@ -78,8 +80,7 @@ function GoalCard({ goal, onChange, onRemove }) {
   const toast = useToast();
   const [busy, setBusy] = useState(null);
   const progressLabel = t('goals.complete', { percent: goal.progress });
-  const creator = goal.createdBy ?? { kind: 'user', label: 'You' };
-  const creatorText = creator.kind === 'user' ? t('goals.byYou') : creator.kind === 'subagent' ? t('goals.bySubagent', { name: creator.label }) : t('goals.byAgent');
+  const creatorText = goal.creatorKind === 'user' ? t('goals.byYou') : goal.creatorKind === 'subagent' ? t('goals.bySubagent', { name: goal.creatorLabel }) : t('goals.byAgent');
 
   const run = async (kind, action) => {
     setBusy(kind);

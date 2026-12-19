@@ -16,9 +16,9 @@ import { handleTabListKeyDown } from '../../utils/tabKeys';
   anyone wrote. Charts are plain SVG drawn with the theme's colours.
 */
 
-const TYPE_LABEL = { guest: 'Guest', google: 'Google', email: 'Email' };
+const TYPE_LABEL = Object.assign(Object.create(null), { guest: 'Guest', google: 'Google', email: 'Email' });
 
-export const EVENT_LABEL = {
+export const EVENT_LABEL = Object.assign(Object.create(null), {
   signup: 'Signed up',
   login: 'Logged in',
   logout: 'Logged out',
@@ -36,9 +36,9 @@ export const EVENT_LABEL = {
   account_deleted: 'Account deleted',
   mode_changed: 'Mode changed',
   tokens_granted: 'Tokens granted',
-};
+});
 
-const METHOD_LABEL = { email: 'email', google: 'Google', guest: 'guest' };
+const METHOD_LABEL = Object.assign(Object.create(null), { email: 'email', google: 'Google', guest: 'guest' });
 const number = new Intl.NumberFormat('en-IN');
 const fmt = (n) => number.format(n ?? 0);
 

@@ -17,10 +17,15 @@ import { errorMessage } from '../utils/errors';
 import { goToSafeUrl } from '../utils/url';
 import { layoutGraph } from '../features/warroom/layout';
 import PlanPanel from '../features/warroom/PlanPanel';
+import {
+  graphView, removeNodeFromGraph, mergeChain, timelineRows,
+  huntOptions, authzView, findingsView, cvssResult,
+} from '../features/warroom/warroomRows';
 import { CVSS_METRICS, looseParseVector, parsePartialVector, setMetricInVector, draftReportMarkdown } from '../features/findings/cvss';
 import { displayChatTitle } from '../features/chat/chatTitle';
 import './WarRoomPage.css';
 import { handleTabListKeyDown } from '../utils/tabKeys';
+import { fileSlug, truncateText } from '../utils/format';
 
 /*
   War Room: what B0SS mapped and found, per target.
@@ -39,7 +44,9 @@ export default function WarRoomPage() {
   const [tab, setTab] = useState('graph');
   const [selected, setSelected] = useState(null);
   const graph = useAsync(() => api.warroom.graph({ target: target ?? undefined }), [target]);
-  const data = graph.data ?? { targets: [], nodes: [], edges: [], chains: [] };
+  // Coerce once: a partial/older payload (null rows, object labels,
+  // non-array steps) renders as empty rows, never crashes the page.
+  const data = useMemo(() => graphView(graph.data), [graph.data]);
 
   // Default to the target with the most findings (ties: most recently active).
   useEffect(() => {
@@ -49,14 +56,8 @@ export default function WarRoomPage() {
   }, [target, data.targets]);
 
   const selectedNode = data.nodes.find((n) => n.id === selected) ?? null;
-  const removeNode = (nodeId) =>
-    graph.setData((current) => ({
-      ...current,
-      nodes: current.nodes.filter((n) => n.id !== nodeId),
-      edges: current.edges.filter((e) => e.from !== nodeId && e.to !== nodeId),
-      chains: current.chains.filter((c) => !c.steps.includes(nodeId)),
-    }));
-  const updateChain = (chain) => graph.setData((current) => ({ ...current, chains: current.chains.map((c) => (c.id === chain.id ? { ...c, ...chain } : c)) }));
+  const removeNode = (nodeId) => graph.setData((current) => removeNodeFromGraph(current, nodeId));
+  const updateChain = (chain) => graph.setData((current) => mergeChain(current, chain));
 
   return (
     <div className="page warroom">
@@ -97,7 +98,7 @@ export default function WarRoomPage() {
             <div className="warroom-targets" role="tablist" onKeyDown={handleTabListKeyDown} aria-label={t('warRoom.target')}>
               {data.targets.map((tg) => (
                 <button
-                  key={tg.target}
+                  key={tg.key}
                   type="button"
                   role="tab"
                   aria-selected={target === tg.target}
@@ -170,7 +171,7 @@ function AttackGraph({ data, target, selected, onSelect }) {
             const mx = (a.x + b.x) / 2;
             return (
               <path
-                key={e.id}
+                key={e.key}
                 className={`warroom-edge warroom-edge--${e.relation}${dim ? ' is-dim' : ''}`}
                 d={`M${a.x + 14} ${a.y} C${mx} ${a.y}, ${mx} ${b.y}, ${b.x - 14} ${b.y}`}
                 markerEnd={e.relation === 'chains_with' ? 'url(#wr-arrow)' : undefined}
@@ -179,7 +180,7 @@ function AttackGraph({ data, target, selected, onSelect }) {
           })}
           {layout.nodes.map((n) => {
             const dim = linked && !linked.has(n.id);
-            const label = n.label.length > 26 ? `${n.label.slice(0, 25)}…` : n.label;
+            const label = truncateText(n.label, 26);
             return (
               <g
                 key={n.id}
@@ -244,7 +245,7 @@ function NodeDetail({ node, onClose, onRemoved }) {
       {node.severity && (
         <p className="warroom-detail__badges">
           <span className={`sev-badge sev-badge--${node.severity}`}>{t(`warRoom.severity.${node.severity}`)}</span>
-          {node.status && <span className="warroom-detail__status">{t(`warRoom.status.${node.status}`) || node.status}</span>}
+          {node.status && <span className="warroom-detail__status">{t(`warRoom.status.${node.status}`)}</span>}
         </p>
       )}
       <h3 className="warroom-detail__label">{t('warRoom.evidence')}</h3>
@@ -256,7 +257,7 @@ function NodeDetail({ node, onClose, onRemoved }) {
             {t('warRoom.openHunt')}
           </Link>
         )}
-        <Button size="sm" variant="ghost" onClick={remove} isLoading={busy}>
+        <Button size="sm" variant="ghost" onClick={remove} isLoading={busy} disabled={!node.idUsable}>
           {t('warRoom.deleteNode')}
         </Button>
       </div>
@@ -278,17 +279,17 @@ function Chains({ chains, nodes, onChange, onPick }) {
   return (
     <div className="stack">
       {chains.map((c) => (
-        <article key={c.id} className={`card warroom-chain warroom-chain--${c.status}`}>
+        <article key={c.key} className={`card warroom-chain${c.status ? ` warroom-chain--${c.status}` : ''}`}>
           <div className="warroom-chain__top">
             <span className={`sev-badge sev-badge--${c.severity}`}>{t(`warRoom.severity.${c.severity}`)}</span>
-            <span className="warroom-chain__status">{t(`warRoom.chainStatus.${c.status}`)}</span>
+            {c.status && <span className="warroom-chain__status">{t(`warRoom.chainStatus.${c.status}`)}</span>}
           </div>
           <h2 className="warroom-chain__title">{c.title}</h2>
           <ol className="warroom-chain__steps">
-            {c.steps.map((sid) => {
+            {c.steps.map((sid, i) => {
               const n = byId.get(sid);
               return (
-                <li key={sid}>
+                <li key={`${sid}-${i}`}>
                   <button type="button" className="warroom-chain__step" onClick={() => onPick(sid)} disabled={!n}>
                     {n?.severity && <span className={`sev-dot sev-dot--${n.severity}`} aria-hidden="true" />}
                     {n?.label ?? sid}
@@ -302,7 +303,7 @@ function Chains({ chains, nodes, onChange, onPick }) {
               <strong>{t('warRoom.chainImpact')}:</strong> {c.impact}
             </p>
           )}
-          {c.status === 'proposed' && (
+          {c.status === 'proposed' && c.idUsable && (
             <div className="warroom-chain__actions">
               <Button size="sm" variant="secondary" onClick={() => set(c, 'confirmed')}>
                 {t('warRoom.confirm')}
@@ -355,35 +356,32 @@ function ReconMap({ data, onPick }) {
 function HuntTimeline({ nodes }) {
   const chats = useChats();
   // Hunts that touched this target first, then every other hunt.
-  const huntIds = useMemo(() => {
-    const touched = [...new Set(nodes.map((n) => n.chatId).filter(Boolean))];
-    const rest = (chats.items ?? []).map((c) => c.id).filter((id) => !touched.includes(id));
-    return [...touched, ...rest];
-  }, [nodes, chats.items]);
+  const hunts = useMemo(() => huntOptions(nodes, chats.items), [nodes, chats.items]);
   const [chatId, setChatId] = useState(null);
-  const active = chatId ?? huntIds[0] ?? null;
+  const active = chatId ?? hunts[0]?.id ?? null;
   const steps = useAsync(() => (active ? api.warroom.timeline(active) : Promise.resolve([])), [active]);
-  const titleOf = (id) => displayChatTitle((chats.items ?? []).find((c) => c.id === id)?.title) || t('library.unknownHunt');
+  const rows = useMemo(() => timelineRows(steps.data), [steps.data]);
+  const titleOf = (id) => displayChatTitle(hunts.find((h) => h.id === id)?.title ?? '') || t('library.unknownHunt');
 
-  if (!huntIds.length) return <p className="warroom-muted">{t('warRoom.noHunts')}</p>;
+  if (!hunts.length) return <p className="warroom-muted">{t('warRoom.noHunts')}</p>;
   return (
     <div className="warroom-timeline">
       <label className="warroom-timeline__pick">
         <span>{t('warRoom.pickHunt')}</span>
         <select value={active ?? ''} onChange={(e) => setChatId(e.target.value)}>
-          {huntIds.map((id) => (
-            <option key={id} value={id}>
-              {titleOf(id)}
+          {hunts.map((h) => (
+            <option key={h.id} value={h.id}>
+              {titleOf(h.id)}
             </option>
           ))}
         </select>
       </label>
       {steps.isLoading ? (
         <Spinner />
-      ) : steps.data?.length ? (
+      ) : rows.length ? (
         <ol className="warroom-timeline__list">
-          {steps.data.map((s, i) => (
-            <li key={`${s.at}-${i}`} className={`warroom-timeline__step warroom-timeline__step--${s.kind}`}>
+          {rows.map((s) => (
+            <li key={s.key} className={`warroom-timeline__step warroom-timeline__step--${s.kind}`}>
               <span className="warroom-timeline__label">{s.label}</span>
               {s.at && <time dateTime={s.at}>{formatTime(s.at)}</time>}
             </li>
@@ -413,29 +411,24 @@ function HuntTimeline({ nodes }) {
 
 function AuthzTab({ nodes }) {
   const chats = useChats();
-  const huntIds = useMemo(() => {
-    const touched = [...new Set((nodes ?? []).map((n) => n.chatId).filter(Boolean))];
-    const rest = (chats.items ?? []).map((c) => c.id).filter((id) => !touched.includes(id));
-    return [...touched, ...rest];
-  }, [nodes, chats.items]);
+  const hunts = useMemo(() => huntOptions(nodes, chats.items), [nodes, chats.items]);
   const [chatId, setChatId] = useState(null);
-  const active = chatId ?? huntIds[0] ?? null;
+  const active = chatId ?? hunts[0]?.id ?? null;
   const matrix = useAsync(
     () => (active ? api.findings.authzMatrix(active) : Promise.resolve(null)),
     [active],
   );
-  const titleOf = (id) => displayChatTitle((chats.items ?? []).find((c) => c.id === id)?.title) || t('library.unknownHunt');
-  const rows = matrix.data?.rows ?? [];
-  const summary = matrix.data?.summary ?? null;
+  const titleOf = (id) => displayChatTitle(hunts.find((h) => h.id === id)?.title ?? '') || t('library.unknownHunt');
+  const { rows, summary } = useMemo(() => authzView(matrix.data), [matrix.data]);
 
-  if (!huntIds.length) return <p className="warroom-muted">{t('warRoom.noHunts')}</p>;
+  if (!hunts.length) return <p className="warroom-muted">{t('warRoom.noHunts')}</p>;
   return (
     <div className="authz-matrix">
       <label className="warroom-timeline__pick">
         <span>{t('warRoom.pickHunt')}</span>
         <select value={active ?? ''} onChange={(e) => setChatId(e.target.value)}>
-          {huntIds.map((id) => (
-            <option key={id} value={id}>{titleOf(id)}</option>
+          {hunts.map((h) => (
+            <option key={h.id} value={h.id}>{titleOf(h.id)}</option>
           ))}
         </select>
       </label>
@@ -464,12 +457,12 @@ function AuthzTab({ nodes }) {
             </thead>
             <tbody>
               {rows.map((row) => (
-                <tr key={row.resourceKey}>
+                <tr key={row.key}>
                   <td className="authz-matrix__resource">{row.method} {row.host}{row.pathTemplate}</td>
                   <td>{row.ownerActor}</td>
                   <td>{row.sensitivity}</td>
                   {row.cells.map((cell) => (
-                    <td key={cell.actor}>
+                    <td key={cell.key}>
                       <span className={`authz-cell authz-cell--${cell.state}`}>
                         {t(`warRoom.authz.state.${cell.state}`)}
                         {cell.stale ? ` (${t('warRoom.authz.stale')})` : ''}
@@ -497,8 +490,7 @@ function FindingsTab() {
   const [vector, setVector] = useState('');
   const calcInputRef = useRef(null);
   const list = useAsync(() => api.findings.list({ severity: severity === 'all' ? undefined : severity }), [severity]);
-  const items = list.data?.items ?? [];
-  const summary = list.data?.summary ?? null;
+  const { items, summary } = useMemo(() => findingsView(list.data), [list.data]);
   const selected = items.find((f) => f.id === selectedId) ?? null;
 
   const useInCalculator = (value) => {
@@ -538,9 +530,9 @@ function FindingsTab() {
       >
         <ul className="findings-list">
           {items.map((f) => (
-            <li key={f.id}>
+            <li key={f.key}>
               <button type="button" className={`findings-item${selectedId === f.id ? ' is-selected' : ''}`} onClick={() => setSelectedId(selectedId === f.id ? null : f.id)} aria-pressed={selectedId === f.id}>
-                <span className={`sev-badge sev-badge--${f.severity}`}>{t(`warRoom.severity.${f.severity}`)}</span>
+                <span className={`sev-badge sev-badge--${f.severity ?? 'info'}`}>{t(`warRoom.severity.${f.severity ?? 'info'}`)}</span>
                 <span className="findings-item__label">{f.label}</span>
                 <span className="findings-item__meta">
                   {f.cvssScore != null ? (
@@ -550,7 +542,7 @@ function FindingsTab() {
                   ) : (
                     <span>{t('warRoom.findings.notScored')}</span>
                   )}
-                  {['suspected', 'confirmed'].includes(f.status) && <span className="findings-item__status">{t(`warRoom.status.${f.status}`)}</span>}
+                  {f.status && <span className="findings-item__status">{t(`warRoom.status.${f.status}`)}</span>}
                   {f.target && <span className="findings-item__target">{f.target}</span>}
                 </span>
               </button>
@@ -590,7 +582,7 @@ function CvssCalculator({ vector, onVectorChange, inputRef }) {
         .cvss(trimmed)
         .then((r) => {
           if (!alive) return;
-          setResult(r);
+          setResult(cvssResult(r));
           setCalcError(null);
         })
         .catch((e) => {
@@ -686,7 +678,7 @@ function FindingDetail({ finding, onClose, onUseVector }) {
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = `${finding.label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'finding'}.md`;
+        link.download = `${fileSlug(finding.label, 'finding')}.md`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
@@ -703,8 +695,8 @@ function FindingDetail({ finding, onClose, onUseVector }) {
       </div>
       <h2 className="warroom-detail__title">{finding.label}</h2>
       <p className="warroom-detail__badges">
-        <span className={`sev-badge sev-badge--${finding.severity}`}>{t(`warRoom.severity.${finding.severity}`)}</span>
-        {finding.status && <span className="warroom-detail__status">{t(`warRoom.status.${finding.status}`) || finding.status}</span>}
+        <span className={`sev-badge sev-badge--${finding.severity ?? 'info'}`}>{t(`warRoom.severity.${finding.severity ?? 'info'}`)}</span>
+        {finding.status && <span className="warroom-detail__status">{t(`warRoom.status.${finding.status}`)}</span>}
       </p>
       {finding.target && (
         <p className="warroom-detail__muted">
@@ -713,7 +705,7 @@ function FindingDetail({ finding, onClose, onUseVector }) {
       )}
 
       <h3 className="warroom-detail__label">{t('warRoom.findings.scoreLabel')}</h3>
-      {finding.cvssVector ? (
+      {finding.cvssVector && finding.cvssScore != null ? (
         <p className="findings-detail__cvss">
           <span className="findings-calc__score">{finding.cvssScore.toFixed(1)}</span>
           <span className={`sev-badge sev-badge--${finding.cvssSeverity}`}>{t(`warRoom.severity.${finding.cvssSeverity}`)}</span>
@@ -775,7 +767,10 @@ async function loadReport(finding) {
   for (const fileId of finding.fileIds ?? []) {
     try {
       const preview = await api.library.preview(fileId);
-      if (preview?.name?.toLowerCase().endsWith('.md')) return { source: 'file', name: preview.name, fileId, markdown: preview.text };
+      const name = typeof preview?.name === 'string' ? preview.name : '';
+      if (name.toLowerCase().endsWith('.md')) {
+        return { source: 'file', name, fileId, markdown: typeof preview.text === 'string' ? preview.text : '' };
+      }
     } catch {
       // Not a previewable .md file — try the next attachment, else draft.
     }

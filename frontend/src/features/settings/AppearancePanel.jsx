@@ -4,7 +4,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { SettingsGroup } from './SettingsBlocks';
 
-const MODE_ICONS = { light: 'sun', dark: 'moon', system: 'monitor' };
+const MODE_ICONS = Object.assign(Object.create(null), { light: 'sun', dark: 'moon', system: 'monitor' });
 
 /*
   Mode (light / dark / system), colour theme and text size. Changes apply

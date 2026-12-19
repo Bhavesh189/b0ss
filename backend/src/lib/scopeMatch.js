@@ -20,16 +20,29 @@
  * port or path is checked against every dimension it names, and an asset
  * that names a scheme/port/path only authorises targets that match it.
  *
+ * IP hosts compare by address, not spelling: the translated forms of an
+ * IPv4 address (`::ffff:a.b.c.d`, `::ffff:0:a.b.c.d`, `64:ff9b::a.b.c.d`)
+ * are the same host for allow and deny, host and CIDR alike. The deny
+ * side additionally sees through relay embeddings (6to4 `2002:xxxx::`,
+ * Teredo, ISATAP, local-use NAT64 `64:ff9b:1::/48`), which embed the
+ * v4 address but are not the same host, so an allow never widens to them.
+ *
  * Tricks never match: userinfo (`https://in-scope@evil`), backslashes,
- * whitespace/control characters, percent-encoded hosts, encoded slash /
- * backslash / dot in the path, non-http(s) schemes. Percent-encoded
- * ordinary characters are decoded once before the path-prefix check, so
- * `/%61dmin` is `/admin` for both allow and deny.
+ * whitespace/control characters, percent-encoded hosts, and any path
+ * whose fully-decoded form (every encoding layer peeled, `%252e`
+ * included) contains a backslash or dot segment, non-http(s) schemes.
+ * Percent-encoded ordinary characters are decoded once before the
+ * path-prefix check, so `/%61dmin` is `/admin` for both
+ * allow and deny. The deny side additionally resolves dot segments and
+ * `;path-params`, and sees through trick-laden targets the strict parse
+ * rejects, so a deny cannot be dodged by encoding.
  */
 import net from 'node:net';
 
 const NON_NETWORK_TYPES = new Set(['android', 'ios', 'source_code', 'hardware']);
-const DEFAULT_PORTS = { http: 80, https: 443 };
+// Null-prototype: a scheme of "constructor" must not resolve through
+// Object.prototype and parse as a valid http/https asset (port = Object).
+const DEFAULT_PORTS = Object.assign(Object.create(null), { http: 80, https: 443 });
 
 function hasTrickChars(raw) {
   return /[\s\\\u0000-\u001f\u007f]/.test(raw);
@@ -52,7 +65,27 @@ function decodeOnce(path) {
 export function canonicalPath(rawPath) {
   let path = String(rawPath ?? '/');
   if (!path.startsWith('/')) path = `/${path}`;
-  if (/%2f|%5c|%2e/i.test(path)) return null; // encoded / \ . — never guess
+  // Encoded separator/dot tricks at ANY encoding layer — never guess.
+  // Checking only the raw text let /app/%252e%252e/admin through: one
+  // decode leaves %2e, and a target (or proxy) that decodes twice
+  // resolves it to /admin, outside the /app asset. Peel every layer;
+  // if the fully-decoded path contains a backslash or a dot segment
+  // (`.`/`..`, `;params` included), some decoding layer can turn it
+  // into a path escape, so reject. A merely double-encoded filename
+  // (file%252etxt) decodes to no dot segment and stays usable.
+  let fullyDecoded = path;
+  for (let i = 0; i < 5; i += 1) {
+    const next = decodeOnce(fullyDecoded);
+    if (next === null) return null;
+    if (next === fullyDecoded) break;
+    fullyDecoded = next;
+  }
+  if (/%2f|%5c|%2e/i.test(fullyDecoded)) return null; // still encoded after 5 layers
+  if (fullyDecoded.includes('\\')) return null;
+  for (const segment of fullyDecoded.split('/')) {
+    const clean = segment.split(';')[0];
+    if (clean === '.' || clean === '..') return null;
+  }
   const decoded = decodeOnce(path);
   if (decoded === null || decoded.includes('\\')) return null;
   path = decoded.replace(/\/{2,}/g, '/');
@@ -60,7 +93,14 @@ export function canonicalPath(rawPath) {
   return path || '/';
 }
 
-/** Decode repeatedly (deny side only: a double-encoded deny still denies). */
+/**
+ * Decode repeatedly (deny side only: a double-encoded deny still denies),
+ * then resolve what a server would resolve: dot segments (`.`/`..`,
+ * including the `..;params` form some containers normalise) and
+ * `;path-params` (Tomcat-style: /admin;jsessionid=1 IS /admin). Without
+ * this, a deny on /admin missed /x/../admin, /%252e%252e/admin,
+ * /..;/admin and /admin;jsessionid=1 — all of which can serve /admin.
+ */
 function canonicalPathDeep(rawPath) {
   let path = String(rawPath ?? '/');
   for (let i = 0; i < 3; i += 1) {
@@ -68,10 +108,22 @@ function canonicalPathDeep(rawPath) {
     if (next === null || next === path) break;
     path = next;
   }
-  path = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-  if (!path.startsWith('/')) path = `/${path}`;
-  if (path.length > 1) path = path.replace(/\/+$/, '');
-  return path || '/';
+  path = path.replace(/\\/g, '/');
+  const segments = [];
+  for (const segment of path.split('/')) {
+    // `;path-params` off, then trailing dots/spaces off (IIS-style
+    // /admin. and /admin%20 can serve /admin) — but `..` itself is a
+    // dot segment first, never stripped into nothing.
+    const clean = segment.split(';')[0];
+    if (!clean || clean === '.') continue;
+    if (clean === '..') {
+      segments.pop();
+      continue;
+    }
+    const stripped = clean.replace(/[. ]+$/, '');
+    if (stripped) segments.push(stripped);
+  }
+  return `/${segments.join('/')}`;
 }
 
 function pathWithin(prefix, path) {
@@ -92,6 +144,13 @@ function normalizeHost(host) {
 export function parseScopeRef(rawInput) {
   const raw = String(rawInput ?? '').trim();
   if (!raw || hasTrickChars(raw)) return null;
+
+  // Bare IPv6 host (no brackets, no scheme/port/path to disambiguate):
+  // `2001:db8::1` names that host. Without this it fell into the
+  // scheme-colon rejection below and a deny written this way never hit.
+  if (net.isIPv6(raw)) {
+    return { scheme: null, host: raw.toLowerCase(), port: null, path: null, wildcard: false, cidr: null };
+  }
 
   // CIDR (v4 or v6): contains '/' with a numeric prefix and an IP base,
   // and no scheme. `example.com/24` is a path, not a CIDR.
@@ -187,23 +246,116 @@ export function ipToBigInt(ip) {
   return value;
 }
 
-export function cidrContains(cidr, ip) {
+// Top-96 prefixes whose low 32 bits ARE an IPv4 address reaching the same
+// host: v4-mapped ::ffff:0:0/96, v4-translated ::ffff:0:0:0/96 and the
+// NAT64 well-known prefix 64:ff9b::/96. (The deprecated v4-compatible
+// ::/96 is excluded: ::1 must never canonicalise to 0.0.0.1.)
+const V4_TRANSLATION_TOP96 = [0xffffn, 0xffff0000n, ipToBigInt('64:ff9b::') >> 32n];
+
+/** Embedded IPv4 value (32-bit BigInt) of a translated IPv6 form, or null. */
+function embeddedV4Value(ip, { relayForms = false } = {}) {
+  const raw = String(ip ?? '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!net.isIPv6(raw)) return null;
+  const value = ipToBigInt(raw);
+  if (value === null) return null;
+  if (V4_TRANSLATION_TOP96.includes(value >> 32n)) return value & 0xffffffffn;
+  // Relay forms embed a v4 address without being the same host, so they
+  // count on the deny side only — an allow must never widen to them:
+  // 6to4 2002::/16 (v4 in bits 16..48), Teredo 2001:0000::/32 (client v4
+  // XOR-obfuscated in the low 32 bits), ISATAP (interface id 0000:5efe
+  // followed by the v4 address), and the local-use NAT64 prefix
+  // 64:ff9b:1::/48 (RFC 6052 /48 embedding: v4 high 16 bits at bits
+  // 48..64, a reserved octet, then the low 16 bits at bits 72..88 —
+  // the SSRF guard blocks the whole /48, but a scope deny must not be
+  // dodged by this spelling either; reserved octet and suffix are
+  // ignored here so a non-conforming spelling still denies).
+  if (relayForms) {
+    if ((value >> 80n) === 0x0064ff9b0001n) {
+      return (((value >> 64n) & 0xffffn) << 16n) | ((value >> 40n) & 0xffffn);
+    }
+    if ((value >> 112n) === 0x2002n) return (value >> 80n) & 0xffffffffn;
+    if ((value >> 96n) === 0x20010000n) return (~value) & 0xffffffffn;
+    if (((value >> 32n) & 0xffffffffn) === 0x5efen) return value & 0xffffffffn;
+  }
+  return null;
+}
+
+function v4String(value) {
+  const n = Number(value);
+  return `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+}
+
+/**
+ * Canonical host for comparison: translated IPv6 forms collapse to their
+ * IPv4 address, other IPv6 to a value key (spelling variants of one
+ * address compare equal), everything else unchanged.
+ */
+function canonicalIpHost(host, opts = {}) {
+  const raw = String(host ?? '').toLowerCase().replace(/^\[|\]$/g, '');
+  const embedded = embeddedV4Value(raw, opts);
+  if (embedded !== null) return v4String(embedded);
+  if (net.isIPv6(raw)) {
+    const value = ipToBigInt(raw);
+    if (value !== null) return `v6:${value.toString(16)}`;
+  }
+  return raw;
+}
+
+/** Every (value,totalBits) spelling of one IP address. */
+function ipRepresentations(ip, opts = {}) {
+  const raw = String(ip ?? '').toLowerCase().replace(/^\[|\]$/g, '');
+  const value = ipToBigInt(raw);
+  if (value === null) return [];
+  if (net.isIPv4(raw)) {
+    // A v4 address also lives at its translated IPv6 spellings, so a
+    // ::ffff:0:0/96 (or NAT64 /96) CIDR contains it.
+    return [
+      { value, totalBits: 32 },
+      ...V4_TRANSLATION_TOP96.map((top96) => ({ value: (top96 << 32n) | value, totalBits: 128 })),
+    ];
+  }
+  const reps = [{ value, totalBits: 128 }];
+  const embedded = embeddedV4Value(raw, opts);
+  if (embedded !== null) reps.push({ value: embedded, totalBits: 32 });
+  return reps;
+}
+
+/** Every (base,bits,totalBits) spelling of one CIDR. */
+function cidrRepresentations(cidr) {
   const base = ipToBigInt(cidr.base);
-  const value = ipToBigInt(ip);
-  if (base === null || value === null) return false;
-  const totalBits = net.isIPv4(cidr.base) ? 32 : 128;
-  if ((totalBits === 32) !== Boolean(net.isIPv4(String(ip).replace(/^\[|\]$/g, '')))) return false;
-  if (cidr.bits === 0) return true;
-  const shift = BigInt(totalBits - cidr.bits);
-  return (base >> shift) === (value >> shift);
+  if (base === null) return [];
+  const totalBits = net.isIPv4(String(cidr.base).replace(/^\[|\]$/g, '')) ? 32 : 128;
+  const reps = [{ base, bits: cidr.bits, totalBits }];
+  // A translated-form CIDR at /96 or longer is an IPv4 CIDR in disguise
+  // (::ffff:93.184.216.0/120 == 93.184.216.0/24) — spell it that way too,
+  // so it meets NAT64/mapped targets on their embedded v4 value.
+  if (totalBits === 128 && cidr.bits >= 96 && V4_TRANSLATION_TOP96.includes(base >> 32n)) {
+    reps.push({ base: base & 0xffffffffn, bits: cidr.bits - 96, totalBits: 32 });
+  }
+  return reps;
+}
+
+export function cidrContains(cidr, ip, opts = {}) {
+  const ipReps = ipRepresentations(ip, opts);
+  if (!ipReps.length) return false;
+  return cidrRepresentations(cidr).some(({ base, bits, totalBits }) => {
+    if (bits < 0 || bits > totalBits) return false;
+    return ipReps.some((rep) => {
+      if (rep.totalBits !== totalBits) return false;
+      if (bits === 0) return true;
+      const shift = BigInt(totalBits - bits);
+      return (base >> shift) === (rep.value >> shift);
+    });
+  });
 }
 
 function hostMatches(assetRef, targetHost) {
+  const target = canonicalIpHost(targetHost);
   if (assetRef.wildcard) {
     // Subdomains only — a wildcard never authorises its own apex.
-    return targetHost !== assetRef.host && targetHost.endsWith(`.${assetRef.host}`);
+    return target !== assetRef.host && target.endsWith(`.${assetRef.host}`);
   }
-  return targetHost === assetRef.host;
+  return target === canonicalIpHost(assetRef.host);
 }
 
 /**
@@ -261,32 +413,50 @@ export function matchesDenyRef(rule, { url = null, host = null, method = null } 
   if (!identifier) return false;
   const targetRaw = url ?? host ?? '';
   const t = parseScopeRef(targetRaw);
-  if (!t || t.cidr) {
-    // Unparseable target: deny only on an exact host-string hit.
-    return Boolean(host) && normalizeHost(host) === normalizeHost(identifier.replace(/^\*\./, ''));
-  }
   const a = parseScopeRef(identifier);
-  if (!a) return false;
-  if (a.cidr) {
-    if (!(t.host && net.isIP(t.host) && cidrContains(a.cidr, t.host))) return false;
-  } else {
-    if (!t.host) return false;
-    const base = a.host;
-    if (!(t.host === base || t.host.endsWith(`.${base}`))) return false;
+  // A trick-laden target (percent-encoded host, `..;` segment, userinfo)
+  // fails the strict parse, but the deny side must still see it: extract
+  // host/path leniently the way a URL parser would, so the deny cannot be
+  // dodged by making the target unparseable. rawPath stays null when no
+  // path could be extracted at all (unknown path = cannot prove the
+  // request sits outside a path-scoped deny, so the deny stands).
+  let targetHost = t && !t.cidr ? t.host : null;
+  let rawPath = null;
+  try {
+    const s = String(targetRaw);
+    const parsed = new URL(s.includes('://') ? s : `https://${s.replace(/^\/\//, '')}`);
+    if (!targetHost) targetHost = normalizeHost(parsed.hostname) || null;
+    rawPath = parsed.pathname;
+  } catch {
+    rawPath = t && !t.cidr ? '/' : null;
   }
-  const rulePath = rule.pathPrefix ? canonicalPathDeep(rule.pathPrefix) : a.path;
-  if (rulePath && rulePath !== '/') {
-    // Target path deep-decoded; a bare-host target has no path, so a
-    // path-scoped deny does not veto host-level tools.
-    const rawPath = (() => {
-      try {
-        const s = String(targetRaw);
-        return new URL(s.includes('://') ? s : `https://${s}`).pathname;
-      } catch {
-        return '/';
-      }
-    })();
-    if (!pathWithin(rulePath, canonicalPathDeep(rawPath))) return false;
+  if (!targetHost && host) targetHost = normalizeHost(host) || null;
+  if (!targetHost) return false;
+  // Deny compares addresses, not spellings, and sees through 6to4 too:
+  // a v4 deny must catch ::ffff:/NAT64/2002: forms of the same address,
+  // and a deny written in one of those forms must catch the plain v4.
+  const targetCanon = canonicalIpHost(targetHost, { relayForms: true });
+  if (!a) {
+    // Unparseable deny identifier: exact host-string hit, or the same
+    // IP address in another spelling.
+    const bare = identifier.replace(/^\*\./, '');
+    if (net.isIP(bare.replace(/^\[|\]$/g, ''))) {
+      return targetCanon === canonicalIpHost(bare, { relayForms: true });
+    }
+    return targetHost === normalizeHost(bare);
+  }
+  if (a.cidr) {
+    if (!(net.isIP(targetHost) && cidrContains(a.cidr, targetHost, { relayForms: true }))) return false;
+  } else {
+    const ruleCanon = canonicalIpHost(a.host, { relayForms: true });
+    if (!(targetCanon === ruleCanon || targetCanon.endsWith(`.${ruleCanon}`))) return false;
+  }
+  const rulePath = canonicalPathDeep(rule.pathPrefix ?? a.path ?? '/');
+  if (rulePath !== '/') {
+    // Target path deep-decoded + dot-segment resolved; a bare-host
+    // target has path '/', so a path-scoped deny does not veto
+    // host-level tools.
+    if (rawPath !== null && !pathWithin(rulePath, canonicalPathDeep(rawPath))) return false;
   }
   if (Array.isArray(rule.methods) && rule.methods.length && method) {
     if (!rule.methods.map((m) => String(m).toUpperCase()).includes(String(method).toUpperCase())) return false;

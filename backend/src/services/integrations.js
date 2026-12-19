@@ -30,6 +30,7 @@ import { userData, getStore, wipeUserStorage } from '../storage/userData.js';
 import { enqueueJob } from './jobs.js';
 import { signedUrl } from '../lib/crypto.js';
 import { logger } from '../lib/logger.js';
+import { readBoundedJson } from '../lib/boundedBody.js';
 
 // ---------------------------------------------------------------------------
 // Connectors
@@ -54,7 +55,7 @@ const CONNECTOR_DEFS = [
   { id: 'facebook', name: 'Facebook', category: 'Social', kind: 'oauth', availability: 'coming_soon', description: 'Post disclosed findings to your Page.' },
 ];
 
-const OAUTH = {
+const OAUTH = Object.assign(Object.create(null), {
   github: {
     authorize: 'https://github.com/login/oauth/authorize',
     token: 'https://github.com/login/oauth/access_token',
@@ -97,7 +98,7 @@ const OAUTH = {
     secret: () => config.NOTION_CLIENT_SECRET,
     scopes: [],
   },
-};
+});
 
 export async function listConnectors(userId) {
   const tokens = await ConnectorToken.find({ userId }).lean();
@@ -146,19 +147,64 @@ export async function connectConnector(userId, connectorId, { redirectUri }) {
   return { authUrl: url.toString() };
 }
 
-export async function handleOAuthCallback(connectorId, { code, state }) {
+/** Test hook */
+let oauthFetchImpl = (...args) => fetch(...args);
+export function setOAuthFetch(fn) {
+  oauthFetchImpl = fn ?? ((...args) => fetch(...args));
+}
+
+// The callback is a public route and the token endpoint is a third party:
+// a slow or misbehaving provider must never hang the request or OOM the
+// 1 GB VM with an unbounded body. Real token replies are a few KB.
+const OAUTH_TOKEN_TIMEOUT_MS = 15_000;
+const OAUTH_TOKEN_MAX_BYTES = 64 * 1024;
+
+// Shared bounded reader: declared-oversize and over-cap bodies are
+// cancelled unread, never buffered whole on the 1 GB VM.
+const readOAuthTokenReply = (res) => readBoundedJson(res, OAUTH_TOKEN_MAX_BYTES);
+
+const boundedToken = (v) => (typeof v === 'string' && v.length >= 1 && v.length <= 8192 ? v : null);
+
+export async function handleOAuthCallback(connectorId, { code, state } = {}) {
+  // Public route, query-string input: Express's parser turns
+  // ?state[$gt]= into an object, and an operator object in the lookup
+  // below would match (and delete) a saved state the caller never knew.
+  // Only plain bounded strings may reach the DB; junk fails without
+  // touching (or burning) any saved state.
+  const idOk = typeof connectorId === 'string' && /^[a-z_]+$/.test(connectorId);
+  const back = (base, params) => {
+    try {
+      const url = new URL(base, 'http://localhost');
+      for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+      return base.startsWith('/') ? `${url.pathname}${url.search}` : url.toString();
+    } catch { return '/?status=error'; }
+  };
+  const fail = (saved) => back(saved?.redirectUri ?? '/', { connector: idOk ? connectorId : 'unknown', status: 'error' });
+  const codeOk = typeof code === 'string' && code.length >= 1 && code.length <= 2048;
+  const stateOk = typeof state === 'string' && state.length >= 1 && state.length <= 200;
+  if (!idOk || !codeOk || !stateOk) return fail(null);
   const saved = await OAuthState.findOneAndDelete({ state, connectorId, expiresAt: { $gt: new Date() } });
-  const fail = (id) => `${saved?.redirectUri ?? '/'}?connector=${connectorId}&status=error`;
-  if (!saved || !code) return fail(connectorId);
+  if (!saved) return fail(null);
   const provider = OAUTH[connectorId];
-  const res = await fetch(provider.token, {
+  if (!provider) return fail(saved);
+  const res = await oauthFetchImpl(provider.token, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ client_id: provider.clientId(), client_secret: provider.secret(), code, redirect_uri: `${config.PUBLIC_API_URL}/connectors/${connectorId}/callback`, grant_type: 'authorization_code' }),
+    signal: AbortSignal.timeout(OAUTH_TOKEN_TIMEOUT_MS),
   }).catch(() => null);
-  const data = await res?.json().catch(() => null);
-  const token = data?.access_token;
-  if (!token) return fail(connectorId);
+  const data = await readOAuthTokenReply(res).catch(() => null);
+  const token = boundedToken(data?.access_token);
+  if (!token) return fail(saved);
+  // Provider fields land in the DB: keep only sane shapes (a huge or
+  // non-string token/account, or a NaN/absurd expiry, is a broken or
+  // hostile reply, not something to store).
+  const refreshToken = boundedToken(data.refresh_token);
+  const account = typeof data.account === 'string' ? data.account.slice(0, 200) : null;
+  const expiresIn = Number(data.expires_in);
+  const tokenExpiresAt = Number.isFinite(expiresIn) && expiresIn > 0 && expiresIn <= 10 * 365 * 24 * 3600
+    ? new Date(Date.now() + expiresIn * 1000)
+    : null;
   // Never store directly from the public callback (login CSRF: a consent
   // link started by an attacker would land the victim's token in the
   // attacker's account). Park it pending; the initiating user confirms
@@ -166,12 +212,12 @@ export async function handleOAuthCallback(connectorId, { code, state }) {
   const pendingId = randomToken(24);
   await OAuthPending.create({
     pendingId, userId: saved.userId, connectorId,
-    ...encryptJson({ accessToken: token, refreshToken: data.refresh_token ?? null }),
-    account: data?.account ?? null,
-    tokenExpiresAt: data.expires_in ? new Date(Date.now() + data.expires_in * 1000) : null,
+    ...encryptJson({ accessToken: token, refreshToken }),
+    account,
+    tokenExpiresAt,
     pendingExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
   });
-  return `${saved.redirectUri}?connector=${connectorId}&status=pending&pending=${pendingId}`;
+  return back(saved.redirectUri, { connector: connectorId, status: 'pending', pending: pendingId });
 }
 
 export async function confirmConnector(userId, connectorId, { pending }) {
@@ -202,9 +248,38 @@ export { gatewayConfigured, getWallet, createTopup, getTopup, submitPayment, lis
 // Data controls
 // ---------------------------------------------------------------------------
 
-export async function requestExport(userId) {
-  const job = await enqueueJob(userId, { kind: 'export', title: 'Data export', payload: {} });
-  return { exportId: String(job._id), status: 'pending', downloadUrl: null };
+// One export at a time per user. An export reads every collection and
+// writes a full-data JSON bundle, so a repeat click (or a scripted burst)
+// must not enqueue a fresh bundle per request on the 1 GB VM. While an
+// export is queued/running, repeat requests return that same job and the
+// frontend's poll picks it up seamlessly. A queued job older than the
+// stale window is treated as stuck (worker down past any lease) and does
+// not block exports forever. The per-user promise chain closes the
+// check-then-enqueue race for parallel requests in this process (the API
+// is the only enqueue path; worst case across processes is one duplicate,
+// same as before).
+const EXPORT_STALE_MS = 30 * 60_000;
+const exportChains = new Map();
+
+export function requestExport(userId) {
+  const key = String(userId);
+  const run = async () => {
+    const inFlight = await Job.findOne({
+      userId,
+      kind: 'export',
+      status: { $in: ['queued', 'running'] },
+      createdAt: { $gt: new Date(Date.now() - EXPORT_STALE_MS) },
+    }).sort({ createdAt: -1 }).lean();
+    if (inFlight) return { exportId: String(inFlight._id), status: 'pending', downloadUrl: null };
+    const job = await enqueueJob(userId, { kind: 'export', title: 'Data export', payload: {} });
+    return { exportId: String(job._id), status: 'pending', downloadUrl: null };
+  };
+  const chained = (exportChains.get(key) ?? Promise.resolve()).then(run, run);
+  exportChains.set(key, chained);
+  chained.finally(() => {
+    if (exportChains.get(key) === chained) exportChains.delete(key);
+  }).catch(() => {});
+  return chained;
 }
 
 export async function getExport(userId, exportId) {
@@ -267,15 +342,31 @@ export async function importMemory(userId, buffer) {
   } catch {
     throw errors.validation('That file is not valid JSON', { field: 'file' });
   }
-  const items = Array.isArray(data) ? data : data.memories ?? data.items ?? [];
+  // Only an array, or an object carrying one, is a memory file. JSON null
+  // used to crash on data.memories (500), and a bare number/string
+  // silently imported zero — both must be an honest validation error.
+  const items = Array.isArray(data)
+    ? data
+    : data && typeof data === 'object'
+      ? data.memories ?? data.items
+      : undefined;
   if (!Array.isArray(items)) throw errors.validation('Expected a JSON array of memories', { field: 'file' });
   const { embedLocal } = await import('./memory.js');
   let imported = 0;
   const now = new Date().toISOString();
   for (const item of items.slice(0, 500)) {
-    const content = typeof item === 'string' ? item : item.content;
-    if (!content || typeof content !== 'string') continue;
-    await userData(userId).memories.insert({ id: id('mem'), content: content.slice(0, 2000), source: item.source ?? 'import', confidence: 0.5, embedding: embedLocal(content), createdAt: now, updatedAt: now });
+    const raw = typeof item === 'string' ? item : item && typeof item === 'object' ? item.content : null;
+    if (typeof raw !== 'string') continue;
+    // Cap before embedding so the vector matches the stored text (and a
+    // multi-MB single item is never tokenised whole).
+    const content = raw.slice(0, 2000);
+    if (!content.trim()) continue;
+    // Source is rendered back in the UI; only a short plain string may be
+    // stored, never a raw object from the file.
+    const source = item && typeof item === 'object' && typeof item.source === 'string' && item.source.trim()
+      ? item.source.trim().slice(0, 40)
+      : 'import';
+    await userData(userId).memories.insert({ id: id('mem'), content, source, confidence: 0.5, embedding: embedLocal(content), createdAt: now, updatedAt: now });
     imported += 1;
   }
   return { imported };

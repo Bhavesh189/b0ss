@@ -29,9 +29,19 @@ import { readEvents } from '../storage/eventLog.js';
 export const REPLY_STEP = 'Writing the reply';
 export const MAX_STEPS = 200;
 
+const MAX_STEP_TEXT = 300;
+const MAX_STEP_TAG = 64;
+const tag = (value) => (typeof value === 'string' && value ? value.slice(0, MAX_STEP_TAG) : null);
+
 /** Folds raw hunt events into step cards, oldest first. */
 export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
+  const limit = Number.isFinite(max) && max >= 0 ? Math.floor(max) : MAX_STEPS;
   const steps = [];
+  // Dedupe by text through a map + tombstones: scanning and splicing the
+  // whole list per new label made a long hunt (tens of thousands of
+  // status events in the log) block the event loop for seconds.
+  const byText = new Map();
+  const removed = new Set();
   let turn = 0;
   let open = null; // the active step of the current turn
   let wroteReply = false;
@@ -52,19 +62,28 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
     }
     if (open && open.text === text) return;
     if (open && open.action === 'queue' && action === 'queue') {
-      open.text = text; // the line moved: same card, new position
+      // the line moved: same card, new position — and if that text was an
+      // earlier finished card, it is still one card, never two
+      if (byText.get(open.text) === open) byText.delete(open.text);
+      const earlier = byText.get(text);
+      if (earlier && earlier !== open) removed.add(earlier);
+      open.text = text;
       open.queue = queue;
+      byText.set(text, open);
       return;
     }
     settle('done', event.at);
     // a repeat of an earlier finished / stopped / failed step: one card, moved to the end
-    for (let i = steps.length - 1; i >= 0; i -= 1) if (steps[i].text === text && steps[i].status !== 'active') steps.splice(i, 1);
-    open = { id: `s${event.seq}`, seq: event.seq, turn, text, state: state ?? 'thinking', action: action ?? null, status: 'active', startedAt: event.at ?? null, endedAt: null, ...(queue ? { queue } : {}) };
+    const earlier = byText.get(text);
+    if (earlier) removed.add(earlier);
+    open = { id: `s${event.seq}`, seq: event.seq, turn, text, state: tag(state) ?? 'thinking', action: tag(action), status: 'active', startedAt: event.at ?? null, endedAt: null, ...(queue ? { queue } : {}) };
     steps.push(open);
+    byText.set(text, open);
   };
 
-  for (const event of events) {
-    const data = event.data ?? {};
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== 'object') continue; // torn/junk log line
+    const data = event.data && typeof event.data === 'object' ? event.data : {};
     switch (event.type) {
       case 'user_message':
         if (data.folded && !turnEnded) break;
@@ -74,8 +93,8 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
         wroteReply = false;
         break;
       case 'status': {
-        const text = typeof data.label === 'string' ? data.label.replace(/\s+/g, ' ').trim() : '';
-        if (!text || !data.state || data.state === 'idle') break;
+        const text = typeof data.label === 'string' ? data.label.replace(/\s+/g, ' ').trim().slice(0, MAX_STEP_TEXT) : '';
+        if (!text || typeof data.state !== 'string' || !data.state || data.state === 'idle') break;
         start(event, text, data.state, data.action, data.action === 'queue' ? data.queue ?? null : null);
         break;
       }
@@ -99,7 +118,8 @@ export function stepsFromEvents(events, { max = MAX_STEPS } = {}) {
     }
   }
 
-  return { items: steps.length > max ? steps.slice(-max) : steps, running: !turnEnded && turn > 0 };
+  const live = removed.size ? steps.filter((s) => !removed.has(s)) : steps;
+  return { items: limit === 0 ? [] : live.length > limit ? live.slice(-limit) : live, running: !turnEnded && turn > 0 };
 }
 
 /** Steps of one hunt (caller checks the hunt belongs to the user). */

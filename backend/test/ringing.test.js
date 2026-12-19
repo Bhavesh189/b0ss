@@ -30,7 +30,7 @@ test('setup: a recharged user with a hunt', async () => {
 test('ringing now: live event to every tab, listed, then answered once; the call speaks the update first', async () => {
   const pushed = [];
   R.setPushSender(async (sub, payload) => pushed.push(payload));
-  await request.post('/v1/push/subscribe').set(auth(paid.token)).send({ endpoint: 'https://push.example.com/abc', keys: { p256dh: 'p', auth: 'a' } });
+  await request.post('/v1/push/subscribe').set(auth(paid.token)).send({ endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: 'p', auth: 'a' } });
   // no VAPID keys in tests: subscribing is refused, so push fan-out is checked via the hook only
   const result = await R.requestCall(paid.user.id, { chatId, reason: 'Found an IDOR', update: 'I found an IDOR on the invoices API.', when: 'now' });
   assert.equal(result.delivered, 'ringing');
@@ -198,8 +198,8 @@ test('isolation: another user cannot see, answer or decline the ring', async () 
 });
 
 test('push fan-out: subscribed browsers get the ring; gone subscriptions are dropped', async () => {
-  await R.PushSubscription.create({ userId: paid.user.id, endpoint: 'https://push.example.com/one', keys: { p256dh: 'p', auth: 'a' } });
-  await R.PushSubscription.create({ userId: paid.user.id, endpoint: 'https://push.example.com/gone', keys: { p256dh: 'p', auth: 'a' } });
+  await R.PushSubscription.create({ userId: paid.user.id, endpoint: 'https://fcm.googleapis.com/fcm/send/one', keys: { p256dh: 'p', auth: 'a' } });
+  await R.PushSubscription.create({ userId: paid.user.id, endpoint: 'https://fcm.googleapis.com/fcm/send/gone', keys: { p256dh: 'p', auth: 'a' } });
   const got = [];
   R.setPushSender(async (sub, payload) => {
     if (sub.endpoint.endsWith('/gone')) throw Object.assign(new Error('gone'), { statusCode: 410 });
@@ -211,7 +211,7 @@ test('push fan-out: subscribed browsers get the ring; gone subscriptions are dro
   assert.equal(got[0].type, 'call');
   assert.equal(got[0].id, a.ring.id);
   assert.equal(got[0].reason, 'Push test');
-  assert.equal(await R.PushSubscription.countDocuments({ endpoint: 'https://push.example.com/gone' }), 0);
+  assert.equal(await R.PushSubscription.countDocuments({ endpoint: 'https://fcm.googleapis.com/fcm/send/gone' }), 0);
   await R.declineRing(paid.user.id, a.ring.id);
 });
 

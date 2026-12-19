@@ -10,15 +10,17 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { errors } from '../lib/errors.js';
 import { id, signedUrl, verifySignedPath } from '../lib/crypto.js';
-import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { pageArray, newestFirst, parseLimit, isoOrNull, cursorDateKey } from '../lib/pagination.js';
 import { userData, getStore } from '../storage/userData.js';
 import { resolveWorkspacePath, assertQuota, workspaceRoot } from '../storage/workspace.js';
 
 const DOWNLOAD_TTL_SECONDS = 60 * 60; // links in a page stay valid for an hour
 
+const strOf = (v) => (typeof v === 'string' ? v : '');
+
 export function kindFromMime(mime = '', name = '') {
-  const m = mime.toLowerCase();
-  const ext = path.extname(name).toLowerCase();
+  const m = strOf(mime).toLowerCase();
+  const ext = path.extname(strOf(name)).toLowerCase();
   if (m === 'application/pdf' || ext === '.pdf') return 'pdf';
   if (m.startsWith('image/')) return 'image';
   if (m.startsWith('video/')) return 'video';
@@ -36,30 +38,34 @@ export function cleanFileName(name) {
 }
 
 export function toFile(userId, meta) {
+  // Junk fields in a valid-id row read as empty/zero, never crash the
+  // list or reach the client as objects (see memory.js textOf).
+  const name = strOf(meta.name);
+  const kind = strOf(meta.kind) || 'other';
   return {
     id: meta.id,
-    name: meta.name,
-    kind: meta.kind,
-    mimeType: meta.mimeType,
-    size: meta.size,
+    name,
+    kind,
+    mimeType: strOf(meta.mimeType),
+    size: Number.isFinite(meta.size) && meta.size >= 0 ? meta.size : 0,
     url: signedUrl(`/files/${meta.id}/download/${userId}`, DOWNLOAD_TTL_SECONDS),
-    source: meta.source ?? 'upload',
-    category: meta.category ?? categoryOf(meta.workspacePath ?? '', meta.name, meta.kind),
-    chatId: meta.chatId ?? null,
+    source: typeof meta.source === 'string' ? meta.source : 'upload',
+    category: typeof meta.category === 'string' && meta.category ? meta.category : categoryOf(strOf(meta.workspacePath), name, kind),
+    chatId: typeof meta.chatId === 'string' ? meta.chatId : null,
     previewable: isPreviewable(meta),
     // Cycle 21: report language state rides on the canonical report's
     // metadata (legacy reports have none -> English). Summary only;
     // full status/translations come from the report-language endpoint.
-    ...(meta.reportLanguage ? {
+    ...(meta.reportLanguage && typeof meta.reportLanguage === 'object' ? {
       reportLanguage: {
-        active: meta.reportLanguage.active ?? 'en',
-        canonicalPath: meta.reportLanguage.canonicalPath ?? meta.workspacePath,
+        active: typeof meta.reportLanguage.active === 'string' ? meta.reportLanguage.active : 'en',
+        canonicalPath: typeof meta.reportLanguage.canonicalPath === 'string' ? meta.reportLanguage.canonicalPath : strOf(meta.workspacePath) || null,
         stale: Object.values(meta.reportLanguage.translations ?? {})
-          .some((t) => t.code === meta.reportLanguage.active && t.stale),
+          .some((t) => t && typeof t === 'object' && t.code === meta.reportLanguage.active && t.stale),
       },
     } : {}),
-    createdAt: meta.createdAt ?? meta.updatedAt,
-    updatedAt: meta.updatedAt,
+    createdAt: isoOrNull(meta.createdAt) ?? isoOrNull(meta.updatedAt),
+    updatedAt: isoOrNull(meta.updatedAt),
   };
 }
 
@@ -76,22 +82,23 @@ export function categoryOf(relPath = '', name = '', kind = '') {
 
 const TEXT_PREVIEW = /^(text\/|application\/json)/;
 export function isPreviewable(meta) {
-  return meta.kind === 'image' || meta.kind === 'video' || meta.kind === 'pdf' || TEXT_PREVIEW.test(meta.mimeType ?? '') || /\.(md|txt|log|json|csv)$/i.test(meta.name ?? '');
+  return meta.kind === 'image' || meta.kind === 'video' || meta.kind === 'pdf' || TEXT_PREVIEW.test(strOf(meta.mimeType)) || /\.(md|txt|log|json|csv)$/i.test(strOf(meta.name));
 }
 
 export async function listFiles(userId, { q, cursor, limit, chatId, category }) {
   let items = await userData(userId).files.all();
   if (q) {
     const needle = String(q).toLowerCase();
-    items = items.filter((f) => f.name.toLowerCase().includes(needle) || (f.category ?? '').includes(needle));
+    items = items.filter((f) => strOf(f.name).toLowerCase().includes(needle) || strOf(f.category).toLowerCase().includes(needle));
   }
   if (chatId) items = items.filter((f) => f.chatId === chatId);
-  if (category) items = items.filter((f) => (f.category ?? categoryOf(f.workspacePath, f.name, f.kind)) === category);
-  items.sort((a, b) => newestFirst(`${a.updatedAt}|${a.id}`, `${b.updatedAt}|${b.id}`));
+  if (category) items = items.filter((f) => (typeof f.category === 'string' && f.category ? f.category : categoryOf(strOf(f.workspacePath), strOf(f.name), strOf(f.kind))) === category);
+  const key = (f) => cursorDateKey(f.updatedAt, f.id);
+  items.sort((a, b) => newestFirst(key(a), key(b)));
   const page = pageArray(items, {
     cursor,
     limit: parseLimit(limit),
-    keyOf: (f) => `${f.updatedAt}|${f.id}`,
+    keyOf: key,
     compare: newestFirst,
   });
   return { items: page.items.map((f) => toFile(userId, f)), nextCursor: page.nextCursor };

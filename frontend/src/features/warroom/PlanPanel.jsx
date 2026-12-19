@@ -13,7 +13,9 @@ import { pollWhenVisible } from '../../utils/polling';
 import {
   controlAvailability, spendRoleRows, verdictRows, formatTokens,
   browseRows, frontierRows, authzRows, logicRows, findingsRows,
-  governorRows, contextCostRows, optionsRows,
+  governorRows, contextCostRows, optionsRows, planHead, queueRows,
+  activeRows, workerSummary, ladderRows, budgetRows, completionRows,
+  reportLanguageName,
 } from './planPanel';
 
 /*
@@ -28,8 +30,11 @@ export default function PlanPanel({ nodes = [] }) {
   const chats = useChats();
   const toast = useToast();
   const huntIds = useMemo(() => {
-    const touched = [...new Set(nodes.map((n) => n.chatId).filter(Boolean))];
-    const rest = (chats.items ?? []).map((c) => c.id).filter((id) => !touched.includes(id));
+    const nodeList = Array.isArray(nodes) ? nodes : [];
+    const chatList = Array.isArray(chats.items) ? chats.items : [];
+    const touched = [...new Set(nodeList.map((n) => n?.chatId).filter((id) => typeof id === 'string' && id))];
+    const rest = chatList.map((c) => c?.id)
+      .filter((id) => typeof id === 'string' && id && !touched.includes(id));
     return [...touched, ...rest];
   }, [nodes, chats.items]);
   const [chatId, setChatId] = useState(null);
@@ -51,7 +56,8 @@ export default function PlanPanel({ nodes = [] }) {
   // report artefact; polling it would mutate on a read).
   const [langStatus, setLangStatus] = useState(null);
   const [avatarState, setAvatarState] = useState(undefined); // undefined=loading, null=unknown
-  const reportPath = status?.depth?.reportPath ?? null;
+  const reportPath = typeof status?.depth?.reportPath === 'string'
+    ? status.depth.reportPath : null;
   useEffect(() => {
     let live = true;
     setLangStatus(null);
@@ -71,13 +77,25 @@ export default function PlanPanel({ nodes = [] }) {
   }, []);
 
   useEffect(() => {
-    setBudgetCap(status?.options?.budgetCapTokens ? String(status.options.budgetCapTokens) : '');
-    setWorkerCap(status?.options?.workerCap ? String(status.options.workerCap) : '');
+    const capText = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? String(v) : '');
+    setBudgetCap(capText(status?.options?.budgetCapTokens));
+    setWorkerCap(capText(status?.options?.workerCap));
   }, [status?.options?.budgetCapTokens, status?.options?.workerCap]);
 
   if (!huntIds.length) return <p className="warroom-muted">{t('warRoom.noHunts')}</p>;
-  const titleOf = (id) => (chats.items ?? []).find((c) => c.id === id)?.title || t('library.unknownHunt');
+  const titleOf = (id) => {
+    const title = (Array.isArray(chats.items) ? chats.items : [])
+      .find((c) => c?.id === id)?.title;
+    return typeof title === 'string' && title ? title : t('library.unknownHunt');
+  };
   const controls = controlAvailability(status);
+  const head = planHead(status);
+  const queue = queueRows(status);
+  const activeIntents = activeRows(status);
+  const workers = workerSummary(status);
+  const ladder = ladderRows(status);
+  const budget = budgetRows(status);
+  const completion = completionRows(status);
 
   const act = async (name, fn) => {
     setBusy(name);
@@ -119,12 +137,12 @@ export default function PlanPanel({ nodes = [] }) {
         <>
           <div className="warroom-plan__head card">
             <div>
-              <strong>{status.chat?.label ?? ''}</strong>
+              <strong>{head.label}</strong>
               <p className="warroom-muted">
-                {t('warRoom.plan.epoch', { epoch: status.epoch ?? 0, tick: status.tick ?? 0 })}
-                {' · '}{status.running ? t('warRoom.plan.running') : t('warRoom.plan.idle')}
-                {status.outcome ? ` · ${t('warRoom.plan.outcome', { outcome: status.outcome })}` : ''}
-                {status.control?.state ? ` · ${status.control.state}` : ''}
+                {t('warRoom.plan.epoch', { epoch: head.epoch, tick: head.tick })}
+                {' · '}{head.running ? t('warRoom.plan.running') : t('warRoom.plan.idle')}
+                {head.outcome ? ` · ${t('warRoom.plan.outcome', { outcome: head.outcome })}` : ''}
+                {head.controlState ? ` · ${head.controlState}` : ''}
               </p>
             </div>
             <div className="warroom-plan__controls">
@@ -158,11 +176,11 @@ export default function PlanPanel({ nodes = [] }) {
 
           <div className="warroom-plan__grid">
             <section className="card warroom-plan__card">
-              <h2>{t('warRoom.plan.queue')} · {t('warRoom.plan.queuedCount', { count: status.queueCount ?? 0 })}</h2>
-              {status.queue?.length ? (
+              <h2>{t('warRoom.plan.queue')} · {t('warRoom.plan.queuedCount', { count: head.queueCount })}</h2>
+              {queue.length ? (
                 <ul className="warroom-plan__list">
-                  {status.queue.map((intent) => (
-                    <li key={intent.id}>
+                  {queue.map((intent) => (
+                    <li key={intent.key}>
                       <span className="warroom-plan__kind">{intent.kind}</span>
                       <span>{intent.title}</span>
                       <span className="warroom-muted">{intent.status} · {intent.attempts}/{intent.maxAttempts}</span>
@@ -170,12 +188,12 @@ export default function PlanPanel({ nodes = [] }) {
                   ))}
                 </ul>
               ) : <p className="warroom-muted">{t('warRoom.plan.noQueue')}</p>}
-              {status.active?.length > 0 && (
+              {activeIntents.length > 0 && (
                 <>
                   <h3>{t('warRoom.plan.active')}</h3>
                   <ul className="warroom-plan__list">
-                    {status.active.map((intent) => (
-                      <li key={intent.id}>
+                    {activeIntents.map((intent) => (
+                      <li key={intent.key}>
                         <span className="warroom-plan__kind">{intent.kind}</span>
                         <span>{intent.title}</span>
                         <span className="warroom-muted">{intent.status}</span>
@@ -189,12 +207,12 @@ export default function PlanPanel({ nodes = [] }) {
             <section className="card warroom-plan__card">
               <h2>{t('warRoom.plan.workers')}</h2>
               <p className="warroom-muted">
-                {t('warRoom.plan.workersActive', { count: status.workers?.active ?? 0, retired: status.workers?.retired ?? 0 })}
+                {t('warRoom.plan.workersActive', { count: workers.active, retired: workers.retired })}
               </p>
-              {status.workers?.workers?.length ? (
+              {workers.workers.length ? (
                 <ul className="warroom-plan__list">
-                  {status.workers.workers.map((worker) => (
-                    <li key={worker.id}>
+                  {workers.workers.map((worker) => (
+                    <li key={worker.key}>
                       <span className="warroom-plan__kind">{worker.family}</span>
                       <span>{worker.lane} · gen {worker.generation} · {worker.status}</span>
                       <span className="warroom-muted">{formatTokens(worker.tokensUsed)}/{formatTokens(worker.tokenSlice)}</span>
@@ -215,13 +233,13 @@ export default function PlanPanel({ nodes = [] }) {
             <section className="card warroom-plan__card">
               <h2>{t('warRoom.plan.stallLadder')}</h2>
               <ol className="warroom-plan__ladder">
-                {(status.stallLadder?.ladder ?? []).map((rung) => (
-                  <li key={rung.action} className={rung.current ? 'is-current' : ''}>{rung.action}</li>
+                {ladder.rungs.map((rung) => (
+                  <li key={rung.key} className={rung.current ? 'is-current' : ''}>{rung.action}</li>
                 ))}
               </ol>
-              {(status.stallLadder?.recent ?? []).slice(0, 5).map((stall, i) => (
-                <p key={`${stall.at}-${i}`} className="warroom-muted">
-                  {stall.kind} → {stall.recovery ?? '—'}
+              {ladder.recent.map((stall) => (
+                <p key={stall.key} className="warroom-muted">
+                  {stall.kind} → {stall.recovery || '—'}
                 </p>
               ))}
             </section>
@@ -229,9 +247,9 @@ export default function PlanPanel({ nodes = [] }) {
             <section className="card warroom-plan__card">
               <h2>{t('warRoom.plan.budget')}</h2>
               <ul className="warroom-plan__list">
-                {Object.entries(status.budget?.reservations ?? {}).map(([role, r]) => (
-                  <li key={role}>
-                    <span>{role} ({r.sharePct}%)</span>
+                {budget.reservations.map((r) => (
+                  <li key={r.role}>
+                    <span>{r.role} ({r.sharePct}%)</span>
                     <span className="warroom-muted">
                       {r.remainingTokens == null ? t('warRoom.plan.unlimited') : `${formatTokens(r.remainingTokens)} left`}
                       {' · '}{formatTokens(r.spentTokens)} spent
@@ -239,15 +257,15 @@ export default function PlanPanel({ nodes = [] }) {
                   </li>
                 ))}
               </ul>
-              {status.budget?.cap && (
+              {budget.cap && (
                 <p className="warroom-muted">
                   {t('warRoom.plan.capRemaining', {
-                    remaining: formatTokens(status.budget.cap.remainingTokens),
-                    cap: formatTokens(status.budget.cap.budgetCapTokens),
+                    remaining: formatTokens(budget.cap.remainingTokens),
+                    cap: formatTokens(budget.cap.budgetCapTokens),
                   })}
                 </p>
               )}
-              {status.budget?.low && <p className="warroom-muted">{t('warRoom.plan.low')}</p>}
+              {budget.low && <p className="warroom-muted">{t('warRoom.plan.low')}</p>}
               <h3>{t('warRoom.plan.spendByRole')}</h3>
               <ul className="warroom-plan__list">
                 {spendRoleRows(status).map((row) => (
@@ -262,8 +280,8 @@ export default function PlanPanel({ nodes = [] }) {
             <section className="card warroom-plan__card">
               <h2>{t('warRoom.plan.completion')}</h2>
               <ul className="warroom-plan__checklist">
-                {(status.completion?.items ?? []).map((item) => (
-                  <li key={item.code} className={item.ok === true ? 'is-ok' : item.ok === false ? 'is-blocked' : ''}>
+                {completion.map((item) => (
+                  <li key={item.key} className={item.ok === true ? 'is-ok' : item.ok === false ? 'is-blocked' : ''}>
                     <span aria-hidden="true">{item.ok === true ? '✓' : item.ok === false ? '✕' : '?'}</span>
                     <span>{item.label}{item.count ? ` (${item.count})` : ''}</span>
                   </li>
@@ -472,8 +490,8 @@ function DepthCards({ status, langStatus, avatarState, reportPath }) {
         <p className="warroom-muted">
           {!reportPath ? d('reportLanguageEmpty')
             : langStatus ? d('reportLanguageLine', {
-              name: langStatus.activeName ?? langStatus.activeLanguage ?? 'English',
-              stale: langStatus.stale ? d('reportStale') : '',
+              name: reportLanguageName(langStatus),
+              stale: langStatus?.stale ? d('reportStale') : '',
             }) : d('notRecorded')}
         </p>
         <h3>{d('avatar')}</h3>

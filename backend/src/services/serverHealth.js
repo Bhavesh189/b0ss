@@ -97,6 +97,7 @@ async function aiReachable() {
     const started = Date.now();
     try {
       const res = await fetch(`${base}/models`, { headers: { Authorization: `Bearer ${config.AI_API_KEY}` }, signal: AbortSignal.timeout(5000) });
+      await res.body?.cancel?.().catch(() => {}); // status-only probe; body never read
       value = { state: res.status < 500 ? 'reachable' : 'error', httpStatus: res.status, ms: Date.now() - started };
     } catch {
       value = { state: 'unreachable', ms: Date.now() - started };

@@ -4,11 +4,15 @@
   unauthorized, forbidden, not_found, validation, rate_limited, server, unknown.
 */
 export class ApiError extends Error {
-  constructor({ message, code = 'unknown', status = 0, details = null }) {
-    super(message || code);
+  constructor({ message, code = 'unknown', status = 0, details = null } = {}) {
+    // code/message are rendered and branched on all over the UI, so they
+    // are always plain strings here — a malformed error body (object
+    // message, numeric code) must not crash a screen that shows it.
+    const safeCode = typeof code === 'string' && code ? code : 'unknown';
+    super(typeof message === 'string' && message ? message : safeCode);
     this.name = 'ApiError';
-    this.code = code;
-    this.status = status;
+    this.code = safeCode;
+    this.status = Number.isFinite(status) ? status : 0;
     this.details = details;
   }
 
@@ -40,11 +44,12 @@ export async function errorFromResponse(response) {
   } catch {
     // Not JSON; fall back to the status code
   }
-  const payload = body?.error ?? body ?? {};
+  const raw = body?.error ?? body ?? {};
+  const payload = raw && typeof raw === 'object' ? raw : {};
   return new ApiError({
     status: response.status,
-    code: payload.code || codeForStatus(response.status),
-    message: payload.message || response.statusText,
+    code: typeof payload.code === 'string' && payload.code ? payload.code : codeForStatus(response.status),
+    message: typeof payload.message === 'string' && payload.message ? payload.message : response.statusText,
     details: payload.details ?? null,
   });
 }

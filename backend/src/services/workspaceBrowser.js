@@ -21,7 +21,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { errors } from '../lib/errors.js';
 import { signedUrl, verifySignedPath } from '../lib/crypto.js';
-import { encodeCursor, decodeCursor } from '../lib/pagination.js';
+import { encodeCursor, decodeCursor, parseBoundedLimit } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { resolveWorkspacePath, workspaceRoot } from '../storage/workspace.js';
 import { guessMime, kindFromMime, isPreviewable, cleanFileName } from './files.js';
@@ -98,7 +98,11 @@ export async function listWorkspace(userId, { path: rawPath, cursor, limit } = {
   const visible = entries.filter((e) => !isHiddenName(e.name) && (e.isDirectory() || e.isFile())); // symlinks/sockets dropped
   visible.sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
 
-  const size = Math.min(MAX_LIMIT, Math.max(1, Number(limit) || DEFAULT_LIMIT));
+  // Same plain-decimal bar as every other capped list: the route hands us
+  // the raw query string, and Number() would turn '2.5' into a fractional
+  // page size whose nextCursor offset the next page then rejects, '-5'
+  // into 1 and junk into the default — all silently.
+  const size = parseBoundedLimit(limit, { fallback: DEFAULT_LIMIT, max: MAX_LIMIT });
   const decoded = decodeCursor(cursor);
   if (decoded !== null && (typeof decoded !== 'object' || Array.isArray(decoded) || !Number.isSafeInteger(decoded.o) || decoded.o < 0)) {
     throw errors.validation('Invalid cursor', { field: 'cursor' });
@@ -202,8 +206,19 @@ export async function openWorkspaceContent(userId, rawPath, { limit } = {}) {
   const { full, st } = await statFile(userId, rel);
   const name = cleanFileName(path.basename(rel));
   const guessed = guessMime(name);
-  const cap = Math.min(MAX_CONTENT_BYTES, Number(limit) > 0 ? Number(limit) : MAX_CONTENT_BYTES);
-  if (!limit && st.size > MAX_CONTENT_BYTES) throw errors.fileTooLarge('This file is too large to preview. Download it instead.');
+  // Byte limit, plain decimal only (0 = zero bytes). Number() coercion
+  // turned limit=0 into "whole file" and '2.5' into a fractional end the
+  // route then streamed with a non-integer Content-Length.
+  let cap = MAX_CONTENT_BYTES;
+  if (limit !== undefined && limit !== null && limit !== '') {
+    const text = typeof limit === 'number' ? String(limit) : typeof limit === 'string' ? limit : '';
+    if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) {
+      throw errors.validation('limit must be a non-negative integer', { field: 'limit' });
+    }
+    cap = Math.min(MAX_CONTENT_BYTES, Number(text));
+  } else if (st.size > MAX_CONTENT_BYTES) {
+    throw errors.fileTooLarge('This file is too large to preview. Download it instead.');
+  }
   return {
     full,
     path: rel,

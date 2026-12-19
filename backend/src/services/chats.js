@@ -6,14 +6,18 @@
  */
 import { errors } from '../lib/errors.js';
 import { id } from '../lib/crypto.js';
-import { pageArray, newestFirst, oldestFirst, parseLimit, decodeIndexCursor, encodeCursor } from '../lib/pagination.js';
+import { pageArray, newestFirst, oldestFirst, parseLimit, decodeIndexCursor, encodeCursor, isoOrNull, cursorDateKey } from '../lib/pagination.js';
 import { userData, huntDir, getStore } from '../storage/userData.js';
 import { attachmentWithUrl } from './files.js';
 import { isPathAttachment, toPathAttachment } from './messageFiles.js';
 import { publishUserEvent } from './userEvents.js';
 
+const strCap = (v, cap) => (typeof v === 'string' ? v.slice(0, cap) : '');
+
 export function toChat(c) {
-  return { id: c.id, title: c.title ?? '', preview: c.preview ?? '', createdAt: c.createdAt, updatedAt: c.updatedAt };
+  // Junk title/preview (legacy/imported/torn row) read as empty, capped at
+  // the create/preview limits — never an object reaching React as a child.
+  return { id: c.id, title: strCap(c.title, 200), preview: strCap(c.preview, 120), createdAt: isoOrNull(c.createdAt), updatedAt: isoOrNull(c.updatedAt) };
 }
 
 /**
@@ -84,7 +88,9 @@ export function userTurnContent(m) {
 
 export async function listChats(userId, { cursor, limit }) {
   const items = await userData(userId).chats.all();
-  const key = (c) => `${c.updatedAt}|${c.id}`;
+  // Junk updatedAt falls back to a real createdAt; fully junk dates page
+  // last via the epoch sentinel instead of pinning the chat on top.
+  const key = (c) => cursorDateKey(isoOrNull(c.updatedAt) ?? c.createdAt, c.id);
   items.sort((a, b) => newestFirst(key(a), key(b)));
   const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: key, compare: newestFirst });
   return { items: page.items.map(toChat), nextCursor: page.nextCursor };

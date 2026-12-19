@@ -5,9 +5,10 @@
   throws ApiError('not_live'), which the UI shows as a calm "opens soon" note.
   Appearance settings are kept on this device so the shell still feels yours.
 */
-import { DEFAULT_PERMISSIONS, DEFAULT_SETTINGS } from '../config/app';
-import { CONNECTOR_CATALOG, PLATFORM_CATALOG } from './catalog';
-import { ApiError } from './http/errors';
+import { DEFAULT_PERMISSIONS, DEFAULT_SETTINGS } from '../config/app.js';
+import { CONNECTOR_CATALOG, PLATFORM_CATALOG } from './catalog.js';
+import { ApiError } from './http/errors.js';
+import { sanitizeSettings } from '../context/appearance.js';
 
 const SETTINGS_KEY = 'b0ss.localSettings';
 
@@ -19,7 +20,9 @@ const emptyList = async () => [];
 
 function readLocalSettings() {
   try {
-    return JSON.parse(localStorage.getItem(SETTINGS_KEY)) ?? {};
+    // Plain localStorage can hold anything (older build, hand edit):
+    // only known-good settings values ever come back out.
+    return sanitizeSettings(JSON.parse(localStorage.getItem(SETTINGS_KEY)));
   } catch {
     return {};
   }
@@ -77,7 +80,7 @@ export function createStandbyApi() {
     settings: {
       get: async () => ({ ...DEFAULT_SETTINGS, ...readLocalSettings() }),
       async update(changes) {
-        const next = { ...readLocalSettings(), ...changes };
+        const next = { ...readLocalSettings(), ...sanitizeSettings(changes) };
         try {
           localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
         } catch {

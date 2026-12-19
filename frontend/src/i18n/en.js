@@ -283,6 +283,7 @@ const en = {
     uploadFailed: 'Could not upload {name}.',
     today: 'Today',
     yesterday: 'Yesterday',
+    tomorrow: 'Tomorrow',
   },
   recharge: {
     freeTitle: 'Your free messages are used. Recharge to keep hunting.',

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { safeAvatarUrl } from '../utils/url';
 import './Avatar.css';
 
 /** First letter of the name ("Bhavesh Sharma" → "B"). */
@@ -21,8 +22,11 @@ function hueFor(name = '') {
  */
 export default function Avatar({ name, src, size = 32, className = '' }) {
   const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [src]);
-  const showPhoto = Boolean(src) && !failed;
+  // API-provided URL: only https / same-origin / loopback loads; junk
+  // or a plain-http tracker falls back to the letter circle.
+  const photo = safeAvatarUrl(src);
+  useEffect(() => setFailed(false), [photo]);
+  const showPhoto = Boolean(photo) && !failed;
 
   return (
     <span
@@ -31,7 +35,7 @@ export default function Avatar({ name, src, size = 32, className = '' }) {
       aria-hidden="true"
     >
       {showPhoto ? (
-        <img src={src} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" draggable="false" onError={() => setFailed(true)} />
+        <img src={photo} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" draggable="false" onError={() => setFailed(true)} />
       ) : (
         avatarLetter(name)
       )}

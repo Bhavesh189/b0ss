@@ -16,7 +16,8 @@ const PHRASES = {
   code: { en: 'the code is in the chat', hinglish: 'code chat mein hai', hi: 'कोड चैट में है' },
 };
 
-const phrase = (kind, lang) => PHRASES[kind][lang] ?? PHRASES[kind][lang === 'hi' ? 'hi' : 'en'];
+// Own-property lookup: a prototype-named lang must not speak a native function.
+const phrase = (kind, lang) => (Object.hasOwn(PHRASES[kind], lang) ? PHRASES[kind][lang] : PHRASES[kind][lang === 'hi' ? 'hi' : 'en']);
 
 /**
  * Pronunciation rules for EVERY spoken line (any language, any voice).

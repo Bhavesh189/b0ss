@@ -80,7 +80,10 @@ export const PAYMENT_MESSAGES = {
 
 /** Fills the message for `kind` in `language` (English fallback). */
 export function paymentMessage(language, kind, vars = {}) {
-  const row = PAYMENT_MESSAGES[language] ?? PAYMENT_MESSAGES.en;
-  const text = row[kind] ?? PAYMENT_MESSAGES.en[kind];
+  // Own-property lookups only: a stored language/kind named "constructor"
+  // or "toString" must fall back, never resolve to a native function.
+  const own = (obj, key) => (Object.hasOwn(obj, key) ? obj[key] : undefined);
+  const row = own(PAYMENT_MESSAGES, language) ?? PAYMENT_MESSAGES.en;
+  const text = own(row, kind) ?? own(PAYMENT_MESSAGES.en, kind) ?? '';
   return text.replace(/\{(\w+)\}/g, (_, key) => String(vars[key] ?? ''));
 }

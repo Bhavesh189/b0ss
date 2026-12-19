@@ -261,7 +261,8 @@ test('GET /admin/export.csv: users + monthly table, formula-injection safe', asy
   assert.ok(text.startsWith('"id","name","email","type","created","last_login","logins","messages","hunts"'));
   assert.ok(text.includes('"month","new_users","of_which_guests"'));
   assert.ok(text.includes(`"'=HYPERLINK(""http://x"")"`), 'leading = is neutralised');
-  assert.equal(csvCell('+1'), `"'+1"`);
+  assert.equal(csvCell('+1'), '"+1"', 'plain signed number stays numeric');
+  assert.equal(csvCell(' =1+1'), `"' =1+1"`, 'leading space does not bypass the guard');
 });
 
 test('activity events expire: TTL index uses ACTIVITY_RETENTION_DAYS', async () => {

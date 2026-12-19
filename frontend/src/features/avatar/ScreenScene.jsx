@@ -241,7 +241,7 @@ function ErrorScene() {
   );
 }
 
-const SCENE_VIEWS = {
+const SCENE_VIEWS = Object.assign(Object.create(null), {
   think: Think,
   search: Search,
   browse: Browse,
@@ -256,7 +256,7 @@ const SCENE_VIEWS = {
   vault: Vault,
   done: Done,
   error: ErrorScene,
-};
+});
 
 export default function ScreenScene({ scene }) {
   const View = SCENE_VIEWS[scene] ?? Think;

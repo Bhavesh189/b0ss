@@ -34,12 +34,12 @@ export const SWEEP_LIMITS = Object.freeze({
   defaultTargets: 12, maxTargets: 20, maxActors: 3, maxRequests: 60,
 });
 
-const HINT_RANK = {
+const HINT_RANK = Object.assign(Object.create(null), {
   'unauthenticated-access': 0,
   'possible-broken-access-control': 1,
   'both-actors-succeeded-different-data': 2,
-};
-const CELL_RANK = { leak: 0, suspected: 1 };
+});
+const CELL_RANK = Object.assign(Object.create(null), { leak: 0, suspected: 1 });
 
 /**
  * Plan a sweep from raw candidates: strings or

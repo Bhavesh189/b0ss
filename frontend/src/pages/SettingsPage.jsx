@@ -17,7 +17,9 @@ import { useMediaQuery } from '../hooks/useMediaQuery';
 import { t } from '../i18n';
 import '../features/settings/Settings.css';
 
-const SECTION_COMPONENTS = {
+// Null-prototype: section comes from the URL, so /settings/constructor
+// must miss (and redirect), never resolve to Object itself as a component.
+const SECTION_COMPONENTS = Object.assign(Object.create(null), {
   general: GeneralSection,
   connectors: ConnectorsSection,
   wallet: WalletSection,
@@ -27,7 +29,7 @@ const SECTION_COMPONENTS = {
   voice: VoiceSection,
   help: HelpSection,
   legal: LegalSection,
-};
+});
 
 /*
   /settings/:section. Desktop: left nav + the chosen section (defaults to

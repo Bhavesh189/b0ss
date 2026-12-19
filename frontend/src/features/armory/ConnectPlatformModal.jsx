@@ -7,6 +7,8 @@ import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
+import { safeUrl } from '../../utils/url';
+import { credentialFieldRows } from './armoryRows';
 
 /*
   Collects a platform's API credentials and sends them once to the server.
@@ -20,8 +22,13 @@ export default function ConnectPlatformModal({ platform, onClose, onConnected })
   const [error, setError] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
 
-  const fields = platform?.credentialFields ?? [];
-  const isComplete = fields.length > 0 && fields.every((field) => String(values[field.key] ?? '').trim());
+  // `platform` is a coerced armoryRows row; fields are re-coerced so
+  // a junk key can never become a form field or a credentials key.
+  const fields = credentialFieldRows(platform?.credentialFields);
+  // The platform catalogue comes from the API; only an https token page is
+  // ever rendered as a link inside this credential dialog.
+  const tokenUrl = safeUrl(platform?.tokenUrl);
+  const isComplete = Boolean(platform?.idUsable) && fields.length > 0 && fields.every((field) => String(values[field.key] ?? '').trim());
 
   const close = () => {
     setValues({});
@@ -31,6 +38,7 @@ export default function ConnectPlatformModal({ platform, onClose, onConnected })
   };
 
   const submit = async () => {
+    if (!platform?.idUsable) return;
     setIsSaving(true);
     setError(null);
     try {
@@ -71,8 +79,8 @@ export default function ConnectPlatformModal({ platform, onClose, onConnected })
             if (event.key === 'Enter' && isComplete && !isSaving) submit();
           }}
         >
-          {platform.tokenUrl && (
-            <a className="connect-form__howto" href={platform.tokenUrl} target="_blank" rel="noreferrer noopener">
+          {tokenUrl && (
+            <a className="connect-form__howto" href={tokenUrl} target="_blank" rel="noreferrer noopener">
               <Icon name="key" size={16} />
               <span>{t('armory.createToken', { platform: platform.name })}</span>
               <Icon name="external" size={14} />

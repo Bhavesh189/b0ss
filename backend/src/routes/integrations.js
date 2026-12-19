@@ -10,6 +10,7 @@ import { asyncHandler, errors, AppError } from '../lib/errors.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { isTestMode, platformMode } from '../services/platformState.js';
 import { validate } from '../middleware/validate.js';
+import { limits } from '../middleware/rateLimit.js';
 import { requireFullAccount } from '../middleware/auth.js';
 import * as integrations from '../services/integrations.js';
 
@@ -17,7 +18,15 @@ import * as integrations from '../services/integrations.js';
 export function publicIntegrationRoutes() {
   const r = Router();
   // There are no payment webhooks any more: payments are manual UPI, approved in Admin.
-  r.get('/connectors/:id/callback', asyncHandler(async (req, res) => {
+  // Mounted before the global limiter, so: own rate-limit bucket, and
+  // params/query validated to plain bounded strings (an object-shaped
+  // ?state[$gt]= must never reach the state lookup). code/state stay
+  // optional — a provider error redirect has no code and should land
+  // back in the app with status=error, not a 400 page.
+  r.get('/connectors/:id/callback', limits.oauthCallback(), validate({
+    params: z.object({ id: z.string().regex(/^[a-z_]+$/) }),
+    query: z.object({ code: z.string().max(2048).optional(), state: z.string().max(200).optional() }),
+  }), asyncHandler(async (req, res) => {
     const url = await integrations.handleOAuthCallback(req.params.id, req.query);
     res.redirect(url);
   }));

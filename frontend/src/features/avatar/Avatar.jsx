@@ -27,7 +27,7 @@ import useThemeColors from './useThemeColors';
 import './Avatar.css';
 
 /** Named sizes in px. */
-const SIZES = { sm: 96, md: 160, lg: 420 };
+const SIZES = Object.assign(Object.create(null), { sm: 96, md: 160, lg: 420 });
 
 /* --- capability checks (run once per page) ------------------------------ */
 

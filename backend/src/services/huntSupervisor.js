@@ -262,7 +262,7 @@ export function recordProgress(plan, vector, { tokens = 0, at = null } = {}) {
 // Stall events + recovery ladder
 // ---------------------------------------------------------------------------
 
-const STALL_FIRST_RECOVERY = {
+const STALL_FIRST_RECOVERY = Object.assign(Object.create(null), {
   governor: 'defer-braked-host',
   provider: 'defer-braked-host',
   'worker-crash': 'fresh-worker-sharper-brief',
@@ -279,7 +279,7 @@ const STALL_FIRST_RECOVERY = {
   'hunt-complete-claim': 'rotate-intent',
   budget: 'replan-epoch',
   gate: 'defer-braked-host',
-};
+});
 
 function recoveryFor(plan, stall) {
   const s = ensureSupervisor(plan);
@@ -457,11 +457,11 @@ export function hostOfIntent(intent) {
   return '';
 }
 
-const KIND_WEIGHT = {
+const KIND_WEIGHT = Object.assign(Object.create(null), {
   'browse-first': 110, flow: 74, logic: 84,
   blind: 100, chain: 92, verify: 86, 'authz-cell': 80, lead: 74,
   hypothesis: 68, 'frontier-cell': 60, coverage: 52, 'recon-widen': 40, report: 30,
-};
+});
 
 /**
  * Choose queued intents to assign to workers now. Braked-host intents are
@@ -812,12 +812,12 @@ export function reconcilePlan(plan, state = {}, { at = null, now = Date.now() } 
 // Worker brief
 // ---------------------------------------------------------------------------
 
-const SPECIALIST_BY_FAMILY = {
+const SPECIALIST_BY_FAMILY = Object.assign(Object.create(null), {
   recon: 'recon', 'info-disclosure': 'recon', 'auth-session': 'auth',
   'access-control': 'auth', injection: 'injection', xss: 'injection',
   'business-logic': 'logic', 'headers-config': 'headers',
   'api-exposure': 'api', 'ssrf-redirect': 'api', 'file-handling': 'api',
-};
+});
 
 export function specialistForIntent(intent) {
   if (intent?.kind === 'browse-first') return 'recon';

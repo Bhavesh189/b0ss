@@ -1,12 +1,13 @@
-import { APP } from '../config/app';
-import en from './en';
+import { APP } from '../config/app.js';
+import en from './en.js';
 
-const dictionaries = { en };
+const dictionaries = Object.assign(Object.create(null), { en });
 
 let current = dictionaries[APP.uiLocale] ?? en;
 
 function lookup(dictionary, key) {
-  return key.split('.').reduce((node, part) => node?.[part], dictionary);
+  // Own properties only: t('constructor') must miss, never return a native function.
+  return key.split('.').reduce((node, part) => (node && Object.hasOwn(node, part) ? node[part] : undefined), dictionary);
 }
 
 /*

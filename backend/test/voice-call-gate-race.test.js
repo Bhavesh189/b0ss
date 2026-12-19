@@ -88,28 +88,33 @@ test('Hindi message mid-turn gets a Hindi reply, not the stale English one', asy
     if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
   }, 150);
 
-  // Turn A, in English. Its reply is parked inside speak() (slow first-sentence TTS).
-  ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
-  await new Promise((r) => setTimeout(r, 250));
-  assert.equal(replies(frames).length, 0, 'A is still inside speak(): no confirmed reply out yet');
-  const bAt = Date.now();
-  // Turn B, in Hindi, while A is still streaming/finishing.
-  ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
-  await waitFor(() => replies(frames).some((f) => f.text.includes('ज़रूर')), { label: 'Hindi reply' });
-  await new Promise((r) => setTimeout(r, 800));
-  clearInterval(acker);
-  ws.close();
-
+  try {
+    // Turn A, in English. Its reply is parked inside speak() (slow first-sentence TTS).
+    ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(replies(frames).length, 0, 'A is still inside speak(): no confirmed reply out yet');
+    // Turn B, in Hindi, while A is still streaming/finishing.
+    ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
+    await waitFor(() => replies(frames).some((f) => f.text.includes('ज़रूर')), { label: 'Hindi reply' });
+    await new Promise((r) => setTimeout(r, 800));
+  } finally {
+    // Cleanup even when an assertion throws: a leaked acker interval +
+    // open socket kept this file (and the whole suite) hanging for
+    // minutes after teardown.
+    clearInterval(acker);
+    ws.close();
+  }
   const englishAfterB = replies(frames).filter((f) => f.text === 'Sure, I am on it.');
-  assert.equal(englishAfterB.length, 0, `the stale English reply to turn A must never go out after the Hindi turn arrived (sent at ${bAt})`);
+  assert.equal(englishAfterB.length, 0, 'the stale English reply to turn A must never go out after the Hindi turn arrived');
   assert.ok(replies(frames).some((f) => f.text.includes('ज़रूर')), 'the Hindi turn is answered in Hindi');
   assert.ok(edgeCalls >= 1, 'the stubbed Edge TTS was used');
 });
 
 test('a superseded voice reply is neither spoken nor saved in the hunt', async () => {
-  // Same race as the test above, but the stale turn's reply was already
-  // saved in the hunt before speak() refused to send it: the user never
-  // heard it, so it must not stay in the chat history either.
+  // Same race as the test above, at the save boundary: speak() runs
+  // before the hunt save, and a reply superseded before its first
+  // confirmed frame must never be saved either — the user never heard
+  // it, so it must not appear in the chat history.
   const call = await request.post('/v1/calls').set(auth(admin.token)).send({ voiceId: null });
   assert.equal(call.status, 201, JSON.stringify(call.body));
   const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/voice?callId=${call.body.callId}`);
@@ -121,19 +126,32 @@ test('a superseded voice reply is neither spoken nor saved in the hunt', async (
   const acker = setInterval(() => {
     if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'playback', state: 'end' }));
   }, 150);
-  // Turn A, in English. Wait for the 'speaking' state: that frame is sent
-  // from speak(), which runs only after the reply was saved — so B now
-  // lands while A is parked inside speak(), after the save, before a single
-  // caption or audio frame went out.
-  ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
-  await waitFor(() => frames.some((f) => f.type === 'state' && f.state === 'speaking'), { label: 'A speaking' });
-  assert.equal(replies(frames).length, 0, 'A is still inside speak(): no confirmed reply out yet');
-  // Turn B, in Hindi, supersedes A before anything of A was spoken.
-  ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
-  await waitFor(() => replies(frames).some((f) => f.text.includes('ज़रूर')), { label: 'Hindi reply' });
-  await new Promise((r) => setTimeout(r, 800));
-  clearInterval(acker);
-  ws.close();
+  try {
+    // Turn A, in English. Wait for its PENDING caption: speak() sends
+    // that held line before synthesis starts, and the confirmed
+    // caption now goes out WITH the first audio (voice-first), so
+    // 'speaking' no longer means "parked, nothing sent" — it means
+    // the reply already went out. The pending caption is the last
+    // moment B can still supersede A before anything is heard.
+    ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
+    await waitFor(
+      () => frames.some((f) => f.type === 'caption' && f.role === 'assistant' && f.pending),
+      { label: 'A pending caption' },
+    );
+    assert.equal(replies(frames).length, 0, 'A is still synthesizing: no confirmed reply out yet');
+    // Turn B, in Hindi, supersedes A before anything of A was spoken.
+    ws.send(JSON.stringify({ type: 'text', text: 'मेरा नाम भावेश है' }));
+    await waitFor(() => replies(frames).some((f) => f.text.includes('ज़रूर')), { label: 'Hindi reply' });
+    await new Promise((r) => setTimeout(r, 800));
+  } finally {
+    clearInterval(acker);
+    ws.close();
+  }
+  assert.equal(
+    replies(frames).filter((f) => f.text === 'Sure, I am on it.').length,
+    0,
+    'the superseded reply must never be confirmed/spoken',
+  );
 
   const { userData } = await import('../src/storage/userData.js');
   const record = await userData(admin.user.id).calls.get(call.body.callId);

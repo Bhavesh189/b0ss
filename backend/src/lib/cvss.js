@@ -25,7 +25,7 @@ import { errors } from './errors.js';
 export const METRIC_ORDER = ['AV', 'AC', 'PR', 'UI', 'S', 'C', 'I', 'A'];
 
 /** Allowed values per metric, in the order the spec lists them. */
-export const METRIC_VALUES = {
+export const METRIC_VALUES = Object.assign(Object.create(null), {
   AV: ['N', 'A', 'L', 'P'],
   AC: ['L', 'H'],
   PR: ['N', 'L', 'H'],
@@ -34,9 +34,9 @@ export const METRIC_VALUES = {
   C: ['N', 'L', 'H'],
   I: ['N', 'L', 'H'],
   A: ['N', 'L', 'H'],
-};
+});
 
-const WEIGHTS = {
+const WEIGHTS = Object.assign(Object.create(null), {
   AV: { N: 0.85, A: 0.62, L: 0.55, P: 0.2 },
   AC: { L: 0.77, H: 0.44 },
   // PR depends on Scope: [unchanged, changed]
@@ -45,7 +45,7 @@ const WEIGHTS = {
   C: { N: 0, L: 0.22, H: 0.56 },
   I: { N: 0, L: 0.22, H: 0.56 },
   A: { N: 0, L: 0.22, H: 0.56 },
-};
+});
 
 const VECTOR_PREFIX = 'CVSS:3.1';
 
@@ -92,7 +92,9 @@ export function parseVector(input) {
   const body = str.startsWith(`${VECTOR_PREFIX}/`) ? str.slice(VECTOR_PREFIX.length + 1) : str;
   if (/^CVSS:/i.test(str) && !str.startsWith(`${VECTOR_PREFIX}/`)) fail('Only CVSS:3.1 vectors are supported');
   const parts = body.split('/');
-  const metrics = {};
+  // Null-prototype: a metric named "constructor"/"__proto__" must read as
+  // an unknown metric, not as a duplicate via Object.prototype.
+  const metrics = Object.create(null);
   for (const part of parts) {
     const [key, value] = part.split(':');
     if (!key || value === undefined || part.split(':').length !== 2) fail(`Could not read "${part}" in CVSS vector`);
@@ -100,7 +102,7 @@ export function parseVector(input) {
     metrics[key] = value;
   }
   checkMetrics(metrics);
-  return metrics;
+  return { ...metrics }; // plain object out; only the 8 validated metrics remain
 }
 
 /** Canonical "CVSS:3.1/AV:N/AC:L/..." string for a metrics object. */

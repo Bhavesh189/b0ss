@@ -48,3 +48,34 @@ test('a network blip is retried once and then loads normally', async () => {
 test('other import errors still surface', async () => {
   await assert.rejects(importWithRecovery(() => Promise.reject(new SyntaxError('Unexpected token')), { storage: memoryStorage(), reload: () => {} }), SyntaxError);
 });
+
+test('throwing storage never blocks or replaces the recovery reload', () => {
+  let reloads = 0;
+  const reload = () => reloads++;
+  const setThrows = { getItem: () => null, setItem: () => { throw new Error('QuotaExceeded'); } };
+  assert.equal(reloadForNewVersion({ storage: setThrows, now: 1_000_000, reload }), true);
+  const getThrows = { getItem: () => { throw new Error('SecurityError'); }, setItem: () => {} };
+  // In-page stamp from the reload above still enforces the cooldown.
+  assert.equal(reloadForNewVersion({ storage: getThrows, now: 1_005_000, reload }), false);
+  assert.equal(reloadForNewVersion({ storage: getThrows, now: 1_060_000, reload }), true);
+  assert.equal(reloads, 2);
+});
+
+test('no storage at all still has a loop guard on the page', () => {
+  let reloads = 0;
+  const reload = () => reloads++;
+  assert.equal(reloadForNewVersion({ storage: null, now: 2_000_000, reload }), true);
+  assert.equal(reloadForNewVersion({ storage: null, now: 2_001_000, reload }), false);
+  assert.equal(reloadForNewVersion({ storage: null, now: 2_002_000, reload }), false);
+  assert.equal(reloads, 1);
+});
+
+test('junk or future stamps do not disable recovery', () => {
+  let reloads = 0;
+  const reload = () => reloads++;
+  const junk = { getItem: () => 'not-a-time', setItem: () => {} };
+  assert.equal(reloadForNewVersion({ storage: junk, now: 3_000_000, reload }), true);
+  const future = { getItem: () => String(3_000_000 + 86_400_000), setItem: () => {} };
+  assert.equal(reloadForNewVersion({ storage: future, now: 3_060_000, reload }), true);
+  assert.equal(reloads, 2);
+});

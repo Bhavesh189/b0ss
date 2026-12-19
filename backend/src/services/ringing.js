@@ -23,6 +23,7 @@ import { config } from '../config/env.js';
 import { errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { id } from '../lib/crypto.js';
+import { isAllowedPushEndpoint } from '../lib/pushEndpoint.js';
 import { mongoose, Schema } from '../db/mongo.js';
 import { publishUserEvent } from './userEvents.js';
 
@@ -103,13 +104,10 @@ export function setPushSender(fn) {
 
 export async function savePushSubscription(userId, { endpoint, keys }) {
   if (!pushConfigured()) throw errors.validation('Push notifications are not set up on this server', { field: 'endpoint' });
-  let host;
-  try {
-    host = new URL(endpoint);
-  } catch {
-    throw errors.validation('Not a valid push endpoint', { field: 'endpoint' });
-  }
-  if (host.protocol !== 'https:') throw errors.validation('Push endpoints must be https', { field: 'endpoint' });
+  // Only real browser push services: the server POSTs a VAPID-signed
+  // payload to this URL, so an arbitrary https host would be an SSRF
+  // lever aimed wherever the subscriber points it.
+  if (!isAllowedPushEndpoint(endpoint)) throw errors.validation('Not a valid push endpoint', { field: 'endpoint' });
   const count = await PushSubscription.countDocuments({ userId });
   if (count >= 10) await PushSubscription.findOneAndDelete({ userId }, { sort: { createdAt: 1 } });
   await PushSubscription.updateOne({ endpoint }, { $set: { userId, keys: { p256dh: keys.p256dh, auth: keys.auth }, createdAt: new Date() } }, { upsert: true });
@@ -125,6 +123,12 @@ async function pushToUser(userId, payload) {
   const subs = await PushSubscription.find({ userId }).lean().catch(() => []);
   let sent = 0;
   for (const sub of subs) {
+    // Rows stored before the allowlist existed get the same check at
+    // send time — and are dropped so they are not re-checked forever.
+    if (!isAllowedPushEndpoint(sub.endpoint)) {
+      await PushSubscription.deleteOne({ _id: sub._id }).catch(() => {});
+      continue;
+    }
     try {
       if (pushSender) await pushSender(sub, payload);
       else {

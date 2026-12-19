@@ -16,7 +16,7 @@ const importUpload = multer({ storage: multer.memoryStorage(), limits: { fileSiz
 export function dataRoutes() {
   const r = Router();
 
-  r.post('/data/export', asyncHandler(async (req, res) => {
+  r.post('/data/export', limits.exports(), asyncHandler(async (req, res) => {
     res.status(202).json(await integrations.requestExport(req.userId));
   }));
 
@@ -29,7 +29,7 @@ export function dataRoutes() {
     res.json(await integrations.importMemory(req.userId, req.file.buffer));
   }));
 
-  r.post('/data/reset', validate({ body: z.object({ confirmation: z.string() }).strict() }), asyncHandler(async (req, res) => {
+  r.post('/data/reset', limits.sensitive(), validate({ body: z.object({ confirmation: z.string() }).strict() }), asyncHandler(async (req, res) => {
     if (req.body.confirmation !== 'RESET B0SS') throw errors.validation('Type "RESET B0SS" to confirm', { field: 'confirmation' });
     await integrations.resetData(req.userId);
     res.status(204).end();

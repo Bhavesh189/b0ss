@@ -253,6 +253,13 @@ function isActivePayload(marker) {
 const ID_SEGMENT_RE = /^(\d{1,18}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[a-z0-9]*\d[a-z0-9_-]{5,})$/i;
 const ID_PARAM_RE = /(^id$|_id$|Id$|uuid|guid)/i;
 
+/** Decode percent-escapes; malformed escapes (%zz) keep the raw text —
+ * target URLs carry them, and a URIError here would crash control
+ * construction instead of mutating the id or returning an error code. */
+function safeDecode(value) {
+  try { return decodeURIComponent(value); } catch { return String(value ?? ''); }
+}
+
 function randomReplacement(value) {
   const v = String(value);
   if (/^\d+$/.test(v)) return String(900000000 + crypto.randomInt(99999999));
@@ -338,9 +345,9 @@ export function buildControlRequest(control, request, { marker = null, param = n
     } else {
       const queryKey = [...url.searchParams.entries()]
         .find(([k, v]) => ID_PARAM_RE.test(k) || ID_SEGMENT_RE.test(v))?.[0];
-      const segIdx = segments.findIndex((s) => ID_SEGMENT_RE.test(decodeURIComponent(s || '')));
+      const segIdx = segments.findIndex((s) => ID_SEGMENT_RE.test(safeDecode(s || '')));
       if (queryKey) url.searchParams.set(queryKey, randomReplacement(url.searchParams.get(queryKey)));
-      else if (segIdx >= 0) segments[segIdx] = randomReplacement(decodeURIComponent(segments[segIdx]));
+      else if (segIdx >= 0) segments[segIdx] = randomReplacement(safeDecode(segments[segIdx]));
       else return { error: 'mutate-id-no-id-found' };
       url.pathname = segments.join('/');
     }
@@ -828,7 +835,7 @@ async function artefactPair(userId, chatId, {
       if (segDiffs.length + queryDiffs.length !== 1) return false;
       if (segDiffs.length === 1) {
         const idx = aSeg.findIndex((seg, i) => seg !== bSeg[i]);
-        return ID_SEGMENT_RE.test(decodeURIComponent(bSeg[idx] || ''))
+        return ID_SEGMENT_RE.test(safeDecode(bSeg[idx] || ''))
           && sameQueryExcept(url, boundUrl, null);
       }
       const key = queryDiffs[0];

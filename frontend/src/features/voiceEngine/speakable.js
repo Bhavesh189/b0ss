@@ -11,9 +11,12 @@
  * voice and the on-device voice use this one, the server voice that one.
  */
 
+// Null-prototype inner maps: lang can be a stored/API value, so
+// "constructor" must miss and fall back, never resolve to a native
+// function that then gets spoken aloud.
 const PHRASES = {
-  link: { en: "I've put the link in the chat", hinglish: 'link chat mein bhej diya', hi: 'लिंक चैट में भेज दिया' },
-  code: { en: 'the code is in the chat', hinglish: 'code chat mein hai', hi: 'कोड चैट में है' },
+  link: Object.assign(Object.create(null), { en: "I've put the link in the chat", hinglish: 'link chat mein bhej diya', hi: 'लिंक चैट में भेज दिया' }),
+  code: Object.assign(Object.create(null), { en: 'the code is in the chat', hinglish: 'code chat mein hai', hi: 'कोड चैट में है' }),
 };
 
 const phrase = (kind, lang) => PHRASES[kind][lang] ?? PHRASES[kind][lang === 'hi' ? 'hi' : 'en'];

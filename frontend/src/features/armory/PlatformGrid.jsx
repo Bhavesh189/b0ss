@@ -5,6 +5,7 @@ import ConnectPlatformModal from './ConnectPlatformModal';
 import DisconnectPlatformModal from './DisconnectPlatformModal';
 import PlatformCard from './PlatformCard';
 import PlatformLoginModal from './PlatformLoginModal';
+import { platformRows } from './armoryRows';
 import './Armory.css';
 
 // The platform rows plus their link / unlink dialogs. `platforms` comes from useArmoryPlatforms().
@@ -19,9 +20,9 @@ export default function PlatformGrid({ platforms }) {
   return (
     <>
       <div className="platform-list stagger">
-        {platforms.data?.map((platform) => (
+        {platformRows(platforms.data).map((platform) => (
           <PlatformCard
-            key={platform.id}
+            key={platform.key}
             platform={platform}
             onConnect={setConnecting}
             onDisconnect={setDisconnecting}

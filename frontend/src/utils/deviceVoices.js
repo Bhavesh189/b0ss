@@ -3,6 +3,8 @@
   (hooks/useReportDeviceVoices.js). Kept free of React so tests can import them.
 */
 
+import { capText } from './format.js';
+
 // The server keeps at most this many voices per device (it rejects more)
 export const MAX_REPORTED_VOICES = 60;
 
@@ -13,9 +15,9 @@ export const MAX_REPORTED_VOICES = 60;
 */
 export function pickReportedVoices(voices, max = MAX_REPORTED_VOICES) {
   const shaped = voices.map((voice) => ({
-    name: String(voice.name ?? '').slice(0, 120),
-    lang: String(voice.lang ?? '').slice(0, 20),
-    voiceURI: String(voice.voiceURI || voice.name || '').slice(0, 300),
+    name: capText(voice.name, 120),
+    lang: capText(voice.lang, 20),
+    voiceURI: capText(voice.voiceURI || voice.name || '', 300),
     localService: Boolean(voice.localService),
     default: Boolean(voice.default),
   }));

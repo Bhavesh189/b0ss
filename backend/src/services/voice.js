@@ -33,6 +33,13 @@ import { deliverLineParts, spokenSoFar, synthPartWithRetry } from './voiceLine.j
 import { activeTtsProvider } from './ttsProvider.js';
 import { parseVoiceCommand, callbackConfirmLine } from './voiceCommands.js';
 import { frameUntrusted, untrustedFramingRule } from '../lib/untrusted.js';
+import { readBoundedBuffer, readBoundedJson } from '../lib/boundedBody.js';
+
+/** Outbound reply caps (1 GB VM): Kokoro/Piper speech audio same as
+ *  stt.js (a line is ~1-2 MiB of mp3); the voice-list probe is a small
+ *  JSON document, 1 MiB is generous. Over-cap = unavailable/fallback. */
+const VOICE_AUDIO_MAX_BYTES = 16 * 1024 * 1024;
+const VOICE_LIST_MAX_BYTES = 1024 * 1024;
 import { capabilityPromptBlock } from './capabilities.js';
 
 /** Live voice sockets by call id, so the REST end-call route can close one too (not only the WS 'end' frame). */
@@ -78,8 +85,11 @@ let voicesCacheAt = 0;
 async function probeJson(url, timeoutMs = 3000) {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) return null;
-    return await res.json();
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    return await readBoundedJson(res, VOICE_LIST_MAX_BYTES);
   } catch {
     return null;
   }
@@ -172,8 +182,13 @@ export async function synthesize({ voiceId, text }) {
       body: JSON.stringify({ model: 'kokoro', voice: name, input: text, response_format: 'mp3' }),
       signal: AbortSignal.timeout(30000),
     }).catch(() => null);
-    if (!res?.ok) throw errors.ttsUnavailable();
-    return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: 'audio/mpeg' };
+    if (!res?.ok) {
+      await res?.body?.cancel?.().catch(() => {});
+      throw errors.ttsUnavailable();
+    }
+    const buffer = await readBoundedBuffer(res, VOICE_AUDIO_MAX_BYTES);
+    if (!buffer?.length) throw errors.ttsUnavailable();
+    return { buffer, mimeType: 'audio/mpeg' };
   }
   if (provider === 'piper' && config.PIPER_URL) {
     const res = await fetch(`${config.PIPER_URL.replace(/\/$/, '')}/synthesize`, {
@@ -182,8 +197,13 @@ export async function synthesize({ voiceId, text }) {
       body: JSON.stringify({ voice: name, text }),
       signal: AbortSignal.timeout(30000),
     }).catch(() => null);
-    if (!res?.ok) throw errors.ttsUnavailable();
-    return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: 'audio/wav' };
+    if (!res?.ok) {
+      await res?.body?.cancel?.().catch(() => {});
+      throw errors.ttsUnavailable();
+    }
+    const buffer = await readBoundedBuffer(res, VOICE_AUDIO_MAX_BYTES);
+    if (!buffer?.length) throw errors.ttsUnavailable();
+    return { buffer, mimeType: 'audio/wav' };
   }
   if (provider === 'kokoro' || provider === 'piper') throw errors.ttsUnavailable();
   throw errors.notFound('Voice');
@@ -521,7 +541,7 @@ const ACCOUNT_TOOL = {
  * conversation. The real reply must come from the API; this only covers a
  * provider that returned literally nothing.
  */
-const VOICE_FALLBACK_LINES = {
+const VOICE_FALLBACK_LINES = Object.assign(Object.create(null), {
   hinglish: [
     'Haan bhai, main sun raha hoon. Aage bolo, main saath hoon.',
     'Samajh gaya bhai, bolo aage kya scene hai.',
@@ -537,7 +557,7 @@ const VOICE_FALLBACK_LINES = {
     'Got it, tell me more.',
     "I'm right here, keep going.",
   ],
-};
+});
 export function voiceFallbackLine(code, seed = 0) {
   const lines = VOICE_FALLBACK_LINES[code] ?? VOICE_FALLBACK_LINES.en;
   return lines[Math.abs(Math.trunc(seed) || 0) % lines.length];
@@ -1194,6 +1214,15 @@ export function attachVoiceServer(httpServer) {
           preRollBytes = 0;
         }
         if (speaking) stopSpeaking();
+        // Bumping turnSeq makes the in-flight respond() return stale
+        // WITHOUT its closing listening frame, and no newer turn is
+        // coming until the user finishes this sentence — so the handler
+        // owns the transition back to listening. Without it the call
+        // sat in "speaking" forever: busy stuck true, idle watch never
+        // restarted, client phase never leaving speaking (r6 test).
+        busy = false;
+        send({ type: 'state', state: 'listening' });
+        if (!muted && !held) idle?.start(); // silence after a false barge-in still check-ins
         return;
       }
       if (msg.type === 'user_speaking') {

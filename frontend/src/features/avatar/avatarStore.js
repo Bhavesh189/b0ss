@@ -15,6 +15,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { emptySteps, reduceSteps, settleSteps, stepsFromServer } from './huntSteps';
+import { capText } from '../../utils/format.js';
 
 /** Every state the avatar knows how to show. */
 export const AVATAR_STATES = [
@@ -32,7 +33,7 @@ export const AVATAR_STATES = [
 export const WORKING_STATES = ['thinking', 'searching', 'scanning', 'recon', 'writing'];
 
 /** Default status text for each state. */
-export const DEFAULT_LABELS = {
+export const DEFAULT_LABELS = Object.assign(Object.create(null), {
   idle: 'Free right now',
   listening: 'Listening…',
   thinking: 'Thinking…',
@@ -41,7 +42,7 @@ export const DEFAULT_LABELS = {
   recon: 'Hunting…',
   writing: 'Working…',
   speaking: 'Speaking…',
-};
+});
 
 /** Coerce anything unknown to 'idle' so a typo never breaks the avatar. */
 export function normalizeState(state) {
@@ -69,7 +70,7 @@ export function setAvatarActivity({ state = 'idle', label, streaming = false, ac
   const safeState = normalizeState(state);
   // Free-text live title from the server ("Scanning ports on api.example.com");
   // falls back to the generic word for the state.
-  const text = typeof label === 'string' ? label.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  const text = typeof label === 'string' ? capText(label.replace(/\s+/g, ' ').trim(), 120) : '';
   const nextLabel = text || DEFAULT_LABELS[safeState];
   const nextAction = action ? String(action) : null;
   if (

@@ -58,19 +58,23 @@ export function SettingsNote({ icon, children }) {
 }
 
 // Horizontal meter for usage numbers. `limit` null means unlimited.
+// Junk used/limit from a partial payload reads as 0 / unlimited, never
+// NaN% or a negative bar.
 export function UsageMeter({ label, used, limit, format = (value) => value.toLocaleString('en-IN') }) {
-  const percent = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const safeUsed = typeof used === 'number' && Number.isFinite(used) && used > 0 ? Math.floor(used) : 0;
+  const safeLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : null;
+  const percent = safeLimit ? Math.min(100, Math.round((safeUsed / safeLimit) * 100)) : 0;
   return (
     <div className="usage-meter">
       <div className="usage-meter__top">
         <span>{label}</span>
         <span className="usage-meter__value">
-          {format(used)}
-          {limit ? ` / ${format(limit)}` : ''}
+          {format(safeUsed)}
+          {safeLimit ? ` / ${format(safeLimit)}` : ''}
         </span>
       </div>
-      <div className="usage-meter__track" role="meter" aria-label={label} aria-valuenow={used} aria-valuemin={0} aria-valuemax={limit ?? undefined}>
-        <span className={`usage-meter__fill ${percent >= 90 ? 'usage-meter__fill--high' : ''}`} style={{ width: `${limit ? percent : 0}%` }} />
+      <div className="usage-meter__track" role="meter" aria-label={label} aria-valuenow={safeUsed} aria-valuemin={0} aria-valuemax={safeLimit ?? undefined}>
+        <span className={`usage-meter__fill ${percent >= 90 ? 'usage-meter__fill--high' : ''}`} style={{ width: `${percent}%` }} />
       </div>
     </div>
   );

@@ -14,7 +14,7 @@
  */
 import { id } from '../lib/crypto.js';
 import { errors } from '../lib/errors.js';
-import { pageArray, newestFirst, parseLimit } from '../lib/pagination.js';
+import { pageArray, newestFirst, parseLimit, isoOrNull, cursorDateKey } from '../lib/pagination.js';
 import { userData } from '../storage/userData.js';
 import { chatCompletions, pickModel, llmConfigured } from './llm.js';
 import { currentMeter } from './metering.js';
@@ -42,23 +42,41 @@ function cosine(a, b) {
   if (!a?.length || !b?.length || a.length !== b.length) return 0;
   let dot = 0;
   for (let i = 0; i < a.length; i += 1) dot += a[i] * b[i];
-  return dot; // vectors are normalised
+  return Number.isFinite(dot) ? dot : 0; // vectors are normalised
 }
+
+// A valid-id row can still carry junk fields (legacy/imported/torn):
+// non-string content threw in search/list — and searchMemories runs
+// uncaught inside every agent turn via memoryContextBlock, so one junk
+// memory bricked every reply. Junk fields read as empty; junk dates
+// page last (cursorDateKey) instead of pinning the row on top.
+const textOf = (m) => (typeof m?.content === 'string' ? m.content : '');
+const embeddingOf = (m) =>
+  Array.isArray(m?.embedding) && m.embedding.length && m.embedding.every((v) => Number.isFinite(v))
+    ? m.embedding
+    : embedLocal(textOf(m));
 
 // ---- public shapes ----------------------------------------------------------
 
 export function toMemory(m) {
-  return { id: m.id, content: m.content, source: m.source ?? null, createdAt: m.createdAt, updatedAt: m.updatedAt };
+  return {
+    id: m.id,
+    content: textOf(m),
+    source: typeof m.source === 'string' ? m.source : null,
+    createdAt: isoOrNull(m.createdAt),
+    updatedAt: isoOrNull(m.updatedAt),
+  };
 }
 
 export async function listMemories(userId, { q, cursor, limit }) {
   let items = (await userData(userId).memories.all()).filter((m) => !m.superseded);
   if (q) {
     const needle = String(q).toLowerCase();
-    items = items.filter((m) => m.content.toLowerCase().includes(needle));
+    items = items.filter((m) => textOf(m).toLowerCase().includes(needle));
   }
-  items.sort((a, b) => newestFirst(`${a.updatedAt}|${a.id}`, `${b.updatedAt}|${b.id}`));
-  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: (m) => `${m.updatedAt}|${m.id}`, compare: newestFirst });
+  const key = (m) => cursorDateKey(m.updatedAt, m.id);
+  items.sort((a, b) => newestFirst(key(a), key(b)));
+  const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: key, compare: newestFirst });
   return { items: page.items.map(toMemory), nextCursor: page.nextCursor };
 }
 
@@ -75,17 +93,18 @@ export async function deleteMemory(userId, memoryId) {
 // ---- retrieval ------------------------------------------------------------
 
 export async function searchMemories(userId, query, limit = 8) {
-  const items = (await userData(userId).memories.all()).filter((m) => !m.superseded);
+  const items = (await userData(userId).memories.all()).filter((m) => !m.superseded && textOf(m).trim());
   if (!items.length) return [];
   const qVec = embedLocal(query);
   const terms = String(query).toLowerCase().split(/\s+/).filter((t) => t.length > 2);
   const scored = items.map((m) => {
-    const sim = cosine(qVec, m.embedding ?? embedLocal(m.content));
-    const words = m.content.toLowerCase().split(/[^a-z0-9]+/);
+    const text = textOf(m).toLowerCase();
+    const sim = cosine(qVec, embeddingOf(m));
+    const words = text.split(/[^a-z0-9]+/);
     // Exact match, or a shared 5-letter prefix ("report" ~ "reports", "prefer" ~ "prefers").
     const keyword =
       terms.reduce((s, t) => {
-        if (m.content.toLowerCase().includes(t)) return s + 1;
+        if (text.includes(t)) return s + 1;
         if (t.length >= 5 && words.some((w) => w.length >= 5 && (w.startsWith(t.slice(0, 5)) || t.startsWith(w.slice(0, 5))))) return s + 0.7;
         return s;
       }, 0) / Math.max(terms.length, 1);
@@ -110,7 +129,7 @@ export async function extractMemories(userId, chatId, messages) {
       model: pickModel('fast'),
       messages: [
         { role: 'system', content: EXTRACT_SYSTEM },
-        { role: 'user', content: `Existing memories:\n${existing.map((m) => `- ${m.content}`).join('\n') || '(none)'}\n\nConversation:\n${transcript}` },
+        { role: 'user', content: `Existing memories:\n${existing.map((m) => textOf(m)).filter(Boolean).map((c) => `- ${c}`).join('\n') || '(none)'}\n\nConversation:\n${transcript}` },
       ],
       temperature: 0,
       useCache: true,
@@ -129,7 +148,7 @@ export async function extractMemories(userId, chatId, messages) {
   for (const fact of facts) {
     const vec = embedLocal(fact);
     // Supersede rather than duplicate: a near-identical memory is updated in place.
-    const near = existing.find((m) => cosine(vec, m.embedding ?? embedLocal(m.content)) > 0.85);
+    const near = existing.find((m) => cosine(vec, embeddingOf(m)) > 0.85);
     if (near) {
       await userData(userId).memories.patch(near.id, { content: fact, embedding: vec, updatedAt: now, confidence: Math.min(1, (near.confidence ?? 0.5) + 0.1) });
       continue;
@@ -185,10 +204,13 @@ export async function recordHuntLesson(userId, { targetType = 'web-app', techniq
 /** Newest lessons for a target type (worked first, then the rest). */
 export async function lessonsForTarget(userId, targetType, limit = 6) {
   const items = await userData(userId).huntLessons.all();
-  const mine = items.filter((l) => l.targetType === String(targetType));
+  const mine = items.filter((l) => l.targetType === String(targetType) && typeof l.technique === 'string' && l.technique.trim());
   mine.sort((a, b) => {
     const rank = { worked: 0, partial: 1, failed: 2 };
-    return rank[a.outcome] - rank[b.outcome] || String(b.createdAt).localeCompare(String(a.createdAt));
+    // Junk outcome ranks after failed instead of NaN-scrambling the sort;
+    // junk dates read as empty (oldest), never pinning a lesson on top.
+    return (rank[a.outcome] ?? 3) - (rank[b.outcome] ?? 3)
+      || newestFirst(cursorDateKey(a.createdAt, a.id), cursorDateKey(b.createdAt, b.id));
   });
   return mine.slice(0, limit);
 }
@@ -201,27 +223,39 @@ export async function huntLessonsBlock(userId, scope) {
     const lessons = await lessonsForTarget(userId, type, 4).catch(() => []);
     if (!lessons.length) continue;
     lines.push(`What worked before on ${type} targets (try these first; do not repeat the failures):`);
-    for (const l of lessons) lines.push(`- [${l.outcome}] ${l.technique}${l.detail ? ` — ${l.detail}` : ''}`);
+    for (const l of lessons) lines.push(`- [${['worked', 'partial', 'failed'].includes(l.outcome) ? l.outcome : 'partial'}] ${l.technique}${typeof l.detail === 'string' && l.detail ? ` — ${l.detail}` : ''}`);
   }
   return lines.length ? lines.join('\n') : '';
 }
 
 // ---- tasks ------------------------------------------------------------------
 
+const TASK_STATUSES = ['open', 'in_progress', 'done', 'blocked'];
+
 export function toTask(t) {
-  return { id: t.id, title: t.title, status: t.status, chatId: t.chatId ?? null, createdAt: t.createdAt, updatedAt: t.updatedAt };
+  // Junk fields in a valid-id row read safe: title capped at the update
+  // limit, unknown/junk status as 'open', junk dates as null.
+  return {
+    id: t.id,
+    title: typeof t.title === 'string' ? t.title.slice(0, 200) : '',
+    status: TASK_STATUSES.includes(t.status) ? t.status : 'open',
+    chatId: typeof t.chatId === 'string' ? t.chatId : null,
+    createdAt: isoOrNull(t.createdAt),
+    updatedAt: isoOrNull(t.updatedAt),
+  };
 }
 
 export async function listTasks(userId, { status } = {}) {
-  let items = await userData(userId).tasks.all();
+  let items = (await userData(userId).tasks.all()).map(toTask);
   if (status) items = items.filter((t) => t.status === status);
-  items.sort((a, b) => newestFirst(a.createdAt, b.createdAt));
-  return items.map(toTask);
+  // Junk createdAt sorts last (epoch sentinel), never pins on top.
+  items.sort((a, b) => newestFirst(cursorDateKey(a.createdAt, a.id), cursorDateKey(b.createdAt, b.id)));
+  return items;
 }
 
 export async function createTask(userId, { title, chatId = null }) {
   const now = new Date().toISOString();
-  const task = { id: id('task'), title, status: 'open', chatId, createdAt: now, updatedAt: now };
+  const task = { id: id('task'), title: String(title ?? '').slice(0, 200), status: 'open', chatId: typeof chatId === 'string' ? chatId : null, createdAt: now, updatedAt: now };
   await userData(userId).tasks.insert(task);
   return toTask(task);
 }
@@ -270,8 +304,9 @@ const CALLED_RE = /^User wants to be called (.+)\.$/;
 
 /** The name the user asked B0SS to use (newest), or null. */
 export async function preferredName(userId) {
-  const items = (await userData(userId).memories.all()).filter((m) => !m.superseded && CALLED_RE.test(m.content));
-  items.sort((a, b) => String(b.updatedAt ?? b.createdAt).localeCompare(String(a.updatedAt ?? a.createdAt)));
+  const items = (await userData(userId).memories.all()).filter((m) => !m.superseded && typeof m.content === 'string' && CALLED_RE.test(m.content));
+  const key = (m) => cursorDateKey(isoOrNull(m.updatedAt) ?? m.createdAt, m.id);
+  items.sort((a, b) => newestFirst(key(a), key(b)));
   return items[0]?.content.match(CALLED_RE)?.[1] ?? null;
 }
 
@@ -281,7 +316,7 @@ export async function rememberPreferredName(userId, name, chatId = null) {
   if (!clean) return null;
   const content = `User wants to be called ${clean}.`;
   const now = new Date().toISOString();
-  const all = (await userData(userId).memories.all()).filter((m) => !m.superseded && CALLED_RE.test(m.content));
+  const all = (await userData(userId).memories.all()).filter((m) => !m.superseded && typeof m.content === 'string' && CALLED_RE.test(m.content));
   if (all.length) {
     await userData(userId).memories.patch(all[0].id, { content, embedding: embedLocal(content), updatedAt: now, confidence: 1 });
     for (const old of all.slice(1)) await userData(userId).memories.patch(old.id, { superseded: true, updatedAt: now });
@@ -298,7 +333,7 @@ export async function rememberFact(userId, fact, chatId = null) {
   const now = new Date().toISOString();
   const vec = embedLocal(content);
   const existing = (await userData(userId).memories.all()).filter((m) => !m.superseded);
-  const near = existing.find((m) => cosine(vec, m.embedding ?? embedLocal(m.content)) > 0.85);
+  const near = existing.find((m) => cosine(vec, embeddingOf(m)) > 0.85);
   if (near) {
     await userData(userId).memories.patch(near.id, { content, embedding: vec, updatedAt: now, confidence: 1 });
     return toMemory({ ...near, content });

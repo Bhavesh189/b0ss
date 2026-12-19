@@ -91,3 +91,18 @@ test('Library file name: first words, .md, safe characters', () => {
   assert.equal(name, 'xss-on-search-reflected-2026-12-03-12-30.md');
   assert.match(libraryFileName('', new Date('2026-12-03T12:30:00Z')), /^b0ss-reply-/);
 });
+
+test('Library file name: Hindi matras survive, cap never splits a character', () => {
+  const at = new Date('2026-12-03T12:30:00Z');
+  // Combining marks are part of the word: stripping them turned
+  // किताब हिन्दी into the unreadable क-त-ब-ह-न-द.
+  assert.equal(libraryFileName('किताब हिन्दी में है', at), 'किताब-हिन्दी-में-है-2026-12-03-12-30.md');
+  // A stray leading combining mark must not start a file name.
+  assert.equal(libraryFileName('\u093fकिताब तैयार', at), 'किताब-तैयार-2026-12-03-12-30.md');
+  // The 60-char cap lands mid astral-letter run: no lone surrogate.
+  const capped = libraryFileName(`a${'\u{10428}'.repeat(40)} hello`, at);
+  assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])|[\udc00-\udfff]/.test(capped.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '')), capped);
+  assert.ok(capped.endsWith('-2026-12-03-12-30.md'));
+  // A junk clock must not throw on save.
+  assert.match(libraryFileName('hello', new Date('junk')), /^hello-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}\.md$/);
+});

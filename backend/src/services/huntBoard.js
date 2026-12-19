@@ -106,8 +106,8 @@ export async function updateLead(userId, { chatId, leadId, status, reason, assig
 
 // ---- ranking (pure, no I/O) ------------------------------------------------
 
-const SEV_SCORE = { critical: 40, high: 30, medium: 20, low: 10, info: 0 };
-const STATUS_BONUS = { open: 5, assigned: 5, escalated: 10, chained: 0, confirmed: 0, refuted: -100, dropped: -100 };
+const SEV_SCORE = Object.assign(Object.create(null), { critical: 40, high: 30, medium: 20, low: 10, info: 0 });
+const STATUS_BONUS = Object.assign(Object.create(null), { open: 5, assigned: 5, escalated: 10, chained: 0, confirmed: 0, refuted: -100, dropped: -100 });
 const CHANGE_WORDS = ['change', 'inject', 'replace', 'remove', 'bypass', 'replay', 'swap'];
 
 /**

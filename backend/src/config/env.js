@@ -56,12 +56,11 @@ const schema = z.object({
   SESSION_TTL_DAYS: int(30),
   AUTH_ENABLED: bool(true),
 
-  // --- Admin (server control panel) ---
-  // Comma-separated emails allowed to use /admin and the laptop controller.
-  // Empty = nobody is an admin (the Admin page stays hidden, the controller denies all).
+  // --- Admin ---
+  // Comma-separated owner emails allowed to use /admin (matched against the
+  // Google-verified address only — see lib/controlToken.js isAdminUser).
+  // Empty = nobody is an owner (the Admin page stays hidden).
   ADMIN_EMAILS: str(''),
-  // Lifetime of the separate token the Admin page uses to talk to the laptop controller.
-  CONTROL_TOKEN_TTL_SECONDS: int(60 * 60 * 24 * 14),
 
   // --- Encryption for Armory credentials, vault secrets and connector tokens ---
   // 32 bytes as base64 or hex. Several keys can be given as "1:<key>,2:<key>"; the
@@ -90,6 +89,12 @@ const schema = z.object({
   AI_CONTEXT_TOKENS: int(64000),
   AI_MAX_OUTPUT_TOKENS: int(4096),
   AI_REQUEST_TIMEOUT_MS: int(120000),
+  // After the provider's headers arrive, how long its reply body may go
+  // silent before the call is aborted as stalled (a dripping body also
+  // hits a total deadline derived from this). 0 = follow
+  // AI_REQUEST_TIMEOUT_MS. Without this a stalled stream held the
+  // worker/call forever: the request timer used to stop at headers.
+  AI_STREAM_IDLE_TIMEOUT_MS: int(0),
   // Optional primary upstream: the AI relay on Bhavesh's laptop (holds the paid key).
   // When it answers its health check, AI calls go there; otherwise straight to AI_BASE_URL.
   AI_RELAY_URL: str(''), // e.g. https://api.hackwithai.xyz/ai/v1
