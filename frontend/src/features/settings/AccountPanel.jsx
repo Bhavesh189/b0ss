@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Avatar from '../../components/Avatar';
+import PasswordField from '../../components/auth/PasswordField';
 import Button from '../../components/Button';
 import { TextField } from '../../components/Field';
 import Icon from '../../components/Icon';
@@ -110,7 +111,7 @@ function ProfileEditor() {
             disabled={locked || managed} hint={managed ? t('settings.managedEmail') : undefined} autoComplete="email" />
         </div>
         {confirmEmail && (
-          <TextField label={t('settings.currentPassword')} type="password" required maxLength={200} hint={t('settings.confirmEmailChange')}
+          <PasswordField label={t('settings.currentPassword')} required maxLength={200} hint={t('settings.confirmEmailChange')}
             value={form.currentPassword} onChange={(currentPassword) => setForm((f) => ({ ...f, currentPassword }))}
             disabled={locked} autoComplete="current-password" />
         )}

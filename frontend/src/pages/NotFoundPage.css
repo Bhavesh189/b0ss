@@ -1,27 +1,43 @@
 .not-found {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-3);
-  padding-top: 15vh;
+  padding: 28px clamp(20px, 4vw, 56px);
+  min-height: 100%;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  background: var(--bg);
+  color: var(--text);
+}
+.not-found__logo { justify-self: start; display: flex; align-items: center; min-height: 44px; }
+.not-found__body {
+  display: grid;
+  justify-items: center;
+  align-self: center;
+  padding: 48px 0 clamp(48px, 12vh, 140px);
   text-align: center;
 }
-
-.not-found h1 {
-  margin-top: var(--space-4);
-  font-size: var(--text-2xl);
+.not-found__number {
+  display: flex;
+  align-items: center;
+  gap: .03em;
+  margin-bottom: 24px;
+  font-size: clamp(90px, 18vw, 172px);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -.05em;
 }
-
-.not-found p {
-  color: var(--text-muted);
-}
-
+.not-found__number .brand-mark { width: .88em; height: .88em; transform: rotate(10deg); }
+.not-found h1 { font-size: clamp(27px, 4vw, 40px); letter-spacing: -.05em; }
+.not-found p { margin-top: 10px; max-width: 34ch; color: var(--text-muted); text-wrap: balance; }
 .not-found__link {
-  margin-top: var(--space-3);
-  color: var(--accent);
+  display: inline-flex;
+  min-height: 46px;
+  padding: 0 20px;
+  align-items: center;
+  gap: 10px;
+  border-radius: 12px;
+  margin-top: 28px;
+  color: var(--on-primary);
+  background: var(--primary);
+  font-size: var(--text-sm);
   font-weight: 600;
 }
-
-.not-found__link:hover {
-  text-decoration: underline;
-}
+.not-found__link:hover { background: var(--primary-hover); }
