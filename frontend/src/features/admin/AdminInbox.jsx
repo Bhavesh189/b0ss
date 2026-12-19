@@ -6,7 +6,7 @@
   filed automatically when an account is blocked. Each item can be marked
   read or resolved. Admin-only on the server (GET/PATCH /admin/inbox).
 */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Avatar from '../../components/Avatar';
 import Button from '../../components/Button';
 import { api } from '../../services';
@@ -14,7 +14,9 @@ import { formatRelativeDate } from '../../utils/date';
 import { safeMailtoUrl } from '../../utils/url';
 import { ErrorLine } from './AdminAnalytics';
 import './AdminInbox.css';
-import { handleTabListKeyDown } from '../../utils/tabKeys';
+import Icon from '../../components/Icon';
+import Spinner from '../../components/Spinner';
+import { applyStatus, inboxKey, appendPage } from './inboxState';
 
 const TYPES = [
   { id: 'all', label: 'All' },
@@ -29,80 +31,97 @@ const STATUSES = [
   { id: 'all', label: 'All' },
 ];
 
+const emptyInbox = { items: [], nextCursor: null, counts: null, loading: true, error: null };
+
 export function InboxTab() {
   const [type, setType] = useState('all');
   const [status, setStatus] = useState('open');
-  const [state, setState] = useState({ items: [], nextCursor: null, counts: null, loading: true, error: null });
+  const [state, setState] = useState(emptyInbox);
   const [openId, setOpenId] = useState(null);
+  const [saving, setSaving] = useState(null);
+  const requestId = useRef(0);
+  const busy = state.loading || Boolean(saving);
 
-  const load = useCallback(
-    async (cursor) => {
-      setState((s) => ({ ...s, loading: true, error: null }));
-      try {
-        const page = await api.adminInbox.list({ type, status, cursor, limit: 30 });
-        setState((s) => ({
-          items: cursor ? [...s.items, ...page.items] : page.items,
-          nextCursor: page.nextCursor ?? null,
-          counts: page.counts ?? s.counts,
-          loading: false,
-          error: null,
-        }));
-      } catch (error) {
-        setState((s) => ({ ...s, loading: false, error }));
+  const load = useCallback(async (cursor) => {
+    const request = ++requestId.current;
+    if (!cursor) setOpenId(null);
+    setState((s) => cursor ? { ...s, loading: true, error: null } : emptyInbox);
+    try {
+      const page = await api.adminInbox.list({ type, status, cursor, limit: 30 });
+      if (request === requestId.current) {
+        setState((s) => appendPage(cursor ? s : emptyInbox, page));
       }
-    },
-    [type, status],
-  );
+    } catch (error) {
+      if (request === requestId.current) setState((s) => ({ ...s, loading: false, error }));
+    }
+  }, [type, status]);
 
   useEffect(() => {
     load(null);
+    return () => { requestId.current += 1; };
   }, [load]);
 
-  const setItemStatus = async (item, next) => {
-    // Optimistic: move it in the list right away, refetch counts after
-    setState((s) => ({ ...s, items: s.items.map((it) => (it.id === item.id ? { ...it, status: next } : it)) }));
+  const setItemStatus = async (item, next, keepOpen = false) => {
+    if (busy) return;
+    setSaving(inboxKey(item));
+    setState((s) => ({ ...s, error: null }));
     try {
-      await api.adminInbox.update(item.type, item.id, { status: next });
-      load(null);
+      const saved = await api.adminInbox.update(item.type, item.id, { status: next });
+      setState((s) => applyStatus(s, saved));
+      if (!keepOpen && status !== 'all' && saved.status !== status) setOpenId(null);
     } catch (error) {
       setState((s) => ({ ...s, error }));
+    } finally {
+      setSaving(null);
     }
   };
 
   const toggle = (item) => {
-    const opening = openId !== item.id;
-    setOpenId(opening ? item.id : null);
-    if (opening && item.status === 'open') setItemStatus(item, 'read');
+    if (busy) return;
+    const key = inboxKey(item);
+    const opening = openId !== key;
+    setOpenId(opening ? key : null);
+    if (opening && item.status === 'open') setItemStatus(item, 'read', true);
   };
+
+  // Keep an auto-read row visible under Open while its details are expanded.
+  const visible = state.items.filter((item) =>
+    status === 'all' || item.status === status || inboxKey(item) === openId);
 
   return (
     <section className="admin-card inbox" aria-label="Inbox">
       <div className="inbox__filters">
-        <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Status">
+        <div className="inbox__statuses" role="group" aria-label="Status">
           {STATUSES.map((s) => (
-            <button key={s.id} type="button" role="tab" aria-selected={status === s.id} className={status === s.id ? 'is-active' : ''} onClick={() => setStatus(s.id)}>
+            <button key={s.id} type="button" aria-pressed={status === s.id} disabled={Boolean(saving)}
+              onClick={() => setStatus(s.id)}>
               {s.label}
               {state.counts && s.id !== 'all' && <span className="inbox__count">{state.counts[s.id] ?? 0}</span>}
             </button>
           ))}
         </div>
-        <div className="admin-seg" role="tablist" onKeyDown={handleTabListKeyDown} aria-label="Type">
-          {TYPES.map((t) => (
-            <button key={t.id} type="button" role="tab" aria-selected={type === t.id} className={type === t.id ? 'is-active' : ''} onClick={() => setType(t.id)}>
-              {t.label}
-            </button>
-          ))}
+        <div className="inbox__tools">
+          <select aria-label="Message type" value={type} disabled={Boolean(saving)} onChange={(event) => setType(event.target.value)}>
+            {TYPES.map((t) => <option key={t.id} value={t.id}>{t.id === 'all' ? 'All types' : t.label}</option>)}
+          </select>
+          <button type="button" aria-label="Refresh inbox" title="Refresh inbox" disabled={busy} onClick={() => load(null)}>
+            <Icon name="refresh" size={16} />
+          </button>
         </div>
       </div>
 
-      {state.error && <ErrorLine error={state.error} />}
-
-      {!state.loading && state.items.length === 0 && !state.error && <p className="inbox__empty">Nothing here. New feedback and issue reports show up as they arrive.</p>}
+      {state.error && <div role="alert"><ErrorLine error={state.error} /></div>}
+      {!state.loading && visible.length === 0 && !state.error && (
+        <div role="status" className="inbox__empty">
+          <Icon name="inbox" size={24} />
+          {state.nextCursor ? 'No more matches on this page.' : 'No messages match these filters.'}
+        </div>
+      )}
 
       <ul className="inbox__list">
-        {state.items.map((item) => (
-          <li key={`${item.type}-${item.id}`} className={`inbox-item inbox-item--${item.status}`}>
-            <button type="button" className="inbox-item__head" onClick={() => toggle(item)} aria-expanded={openId === item.id}>
+        {visible.map((item) => (
+          <li key={inboxKey(item)} className={`inbox-item inbox-item--${item.status}`}>
+            <button type="button" className="inbox-item__head" aria-disabled={busy} onClick={() => toggle(item)} aria-expanded={openId === inboxKey(item)}>
               <Avatar name={item.user?.name || '?'} src={item.user?.avatarUrl} size={32} />
               <span className="inbox-item__main">
                 <span className="inbox-item__top">
@@ -112,14 +131,16 @@ export function InboxTab() {
                 </span>
                 <span className="inbox-item__title">{item.title || item.message}</span>
               </span>
-              {item.status === 'open' && <span className="inbox-item__dot" aria-label="Unread" />}
+              {saving === inboxKey(item) ? <Spinner size={15} label="Saving" /> : (
+                <span className={`inbox-state inbox-state--${item.status}`}>{item.status}</span>
+              )}
+              <Icon name={openId === inboxKey(item) ? 'chevronDown' : 'chevronRight'} size={16} />
             </button>
 
-            {openId === item.id && (
+            {openId === inboxKey(item) && (
               <div className="inbox-item__body">
                 {item.user?.email && <p className="inbox-item__email">{item.user.email}</p>}
-                {item.title && <p className="inbox-item__text">{item.message}</p>}
-                {!item.title && <p className="inbox-item__text">{item.message}</p>}
+                <p className="inbox-item__text">{item.message}</p>
                 {item.type === 'abuse' && (
                   <p className="inbox-item__meta">
                     {item.accountsOnDevice > 1 ? `${item.accountsOnDevice} accounts from the same device. ` : ''}
@@ -139,16 +160,16 @@ export function InboxTab() {
                 )}
                 <div className="inbox-item__actions">
                   {item.status !== 'resolved' ? (
-                    <Button size="sm" variant="primary" onClick={() => setItemStatus(item, 'resolved')}>
+                    <Button size="sm" disabled={busy} variant="primary" onClick={() => setItemStatus(item, 'resolved')}>
                       Mark resolved
                     </Button>
                   ) : (
-                    <Button size="sm" variant="secondary" onClick={() => setItemStatus(item, 'open')}>
+                    <Button size="sm" disabled={busy} variant="secondary" onClick={() => setItemStatus(item, 'open')}>
                       Reopen
                     </Button>
                   )}
                   {item.status === 'read' && (
-                    <Button size="sm" variant="ghost" onClick={() => setItemStatus(item, 'open')}>
+                    <Button size="sm" disabled={busy} variant="ghost" onClick={() => setItemStatus(item, 'open')}>
                       Mark unread
                     </Button>
                   )}
@@ -160,8 +181,9 @@ export function InboxTab() {
         ))}
       </ul>
 
+      {state.loading && <div className="inbox__loading" role="status"><Spinner size={16} /> Loading messages…</div>}
       {state.nextCursor && (
-        <Button variant="secondary" onClick={() => load(state.nextCursor)} disabled={state.loading}>
+        <Button variant="secondary" onClick={() => load(state.nextCursor)} disabled={busy}>
           Load more
         </Button>
       )}

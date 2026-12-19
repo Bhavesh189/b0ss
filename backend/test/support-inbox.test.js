@@ -134,6 +134,31 @@ test('Reset B0SS deletes the user\'s activity log, vault secrets, submissions, l
   assert.equal(await Issue.countDocuments({ userId: normal.user.id }), 1);
 });
 
+test('overview matches the open filter for legacy, null, closed and restore tickets', async () => {
+  const { AbuseRequest } = await import('../src/db/models/ops.js');
+  const { inboxOpenCount, listInbox } = await import('../src/services/supportInbox.js');
+  const userId = admin.user.id;
+  const before = await inboxOpenCount();
+  const legacy = await Feedback.create({ userId, message: 'Legacy feedback' });
+  const issue = await Issue.create({ userId, title: 'Older issue', description: 'Missing status' });
+  const closed = await Issue.create({ userId, title: 'Fixed', description: 'Done', status: 'resolved' });
+  const restore = await AbuseRequest.create({ userId, reason: 'admin', deviceHash: 'private-device' });
+  try {
+    await Feedback.collection.updateOne({ _id: legacy._id }, { $unset: { status: 1 } });
+    await Issue.collection.updateOne({ _id: issue._id }, { $set: { status: null } });
+    const page = await listInbox({ status: 'open' });
+    assert.equal(await inboxOpenCount(), before + 3);
+    assert.equal(page.counts.open, before + 3);
+    assert.equal(page.items.length, before + 3);
+    assert.ok(page.items.every((row) => row.status === 'open'));
+    assert.ok(page.items.some((row) => row.id === String(restore._id)));
+    assert.ok(!JSON.stringify(page.items).includes('private-device'));
+    assert.equal((await listInbox({ type: 'abuse' })).counts.open, 1);
+  } finally {
+    await Promise.all([legacy.deleteOne(), issue.deleteOne(), closed.deleteOne(), restore.deleteOne()]);
+  }
+});
+
 test('teardown', async () => {
   await t.teardown();
 });

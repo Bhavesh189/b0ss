@@ -3,7 +3,7 @@
  * submissions in one newest-first list, with a simple status workflow
  * (open → read → resolved) for the Admin panel.
  *
- * Feedback and issues live in two collections; the list merges them by
+ * Feedback, issues and access requests live in separate collections; the list merges them by
  * (createdAt, _id) so a cursor page is stable while new items arrive.
  */
 import { mongoose } from '../db/mongo.js';
@@ -16,6 +16,14 @@ import { publicAvatarUrl } from './files.js';
 
 export const INBOX_TYPES = ['feedback', 'issue', 'abuse'];
 const MODELS = Object.assign(Object.create(null), { feedback: Feedback, issue: Issue, abuse: AbuseRequest });
+// Legacy tickets without a status count as open, including on the overview.
+const openFilter = () => ({ $in: ['open', null] });
+const COMMON = 'userId status createdAt updatedAt';
+const FIELDS = {
+  feedback: COMMON + ' message rating',
+  issue: COMMON + ' title description diagnostics',
+  abuse: COMMON + ' reason accountsOnDevice',
+};
 
 /** Files a restore-access request for a blocked account (dedupe: one open per user). */
 export async function createAbuseRequest(userId, { reason, deviceHash = null, accountsOnDevice = 1 } = {}) {
@@ -60,7 +68,7 @@ function toItem(type, doc, users) {
 async function usersFor(docs) {
   const ids = [...new Set(docs.map((d) => String(d.userId)))];
   if (!ids.length) return new Map();
-  const rows = await User.find({ _id: { $in: ids } }, 'name email googleEmail googlePictureUrl avatarKey isGuest updatedAt').lean();
+  const rows = await User.find({ _id: { $in: ids } }, 'name email googleEmail googlePictureUrl avatarKey isGuest').lean();
   return new Map(rows.map((u) => [String(u._id), u]));
 }
 
@@ -76,29 +84,32 @@ function beforeCursor(cursor) {
 /** Status counts for the selected type(s), ignoring the status filter. */
 export async function inboxCounts(types = INBOX_TYPES) {
   const counts = Object.fromEntries(SUPPORT_STATUSES.map((s) => [s, 0]));
-  for (const type of types) {
-    const rows = await MODELS[type].aggregate([{ $group: { _id: { $ifNull: ['$status', 'open'] }, n: { $sum: 1 } } }]);
-    for (const r of rows) if (r._id in counts) counts[r._id] += r.n;
+  const groups = await Promise.all(types.map((type) => MODELS[type].aggregate([
+    { $group: { _id: { $ifNull: ['$status', 'open'] }, n: { $sum: 1 } } },
+  ])));
+  for (const row of groups.flat()) {
+    if (Object.hasOwn(counts, row._id)) counts[row._id] += row.n;
   }
   return counts;
 }
 
-/** Unhandled items across both kinds (Overview card). */
+/** All three collections already index status. The overview only needs open tickets. */
 export async function inboxOpenCount() {
-  return (await inboxCounts()).open;
+  const counts = await Promise.all(INBOX_TYPES.map((type) =>
+    MODELS[type].countDocuments({ status: openFilter() })));
+  return counts.reduce((total, count) => total + count, 0);
 }
 
 /**
  * Lists the inbox, newest first.
- * @param {{ type?: 'all'|'feedback'|'issue', status?: 'all'|'open'|'read'|'resolved', cursor?: string, limit?: string }} q
+ * @param {{ type?: 'all'|'feedback'|'issue'|'abuse', status?: 'all'|'open'|'read'|'resolved', cursor?: string, limit?: string }} q
  */
 export async function listInbox({ type = 'all', status = 'all', cursor, limit } = {}) {
   const types = type === 'all' ? INBOX_TYPES : [type];
   const n = parseLimit(limit);
   const position = decodeCursor(cursor);
   const filter = { ...beforeCursor(position) };
-  // Old docs from before the status field count as "open".
-  if (status === 'open') filter.status = { $in: ['open', null] };
+  if (status === 'open') filter.status = openFilter();
   else if (status !== 'all') filter.status = status;
   if (filter.$or && filter.status) {
     filter.$and = [{ $or: filter.$or }, { status: filter.status }];
@@ -107,7 +118,16 @@ export async function listInbox({ type = 'all', status = 'all', cursor, limit } 
   }
 
   // Take n+1 from each collection, merge, keep n.
-  const lists = await Promise.all(types.map(async (t) => (await MODELS[t].find(filter).sort({ createdAt: -1, _id: -1 }).limit(n + 1).lean()).map((doc) => ({ type: t, doc }))));
+  // Counts don't depend on the page. Run both reads together, bounded by the
+  // three inbox collections. Access-request device hashes stay in MongoDB.
+  const [lists, counts] = await Promise.all([
+    Promise.all(types.map(async (kind) => {
+      const rows = await MODELS[kind].find(filter, FIELDS[kind])
+        .sort({ createdAt: -1, _id: -1 }).limit(n + 1).lean();
+      return rows.map((doc) => ({ type: kind, doc }));
+    })),
+    inboxCounts(types),
+  ]);
   const merged = lists.flat().sort((a, b) => b.doc.createdAt - a.doc.createdAt || (String(b.doc._id) > String(a.doc._id) ? 1 : -1));
   const page = merged.slice(0, n);
   const users = await usersFor(page.map((p) => p.doc));
@@ -115,7 +135,7 @@ export async function listInbox({ type = 'all', status = 'all', cursor, limit } 
   return {
     items: page.map((p) => toItem(p.type, p.doc, users)),
     nextCursor: merged.length > n && last ? encodeCursor({ at: last.doc.createdAt.toISOString(), id: String(last.doc._id) }) : null,
-    counts: await inboxCounts(types),
+    counts,
   };
 }
 
@@ -123,7 +143,7 @@ export async function listInbox({ type = 'all', status = 'all', cursor, limit } 
 export async function setInboxStatus(type, id, status) {
   const Model = MODELS[type];
   if (!Model || !mongoose.isValidObjectId(id)) throw errors.notFound('Inbox item');
-  const doc = await Model.findOneAndUpdate({ _id: id }, { $set: { status } }, { returnDocument: 'after' }).lean();
+  const doc = await Model.findOneAndUpdate({ _id: id }, { $set: { status } }, { returnDocument: 'after' }).select(FIELDS[type]).lean();
   if (!doc) throw errors.notFound('Inbox item');
   return toItem(type, doc, await usersFor([doc]));
 }

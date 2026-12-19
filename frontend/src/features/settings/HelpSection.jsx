@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import Button from '../../components/Button';
 import { TextField } from '../../components/Field';
@@ -14,134 +14,161 @@ import { errorMessage } from '../../utils/errors';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
 import { handleTabListKeyDown } from '../../utils/tabKeys';
 
+import './HelpSection.css';
+
 const FORMS = ['feedback', 'issue'];
 
-/*
-  Help Center link plus the two support forms. ?form=issue opens straight on
-  the issue form (used by "Report an issue" in the account menu).
-*/
 export default function HelpSection() {
   const [params, setParams] = useSearchParams();
-  const form = FORMS.includes(params.get('form')) ? params.get('form') : 'feedback';
-  const setForm = (next) => setParams({ form: next }, { replace: true });
+  const active = params.get('form') === 'issue' ? 'issue' : 'feedback';
+  const prefix = useId();
+  const select = (id) => {
+    const next = new URLSearchParams(params);
+    next.set('form', id);
+    setParams(next, { replace: true });
+  };
 
   return (
     <>
       <SettingsSectionHeader title={t('settings.sections.help')} description={t('settings.descriptions.help')} />
-
-      <HelpCenterCard url={env.helpCenterUrl} />
-
-      <div className="segmented segmented--tabs" role="tablist" onKeyDown={handleTabListKeyDown}>
+      <section className="support">
+        <div className="support__tabs" role="tablist" aria-label={t('settings.sections.help')} onKeyDown={handleTabListKeyDown}>
+          {FORMS.map((id) => (
+            <button key={id} type="button" role="tab" id={prefix + id} aria-controls={prefix + id + '-panel'}
+              aria-selected={active === id} tabIndex={active === id ? 0 : -1} onClick={() => select(id)}>
+              <Icon name={id === 'feedback' ? 'chat' : 'issue'} size={17} />
+              {t(`help.tabs.${id}`)}
+            </button>
+          ))}
+        </div>
+        {/* Keep drafts in memory only. Changing tabs must not clear either form. */}
         {FORMS.map((id) => (
-          <button key={id} type="button" role="tab" aria-selected={form === id} className="segmented__item" onClick={() => setForm(id)}>
-            {t(`help.tabs.${id}`)}
-          </button>
+          <div key={id} id={prefix + id + '-panel'} role="tabpanel" aria-labelledby={prefix + id} hidden={active !== id}>
+            <SupportForm issue={id === 'issue'} />
+          </div>
         ))}
-      </div>
-      {form === 'feedback' ? <FeedbackForm /> : <IssueForm />}
+      </section>
 
-      <SettingsGroup title={t('help.paymentsTitle')}>
-        <p className="settings-text">{t('help.paymentsBody')}</p>
-      </SettingsGroup>
-      <SettingsGroup title={t('help.contactTitle')}>
-        <p className="settings-text">
-          {t('help.contactEmail')} <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
-        </p>
-        <p className="settings-text">{t('help.contactBody')}</p>
+      {env.helpCenterUrl && (
+        <a className="card help-center" href={env.helpCenterUrl} target="_blank" rel="noopener noreferrer">
+          <Icon name="help" size={20} />
+          <span className="help-center__text">
+            <span className="help-center__title">{t('help.center')}</span>
+            <span className="help-center__body">{t('help.centerBody')}</span>
+          </span>
+          <Icon name="external" size={16} />
+        </a>
+      )}
+      <SettingsGroup>
+        <details className="support-topic">
+          <summary>{t('help.paymentsTitle')}</summary>
+          <p className="settings-text">{t('help.paymentsBody')}</p>
+        </details>
+        <details className="support-topic">
+          <summary>{t('help.contactTitle')}</summary>
+          <p className="settings-text"><a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a></p>
+          <p className="settings-text">{t('help.contactBody')}</p>
+        </details>
       </SettingsGroup>
     </>
   );
 }
 
-// Links out when VITE_HELP_CENTER_URL is set; until then it says so instead of a dead link
-function HelpCenterCard({ url }) {
-  const Tag = url ? 'a' : 'div';
+function Rating({ rating, onChange, disabled }) {
+  const name = useId();
   return (
-    <Tag className="card help-center" {...(url && { href: url, target: '_blank', rel: 'noopener noreferrer' })}>
-      <span className="help-center__icon">
-        <Icon name="help" size={20} />
-      </span>
-      <span className="help-center__text">
-        <span className="help-center__title">{t('help.center')}</span>
-        <span className="help-center__body">{t('help.centerBody')}</span>
-      </span>
-      {url ? <Icon name="external" size={16} /> : <span className="tag">{t('armory.comingSoon')}</span>}
-    </Tag>
+    <fieldset className="support-rating" disabled={disabled}>
+      <legend>{t('help.optionalRating')}</legend>
+      <div className="rating">
+        {[1, 2, 3, 4, 5].map((value) => (
+          <label key={value} className={`rating__star ${value <= rating ? 'rating__star--on' : ''}`}>
+            <input className="visually-hidden" type="radio" name={name} checked={rating === value}
+              onChange={() => onChange(value)} aria-label={t('help.stars', { count: value })} />
+            <Icon name="star" size={21} />
+          </label>
+        ))}
+        {rating > 0 && <button type="button" onClick={() => onChange(0)}>{t('help.clearRating')}</button>}
+      </div>
+    </fieldset>
   );
 }
 
-function FeedbackForm() {
+function SupportForm({ issue }) {
   const toast = useToast();
+  const [title, setTitle] = useState('');
   const [message, setMessage] = useState('');
   const [rating, setRating] = useState(0);
-  const [isSending, setIsSending] = useState(false);
+  const [share, setShare] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [receipt, setReceipt] = useState(null);
+  const limit = issue ? 8000 : 4000;
+  const ready = message.trim() && (!issue || title.trim());
+  const diagnostics = issue && share ? {
+    userAgent: navigator.userAgent.slice(0, 500),
+    url: window.location.pathname.slice(0, 2000),
+    appVersion: APP.version.slice(0, 50),
+  } : undefined;
 
-  const send = async () => {
-    setIsSending(true);
+  const send = async (event) => {
+    event.preventDefault();
+    if (sending || !ready) return;
+    setSending(true);
+    setReceipt(null);
     try {
-      await api.support.sendFeedback({ message: message.trim(), ...(rating && { rating }) });
-      toast.success(t('help.thanks'));
+      const result = issue
+        ? await api.support.reportIssue({ title: title.trim(), description: message.trim(), includeDiagnostics: share, diagnostics })
+        : await api.support.sendFeedback({ message: message.trim(), rating: rating || undefined });
+      setReceipt(result?.id ?? '');
       setMessage('');
+      setTitle('');
       setRating(0);
+      setShare(false);
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
-      setIsSending(false);
+      setSending(false);
     }
   };
 
   return (
-    <SettingsGroup title={t('help.feedbackTitle')} description={t('help.feedbackHint')}>
-      <div className="rating" role="radiogroup" aria-label={t('help.rating')}>
-        {[1, 2, 3, 4, 5].map((value) => (
-          <button key={value} type="button" role="radio" aria-checked={rating === value} className={`rating__star ${value <= rating ? 'rating__star--on' : ''}`} onClick={() => setRating(value)} aria-label={t('help.stars', { count: value })}>
-            <Icon name="star" size={18} />
-          </button>
-        ))}
-      </div>
-      <TextField label={t('help.message')} multiline rows={4} value={message} onChange={setMessage} maxLength={4000} />
-      <div className="settings-actions">
-        <Button variant="primary" onClick={send} isLoading={isSending} disabled={!message.trim()}>
-          {t('help.send')}
+    <form className="support-form" onChange={() => setReceipt(null)} onSubmit={send} aria-busy={sending}>
+      <p className="settings-text">{t(issue ? 'help.issueHint' : 'help.feedbackHint')}</p>
+      {issue
+        ? <TextField label={t('help.issueSummary')} value={title} onChange={setTitle} maxLength={140} disabled={sending} required />
+        : <Rating rating={rating} onChange={setRating} disabled={sending} />}
+      <TextField label={t(issue ? 'help.issueSteps' : 'help.message')} multiline rows={5} value={message}
+        onChange={setMessage} maxLength={limit} disabled={sending} required
+        hint={<span className="support-form__hint">
+          {t('help.privacyTip')}
+          <span>{t('help.characters', { count: message.length, limit })}</span>
+        </span>} />
+      {issue && (
+        <SettingsRow label={t('help.diagnostics')} hint={t('help.diagnosticsHint')}>
+          <Toggle checked={share} onChange={setShare} disabled={sending} label={t('help.diagnostics')} />
+        </SettingsRow>
+      )}
+      {diagnostics && (
+        <details className="support-topic support-topic--preview">
+          <summary>{t('help.preview')}</summary>
+          <dl>{Object.entries(diagnostics).map(([key, value]) => (
+            <div key={key}><dt>{key}</dt><dd>{value}</dd></div>
+          ))}</dl>
+        </details>
+      )}
+      <div className="support-form__footer">
+        <div role="status">
+          {receipt !== null && (
+            <div className="support-form__receipt">
+              <Icon name="check" size={16} />
+              <span>{t(issue ? 'help.issueSent' : 'help.thanks')}</span>
+              {receipt && <small>{t('help.reference')} <code>{receipt}</code></small>}
+            </div>
+          )}
+        </div>
+        <Button type="submit" variant="primary" icon={<Icon name="sendPlane" size={15} />} isLoading={sending} disabled={!ready}>
+          {t(issue ? 'help.submitIssue' : 'help.send')}
         </Button>
       </div>
-    </SettingsGroup>
-  );
-}
-
-function IssueForm() {
-  const toast = useToast();
-  const [form, setForm] = useState({ title: '', description: '', includeDiagnostics: true });
-  const [isSending, setIsSending] = useState(false);
-  const set = (key) => (value) => setForm((current) => ({ ...current, [key]: value }));
-
-  const send = async () => {
-    setIsSending(true);
-    try {
-      // Diagnostics are only what helps reproduce a bug: browser, page and app version. No content.
-      const diagnostics = form.includeDiagnostics ? { userAgent: navigator.userAgent, url: window.location.pathname, appVersion: APP.version } : undefined;
-      await api.support.reportIssue({ title: form.title.trim(), description: form.description.trim(), includeDiagnostics: form.includeDiagnostics, diagnostics });
-      toast.success(t('help.issueSent'));
-      setForm({ title: '', description: '', includeDiagnostics: true });
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setIsSending(false);
-    }
-  };
-
-  return (
-    <SettingsGroup title={t('help.issueTitle')} description={t('help.issueHint')}>
-      <TextField label={t('help.issueSummary')} value={form.title} onChange={set('title')} maxLength={140} />
-      <TextField label={t('help.issueSteps')} multiline rows={5} value={form.description} onChange={set('description')} maxLength={8000} />
-      <SettingsRow label={t('help.diagnostics')} hint={t('help.diagnosticsHint')}>
-        <Toggle checked={form.includeDiagnostics} onChange={set('includeDiagnostics')} label={t('help.diagnostics')} />
-      </SettingsRow>
-      <div className="settings-actions">
-        <Button variant="primary" onClick={send} isLoading={isSending} disabled={!form.title.trim() || !form.description.trim()}>
-          {t('help.submitIssue')}
-        </Button>
-      </div>
-    </SettingsGroup>
+    </form>
   );
 }

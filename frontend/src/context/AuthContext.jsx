@@ -124,9 +124,16 @@ export function AuthProvider({ children }) {
   }, []);
 
   const updateProfile = useCallback(async (changes) => {
-    setUser((current) => ({ ...current, ...changes }));
+    // Keep form data (including currentPassword) out of the shared user.
     const updated = await api.auth.updateProfile(changes);
-    setUser(updated);
+    setUser((current) => current && current.id === updated.id ? updated : current);
+    return updated;
+  }, []);
+
+  const uploadProfilePhoto = useCallback(async (file) => {
+    // POST /me/avatar already saved the file and returns the updated account.
+    const updated = await api.auth.uploadAvatar(file);
+    setUser((current) => current && current.id === updated.id ? { ...current, avatarUrl: updated.avatarUrl } : current);
     return updated;
   }, []);
 
@@ -152,8 +159,9 @@ export function AuthProvider({ children }) {
       rechargeNotice: user?.rechargeNotice ?? null,
       logout,
       updateProfile,
+      uploadProfilePhoto,
     }),
-    [user, status, signup, login, continueAsGuest, signInWithGoogle, saveGuest, saveGuestWithGoogle, continueWithGoogle, refreshUser, markNeedsRecharge, logout, updateProfile],
+    [user, status, signup, login, continueAsGuest, signInWithGoogle, saveGuest, saveGuestWithGoogle, continueWithGoogle, refreshUser, markNeedsRecharge, logout, updateProfile, uploadProfilePhoto],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

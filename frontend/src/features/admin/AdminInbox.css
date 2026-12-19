@@ -1,4 +1,6 @@
 .inbox {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: var(--space-4);
 }
@@ -7,7 +9,10 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-3);
+  align-items: center;
   justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: var(--space-3);
 }
 
 .inbox__count {
@@ -26,6 +31,10 @@
 }
 
 .inbox__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 0;
 }
@@ -89,14 +98,6 @@
   color: var(--text-muted);
 }
 
-.inbox-item__dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
 .inbox-tag {
   flex: none;
   padding: 1px 7px;
@@ -112,6 +113,8 @@
 }
 
 .inbox-item__body {
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: var(--space-2);
   padding: 0 var(--space-2) var(--space-4) calc(32px + var(--space-5));
@@ -176,3 +179,87 @@
     padding-left: var(--space-2);
   }
 }
+
+.inbox__statuses, .inbox__tools,
+.inbox__loading, .inbox__empty {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.inbox__statuses button,
+.inbox__tools button,
+.inbox__tools select {
+  min-height: 38px;
+  padding: 0 10px;
+  font-size: var(--text-sm);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+}
+
+.inbox__tools button,
+.inbox__tools select {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.inbox__tools button { display: grid; place-items: center; }
+.inbox__tools button:disabled { opacity: .5; }
+.inbox__statuses button:hover, .inbox__tools button:hover { background: var(--surface-hover); }
+.inbox__statuses button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 -2px var(--accent-bar);
+  font-weight: var(--weight-medium);
+  color: var(--accent);
+}
+
+.inbox__statuses button[aria-pressed="true"] .inbox__count {
+  color: inherit;
+  background: var(--surface);
+}
+
+.inbox__loading, .inbox__empty {
+  color: var(--text-muted);
+  justify-content: center;
+  padding-block: 18px;
+  gap: 10px;
+}
+
+.inbox-item__head[aria-expanded="true"] { background: var(--surface-muted); }
+.inbox-item__head[aria-disabled="true"] { cursor: progress; }
+.inbox-item__body { padding-top: var(--space-3); }
+.inbox-item__actions { margin-top: var(--space-2); }
+.inbox-item__reply { margin-left: auto; text-decoration: underline; text-underline-offset: 3px; }
+.inbox-state {
+  font-size: var(--text-xs);
+  text-transform: capitalize;
+  color: var(--text-muted);
+}
+
+.inbox-state--open { color: var(--accent); font-weight: var(--weight-semibold); }
+.inbox-state--resolved { color: var(--success); }
+
+@media (max-width: 680px) {
+  .admin-card.inbox { padding: var(--space-3); }
+  .inbox__statuses { gap: 4px; width: 100%; }
+  .inbox__statuses button { font-size: var(--text-xs); padding-inline: 6px; flex: 1 0 auto; min-height: 44px; }
+  .inbox__tools { flex: 1; }
+  .inbox__tools select { flex: 1; min-height: 44px; }
+  .inbox__tools button { width: 44px; min-height: 44px; }
+  .inbox-item__head { gap: 8px; padding-inline: 4px; }
+  .inbox-item__top { flex-wrap: wrap; gap: 4px 8px; }
+  .inbox-item__who { max-width: 100%; }
+  .inbox-item__when { margin-left: 0; }
+  .inbox-item__head > svg { display: none; }
+  .inbox-item__reply { margin-left: 0; }
+  .inbox-item__diag div { display: grid; gap: 2px; }
+}
+
+.inbox-item__head[aria-expanded="true"] .inbox-item__title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.inbox__tools select { max-width: 100%; }
