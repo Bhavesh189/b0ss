@@ -28,7 +28,7 @@ import { tokenPacks } from '../config/pricing.js';
 import { paymentMessage } from '../config/paymentMessages.js';
 import { AppError, errors } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
-import { decodeCursor, encodeCursor, parseLimit } from '../lib/pagination.js';
+import { decodeCursor, encodeCursor, isoOrNull, parseLimit } from '../lib/pagination.js';
 import { Types } from '../db/mongo.js';
 import { WalletTransaction, Topup } from '../db/models/ops.js';
 import { User } from '../db/models/account.js';
@@ -40,7 +40,24 @@ export const PAYMENT_REGIONS = Object.freeze(['IN']);
 const UTR_RE = /^\d{12}$/;
 const REF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 
-const manualEnabled = () => String(config.PAYMENT_PROVIDER ?? '').toLowerCase() !== 'off' && Boolean(config.UPI_ID);
+// Payee config coerces at the source like every other money value: an
+// env typo (whitespace-only or malformed UPI_ID) must never enable
+// payments and hand out a QR paying a blank/unpayable id, and the
+// payee name is bounded control-free text with the B0SS fallback.
+// A padded valid id trims to the exact payee the link and screen show.
+const UPI_ID_RE = /^[A-Za-z0-9._-]{1,64}@[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/;
+const cleanUpiId = (v) => {
+  const text = typeof v === 'string' ? v.trim() : '';
+  return UPI_ID_RE.test(text) ? text : '';
+};
+const cleanPayeeName = (v) => {
+  const text = typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60) : '';
+  return text || 'B0SS';
+};
+const upiId = () => cleanUpiId(config.UPI_ID);
+const payeeName = () => cleanPayeeName(config.UPI_PAYEE_NAME);
+
+const manualEnabled = () => String(config.PAYMENT_PROVIDER ?? '').toLowerCase() !== 'off' && Boolean(upiId());
 export const gatewayConfigured = () => (manualEnabled() ? 'manual_upi' : null);
 
 /** Short, human-readable Payment ID, e.g. PAY-7KQ2MX (32^6 ~ 1 billion values). */
@@ -62,7 +79,7 @@ async function uniquePaymentId() {
 const rupees = (minor) => (minor / 100).toFixed(2);
 
 export function upiLink({ amountMinor, ref }) {
-  const q = new URLSearchParams({ pa: config.UPI_ID, pn: config.UPI_PAYEE_NAME || 'B0SS', am: rupees(amountMinor), cu: 'INR', tn: `B0SS ${ref}` });
+  const q = new URLSearchParams({ pa: upiId(), pn: payeeName(), am: rupees(amountMinor), cu: 'INR', tn: `B0SS ${ref}` });
   // URLSearchParams encodes "@" as %40; UPI apps accept both, keep the ID readable.
   return `upi://pay?${q.toString().replace(/%40/g, '@')}`;
 }
@@ -79,13 +96,31 @@ async function notifyUser(userId, kind, vars) {
 // Wallet API (user)
 // ---------------------------------------------------------------------------
 
+// Stored balances coerce at the source like every other money row
+// below: a torn credits/balanceMinor (string, object, NaN, Infinity,
+// negative, fractional, absurd) must read as a bounded whole number,
+// never NaN/Infinity posing as a real balance. Caps match the
+// purchase/transaction mappers (MAX_TOKENS) and the admin money cap.
+const MAX_TOKENS = 1_000_000_000;
+const MAX_BALANCE_MINOR = 1_000_000_000;
+const rowOf = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+const boundedInt = (v, max) => (typeof v === 'number' && Number.isFinite(v)
+  ? Math.max(-max, Math.min(Math.trunc(v), max))
+  : 0);
+const walletCurrency = () => {
+  const currency = typeof config.WALLET_CURRENCY === 'string'
+    ? config.WALLET_CURRENCY.trim().toUpperCase() : '';
+  return /^[A-Z]{3}$/.test(currency) ? currency : 'INR';
+};
+
 export async function getWallet(user) {
-  const tokens = Math.max(0, user.credits ?? 0);
+  const row = rowOf(user);
+  const tokens = Math.max(0, boundedInt(row.credits, MAX_TOKENS));
   const provider = gatewayConfigured();
   return {
     tokens,
     credits: tokens, // older field name kept for API compatibility
-    balance: { amount: user.balanceMinor ?? 0, currency: config.WALLET_CURRENCY }, // total paid, informational
+    balance: { amount: Math.max(0, boundedInt(row.balanceMinor, MAX_BALANCE_MINOR)), currency: walletCurrency() }, // total paid, informational
     paymentsAvailable: Boolean(provider),
     provider,
     paymentRegions: PAYMENT_REGIONS,
@@ -95,22 +130,91 @@ export async function getWallet(user) {
   };
 }
 
-const iso = (d) => (d ? new Date(d).toISOString() : null);
-const toPurchase = (t) => ({
-  id: String(t._id),
-  topupId: String(t._id),
-  orderRef: t.providerOrderId,
-  paymentId: t.providerOrderId,
-  status: t.status,
-  tokens: t.credits,
-  amount: t.amount,
-  packId: t.packId,
-  provider: t.provider,
-  utr: t.utr ?? null,
-  submittedAt: iso(t.submittedAt),
-  reviewedAt: iso(t.reviewedAt),
-  createdAt: iso(t.createdAt),
-});
+// Same caps/tokens the frontend payment/wallet rows enforce, applied
+// at the source so no client receives a raw stored money row: ids land
+// in /wallet/topups/:id and approve/reject routes, a junk status must
+// never read as pending_review (decidable) or succeeded (approved),
+// and a junk stored date must read null instead of throwing in
+// toISOString and 500'ing the whole money screen.
+const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,80}$/;
+const SAFE_REF = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const PACK_ID = /^[a-z0-9_-]{1,40}$/; // same shape pricing.js accepts
+const PROVIDER = /^[a-z][a-z0-9_-]{0,40}$/;
+const PURCHASE_STATUSES = new Set(['awaiting_payment', 'pending_review', 'succeeded', 'rejected', 'pending', 'failed']);
+const TX_TYPES = new Set(['topup', 'usage', 'refund']);
+const TX_STATUSES = new Set(['pending', 'succeeded', 'failed']);
+
+const safeId = (v) => {
+  const text = v && typeof v === 'object' && typeof v.toHexString === 'function'
+    ? v.toHexString()
+    : typeof v === 'string' ? v : '';
+  return SAFE_SEGMENT.test(text) ? text : '';
+};
+const safeRef = (v) => (typeof v === 'string' && SAFE_REF.test(v.trim()) ? v.trim() : null);
+const cappedText = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+const dateOrNull = (v) => (v instanceof Date && !Number.isNaN(v.getTime()) ? v.toISOString() : isoOrNull(v));
+
+function moneyOrNull(v) {
+  const m = rowOf(v);
+  if (typeof m.amount !== 'number' || !Number.isFinite(m.amount) || m.amount < 0) return null;
+  const currency = typeof m.currency === 'string' ? m.currency.trim().toUpperCase() : '';
+  return /^[A-Z]{3}$/.test(currency) ? { amount: Math.trunc(m.amount), currency } : null;
+}
+
+/**
+ * The spendable value of a top-up row, or null when the stored row is
+ * torn (junk/negative/fractional/unsafe credits or amount). Every path
+ * that moves money or flips payment state checks this BEFORE the state
+ * change: previously reviewPayment claimed succeeded/rejected first and
+ * then threw on credits.toLocaleString, wedging the payment with no
+ * tokens credited and no way to re-review, and a negative stored
+ * credits would have $inc'd straight out of the user's balance.
+ */
+export function topupValue(row) {
+  const r = rowOf(row);
+  if (!Number.isSafeInteger(r.credits) || r.credits < 1) return null;
+  // Raw amount must already be whole minor units; moneyOrNull truncates
+  // for display, but moving money never silently rounds a torn value.
+  if (!Number.isSafeInteger(rowOf(r.amount).amount) || rowOf(r.amount).amount < 1) return null;
+  const amount = moneyOrNull(r.amount);
+  if (!amount) return null;
+  return { credits: r.credits, amount };
+}
+
+const paymentDamaged = () => errors.conflict(
+  'This purchase record is damaged and cannot be processed. Please contact support.',
+  'payment_damaged',
+);
+
+/** Cursor for a page boundary, or null when the boundary row is torn
+ *  (junk date / non-hex id): paging ends instead of 500'ing or handing
+ *  back a cursor cursorPosition would reject. */
+function boundaryCursor(date, id) {
+  const at = dateOrNull(date);
+  const hex = safeId(id);
+  return at && /^[a-f0-9]{24}$/i.test(hex) ? encodeCursor(`${at}|${hex}`) : null;
+}
+
+export function toPurchase(t) {
+  const row = rowOf(t);
+  const id = safeId(row._id);
+  const ref = safeRef(row.providerOrderId);
+  return {
+    id,
+    topupId: id,
+    orderRef: ref,
+    paymentId: ref,
+    status: PURCHASE_STATUSES.has(row.status) ? row.status : 'unknown',
+    tokens: Math.max(0, boundedInt(row.credits, MAX_TOKENS)),
+    amount: moneyOrNull(row.amount),
+    packId: typeof row.packId === 'string' && PACK_ID.test(row.packId) ? row.packId : null,
+    provider: typeof row.provider === 'string' && PROVIDER.test(row.provider) ? row.provider : null,
+    utr: typeof row.utr === 'string' && UTR_RE.test(row.utr) ? row.utr : null,
+    submittedAt: dateOrNull(row.submittedAt),
+    reviewedAt: dateOrNull(row.reviewedAt),
+    createdAt: dateOrNull(row.createdAt),
+  };
+}
 
 export async function createTopup(userId, { packId, region }) {
   if (!manualEnabled()) throw errors.paymentsUnavailable();
@@ -122,14 +226,22 @@ export async function createTopup(userId, { packId, region }) {
 
   // Reuse the user's open order for the same pack, so tapping Buy twice never makes two.
   let topup = await Topup.findOne({ userId, packId: pack.id, provider: 'manual_upi', status: 'awaiting_payment', 'amount.amount': pack.price.amount });
+  if (topup && !topupValue(topup)) {
+    // Torn open order (junk credits/currency): nothing is paid against
+    // it yet and the pack is known, so repair it to the pack's value
+    // instead of handing back an order submitPayment must refuse.
+    topup.credits = pack.tokens;
+    topup.amount = pack.price;
+    await topup.save();
+  }
   if (!topup) {
     topup = await Topup.create({ userId, packId: pack.id, amount: pack.price, credits: pack.tokens, provider: 'manual_upi', providerOrderId: await uniquePaymentId(), status: 'awaiting_payment' });
   }
   return {
     ...toPurchase(topup.toObject()),
     provider: 'manual_upi',
-    upiId: config.UPI_ID,
-    payeeName: config.UPI_PAYEE_NAME || 'B0SS',
+    upiId: upiId(),
+    payeeName: payeeName(),
     upiLink: upiLink({ amountMinor: topup.amount.amount, ref: topup.providerOrderId }),
   };
 }
@@ -144,6 +256,10 @@ export async function submitPayment(userId, topupId, { utr }) {
   const topup = await Topup.findOne({ _id: topupId, userId }).catch(() => null);
   if (!topup) throw errors.notFound('Purchase');
   if (topup.status !== 'awaiting_payment') throw alreadySubmitted();
+  // Refuse a torn row before flipping it to pending_review, where the
+  // same junk would wedge the admin review after the claim.
+  const value = topupValue(topup);
+  if (!value) throw paymentDamaged();
   if (await Topup.exists({ utr: clean })) throw duplicateUtr();
   let updated;
   try {
@@ -160,8 +276,8 @@ export async function submitPayment(userId, topupId, { utr }) {
   await WalletTransaction.create({
     userId: topup.userId,
     type: 'topup',
-    description: `${packName(topup.packId)}: ${topup.credits.toLocaleString('en-IN')} tokens (awaiting verification)`,
-    amount: topup.amount,
+    description: `${packName(topup.packId)}: ${value.credits.toLocaleString('en-IN')} tokens (awaiting verification)`,
+    amount: value.amount,
     credits: 0,
     status: 'pending',
     topupId: topup._id,
@@ -215,15 +331,27 @@ export async function listTransactions(userId, { cursor, limit }) {
   const rows = await WalletTransaction.find(filter).sort({ createdAt: -1, _id: -1 }).limit(size + 1).lean();
   const page = {
     items: rows.slice(0, size),
-    nextCursor: rows.length > size
-      ? encodeCursor(`${rows[size - 1].createdAt.toISOString()}|${rows[size - 1]._id}`)
-      : null,
+    nextCursor: rows.length > size ? boundaryCursor(rows[size - 1].createdAt, rows[size - 1]._id) : null,
   };
   const topupIds = page.items.map((t) => t.topupId).filter(Boolean);
   const refs = topupIds.length ? await Topup.find({ _id: { $in: topupIds } }, { providerOrderId: 1 }).lean() : [];
-  const refOf = new Map(refs.map((r) => [String(r._id), r.providerOrderId]));
+  const refOf = new Map(refs.map((r) => [String(r._id), safeRef(r.providerOrderId)]));
   return {
-    items: page.items.map((t) => ({ id: String(t._id), type: t.type, description: t.description, amount: t.amount ?? null, credits: t.credits, tokens: t.credits, status: t.status, paymentId: t.topupId ? refOf.get(String(t.topupId)) ?? null : null, createdAt: t.createdAt.toISOString() })),
+    items: page.items.map((raw) => {
+      const t = rowOf(raw);
+      const credits = boundedInt(t.credits, MAX_TOKENS);
+      return {
+        id: safeId(t._id),
+        type: TX_TYPES.has(t.type) ? t.type : 'unknown',
+        description: cappedText(t.description, 200) ?? '',
+        amount: moneyOrNull(t.amount),
+        credits,
+        tokens: credits,
+        status: TX_STATUSES.has(t.status) ? t.status : 'unknown',
+        paymentId: t.topupId ? refOf.get(String(t.topupId)) ?? null : null,
+        createdAt: dateOrNull(t.createdAt),
+      };
+    }),
     nextCursor: page.nextCursor,
   };
 }
@@ -277,9 +405,7 @@ export async function adminListPayments({ status = 'pending', cursor, limit, q }
   const rows = await Topup.aggregate(pipeline);
   const page = {
     items: rows.slice(0, size),
-    nextCursor: rows.length > size
-      ? encodeCursor(`${rows[size - 1]._eff.toISOString()}|${rows[size - 1]._id}`)
-      : null,
+    nextCursor: rows.length > size ? boundaryCursor(rows[size - 1]._eff, rows[size - 1]._id) : null,
   };
   const users = await User.find({ _id: { $in: page.items.map((t) => t.userId) } }, { name: 1, email: 1, googleEmail: 1, avatarKey: 1, googlePictureUrl: 1 }).lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
@@ -292,17 +418,17 @@ export async function adminListPayments({ status = 'pending', cursor, limit, q }
       return {
         ...toPurchase(t),
         packName: packName(t.packId),
-        reviewedBy: t.reviewedBy ?? null,
-        reviewNote: t.reviewNote ?? null,
+        reviewedBy: cappedText(t.reviewedBy, 254),
+        reviewNote: cappedText(t.reviewNote, 300),
         // Same avatar rule as every other screen: uploaded avatar first
         // (signed URL), else the sanitised Google picture. There is no
         // raw avatarUrl field on User — never pass one through.
-        user: u ? { id: String(u._id), name: u.name ?? null, email: u.googleEmail || u.email || null, avatarUrl: u.avatarKey ? publicAvatarUrl(u) : safePictureUrl(u.googlePictureUrl) } : null,
+        user: u ? { id: safeId(u._id), name: cappedText(u.name, 120), email: cappedText(u.googleEmail, 254) ?? cappedText(u.email, 254), avatarUrl: publicAvatarUrl(u) ?? safePictureUrl(u.googlePictureUrl) } : null,
       };
     }),
     nextCursor: page.nextCursor,
     counts,
-    query: search ? String(q).trim() : null,
+    query: search ? String(q).trim().slice(0, 100) : null,
   };
 }
 
@@ -314,8 +440,25 @@ export async function adminListPayments({ status = 'pending', cursor, limit, q }
 export async function reviewPayment(admin, topupId, { decision, note }) {
   const actorEmail = String(admin.googleEmail || admin.email || '').toLowerCase();
   const next = decision === 'approve' ? 'succeeded' : 'rejected';
+  // Approve validates the row's value BEFORE claiming it, and the claim
+  // filter pins that exact value, so a torn row stays pending_review
+  // for support instead of wedging as succeeded with nothing credited.
+  // Reject never touches the value: a damaged row can always be refused.
+  let value = null;
+  if (next === 'succeeded') {
+    const existing = await Topup.findById(topupId).lean().catch(() => null);
+    if (!existing) throw errors.notFound('Payment');
+    if (existing.status !== 'pending_review') {
+      throw errors.conflict('This payment was already reviewed.', 'already_reviewed');
+    }
+    value = topupValue(existing);
+    if (!value) throw paymentDamaged();
+  }
   const claimed = await Topup.findOneAndUpdate(
-    { _id: topupId, status: 'pending_review' },
+    {
+      _id: topupId, status: 'pending_review',
+      ...(value ? { credits: value.credits, 'amount.amount': value.amount.amount } : {}),
+    },
     { $set: { status: next, reviewedBy: actorEmail, reviewedAt: new Date(), reviewNote: note ? String(note).slice(0, 300) : null } },
     { returnDocument: 'after' },
   ).catch(() => null);
@@ -326,14 +469,14 @@ export async function reviewPayment(admin, topupId, { decision, note }) {
   }
 
   const { recordActivity } = await import('./activity.js');
-  const desc = `${packName(claimed.packId)}: ${claimed.credits.toLocaleString('en-IN')} tokens`;
   if (next === 'succeeded') {
-    await User.updateOne({ _id: claimed.userId }, { $inc: { credits: claimed.credits, balanceMinor: claimed.amount.amount }, $set: { rechargedAt: new Date() } });
-    const moved = await WalletTransaction.updateMany({ topupId: claimed._id, status: 'pending' }, { $set: { status: 'succeeded', credits: claimed.credits, description: desc } });
+    const desc = `${packName(claimed.packId)}: ${value.credits.toLocaleString('en-IN')} tokens`;
+    await User.updateOne({ _id: claimed.userId }, { $inc: { credits: value.credits, balanceMinor: value.amount.amount }, $set: { rechargedAt: new Date() } });
+    const moved = await WalletTransaction.updateMany({ topupId: claimed._id, status: 'pending' }, { $set: { status: 'succeeded', credits: value.credits, description: desc } });
     if (!moved.modifiedCount) {
-      await WalletTransaction.create({ userId: claimed.userId, type: 'topup', description: desc, amount: claimed.amount, credits: claimed.credits, status: 'succeeded', topupId: claimed._id });
+      await WalletTransaction.create({ userId: claimed.userId, type: 'topup', description: desc, amount: value.amount, credits: value.credits, status: 'succeeded', topupId: claimed._id });
     }
-    await notifyUser(claimed.userId, 'approved', { tokens: claimed.credits.toLocaleString('en-IN') });
+    await notifyUser(claimed.userId, 'approved', { tokens: value.credits.toLocaleString('en-IN') });
     await recordActivity(admin._id, 'payment_approved', { meta: { email: actorEmail, outcome: String(claimed._id) } });
     // Hunter-depth round: a hunt that paused for balance resumes now that
     // the balance is back. Fire-and-forget — a resume hiccup never fails

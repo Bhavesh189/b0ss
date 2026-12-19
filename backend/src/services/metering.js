@@ -72,6 +72,17 @@ async function counter(userId, period) {
   return UsageCounter.findOne({ userId: oid(userId), period }).lean();
 }
 
+/**
+ * A stored counter/balance as a real non-negative number, or null when the
+ * stored shape is junk. Raw shapes coerced dangerously: an object freeTokens
+ * made the remaining allowance NaN (and NaN <= 0 is false, waving a
+ * zero-balance user through the budget gate), a string tokens counter
+ * concatenated into usage pools, and object credits read as a NaN balance
+ * (JSON null — the unlimited signal). Callers fail closed on null.
+ */
+const numOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : null);
+const numOrZero = (v) => numOrNull(v) ?? 0;
+
 /** Free tokens left this month for a user. */
 export async function monthlyFreeLeft(userId) {
   return freeRemaining(userId);
@@ -79,13 +90,19 @@ export async function monthlyFreeLeft(userId) {
 
 async function freeRemaining(userId) {
   const m = await counter(userId, monthKey());
-  return Math.max(0, config.FREE_MONTHLY_TOKENS - (m?.freeTokens ?? 0));
+  const used = numOrNull(m?.freeTokens);
+  // A present-but-junk counter is exhausted, never a fresh allowance.
+  if (used === null && m?.freeTokens != null) return 0;
+  return Math.max(0, config.FREE_MONTHLY_TOKENS - (used ?? 0));
 }
 
 /** Lifetime FREE tokens this user has spent (provider-reported). Paid tokens never count. */
 export async function freeTokensUsedAllTime(userId) {
   const m = await counter(userId, 'all');
-  return m?.freeTokens ?? 0;
+  const used = numOrNull(m?.freeTokens);
+  // Junk leaves no lifetime headroom (the cap check compares used < cap).
+  if (used === null && m?.freeTokens != null) return Infinity;
+  return used ?? 0;
 }
 
 const dbReady = () => mongoose.connection.readyState === 1;
@@ -105,7 +122,8 @@ export async function assertWithinBudget(userId, { free = currentMeter()?.free ?
   }
   if (config.PLATFORM_MONTHLY_BUDGET_USD > 0) {
     const platform = await counter(null, monthKey());
-    if ((platform?.costUsd ?? 0) >= config.PLATFORM_MONTHLY_BUDGET_USD) throw budgetErrors.platform();
+    const platformCost = numOrNull(platform?.costUsd);
+    if ((platformCost === null && platform?.costUsd != null) || (platformCost ?? 0) >= config.PLATFORM_MONTHLY_BUDGET_USD) throw budgetErrors.platform();
   }
   if (!user) return;
   // No daily cap (Bhavesh, 2026-12-07): a bought or admin-granted balance
@@ -118,11 +136,11 @@ export async function assertWithinBudget(userId, { free = currentMeter()?.free ?
   // Lifetime free-token cap for unpaid users (production only — in test mode
   // the message count is the limit, or one ~16K hunt message would end a
   // guest's whole test allowance). Paid users (credits > 0) are not capped.
-  if ((user.credits ?? 0) <= 0) {
+  if (numOrZero(user.credits) <= 0) {
     const { assertTokenCap } = await import('./abuse.js');
     await assertTokenCap(user);
   }
-  const available = (await freeRemaining(userId)) + Math.max(0, user.credits ?? 0);
+  const available = (await freeRemaining(userId)) + numOrZero(user.credits);
   if (available <= 0) throw rechargeRequiredError(user);
 }
 
@@ -201,10 +219,11 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
   const user = await User.findById(userId, { email: 1, credits: 1, isGuest: 1, googleSub: 1, googleEmail: 1 }).lean();
   const month = await counter(userId, monthKey());
   const today = await counter(userId, dayKey());
-  const freeUsed = month?.freeTokens ?? 0;
+  const freeUsedRaw = numOrNull(month?.freeTokens);
+  const freeUsed = freeUsedRaw ?? (month?.freeTokens != null ? config.FREE_MONTHLY_TOKENS : 0);
   const freeLeft = Math.max(0, config.FREE_MONTHLY_TOKENS - freeUsed);
-  const balance = Math.max(0, user?.credits ?? 0);
-  const usedThisMonth = month?.tokens ?? 0;
+  const balance = numOrZero(user?.credits);
+  const usedThisMonth = numOrZero(month?.tokens);
   const available = freeLeft + balance;
   // Percent of what this user had this month (used + still available).
   const pool = usedThisMonth + available;
@@ -218,7 +237,7 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
   const lifetimeCap = isTestMode() ? null : tokenCapFor(user);
   const lifetimeUsed = lifetimeCap === null ? 0 : await freeTokensUsedAllTime(userId);
   const caps = {
-    lifetime: lifetimeCap === null ? null : { cap: lifetimeCap, used: lifetimeUsed, remaining: Math.max(0, lifetimeCap - lifetimeUsed) },
+    lifetime: lifetimeCap === null ? null : { cap: lifetimeCap, used: Number.isFinite(lifetimeUsed) ? lifetimeUsed : lifetimeCap, remaining: Math.max(0, lifetimeCap - lifetimeUsed) },
     perMessage: lifetimeCap === null ? null : perMessageTokenCap(),
   };
 
@@ -249,14 +268,14 @@ export async function getTokenUsage(userId, { days = 30 } = {}) {
     balance,
     free: { monthly: config.FREE_MONTHLY_TOKENS, used: freeUsed, remaining: freeLeft },
     usedThisMonth,
-    usedToday: today?.tokens ?? 0,
+    usedToday: numOrZero(today?.tokens),
     costThisMonth: round(monthCost[0]?.costUsd ?? 0),
     available,
     percentUsed,
     caps,
     unlimited: isAdminUser(user),
     daily: fillDays(daily, days),
-    hunts: hunts.map((h) => ({ chatId: h._id, tokens: h.tokens, costUsd: round(h.costUsd ?? 0), lastAt: h.lastAt.toISOString() })),
+    hunts: hunts.filter((h) => typeof h?._id === 'string' && h._id).map((h) => ({ chatId: h._id, tokens: numOrZero(h.tokens), costUsd: round(h.costUsd ?? 0), lastAt: isoOrNull(h.lastAt) })),
   };
 }
 
@@ -266,7 +285,7 @@ function fillDays(rows, days) {
   for (let i = days - 1; i >= 0; i -= 1) {
     const d = new Date(Date.now() - i * 24 * 3600 * 1000).toISOString().slice(0, 10);
     const row = map.get(d);
-    out.push({ date: d, tokens: row?.tokens ?? 0, costUsd: round(row?.costUsd ?? 0) });
+    out.push({ date: d, tokens: numOrZero(row?.tokens), costUsd: round(row?.costUsd ?? 0) });
   }
   return out;
 }
@@ -347,7 +366,8 @@ export async function spendByRoleForChat(userId, chatId) {
 }
 
 /** Admin "Usage" tab: spend, revenue and top spenders. */
-export async function getAdminUsage({ days = 30 } = {}) {
+export async function getAdminUsage({ days: rawDays = 30 } = {}) {
+  const days = clampDays(rawDays);
   const { Topup } = await import('../db/models/ops.js');
   const since = new Date(Date.now() - days * 24 * 3600 * 1000);
   const monthStart = new Date(`${monthKey().slice(2)}-01T00:00:00.000Z`);
@@ -362,6 +382,7 @@ export async function getAdminUsage({ days = 30 } = {}) {
       { $match: { createdAt: { $gte: since } } },
       { $group: { _id: '$model', ...USAGE_SUMS } },
       { $sort: { costUsd: -1 } },
+      { $limit: 100 },
     ]),
     UsageEvent.aggregate([
       { $match: { createdAt: { $gte: since }, userId: { $ne: null } } },
@@ -372,6 +393,7 @@ export async function getAdminUsage({ days = 30 } = {}) {
     Topup.aggregate([
       { $match: { status: 'succeeded', updatedAt: { $gte: monthStart } } },
       { $group: { _id: '$amount.currency', amount: { $sum: '$amount.amount' }, tokens: { $sum: '$credits' }, count: { $sum: 1 } } },
+      { $limit: 20 },
     ]),
     Topup.aggregate([
       { $match: { status: 'succeeded', updatedAt: { $gte: since } } },
@@ -382,6 +404,7 @@ export async function getAdminUsage({ days = 30 } = {}) {
       { $match: { status: 'succeeded', updatedAt: { $gte: since } } },
       { $group: { _id: '$packId', count: { $sum: 1 }, amount: { $sum: '$amount.amount' } } },
       { $sort: { count: -1 } },
+      { $limit: 100 },
     ]),
     UsageEvent.aggregate([
       { $match: { createdAt: { $gte: since } } },
@@ -390,42 +413,42 @@ export async function getAdminUsage({ days = 30 } = {}) {
   ]);
   const { relayInfo, relayStatus } = await import('./llm.js');
   await relayStatus().catch(() => {});
-  const routeCalls = Object.fromEntries(perRoute.map((r) => [r._id, r]));
-  const totalCalls = perRoute.reduce((n, r) => n + r.calls, 0);
+  const routeCalls = Object.fromEntries(perRoute.filter((r) => r._id === 'relay' || r._id === 'direct').map((r) => [r._id, r]));
+  const totalCalls = perRoute.reduce((n, r) => n + count(r.calls), 0);
   const [perUserRaw, totals, profit] = await Promise.all([usagePerUser({ since }), usageTotals(), profitSummary({ since })]);
   // Per user: what they paid (approved packs, INR) against what their AI calls cost.
   const perUser = perUserRaw.map((u) => {
-    const paidMinor = profit.paidByUser.get(u.userId) ?? 0;
-    const costInr = round(u.costUsd * profit.inrPerUsd);
-    return { ...u, revenueMinor: paidMinor, costInr, profitInr: round(paidMinor / 100 - costInr) };
+    const paidMinor = money(profit.paidByUser.get(u.userId));
+    const costInr = round(money(u.costUsd) * profit.inrPerUsd);
+    return { ...u, revenueMinor: paidMinor, costInr, profitInr: signedMoney(round(paidMinor / 100 - costInr)) };
   });
-  const users = await User.find({ _id: { $in: topUsers.map((u) => u._id) } }, { name: 1, email: 1, isGuest: 1, credits: 1 }).lean();
+  const users = await User.find({ _id: { $in: topUsers.map((u) => idOrEmpty(u._id)).filter(Boolean) } }, { name: 1, email: 1, isGuest: 1, credits: 1 }).lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
-  const spentUsd = platformMonth?.costUsd ?? 0;
-  const budget = config.PLATFORM_MONTHLY_BUDGET_USD;
+  const spentUsd = money(platformMonth?.costUsd);
+  const budget = money(config.PLATFORM_MONTHLY_BUDGET_USD) || null;
   const revDays = new Map(revenueByDay.map((r) => [r._id, r.amount]));
   const dayMap = new Map(perDay.map((r) => [r._id, r]));
   const series = [];
   for (let i = days - 1; i >= 0; i -= 1) {
     const d = new Date(Date.now() - i * 24 * 3600 * 1000).toISOString().slice(0, 10);
-    series.push({ date: d, tokens: dayMap.get(d)?.tokens ?? 0, costUsd: round(dayMap.get(d)?.costUsd ?? 0), revenueMinor: revDays.get(d) ?? 0 });
+    series.push({ date: d, tokens: count(dayMap.get(d)?.tokens), costUsd: round(money(dayMap.get(d)?.costUsd)), revenueMinor: money(revDays.get(d)) });
   }
   return {
     month: monthKey().slice(2),
-    spend: { usd: round(spentUsd), tokens: platformMonth?.tokens ?? 0, calls: platformMonth?.calls ?? 0 },
-    budget: { usd: budget || null, remainingUsd: budget ? round(Math.max(0, budget - spentUsd)) : null, percentUsed: budget ? Math.min(100, Math.round((spentUsd / budget) * 1000) / 10) : null },
+    spend: { usd: round(spentUsd), tokens: count(platformMonth?.tokens), calls: count(platformMonth?.calls) },
+    budget: { usd: budget, remainingUsd: budget ? round(Math.max(0, budget - spentUsd)) : null, percentUsed: budget ? Math.min(100, Math.round((spentUsd / budget) * 1000) / 10) : null },
     revenue: {
-      thisMonth: revenueMonth.map((r) => ({ currency: r._id, amount: r.amount, tokensSold: r.tokens, purchases: r.count })),
-      packs: packsSold.map((p) => ({ packId: p._id, purchases: p.count, amount: p.amount })),
+      thisMonth: revenueMonth.map((r) => ({ currency: text(r._id, 3).toUpperCase(), amount: money(r.amount), tokensSold: count(r.tokens), purchases: count(r.count) })),
+      packs: packsSold.map((p) => ({ packId: text(p._id, 60), purchases: count(p.count), amount: money(p.amount) })),
     },
     daily: series,
     routing: {
       relay: relayInfo(),
-      relayCalls: routeCalls.relay?.calls ?? 0,
-      directCalls: routeCalls.direct?.calls ?? 0,
-      relayPercent: totalCalls ? Math.round(((routeCalls.relay?.calls ?? 0) / totalCalls) * 1000) / 10 : null,
+      relayCalls: count(routeCalls.relay?.calls),
+      directCalls: count(routeCalls.direct?.calls),
+      relayPercent: totalCalls ? Math.min(100, Math.round((count(routeCalls.relay?.calls) / totalCalls) * 1000) / 10) : null,
     },
-    models: perModel.map((m) => ({ model: m._id || 'unknown', ...usageRow(m) })),
+    models: perModel.map((m) => ({ model: text(m._id, 120) || 'unknown', ...usageRow(m) })),
     // Exact per-user figures (provider-reported tokens only) and today / month / all-time totals.
     totals,
     // Money in vs money out, in rupees: approved UPI top-ups vs provider cost.
@@ -436,13 +459,38 @@ export async function getAdminUsage({ days = 30 } = {}) {
       note: 'Estimated from the token counts the AI provider reported. The provider billing page (dev.meta.ai) is the final word.',
     },
     topUsers: topUsers.map((u) => {
-      const doc = byId.get(String(u._id));
-      return { userId: String(u._id), name: doc?.name ?? 'Deleted user', email: doc?.isGuest ? null : doc?.email ?? null, tokens: u.tokens, costUsd: round(u.costUsd), balance: Math.max(0, doc?.credits ?? 0) };
+      const userId = idOrEmpty(u._id);
+      const doc = userId ? byId.get(userId) : undefined;
+      return { userId, name: doc ? text(doc.name, 60) : 'Deleted user', email: doc?.isGuest === true ? null : textOrNull(doc?.email, 254), tokens: count(u.tokens), costUsd: round(money(u.costUsd)), balance: count(doc?.credits) };
     }),
   };
 }
 
-const round = (n) => Math.round(n * 10000) / 10000;
+// Junk-safe coercion for stored aggregates (torn/legacy rows): a NaN /
+// Infinity / negative / huge sum, object text or junk date must never pose
+// as money, reach a client, or throw and 500 the whole Admin tab / CSV.
+// Caps match the frontend view builder; valid figures pass exact.
+const MAX_COUNT = 1_000_000_000_000;
+const MAX_MONEY = 1_000_000_000;
+const count = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(Math.floor(v), MAX_COUNT) : 0);
+const money = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, MAX_MONEY) : 0);
+const signedMoney = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(-MAX_MONEY, Math.min(v, MAX_MONEY)) : 0);
+const text = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const textOrNull = (v, max) => text(v, max) || null;
+const isoOrNull = (v) => {
+  const d = v instanceof Date ? v : typeof v === 'string' || typeof v === 'number' ? new Date(v) : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null;
+};
+// Group keys are ObjectIds on real rows; anything else is torn — never
+// String() it into "[object Object]" or hand it to a Mongoose cast.
+const idOrEmpty = (v) => (v instanceof mongoose.Types.ObjectId ? String(v)
+  : typeof v === 'string' && /^[0-9a-f]{24}$/i.test(v) ? v : '');
+const clampDays = (days, fallback = 30) => {
+  const n = typeof days === 'number' && Number.isFinite(days) ? Math.floor(days) : fallback;
+  return Math.min(366, Math.max(1, n));
+};
+
+const round = (n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0);
 
 // Sums every Admin usage row needs. Only reported calls carry tokens and cost.
 const USAGE_SUMS = {
@@ -459,20 +507,22 @@ const USAGE_SUMS = {
 
 function usageRow(g) {
   return {
-    calls: g.calls ?? 0,
-    unreportedCalls: g.unreportedCalls ?? 0,
-    promptTokens: g.promptTokens ?? 0,
-    cachedTokens: g.cachedTokens ?? 0,
-    completionTokens: g.completionTokens ?? 0,
-    reasoningTokens: g.reasoningTokens ?? 0,
-    tokens: g.tokens ?? 0,
-    costUsd: round(g.costUsd ?? 0),
-    lastAt: g.lastAt ? new Date(g.lastAt).toISOString() : null,
+    calls: count(g.calls),
+    unreportedCalls: count(g.unreportedCalls),
+    promptTokens: count(g.promptTokens),
+    cachedTokens: count(g.cachedTokens),
+    completionTokens: count(g.completionTokens),
+    reasoningTokens: count(g.reasoningTokens),
+    tokens: count(g.tokens),
+    costUsd: round(money(g.costUsd)),
+    lastAt: isoOrNull(g.lastAt),
   };
 }
 
 /** Per-user AI usage since a date (admins included), most expensive first. */
-export async function usagePerUser({ since = null, limit = 500 } = {}) {
+export async function usagePerUser({ since = null, limit: rawLimit = 500 } = {}) {
+  const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+    ? Math.min(10_000, Math.max(1, Math.floor(rawLimit))) : 500;
   const match = { userId: { $ne: null }, ...(since ? { createdAt: { $gte: since } } : {}) };
   const rows = await UsageEvent.aggregate([
     { $match: match },
@@ -480,17 +530,24 @@ export async function usagePerUser({ since = null, limit = 500 } = {}) {
     { $sort: { costUsd: -1, tokens: -1 } },
     { $limit: limit },
   ]);
-  const users = await User.find({ _id: { $in: rows.map((r) => r._id) } }, { name: 1, email: 1, isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1 }).lean();
+  const users = await User.find({ _id: { $in: rows.map((r) => idOrEmpty(r._id)).filter(Boolean) } }, { name: 1, email: 1, isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1 }).lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
   return rows.map((r) => {
-    const u = byId.get(String(r._id));
+    const userId = idOrEmpty(r._id);
+    const u = userId ? byId.get(userId) : undefined;
     return {
-      userId: String(r._id),
-      name: u?.name ?? 'Deleted user',
-      email: u ? (u.isGuest ? null : u.googleEmail || u.email) : null,
-      isGuest: Boolean(u?.isGuest),
-      isAdmin: isAdminUser(u),
-      balance: Math.max(0, u?.credits ?? 0),
+      userId,
+      name: u ? text(u.name, 60) : 'Deleted user',
+      email: u && u.isGuest !== true ? textOrNull(u.googleEmail, 254) ?? textOrNull(u.email, 254) : null,
+      isGuest: u?.isGuest === true,
+      // Sanitised first: an array googleEmail String()-coerces to the
+      // address inside it and would fabricate the Admin tag.
+      isAdmin: isAdminUser(u && {
+        isGuest: u.isGuest === true,
+        googleSub: text(u.googleSub, 200) || null,
+        googleEmail: textOrNull(u.googleEmail, 254),
+      }),
+      balance: count(u?.credits),
       ...usageRow(r),
     };
   });
@@ -504,7 +561,9 @@ export async function usagePerUser({ since = null, limit = 500 } = {}) {
 async function profitSummary({ since }) {
   const { Topup } = await import('../db/models/ops.js');
   const { fxRates } = await import('./fx.js');
-  const usdPerInr = fxRates()?.rates?.USD || 0.0118;
+  const rawRate = fxRates()?.rates?.USD;
+  const usdPerInr = typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate > 0 && 1 / rawRate <= 1_000_000
+    ? rawRate : 0.0118;
   const inrPerUsd = 1 / usdPerInr;
   const monthStart = new Date(`${monthKey().slice(2)}-01T00:00:00.000Z`);
   const paid = (from) => Topup.aggregate([
@@ -521,13 +580,17 @@ async function profitSummary({ since }) {
     counter(null, 'all'),
   ]);
   const row = (paidMinor, costUsd) => {
-    const revenueInr = round((paidMinor ?? 0) / 100);
-    const costInr = round((costUsd ?? 0) * inrPerUsd);
-    return { revenueInr, costInr, profitInr: round(revenueInr - costInr), marginPercent: revenueInr > 0 ? Math.round(((revenueInr - costInr) / revenueInr) * 1000) / 10 : null };
+    const revenueInr = round(money(paidMinor) / 100);
+    const costInr = round(money(costUsd) * inrPerUsd);
+    const margin = revenueInr > 0 ? Math.round(((revenueInr - costInr) / revenueInr) * 1000) / 10 : null;
+    return {
+      revenueInr, costInr, profitInr: signedMoney(round(revenueInr - costInr)),
+      marginPercent: margin === null ? null : Math.max(-100_000, Math.min(100, margin)),
+    };
   };
   return {
     inrPerUsd,
-    paidByUser: new Map(byUser.map((r) => [String(r._id), r.amount])),
+    paidByUser: new Map(byUser.map((r) => [idOrEmpty(r._id), money(r.amount)])),
     summary: {
       inrPerUsd: round(inrPerUsd),
       month: row(pMonth[0]?.amount, cMonth[0]?.usd),
@@ -546,13 +609,13 @@ async function usageTotals() {
     counter(null, 'all'),
     UsageEvent.countDocuments({ usageReported: false }),
   ]);
-  const pick = (c) => ({ tokens: c?.tokens ?? 0, costUsd: round(c?.costUsd ?? 0), calls: c?.calls ?? 0 });
-  return { today: pick(today), month: pick(month), allTime: pick(all), unreportedCalls: unreported };
+  const pick = (c) => ({ tokens: count(c?.tokens), costUsd: round(money(c?.costUsd)), calls: count(c?.calls) });
+  return { today: pick(today), month: pick(month), allTime: pick(all), unreportedCalls: count(unreported) };
 }
 
 /** CSV of per-user usage for the Admin export button. */
 export async function adminUsageCsv({ days = 30 } = {}) {
-  const since = days ? new Date(Date.now() - days * 24 * 3600 * 1000) : null;
+  const since = days ? new Date(Date.now() - clampDays(days) * 24 * 3600 * 1000) : null;
   const rows = await usagePerUser({ since, limit: 10_000 });
   const head = ['user_id', 'name', 'email', 'admin', 'calls', 'usage_not_reported_calls', 'prompt_tokens', 'cached_tokens', 'completion_tokens', 'reasoning_tokens', 'total_tokens', 'cost_usd', 'balance_tokens', 'last_call_at'];
   const cell = (v) => {

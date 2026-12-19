@@ -41,21 +41,68 @@ const MILESTONES = [
   [/resolv/i, 'Fixed by the program'],
 ];
 
+// Same caps/tokens the frontend Feed/Admin rows enforce, applied at
+// the source so no client receives a raw stored finding: ids land in
+// the opt-out/hide routes, a junk verifiedVia must never pose as a
+// verification, only real booleans hide/opt out, and only an https
+// public link leaves the server.
+const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,80}$/;
+const SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'none']);
+const PRIORITIES = new Set(['P1', 'P2', 'P3', 'P4', 'P5']);
+const VERIFIED_VIA = new Set(['hackerone_api', 'bugcrowd_public_page']);
+
+const rowOf = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+const safeId = (v) => {
+  const text = v && typeof v === 'object' && typeof v.toHexString === 'function'
+    ? v.toHexString()
+    : typeof v === 'string' ? v : '';
+  return SAFE_SEGMENT.test(text) ? text : '';
+};
+const cappedText = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const dateOrNull = (v) => {
+  const when = v instanceof Date ? v : typeof v === 'string' ? new Date(v) : null;
+  return when && !Number.isNaN(when.getTime()) ? when.toISOString() : null;
+};
+const publicLink = (v) => {
+  if (typeof v !== 'string' || v.length > 2048 || /\s/.test(v)) return null;
+  try {
+    return new URL(v).protocol === 'https:' ? v : null;
+  } catch {
+    return null;
+  }
+};
+
 export function toPublicItem(d) {
+  const row = rowOf(d);
+  const platform = PLATFORM_NAME[row.platform] ? row.platform : null;
+  const severity = SEVERITIES.has(row.severity) ? row.severity : 'none';
   return {
-    id: String(d._id),
+    id: safeId(row._id),
     credit: AGENT_CREDIT,
-    platform: d.platform,
-    platformName: PLATFORM_NAME[d.platform],
-    program: d.programName,
-    title: d.title,
-    severity: d.severity,
-    priority: d.priority,
-    timeline: (d.timeline ?? []).map((t) => ({ at: t.at, label: t.label })),
-    disclosedAt: d.disclosedAt,
-    publicUrl: d.publicUrl,
+    platform,
+    platformName: PLATFORM_NAME[platform],
+    program: cappedText(row.programName, 120),
+    title: cappedText(row.title, 300),
+    severity,
+    priority: PRIORITIES.has(row.priority) ? row.priority : PRIORITY[severity],
+    timeline: (Array.isArray(row.timeline) ? row.timeline : [])
+      .map((t) => {
+        const step = rowOf(t);
+        return { at: dateOrNull(step.at), label: cappedText(step.label, 120) };
+      })
+      .filter((s) => s.label)
+      .slice(0, 50),
+    disclosedAt: dateOrNull(row.disclosedAt),
+    publicUrl: publicLink(row.publicUrl),
   };
 }
+
+/** Opt-out/admin-hidden flags: only a real boolean counts. */
+const withFlags = (d) => ({
+  ...toPublicItem(d),
+  optedOut: rowOf(d).optedOut === true,
+  hiddenByAdmin: rowOf(d).hiddenByAdmin === true,
+});
 
 /** Builds the short "how it was found" timeline from real hunt + platform data. */
 export async function buildTimeline(sub) {
@@ -168,16 +215,22 @@ const visible = { optedOut: false, hiddenByAdmin: false };
  * Feed cursor: `<disclosedAt ISO>|<_id>`. The old cursor was the
  * timestamp alone with a strict $lt, so every item sharing the last
  * row's disclosedAt was skipped forever on the next page. A bare
- * timestamp cursor (old clients) keeps its old meaning.
+ * timestamp cursor (old clients) keeps its old meaning. A torn
+ * boundary row (junk date / non-hex id) encodes to null: paging
+ * ends instead of 500'ing.
  */
 export function encodeFeedCursor(row) {
-  return `${new Date(row.disclosedAt).toISOString()}|${row._id}`;
+  const at = dateOrNull(rowOf(row).disclosedAt);
+  const id = safeId(rowOf(row)._id);
+  return at && /^[a-f0-9]{24}$/i.test(id) ? `${at}|${id}` : null;
 }
 export function feedCursorFilter(before) {
   if (!before) return {};
   const [at, id] = String(before).split('|');
   const when = new Date(at);
-  if (Number.isNaN(when.getTime())) return { disclosedAt: { $lt: when } };
+  // A junk cursor date must never reach Mongo as an Invalid Date;
+  // an epoch bound yields an empty page, so paging simply ends.
+  if (Number.isNaN(when.getTime())) return { disclosedAt: { $lt: new Date(0) } };
   if (id && /^[a-f0-9]{24}$/i.test(id)) {
     return { $or: [{ disclosedAt: { $lt: when } }, { disclosedAt: when, _id: { $lt: id } }] };
   }
@@ -206,7 +259,7 @@ export async function listFeedForUser(userId, query = {}) {
   return {
     items: pub.items.map((i) => ({ ...i, mine: mineIds.has(i.id) })),
     nextCursor: pub.nextCursor,
-    mine: mineRows.map((d) => ({ ...toPublicItem(d), submissionId: String(d.submissionId), optedOut: d.optedOut, hiddenByAdmin: d.hiddenByAdmin })),
+    mine: mineRows.map((d) => ({ ...withFlags(d), submissionId: safeId(rowOf(d).submissionId) })),
     awaitingDisclosure: awaiting,
   };
 }
@@ -215,18 +268,18 @@ export async function setOptOut(userId, itemId, optedOut) {
   const doc = await DisclosedFinding.findOneAndUpdate({ _id: itemId, userId }, { $set: { optedOut: Boolean(optedOut) } }, { returnDocument: 'after' }).lean();
   if (!doc) throw errors.notFound('Feed item');
   await PlatformSubmission.updateOne({ _id: doc.submissionId }, { $set: { feedOptOut: Boolean(optedOut) } });
-  return { ...toPublicItem(doc), optedOut: doc.optedOut, hiddenByAdmin: doc.hiddenByAdmin };
+  return withFlags(doc);
 }
 
 export async function adminListFeed() {
   const rows = await DisclosedFinding.find({}).sort({ disclosedAt: -1 }).limit(300).lean();
-  return { items: rows.map((d) => ({ ...toPublicItem(d), optedOut: d.optedOut, hiddenByAdmin: d.hiddenByAdmin, verifiedVia: d.verifiedVia })) };
+  return { items: rows.map((d) => ({ ...withFlags(d), verifiedVia: VERIFIED_VIA.has(rowOf(d).verifiedVia) ? d.verifiedVia : null })) };
 }
 
 export async function adminSetHidden(itemId, hidden) {
   const doc = await DisclosedFinding.findOneAndUpdate({ _id: itemId }, { $set: { hiddenByAdmin: Boolean(hidden) } }, { returnDocument: 'after' }).lean();
   if (!doc) throw errors.notFound('Feed item');
-  return { ...toPublicItem(doc), optedOut: doc.optedOut, hiddenByAdmin: doc.hiddenByAdmin };
+  return withFlags(doc);
 }
 
 /**

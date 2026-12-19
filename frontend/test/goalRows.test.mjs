@@ -43,7 +43,7 @@ test('goals: object fields coerced, status whitelisted, legacy mapped', () => {
   assert.equal(row.outcome, '');
   assert.equal(row.status, 'open');
   assert.equal(row.creatorKind, 'subagent');
-  assert.equal(row.creatorLabel, '');
+  assert.equal(row.creatorLabel, 'Sub-agent'); // backend fallback, never a dangling "by "
   assert.equal(goalRow({ status: 'on-track' }).status, 'open');
   assert.equal(goalRow({ status: 'needs-attention' }).status, 'open');
   assert.equal(goalRow({ status: 'paused' }).status, 'paused');
@@ -104,4 +104,62 @@ test('goals: list mutations survive junk current/next', () => {
   assert.equal(prependGoal(current, { id: 'c' })[0].id, 'c');
   // A junk next with no usable id changes nothing.
   assert.equal(replaceGoal(current, { title: 'no id' }).length, 3);
+});
+
+test('goals: id must be a safe route segment before pause/delete can act', () => {
+  for (const junk of ['../admin', 'a/b', 'a?x=1', 'a#frag', 'a b', '', { id: 1 }, 'x'.repeat(81)]) {
+    const row = goalRow({ id: junk, title: 'T' });
+    assert.equal(row.id, '', String(junk));
+    assert.equal(row.canAct, false, String(junk));
+  }
+  const ok = goalRow({ id: 'goal_abc-123', title: 'T' });
+  assert.equal(ok.id, 'goal_abc-123');
+  assert.equal(ok.canAct, true);
+});
+
+test('goals: duplicate id is one goal, one card', () => {
+  const rows = goalRows([
+    { id: 'g1', title: 'First' },
+    { id: 'g1', title: 'Dupe' },
+    { id: 'g2', title: 'Other' },
+    { title: 'No id A' },
+    { title: 'No id B' },
+  ]);
+  assert.deepEqual(rows.map((r) => r.title), ['First', 'Other', 'No id A', 'No id B']);
+});
+
+test('goals: mutations need a safe id, never duplicate or resurrect junk', () => {
+  const current = [{ id: 'a', title: 'A' }, { id: 'a', title: 'A dupe' }, { id: 'b', title: 'B' }];
+  // Path-like next id changes nothing.
+  assert.deepEqual(replaceGoal(current, { id: '../admin', title: 'X' }), current);
+  // Replace folds dupes of that id into the one updated row.
+  const replaced = replaceGoal(current, { id: 'a', title: 'A2' });
+  assert.deepEqual(replaced.map((g) => g.title), ['A2', 'B']);
+  // Remove needs a safe id too.
+  assert.deepEqual(removeGoal(current, '../admin'), current);
+  assert.deepEqual(removeGoal(current, 'a').map((g) => g.title), ['B']);
+  // Prepend: junk goal changes nothing; existing id does not duplicate.
+  assert.deepEqual(prependGoal(current, { title: 'no id' }), current);
+  assert.deepEqual(prependGoal(current, null), current);
+  const prepended = prependGoal(current, { id: 'b', title: 'B2' });
+  assert.deepEqual(prepended.map((g) => g.title), ['B2', 'A', 'A dupe']);
+  assert.equal(prependGoal(current, { id: 'c', title: 'C' })[0].title, 'C');
+  // List stays capped.
+  const many = Array.from({ length: 250 }, (_, i) => ({ id: `g${i}` }));
+  assert.ok(prependGoal(many, { id: 'new' }).length <= 200);
+});
+
+test('goals: valid backend-length text is not truncated, subagent label falls back', () => {
+  const row = goalRow({
+    id: 'g1',
+    title: 't'.repeat(200),
+    reason: 'r'.repeat(1000),
+    outcome: 'o'.repeat(2000),
+    createdBy: { kind: 'subagent', label: '' },
+  });
+  assert.equal(row.title.length, 200);
+  assert.equal(row.reason.length, 1000);
+  assert.equal(row.outcome.length, 2000);
+  assert.equal(row.creatorLabel, 'Sub-agent');
+  assert.equal(goalRow({ createdBy: { kind: 'subagent', label: { x: 1 } } }).creatorLabel, 'Sub-agent');
 });

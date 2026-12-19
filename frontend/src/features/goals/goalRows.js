@@ -5,9 +5,13 @@
   page or reach React as a child. Status is whitelisted to the chip
   classes that exist (legacy names map to 'open', like the backend);
   progress is always a real 0-100 integer for the bar and its
-  aria-valuenow; chatId must be a safe route segment before it becomes
-  a link; a date only counts when it is a real ISO timestamp, so junk
-  runAt cannot shadow the due date with a blank "Runs".
+  aria-valuenow; the goal id and chatId must be safe route segments
+  before they become a pause/delete route or a link (same rule the
+  backend idParam enforces), so only a safe id keeps its actions and
+  a duplicate id is one goal, one card; a date only counts when it is
+  a real ISO timestamp, so junk runAt cannot shadow the due date with
+  a blank "Runs". Text caps match the backend create/update limits,
+  so a valid reason/outcome is never silently truncated.
 */
 
 import { capText } from '../../utils/format.js';
@@ -26,6 +30,8 @@ const MAX_GOALS = 200;
 const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,80}$/;
 const ISO_PREFIX = /^\d{4}-\d{2}-\d{2}/;
 
+const safeId = (v) => (typeof v === 'string' && SAFE_SEGMENT.test(v) ? v : '');
+
 function progress(value) {
   if (typeof value !== 'number' && typeof value !== 'string') return 0;
   const n = Number(value);
@@ -41,23 +47,28 @@ function dateOrNull(value) {
 export function goalRow(value, index = 0) {
   const goal = obj(value);
   const creator = obj(goal.createdBy);
-  const id = text(goal.id, 80);
-  const chatId = text(goal.chatId, 80);
+  const creatorKind = CREATOR_KINDS.includes(creator.kind) ? creator.kind : 'user';
+  const id = safeId(goal.id);
+  const chatId = safeId(goal.chatId);
   return {
-    // Unique even when ids duplicate or go missing, so React never
-    // reuses another goal's card (and its busy state).
+    // Unique even when ids go missing, so React never reuses another
+    // goal's card (and its busy state).
     key: id ? `${id}#${index}` : `row-${index}`,
     id,
-    title: text(goal.title, 300),
+    // Pause/resume/delete only for a row whose id can reach the route.
+    canAct: Boolean(id),
+    title: text(goal.title, 200),
     target: text(goal.target, 300),
-    reason: text(goal.reason, 500),
+    reason: text(goal.reason, 1000),
     nextStep: text(goal.nextStep, 500),
-    outcome: text(goal.outcome, 500),
+    outcome: text(goal.outcome, 2000),
     status: STATUSES.includes(goal.status) ? goal.status : (LEGACY_STATUS[goal.status] ?? 'open'),
     progress: progress(goal.progress),
-    creatorKind: CREATOR_KINDS.includes(creator.kind) ? creator.kind : 'user',
-    creatorLabel: text(creator.label, 80),
-    chatId: SAFE_SEGMENT.test(chatId) ? chatId : '',
+    creatorKind,
+    // Backend fallback: a sub-agent with no usable label still reads
+    // as a sub-agent, never a dangling "by ".
+    creatorLabel: text(creator.label, 80) || (creatorKind === 'subagent' ? 'Sub-agent' : ''),
+    chatId,
     runAt: dateOrNull(goal.runAt),
     dueDate: dateOrNull(goal.dueDate),
     lastRunAt: dateOrNull(goal.lastRunAt),
@@ -65,26 +76,52 @@ export function goalRow(value, index = 0) {
 }
 
 export function goalRows(data) {
-  return list(data).slice(0, MAX_GOALS).map((goal, i) => goalRow(goal, i));
+  const seen = new Set();
+  const rows = [];
+  for (const [index, value] of list(data).slice(0, MAX_GOALS).entries()) {
+    const row = goalRow(value, index);
+    // A duplicate id would render two cards pausing/deleting one goal.
+    if (row.id && seen.has(row.id)) continue;
+    if (row.id) seen.add(row.id);
+    rows.push(row);
+  }
+  return rows;
 }
 
 /*
   Fold pause/resume/create/delete results back into the loaded payload.
   Works on the raw API shape (the page keeps it in useAsync state) but
   never trusts it: a junk current list yields a renderable one, and a
-  next goal without a usable id changes nothing.
+  next goal without a safe id changes nothing. Duplicates of the acted
+  id fold into the one row, and the list stays capped.
 */
 export function replaceGoal(current, next) {
   const items = list(current);
   const item = obj(next);
-  if (!text(item.id, 80)) return items;
-  return items.map((g) => (obj(g).id === item.id ? item : g));
+  const id = safeId(item.id);
+  if (!id) return items;
+  let placed = false;
+  const out = [];
+  for (const g of items) {
+    if (obj(g).id === id) {
+      if (!placed) { out.push(item); placed = true; }
+    } else {
+      out.push(g);
+    }
+  }
+  return out;
 }
 
 export function removeGoal(current, goalId) {
-  return list(current).filter((g) => obj(g).id !== goalId);
+  const items = list(current);
+  if (!safeId(goalId)) return items;
+  return items.filter((g) => obj(g).id !== goalId);
 }
 
 export function prependGoal(current, goal) {
-  return [obj(goal), ...list(current)];
+  const items = list(current);
+  const item = obj(goal);
+  const id = safeId(item.id);
+  if (!id) return items;
+  return [item, ...items.filter((g) => obj(g).id !== id)].slice(0, MAX_GOALS);
 }

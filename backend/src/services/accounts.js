@@ -7,12 +7,12 @@ import { AppError, errors } from '../lib/errors.js';
 import { randomToken, sha256 } from '../lib/crypto.js';
 import { User, Session, Settings, Permission, GUEST_EMAIL_DOMAIN } from '../db/models/account.js';
 import { verifyGoogleIdToken } from '../lib/googleIdToken.js';
-import { signAccessToken } from '../middleware/auth.js';
+import { signAccessToken, isLiveSession } from '../middleware/auth.js';
 import { publicAvatarUrl } from './files.js';
-import { freeMessagesLeft, accessMode, deviceHashFromReq } from './messageGate.js';
+import { freeMessagesLeft, accessMode, deviceHashFromReq, rechargedAtOf } from './messageGate.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { platformMode, isAdminEmail } from './platformState.js';
-import { autoBlockIfAbusive } from './abuse.js';
+import { autoBlockIfAbusive, isBlocked } from './abuse.js';
 import { recordActivity, touchLastLogin } from './activity.js';
 import { safePictureUrl } from '../lib/pictureUrl.js';
 
@@ -32,26 +32,52 @@ function applyGooglePicture(user, claims) {
   if (picture && user.googlePictureUrl !== picture) user.googlePictureUrl = picture;
 }
 
+// The signed-in user coerces at the source (same caps the frontend edge
+// enforces): a torn/imported row must never hand clients an object or
+// unbounded name/email/language, a truthy-string isGuest must not hide a
+// real email, an object passwordHash/googleSub must not fabricate
+// hasPassword/googleLinked, and a junk avatarKey must not sign a
+// "[object Object]" URL over a valid Google photo. Valid rows exact.
+const cleanUserText = (value, max) => (typeof value === 'string'
+  ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max)
+  : '');
+const hasSecret = (value) => typeof value === 'string' && value.length > 0;
 export function toUser(user) {
+  const rawId = user?._id;
+  const id = typeof rawId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(rawId)
+    ? rawId
+    : rawId && /^[a-f0-9]{24}$/i.test(String(rawId)) ? String(rawId) : '';
+  const isGuest = user?.isGuest === true;
+  const email = cleanUserText(user?.email, 254);
+  const blocked = isBlocked(user);
+  const access = accessMode(user);
   return {
-    id: String(user._id),
-    name: user.name,
-    email: user.isGuest ? null : user.email,
+    id,
+    name: cleanUserText(user?.name, 60),
+    // Guests (and a torn row still carrying the placeholder address)
+    // never show an email.
+    email: isGuest || !email || email.toLowerCase().endsWith(`@${GUEST_EMAIL_DOMAIN}`) ? null : email,
     // An uploaded avatar wins; otherwise the Google profile photo.
-    avatarUrl: user.avatarKey ? publicAvatarUrl(user) : safePictureUrl(user.googlePictureUrl),
-    isGuest: Boolean(user.isGuest),
+    // publicAvatarUrl fails closed on a junk key/id, so the Google
+    // photo shows instead of a signed junk URL.
+    avatarUrl: publicAvatarUrl(user) ?? safePictureUrl(user?.googlePictureUrl),
+    isGuest,
     // Lets Settings decide whether "Change password" means change or set.
-    hasPassword: Boolean(user.passwordHash),
-    googleLinked: Boolean(user.googleSub),
+    hasPassword: hasSecret(user?.passwordHash),
+    googleLinked: hasSecret(user?.googleSub),
     // Message gate: the one free message, then a recharged wallet (null = unlimited/admin).
     freeMessagesLeft: freeMessagesLeft(user),
-    access: accessMode(user), // admin | paid | free | blocked
-    needsRecharge: accessMode(user) === 'blocked' && !user.blockedAt,
+    access, // admin | paid | free | blocked
+    needsRecharge: access === 'blocked' && !blocked,
+    // Real ISO date or null (same source as the gate variant): lets the
+    // recharge card pick "balance finished" over "free message used"
+    // on a fresh load, when there is no 402 notice to read it from.
+    rechargedAt: rechargedAtOf(user),
     // Blocked accounts (too many accounts from one device, or by an admin) see
     // the notice in chat and can reach Support; they cannot send messages.
-    blocked: Boolean(user.blockedAt),
+    blocked,
     // Language detected locally from the user's messages (for zero-token notices).
-    language: user.language ?? null,
+    language: cleanUserText(user?.language, 16) || null,
     // Owners (ADMIN_EMAILS) and admins granted in the panel, Google-verified only.
     isAdmin: isAdminUser(user),
     // 'test' | 'production' (Admin panel switch). The UI shows the testing notice.
@@ -351,22 +377,43 @@ export async function login({ email, password }, req) {
 export async function refresh(rawToken) {
   const [sessionId, secret] = String(rawToken || '').split('.');
   if (!sessionId || !secret || !/^[a-f0-9]{24}$/.test(sessionId)) throw errors.unauthorized();
-  const session = await Session.findById(sessionId);
-  if (!session || session.revokedAt || session.expiresAt < new Date()) throw errors.unauthorized();
+  // Lean + isLiveSession: a torn row (junk expiry/device/date) fails
+  // closed with 401 instead of hydrating into a 500 or living forever.
+  const session = await Session.findById(sessionId).lean();
+  if (!isLiveSession(session)) throw errors.unauthorized();
   const presented = sha256(secret);
-  if (session.previousRefreshHashes.includes(presented)) {
-    session.revokedAt = new Date();
-    await session.save();
+  // A torn previous-hash list fails closed; a stored string must never
+  // substring-match the presented hash, an object must never throw.
+  if (!Array.isArray(session.previousRefreshHashes)) throw errors.unauthorized();
+  const previous = session.previousRefreshHashes.filter((h) => typeof h === 'string');
+  if (previous.includes(presented)) {
+    await Session.updateOne({ _id: session._id }, { revokedAt: new Date() });
     throw errors.unauthorized('This session was signed out for your safety');
   }
-  if (presented !== session.refreshHash) throw errors.unauthorized();
-  const next = randomToken();
-  session.previousRefreshHashes = [...session.previousRefreshHashes.slice(-20), presented];
-  session.refreshHash = sha256(next);
-  session.lastActiveAt = new Date();
-  await session.save();
-  const user = await User.findById(session.userId);
+  if (typeof session.refreshHash !== 'string' || presented !== session.refreshHash) {
+    throw errors.unauthorized();
+  }
+  if (!/^[a-f0-9]{24}$/i.test(String(session.userId || ''))) throw errors.unauthorized();
+  const user = await User.findById(session.userId).catch((err) => {
+    if (err?.name === 'CastError' || err?.name === 'ValidationError') throw errors.unauthorized();
+    throw err;
+  });
   if (!user) throw errors.unauthorized();
+  const next = randomToken();
+  // Atomic claim on the presented hash: two concurrent refreshes of one
+  // secret rotate exactly once; the loser is a clean 401 and does not
+  // revoke the winner (sequential replay above still revokes).
+  const claimed = await Session.updateOne(
+    { _id: session._id, refreshHash: presented, revokedAt: null },
+    {
+      $set: {
+        previousRefreshHashes: [...previous.slice(-20), presented],
+        refreshHash: sha256(next),
+        lastActiveAt: new Date(),
+      },
+    },
+  );
+  if (claimed.matchedCount !== 1) throw errors.unauthorized();
   // A refresh proves the user is still here: keep "Last login" fresh, throttled
   // to once per ~10 min (touchLastLogin never throws).
   await touchLastLogin(user._id);
@@ -408,15 +455,45 @@ export async function changePassword(user, currentSession, { currentPassword, ne
   await Session.updateMany({ userId: user._id, _id: { $ne: currentSession._id }, revokedAt: null }, { revokedAt: new Date() });
 }
 
+// Session rows read junk-safe at source (same caps/fallback the Security
+// panel enforces): device/location have no schema maxlength, and one torn
+// row must never 500 the whole list or fabricate "This device".
+const SESSION_TEXT_CAP = 120;
+const SESSION_LIST_CAP = 200;
+
+function cleanSessionText(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, SESSION_TEXT_CAP);
+}
+
+export function toSessionRow(s, currentSessionId) {
+  const id = s?._id != null ? String(s._id) : '';
+  const at = s?.lastActiveAt instanceof Date
+    ? s.lastActiveAt
+    : (typeof s?.lastActiveAt === 'string' || typeof s?.lastActiveAt === 'number')
+      ? new Date(s.lastActiveAt)
+      : null;
+  return {
+    id,
+    device: cleanSessionText(s?.device) || 'Unknown device',
+    location: cleanSessionText(s?.location) || null,
+    lastActiveAt: at && !Number.isNaN(at.getTime()) ? at.toISOString() : null,
+    current: Boolean(id) && id === String(currentSessionId ?? ''),
+  };
+}
+
 export async function listSessions(userId, currentSessionId) {
-  const sessions = await Session.find({ userId, revokedAt: null, expiresAt: { $gt: new Date() } }).sort({ lastActiveAt: -1 });
-  return sessions.map((s) => ({
-    id: String(s._id),
-    device: s.device,
-    location: s.location ?? null,
-    lastActiveAt: s.lastActiveAt.toISOString(),
-    current: String(s._id) === String(currentSessionId),
-  }));
+  const filter = { userId, revokedAt: null, expiresAt: { $gt: new Date() } };
+  // Lean: a junk stored value must reach the mapper, not fail hydration
+  // for every row. Capped like the panel; the current session is always
+  // present so "This device" never falls off a long list.
+  const sessions = await Session.find(filter).sort({ lastActiveAt: -1 }).limit(SESSION_LIST_CAP).lean();
+  const currentId = currentSessionId != null ? String(currentSessionId) : '';
+  if (currentId && !sessions.some((s) => String(s._id) === currentId)) {
+    const current = await Session.findOne({ ...filter, _id: currentId }).lean().catch(() => null);
+    if (current) sessions.unshift(current);
+  }
+  return sessions.slice(0, SESSION_LIST_CAP).map((s) => toSessionRow(s, currentId));
 }
 
 export async function revokeSession(userId, sessionId) {

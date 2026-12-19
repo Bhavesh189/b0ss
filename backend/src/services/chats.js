@@ -14,7 +14,18 @@ import { publishUserEvent } from './userEvents.js';
 
 const strCap = (v, cap) => (typeof v === 'string' ? v.slice(0, cap) : '');
 
+/**
+ * A hunt row is a link: only a safe-segment id (the shape id('chat') mints,
+ * the route param accepts and the frontend keeps) may leave the backend.
+ * cleanItems keeps any non-empty string id, so a legacy/imported/torn row
+ * could otherwise emit a path-like id to clients and embed an oversized id
+ * in the listChats cursor until page 2 exceeded the decode cap and threw.
+ */
+const SAFE_CHAT_ID = /^[A-Za-z0-9_-]{1,80}$/;
+export const isSafeChatId = (v) => typeof v === 'string' && SAFE_CHAT_ID.test(v);
+
 export function toChat(c) {
+  if (!c || typeof c !== 'object' || !isSafeChatId(c.id)) return null;
   // Junk title/preview (legacy/imported/torn row) read as empty, capped at
   // the create/preview limits — never an object reaching React as a child.
   return { id: c.id, title: strCap(c.title, 200), preview: strCap(c.preview, 120), createdAt: isoOrNull(c.createdAt), updatedAt: isoOrNull(c.updatedAt) };
@@ -87,7 +98,9 @@ export function userTurnContent(m) {
 }
 
 export async function listChats(userId, { cursor, limit }) {
-  const items = await userData(userId).chats.all();
+  // Junk-id rows never page: filtering after paging would shrink pages and
+  // let a junk id into the cursor key.
+  const items = (await userData(userId).chats.all()).filter((c) => isSafeChatId(c?.id));
   // Junk updatedAt falls back to a real createdAt; fully junk dates page
   // last via the epoch sentinel instead of pinning the chat on top.
   const key = (c) => cursorDateKey(isoOrNull(c.updatedAt) ?? c.createdAt, c.id);
@@ -111,6 +124,8 @@ export async function getChatRecord(userId, chatId) {
 }
 
 export async function renameChat(userId, chatId, title) {
+  // An unaddressable (junk-id) row reads as not found, never emitted.
+  if (!isSafeChatId(chatId)) throw errors.notFound('Hunt');
   const chat = await userData(userId).chats.patch(chatId, { title, updatedAt: new Date().toISOString() });
   if (!chat) throw errors.notFound('Hunt');
   await publishUserEvent(userId, 'chat_updated', { chat: toChat(chat) });
@@ -118,6 +133,7 @@ export async function renameChat(userId, chatId, title) {
 }
 
 export async function touchChat(userId, chatId, changes = {}) {
+  if (!isSafeChatId(chatId)) return null;
   const chat = await userData(userId).chats.patch(chatId, { ...changes, updatedAt: new Date().toISOString() });
   if (chat) await publishUserEvent(userId, 'chat_updated', { chat: toChat(chat) });
   return chat ? toChat(chat) : null;
@@ -376,13 +392,15 @@ export async function searchMessages(userId, { query, chatId, since, until, limi
     .filter((t) => t.length > 1);
   const hits = [];
   for (const chat of chats) {
+    if (!isSafeChatId(chat?.id)) continue;
     const messages = await userData(userId).messages(chat.id).all();
     for (const m of messages) {
+      if (typeof m?.content !== 'string') continue;
       if (since && m.createdAt < since) continue;
       if (until && m.createdAt > until) continue;
       const text = m.content.toLowerCase();
       const score = terms.length ? terms.reduce((s, t) => s + (text.includes(t) ? 1 : 0), 0) : 1;
-      if (score > 0) hits.push({ chatId: chat.id, chatTitle: chat.title, id: m.id, role: m.role, createdAt: m.createdAt, content: m.content.slice(0, 1200), score });
+      if (score > 0) hits.push({ chatId: chat.id, chatTitle: strCap(chat.title, 200), id: m.id, role: m.role, createdAt: m.createdAt, content: m.content.slice(0, 1200), score });
     }
   }
   hits.sort((a, b) => b.score - a.score || oldestFirst(b.createdAt, a.createdAt));

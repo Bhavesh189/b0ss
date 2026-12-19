@@ -57,5 +57,9 @@ export async function errorFromResponse(response) {
 export function toApiError(error) {
   if (error instanceof ApiError) return error;
   if (error?.name === 'AbortError') return new ApiError({ code: 'aborted', message: 'Request cancelled' });
-  return new ApiError({ code: 'unknown', message: error?.message });
+  // Keep a coded transport error's code (stream idle 'timeout', oversized
+  // event): flattening it to 'unknown' hid the one thing the UI branches
+  // on. errorMessage() already gates unknown codes to generic copy.
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'unknown';
+  return new ApiError({ code, message: error?.message });
 }

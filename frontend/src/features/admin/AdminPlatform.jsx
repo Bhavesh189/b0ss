@@ -15,7 +15,7 @@
      admin only when they sign in with Google using that exact address.
   Server-side: GET/PUT/POST/DELETE /admin/platform*, admins only.
 */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
 import { api } from '../../services';
@@ -23,27 +23,11 @@ import { useAuth } from '../../context/AuthContext';
 import { formatRelativeDate } from '../../utils/date';
 import { pollWhenVisible } from '../../utils/polling';
 import { ErrorLine } from './AdminAnalytics';
+import { platformStateView, healthView } from './adminPlatformState';
 import './AdminPlatform.css';
 
 /** Fills every field the tab reads, so an older or partial server response can't crash it. */
-export function normalizeState(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const num = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : d);
-  return {
-    mode: raw.mode === 'production' ? 'production' : 'test',
-    testMessageLimit: num(raw.testMessageLimit, 10),
-    freeMessageLimit: num(raw.freeMessageLimit, 5),
-    guestTokenCap: num(raw.guestTokenCap, 20000),
-    freeTokenCap: num(raw.freeTokenCap, 50000),
-    perMessageTokenCap: num(raw.perMessageTokenCap, 25000),
-    maxAccountsPerDevice: num(raw.maxAccountsPerDevice, 3),
-    modeChangedAt: raw.modeChangedAt ?? null,
-    modeChangedBy: raw.modeChangedBy ?? null,
-    admins: (Array.isArray(raw.admins) ? raw.admins : [])
-      .filter((a) => a && typeof a.email === 'string')
-      .map((a) => ({ email: a.email, name: a.name ?? null, active: !!a.active, owner: !!a.owner, grantedBy: a.grantedBy ?? null, grantedAt: a.grantedAt ?? null })),
-  };
-}
+export { platformStateView as normalizeState } from './adminPlatformState';
 
 const MODES = [
   {
@@ -60,36 +44,58 @@ const MODES = [
 
 export function PlatformTab({ initialState = null } = {}) {
   const { user, refreshUser } = useAuth();
-  const [state, setState] = useState(() => normalizeState(initialState));
+  const [state, setState] = useState(() => platformStateView(initialState));
   const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(null); // 'mode' | 'grant' | email being removed
+  const [busy, setBusy] = useState(null); // 'mode' | 'grant' | 'limits' | email being removed
   const [email, setEmail] = useState('');
   const [confirmMode, setConfirmMode] = useState(null);
+  const busyRef = useRef(null);
+  const loadSeq = useRef(0);
+
+  // A slow load landing after a mode switch / grant / revoke must not
+  // resurrect the old state, and an unreadable payload keeps the last
+  // good state on screen instead of blanking the tab.
+  const apply = useCallback((raw) => {
+    const view = platformStateView(raw);
+    if (!view) {
+      setError(new Error('The server sent an unreadable platform state. Showing the last good one.'));
+      return false;
+    }
+    setState(view);
+    setError(null);
+    return true;
+  }, []);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
-      setState(normalizeState(await api.adminPlatform.get()));
-      setError(null);
+      const raw = await api.adminPlatform.get();
+      if (seq !== loadSeq.current) return;
+      apply(raw);
     } catch (err) {
-      setError(err);
+      if (seq === loadSeq.current) setError(err);
     }
-  }, []);
+  }, [apply]);
 
   useEffect(() => {
     load();
   }, [load]);
 
   async function run(kind, fn) {
+    if (busyRef.current) return false; // one mutation at a time, no double-fire
+    busyRef.current = kind;
+    loadSeq.current += 1; // any load still in flight is now stale
     setBusy(kind);
     setError(null);
     try {
-      setState(normalizeState(await fn()));
-      refreshUser?.();
-      return true;
+      const ok = apply(await fn());
+      if (ok) refreshUser?.();
+      return ok;
     } catch (err) {
       setError(err);
       return false;
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   }
@@ -129,7 +135,7 @@ export function PlatformTab({ initialState = null } = {}) {
                 role="radio"
                 aria-checked={active}
                 className={`ap-mode ${active ? 'is-active' : ''}`}
-                disabled={!state || busy === 'mode'}
+                disabled={!state || busy !== null}
                 onClick={() => !active && setConfirmMode(m.id)}
               >
                 <span className="ap-mode__top">
@@ -147,7 +153,7 @@ export function PlatformTab({ initialState = null } = {}) {
               Switch to <strong>{confirmMode === 'test' ? 'Test mode' : 'Production mode'}</strong>? It applies to every user within a few seconds.
             </p>
             <div className="ap-confirm__actions">
-              <Button variant="ghost" size="sm" onClick={() => setConfirmMode(null)}>Cancel</Button>
+              <Button variant="ghost" size="sm" disabled={busy === 'mode'} onClick={() => setConfirmMode(null)}>Cancel</Button>
               <Button variant="primary" size="sm" isLoading={busy === 'mode'} onClick={() => switchMode(confirmMode)}>Switch</Button>
             </div>
           </div>
@@ -181,7 +187,7 @@ export function PlatformTab({ initialState = null } = {}) {
               onKeyDown={(e) => e.key === 'Enter' && grant()}
             />
           </label>
-          <Button variant="primary" size="md" isLoading={busy === 'grant'} disabled={!email.trim()} onClick={grant}>Make admin</Button>
+          <Button variant="primary" size="md" isLoading={busy === 'grant'} disabled={!email.trim() || busy !== null} onClick={grant}>Make admin</Button>
         </div>
 
         <ul className="ap-list">
@@ -202,6 +208,7 @@ export function PlatformTab({ initialState = null } = {}) {
                   variant="ghost"
                   size="sm"
                   isLoading={busy === a.email}
+                  disabled={busy !== null && busy !== a.email}
                   onClick={() => run(a.email, () => api.adminPlatform.revoke(a.email))}
                   aria-label={`Remove ${a.email} from admins`}
                 >
@@ -297,10 +304,10 @@ function LimitsEditor({ state, busy, onSave }) {
 
 /* ------------------------------------------------------------------ Health */
 
-const mb = (bytes) => (typeof bytes === 'number' ? `${Math.round(bytes / 1048576).toLocaleString('en-IN')} MB` : '—');
-const gb = (bytes) => (typeof bytes === 'number' ? `${(bytes / 1073741824).toFixed(1)} GB` : '—');
+const mb = (bytes) => (typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? `${Math.round(bytes / 1048576).toLocaleString('en-IN')} MB` : '—');
+const gb = (bytes) => (typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? `${(bytes / 1073741824).toFixed(1)} GB` : '—');
 function duration(sec) {
-  if (typeof sec !== 'number') return '—';
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '—';
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -309,16 +316,26 @@ function duration(sec) {
 
 /** Read-only view of the Oracle server: API, database, memory, disk, hunt queue. Refreshes every 15 s. */
 export function HealthTab({ initialData = null } = {}) {
-  const [data, setData] = useState(initialData);
+  const [data, setData] = useState(() => healthView(initialData));
   const [error, setError] = useState(null);
 
   useEffect(() => {
     let active = true;
-    const load = () =>
+    let seq = 0;
+    const load = () => {
+      const mine = ++seq;
       api.adminPlatform
         .health()
-        .then((d) => active && (setData(d), setError(null)))
-        .catch((err) => active && setError(err));
+        .then((raw) => {
+          if (!active || mine !== seq) return; // a slow older poll never overwrites a newer one
+          const view = healthView(raw);
+          if (view) {
+            setData(view);
+            setError(null);
+          } // unreadable payload: keep the last good figures
+        })
+        .catch((err) => active && mine === seq && setError(err));
+    };
     load();
     const stopPolling = pollWhenVisible(load, 15000);
     return () => {
@@ -330,21 +347,22 @@ export function HealthTab({ initialData = null } = {}) {
   const memUsed = data?.container?.usedBytes;
   const memLimit = data?.container?.limitBytes;
   const host = data?.host;
-  const swapUsed = host?.swapTotalBytes != null ? host.swapTotalBytes - host.swapFreeBytes : null;
+  const swapUsed = host?.swapTotalBytes != null && host?.swapFreeBytes != null ? host.swapTotalBytes - host.swapFreeBytes : null;
   const AI_TEXT = { reachable: 'Reachable', error: 'Answering with errors', unreachable: 'Not reachable', not_configured: 'Not configured', unknown: 'Unknown' };
-  const api_ = data?.api ?? {};
-  const hostLoad = Array.isArray(host?.load) ? host.load : [];
+  const api_ = data?.api;
+  const hostLoad = host?.load ?? [];
+  const ramUsed = host?.totalBytes != null && host?.availableBytes != null ? host.totalBytes - host.availableBytes : null;
   const rows = data && host
     ? [
-        ['API', api_.ok ? 'Running' : 'Down', `up ${duration(api_.uptimeSec)} · Node ${api_.node ?? '—'}`, api_.ok ? 'ok' : 'bad'],
-        ['Database', data.db === 'up' ? 'Connected' : 'Not connected', 'MongoDB Atlas', data.db === 'up' ? 'ok' : 'bad'],
-        ['AI provider', AI_TEXT[data.ai?.state] ?? '—', data.ai?.ms != null ? `answered in ${data.ai.ms} ms` : '', data.ai?.state === 'reachable' ? 'ok' : 'bad'],
-        ['CPU', `${host.cpus} CPU`, `load ${hostLoad.length ? hostLoad.join(' / ') : '—'}`, hostLoad[0] > (host.cpus ?? 1) * 1.5 ? 'warn' : 'ok'],
-        ['RAM', `${mb(host.totalBytes - host.availableBytes)} of ${mb(host.totalBytes)} used`, memLimit ? `app ${mb(memUsed)} of ${mb(memLimit)}` : `app ${mb(api_.rssBytes)}`, host.totalBytes && host.availableBytes / host.totalBytes < 0.1 ? 'warn' : 'ok'],
+        ['API', api_ ? (api_.ok ? 'Running' : 'Down') : 'Unknown', `up ${duration(api_?.uptimeSec)} · Node ${api_?.node ?? '—'}`, api_?.ok ? 'ok' : api_ ? 'bad' : 'warn'],
+        ['Database', data.db === 'up' ? 'Connected' : data.db === 'down' ? 'Not connected' : 'Unknown', 'MongoDB Atlas', data.db === 'up' ? 'ok' : data.db === 'down' ? 'bad' : 'warn'],
+        ['AI provider', AI_TEXT[data.ai?.state] ?? '—', data.ai?.ms != null ? `answered in ${data.ai.ms} ms` : '', data.ai?.state === 'reachable' ? 'ok' : data.ai?.state ? 'bad' : 'warn'],
+        ['CPU', host.cpus != null ? `${host.cpus} CPU` : '—', `load ${hostLoad.length ? hostLoad.join(' / ') : '—'}`, host.cpus != null && hostLoad[0] > host.cpus * 1.5 ? 'warn' : 'ok'],
+        ['RAM', `${mb(ramUsed)} of ${mb(host.totalBytes)} used`, memLimit ? `app ${mb(memUsed)} of ${mb(memLimit)}` : `app ${mb(api_?.rssBytes)}`, host.totalBytes && host.availableBytes != null && host.availableBytes / host.totalBytes < 0.1 ? 'warn' : 'ok'],
         ['Swap', swapUsed != null ? `${mb(swapUsed)} of ${mb(host.swapTotalBytes)} used` : '—', '', swapUsed != null && host.swapTotalBytes && swapUsed / host.swapTotalBytes > 0.8 ? 'warn' : 'ok'],
-        ['Disk', data.disk ? `${gb(data.disk.freeBytes)} free of ${gb(data.disk.totalBytes)}` : '—', 'hunts, files, memory', data.disk && data.disk.freeBytes / data.disk.totalBytes < 0.1 ? 'warn' : 'ok'],
-        ['Hunts', data.queue ? `${data.queue.huntsRunning} running · ${data.queue.huntsQueued} waiting` : '—', data.queue ? `max ${data.queue.maxConcurrentHunts} at a time · ${data.queue.huntsFailed24h} failed in 24 h` : '', 'ok'],
-        ['API restarts', `${data.restarts?.last24h ?? 0} in 24 h`, data.restarts?.lastStartAt ? `last start ${new Date(data.restarts.lastStartAt).toLocaleString('en-IN')}` : '', (data.restarts?.last24h ?? 0) > 5 ? 'warn' : 'ok'],
+        ['Disk', data.disk ? `${gb(data.disk.freeBytes)} free of ${gb(data.disk.totalBytes)}` : '—', 'hunts, files, memory', data.disk?.totalBytes && data.disk.freeBytes != null && data.disk.freeBytes / data.disk.totalBytes < 0.1 ? 'warn' : 'ok'],
+        ['Hunts', data.queue ? `${data.queue.huntsRunning ?? '—'} running · ${data.queue.huntsQueued ?? '—'} waiting` : '—', data.queue ? `max ${data.queue.maxConcurrentHunts ?? '—'} at a time · ${data.queue.huntsFailed24h ?? '—'} failed in 24 h` : '', 'ok'],
+        ['API restarts', `${data.restarts?.last24h ?? '—'} in 24 h`, data.restarts?.lastStartAt ? `last start ${new Date(data.restarts.lastStartAt).toLocaleString('en-IN')}` : '', (data.restarts?.last24h ?? 0) > 5 ? 'warn' : 'ok'],
         ['Server up for', duration(host.uptimeSec), 'Oracle VM, runs non-stop', 'ok'],
       ]
     : [];
@@ -373,13 +391,13 @@ export function HealthTab({ initialData = null } = {}) {
       {data && (
         <section className="admin-card" aria-labelledby="ap-errors-title">
           <h2 id="ap-errors-title" className="ap__title">Last errors</h2>
-          {Array.isArray(data.recentErrors) && data.recentErrors.length ? (
+          {data.recentErrors.length ? (
             <ul className="ap-list">
-              {data.recentErrors.map((e) => (
-                <li key={`${e.at}-${e.message}`} className="ap-row">
+              {data.recentErrors.map((e, i) => (
+                <li key={`${i}-${e.at ?? ''}-${e.message}`} className="ap-row">
                   <span className="ap-row__who">
                     <span className="ap-row__email ap-row__mono">{e.message}</span>
-                    <span className="ap-row__meta">{new Date(e.at).toLocaleString('en-IN')}</span>
+                    {e.at && <span className="ap-row__meta">{new Date(e.at).toLocaleString('en-IN')}</span>}
                   </span>
                 </li>
               ))}

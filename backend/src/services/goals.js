@@ -26,6 +26,9 @@ const MAX_OPEN_GOALS = 50;
 const LEGACY_STATUS = Object.assign(Object.create(null), { 'on-track': 'open', 'needs-attention': 'open' });
 
 const strCap = (v, cap) => (typeof v === 'string' ? v.slice(0, cap) : '');
+// A stored scheduleId only steers cancel/pause when it is a real id string;
+// junk (object/array/huge) must never reach the scheduler query.
+const safeScheduleId = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 100 ? v : null);
 
 function toCreatedBy(cb) {
   const kind = ['user', 'agent', 'subagent'].includes(cb?.kind) ? cb.kind : 'user';
@@ -111,7 +114,8 @@ export async function getGoal(userId, goalId) {
 
 async function attachRun(userId, goal, when) {
   const { createGoalRun, cancelSchedule } = await import('./scheduler.js');
-  if (goal.scheduleId) await cancelSchedule(userId, goal.scheduleId).catch(() => {});
+  const prevScheduleId = safeScheduleId(goal.scheduleId);
+  if (prevScheduleId) await cancelSchedule(userId, prevScheduleId).catch(() => {});
   if (!when) return { scheduleId: null, runAt: null };
   const s = await createGoalRun(userId, { goalId: goal.id, title: goal.title, at: when, chatId: goal.chatId ?? null });
   return { scheduleId: s.id, runAt: s.nextRunAt };
@@ -170,14 +174,15 @@ export async function updateGoal(userId, goalId, changes) {
     if (!GOAL_STATUSES.includes(status)) throw errors.validation('Unknown goal status', { field: 'status' });
     patch.status = status;
     if (status === 'done') patch.completedAt = patch.updatedAt;
-    if (goal.scheduleId) {
-      if (status === 'paused') await updateSchedule(userId, goal.scheduleId, { status: 'paused' }).catch(() => {});
+    const scheduleId = safeScheduleId(goal.scheduleId);
+    if (scheduleId) {
+      if (status === 'paused') await updateSchedule(userId, scheduleId, { status: 'paused' }).catch(() => {});
       else if (status === 'done') {
         const { cancelSchedule } = await import('./scheduler.js');
-        await cancelSchedule(userId, goal.scheduleId).catch(() => {});
+        await cancelSchedule(userId, scheduleId).catch(() => {});
         patch.runAt = null;
         patch.scheduleId = null;
-      } else if (goal.status === 'paused') await updateSchedule(userId, goal.scheduleId, { status: 'active' }).catch(() => {});
+      } else if (goal.status === 'paused') await updateSchedule(userId, scheduleId, { status: 'active' }).catch(() => {});
     }
   }
   if (hasRunChange) {
@@ -193,9 +198,10 @@ export async function completeGoal(userId, goalId, { outcome = '' } = {}) {
 
 export async function deleteGoal(userId, goalId) {
   const goal = await getGoal(userId, goalId);
-  if (goal.scheduleId) {
+  const scheduleId = safeScheduleId(goal.scheduleId);
+  if (scheduleId) {
     const { cancelSchedule } = await import('./scheduler.js');
-    await cancelSchedule(userId, goal.scheduleId).catch(() => {});
+    await cancelSchedule(userId, scheduleId).catch(() => {});
   }
   await userData(userId).goals.remove(goalId);
 }
@@ -205,15 +211,20 @@ export async function markGoalRunning(userId, goalId, { chatId }) {
   const goal = await userData(userId).goals.get(goalId);
   if (!goal) return null;
   const now = new Date().toISOString();
-  return userData(userId).goals.patch(goalId, { status: 'in_progress', chatId, lastRunAt: now, runAt: null, scheduleId: null, runCount: (goal.runCount ?? 0) + 1, updatedAt: now });
+  return userData(userId).goals.patch(goalId, { status: 'in_progress', chatId, lastRunAt: now, runAt: null, scheduleId: null, runCount: (Number.isFinite(goal.runCount) ? Math.max(0, Math.floor(goal.runCount)) : 0) + 1, updatedAt: now });
 }
 
 /** The prompt the goal's hunt starts with. */
 export function goalPrompt(goal) {
-  const parts = [`Goal due: "${goal.title}" (goal id ${goal.id}).`];
-  if (goal.target) parts.push(`Target: ${goal.target}.`);
-  if (goal.reason) parts.push(`Why: ${goal.reason}`);
-  if (goal.nextStep) parts.push(`Next step: ${goal.nextStep}`);
+  // Read through toGoal so a junk/over-long stored row can never put
+  // "[object Object]" or unbounded text into the hunt prompt.
+  const g = toGoal(goal && typeof goal === 'object' ? goal : {});
+  const title = g.title || 'Untitled goal';
+  const goalId = typeof g.id === 'string' && g.id ? g.id.slice(0, 100) : 'unknown';
+  const parts = [`Goal due: "${title}" (goal id ${goalId}).`];
+  if (g.target) parts.push(`Target: ${g.target}.`);
+  if (g.reason) parts.push(`Why: ${g.reason}`);
+  if (g.nextStep) parts.push(`Next step: ${g.nextStep}`);
   parts.push('Work on it now, inside the program scope. Use update_goal for progress, complete_goal when it is finished, or update_goal with a new runAt if it needs another session.');
   return parts.join('\n');
 }

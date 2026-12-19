@@ -37,8 +37,27 @@ const FIELDS = { email: 1, isGuest: 1, googleSub: 1, googleEmail: 1, credits: 1,
 // Test mode: the panel's test limit, whatever GUEST_MESSAGE_LIMIT says.
 const limit = () => (isTestMode() ? testMessageLimit() : freeMessageLimit());
 
+// One junk-safe source for "has this account ever recharged": a real
+// stored date (Date from Mongoose, or an ISO string on a torn row) or
+// null. The gate variant and toUser both read it, so the 402 notice
+// and the recharge card's no-notice fallback can never disagree, and
+// a junk truthy rechargedAt / string balanceMinor cannot fabricate a
+// paid history.
+export function rechargedAtOf(user) {
+  const value = user?.rechargedAt;
+  const date = value instanceof Date
+    ? value
+    : typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)
+      ? new Date(value)
+      : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toISOString() : null;
+}
+
 function variantFor(user) {
-  return user?.rechargedAt || (user?.balanceMinor ?? 0) > 0 ? 'balance' : 'free';
+  return rechargedAtOf(user)
+    || (Number.isFinite(user?.balanceMinor) && user.balanceMinor > 0)
+    ? 'balance'
+    : 'free';
 }
 
 /** The 402 the gate throws. `details` has everything the UI needs to draw the card. */
@@ -72,21 +91,34 @@ export function rechargeRequiredError(user, { language = null } = {}) {
   });
 }
 
+// Gate counters coerce at the source: only finite numbers count. A
+// string/boolean credits must not read as a paid wallet, a string
+// freeMessagesUsed must not read as a fresh free message, and junk
+// must never make freeMessagesLeft NaN (JSON null — the frontend's
+// unlimited/admin signal). Missing counters keep the old default (0);
+// present-but-junk used-count reads exhausted. Valid rows exact.
+const creditsOf = (user) => (Number.isFinite(user?.credits) ? user.credits : 0);
+const usedOf = (user) => {
+  const used = user?.freeMessagesUsed;
+  if (used == null) return 0;
+  return Number.isFinite(used) ? Math.max(0, Math.floor(used)) : Infinity;
+};
+
 /** What the account can do right now: 'admin' | 'paid' | 'free' | 'blocked'. */
 export function accessMode(user) {
   if (!user) return 'blocked';
   if (isBlocked(user)) return 'blocked';
   if (isAdminUser(user)) return 'admin';
   // Test mode: a balance doesn't count, only the one test message.
-  if (!isTestMode() && (user.credits ?? 0) > 0) return 'paid';
-  if ((user.freeMessagesUsed ?? 0) < limit()) return 'free';
+  if (!isTestMode() && creditsOf(user) > 0) return 'paid';
+  if (usedOf(user) < limit()) return 'free';
   return 'blocked';
 }
 
 /** Free messages left (0 or 1); null means unlimited (admin). Shown in the UI. */
 export function freeMessagesLeft(user) {
   if (isAdminUser(user)) return null;
-  return Math.max(0, limit() - (user?.freeMessagesUsed ?? 0));
+  return Math.min(limit(), Math.max(0, limit() - usedOf(user)));
 }
 
 /** Optional monthly free tokens (FREE_MONTHLY_TOKENS, 0 by default) also count as a balance. */

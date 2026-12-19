@@ -6,11 +6,12 @@ import Icon from '../../components/Icon';
 import Modal from '../../components/Modal';
 import Toggle from '../../components/Toggle';
 import { RESET_PHRASE, ROUTES } from '../../config/app';
+import { env } from '../../config/env';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
-import { safeUrl } from '../../utils/url';
+import { coerceExportJob, importFileProblem } from './exportJobState';
 import MemoryPanel from './MemoryPanel';
 import { SettingsGroup, SettingsRow, SettingsSectionHeader } from './SettingsBlocks';
 import { useSettingsAction } from './useSettingsAction';
@@ -26,32 +27,47 @@ export default function DataSection() {
   const [isImporting, setIsImporting] = useState(false);
   const [isResetOpen, setIsResetOpen] = useState(false);
 
-  // Exports can take a while on the server: poll until a download link is ready
+  const busy = useRef(false);
+
+  // Exports can take a while on the server: poll until a download link is
+  // ready. The job is coerced at the edge (exportJobState): only a
+  // route-shaped id is polled, a failed/unknown job stops at once instead
+  // of polling a minute and claiming "still preparing", and the
+  // auto-clicked link must be our own signed export URL.
   const exportData = async () => {
+    if (busy.current) return;
+    busy.current = true;
     setIsExporting(true);
+    const coerce = (raw) => coerceExportJob(raw, { apiBaseUrl: env.apiBaseUrl, pageUrl: window.location.href });
     await run(async () => {
-      let job = await api.data.requestExport();
-      for (let attempt = 0; job.status !== 'ready' && attempt < EXPORT_POLL_LIMIT; attempt += 1) {
+      let job = coerce(await api.data.requestExport());
+      for (let attempt = 0; job.canPoll && attempt < EXPORT_POLL_LIMIT; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, EXPORT_POLL_MS));
-        job = await api.data.getExport(job.exportId);
+        const next = coerce(await api.data.getExport(job.exportId));
+        // A poll answer for a different job is not this export.
+        job = next.exportId === job.exportId ? next : { ...next, status: 'unknown', downloadUrl: null, canPoll: false };
       }
-      // Same gate as every other API download: this link is auto-clicked,
-      // so a tampered javascript:/data:/http value must never reach it.
-      // The signed https URL (and the mock's same-origin blob:) pass.
-      const downloadUrl = safeUrl(job.downloadUrl);
-      if (!downloadUrl) throw new Error(t('data.exportPending'));
-      const link = Object.assign(document.createElement('a'), { href: downloadUrl, download: 'b0ss-export.json' });
+      if (job.status === 'failed') throw new Error(t('data.exportFailed'));
+      if (job.status !== 'ready' || !job.downloadUrl) throw new Error(t('data.exportPending'));
+      const link = Object.assign(document.createElement('a'), { href: job.downloadUrl, download: 'b0ss-export.json' });
       link.click();
     }, t('data.exportReady'));
+    busy.current = false;
     setIsExporting(false);
   };
 
   const importMemory = async (file) => {
-    if (!file) return;
+    if (!file || busy.current) return;
+    busy.current = true;
     setIsImporting(true);
-    await run(() => api.data.importMemory(file), t('data.imported'));
+    await run(async () => {
+      const problem = importFileProblem(file);
+      if (problem) throw new Error(t(`data.import${problem[0].toUpperCase()}${problem.slice(1)}`));
+      await api.data.importMemory(file);
+    }, t('data.imported'));
+    busy.current = false;
     setIsImporting(false);
-    importInput.current.value = '';
+    if (importInput.current) importInput.current.value = '';
   };
 
   return (
@@ -107,12 +123,14 @@ function ResetDialog({ isOpen, onClose }) {
   const [isResetting, setIsResetting] = useState(false);
 
   const close = () => {
+    if (isResetting) return;
     setPhrase('');
     setError('');
     onClose();
   };
 
   const reset = async () => {
+    if (isResetting || phrase !== RESET_PHRASE) return;
     setIsResetting(true);
     try {
       await api.data.reset(phrase);
@@ -132,7 +150,7 @@ function ResetDialog({ isOpen, onClose }) {
       size="sm"
       footer={
         <>
-          <Button variant="ghost" onClick={close}>
+          <Button variant="ghost" onClick={close} disabled={isResetting}>
             {t('common.cancel')}
           </Button>
           <Button variant="danger" onClick={reset} isLoading={isResetting} disabled={phrase !== RESET_PHRASE}>

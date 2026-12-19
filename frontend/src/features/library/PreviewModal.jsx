@@ -8,34 +8,58 @@ import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
 import { safeUrl } from '../../utils/url';
+import { isMarkdownName, previewKey, previewName, previewResult } from './previewState';
 
 /*
   Inline preview: images through their signed URL, text/markdown fetched as
   text. Library files load by id by default; the All files view passes its own
-  loaders (workspace paths instead of Library ids).
+  loaders (workspace paths instead of Library ids). Results are keyed to
+  their file (previewState) so a previous file's text/image never shows
+  under the next title, junk payloads read as no-preview instead of a
+  blank modal, and an image that fails to load (expired signed URL)
+  falls back to the same note instead of a broken-image icon.
 */
 const libraryLoaders = {
   url: (file) => api.library.getDownloadUrl(file.id),
   text: (file) => api.library.preview(file.id),
 };
 
+const IDLE = { key: '', loading: false, text: null, url: null, truncated: false, empty: true, error: null, imageFailed: false };
+
 export default function PreviewModal({ file, onClose, onDownload, loaders = libraryLoaders }) {
-  const [state, setState] = useState({ loading: false, text: null, url: null, truncated: false, error: null });
+  const [state, setState] = useState(IDLE);
+  const key = previewKey(file);
   useEffect(() => {
-    if (!file) return undefined;
+    if (!file) {
+      setState(IDLE);
+      return undefined;
+    }
     let active = true;
-    setState({ loading: true, text: null, url: null, truncated: false, error: null });
-    const load = file.kind === 'image' ? loaders.url(file).then(({ url }) => ({ url })) : file.kind === 'pdf' ? Promise.resolve({}) : loaders.text(file).then(({ text, truncated }) => ({ text, truncated }));
-    load
-      .then((res) => active && setState({ loading: false, text: typeof res.text === 'string' ? res.text : null, url: typeof res.url === 'string' ? res.url : null, truncated: res.truncated === true, error: null }))
-      .catch((error) => active && setState({ loading: false, text: null, url: null, truncated: false, error }));
+    setState({ ...IDLE, key, loading: true });
+    const load = () => {
+      if (file.kind === 'pdf') return Promise.resolve({});
+      const loader = file.kind === 'image' ? loaders?.url : loaders?.text;
+      if (typeof loader !== 'function') throw new Error(t('library.noPreview'));
+      return loader(file);
+    };
+    // Promise.resolve().then also catches a loader that throws sync.
+    Promise.resolve()
+      .then(load)
+      .then((res) => active && setState({ ...IDLE, key, ...previewResult(file, res) }))
+      .catch((error) => active && setState({ ...IDLE, key, error }));
     return () => {
       active = false;
     };
-  }, [file, loaders]);
+  }, [file, loaders, key]);
 
-  const fileName = typeof file?.name === 'string' ? file.name : '';
-  const isMarkdown = /\.md$/i.test(fileName);
+  // A result from another file (or a closed modal) never renders: while
+  // the new file loads, the modal shows the spinner, not stale content.
+  const view = state.key === key && file ? state : { ...IDLE, key, loading: Boolean(file) };
+  const fileName = previewName(file);
+  const isMarkdown = isMarkdownName(fileName);
+  const imageUrl = view.url && !view.imageFailed ? safeUrl(view.url) : null;
+  const showNoPreview = !view.loading && !view.error && Boolean(file)
+    && (file.kind === 'pdf' || view.empty || (file.kind === 'image' && !imageUrl));
   return (
     <Modal
       isOpen={Boolean(file)}
@@ -47,19 +71,26 @@ export default function PreviewModal({ file, onClose, onDownload, loaders = libr
           <Button variant="ghost" onClick={onClose}>
             {t('common.close')}
           </Button>
-          <Button variant="primary" icon={<Icon name="download" size={16} />} onClick={() => onDownload(file)}>
+          <Button variant="primary" icon={<Icon name="download" size={16} />} onClick={() => file && onDownload?.(file)}>
             {t('library.download', { name: '' }).trim()}
           </Button>
         </>
       }
     >
       <div className="library-preview">
-        {state.loading && <Spinner />}
-        {state.error && <p className="library-preview__note">{errorMessage(state.error)}</p>}
-        {!state.loading && !state.error && file?.kind === 'pdf' && <p className="library-preview__note">{t('library.noPreview')}</p>}
-        {state.url && safeUrl(state.url) && <img className="library-preview__img" src={safeUrl(state.url)} alt={fileName} />}
-        {state.text !== null && (isMarkdown ? <div className="library-preview__md"><Markdown text={state.text} /></div> : <pre className="library-preview__pre">{state.text}</pre>)}
-        {state.truncated && <p className="library-preview__note">{t('library.truncated')}</p>}
+        {view.loading && <Spinner />}
+        {view.error && <p className="library-preview__note">{errorMessage(view.error)}</p>}
+        {showNoPreview && <p className="library-preview__note">{t('library.noPreview')}</p>}
+        {imageUrl && (
+          <img
+            className="library-preview__img"
+            src={imageUrl}
+            alt={fileName}
+            onError={() => setState((s) => (s.key === key ? { ...s, imageFailed: true } : s))}
+          />
+        )}
+        {view.text !== null && view.text !== '' && (isMarkdown ? <div className="library-preview__md"><Markdown text={view.text} /></div> : <pre className="library-preview__pre">{view.text}</pre>)}
+        {view.truncated && view.text && <p className="library-preview__note">{t('library.truncated')}</p>}
       </div>
     </Modal>
   );

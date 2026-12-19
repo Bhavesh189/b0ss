@@ -68,17 +68,32 @@ activitySchema.index({ type: 1, at: -1 });
 
 export const ActivityEvent = mongoose.models.ActivityEvent || mongoose.model('ActivityEvent', activitySchema);
 
-/** Keeps meta tiny and content-free: short scalar values only, known keys only. */
+/** Keeps meta tiny and content-free: short scalar values only, known keys only.
+ *  Applied on write AND on read (eventRow), so a torn stored meta can never
+ *  reach a client raw: objects drop instead of "[object Object]", list
+ *  entries keep only real strings, a junk mode never poses as a real one,
+ *  and a path-like chatId never passes. Valid meta keeps its exact shape. */
 const META_KEYS = ['chatId', 'keys', 'via', 'outcome', 'linked', 'email', 'mode', 'tokens', 'governor', 'action'];
 function cleanMeta(meta) {
-  if (!meta || typeof meta !== 'object') return undefined;
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
   const out = {};
   for (const key of META_KEYS) {
     const value = meta[key];
     if (value === undefined || value === null) continue;
-    if (Array.isArray(value)) out[key] = value.slice(0, 20).map((v) => String(v).slice(0, 40));
-    else if (typeof value === 'boolean' || typeof value === 'number') out[key] = value;
-    else out[key] = String(value).slice(0, 60);
+    if (key === 'mode') {
+      if (value === 'test' || value === 'production') out.mode = value;
+    } else if (key === 'chatId') {
+      if (typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value)) out.chatId = value;
+    } else if (key === 'keys') {
+      // A string here crashed describeEvent on .join; list or nothing.
+      if (Array.isArray(value)) {
+        const items = value.filter((v) => typeof v === 'string' && v).slice(0, 20).map((v) => v.slice(0, 40));
+        if (items.length) out.keys = items;
+      }
+    } else if (key === 'tokens') {
+      if (typeof value === 'number' && Number.isFinite(value)) out.tokens = value;
+    } else if (typeof value === 'boolean' && key === 'linked') out[key] = value;
+    else if (typeof value === 'string' && value) out[key] = value.slice(0, key === 'email' ? 254 : 60);
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -162,8 +177,9 @@ export function typeFilter(type) {
 }
 
 export function userType(user) {
-  if (user.isGuest) return 'guest';
-  return user.googleSub ? 'google' : 'email';
+  const row = user && typeof user === 'object' ? user : {};
+  if (row.isGuest === true) return 'guest';
+  return typeof row.googleSub === 'string' && row.googleSub ? 'google' : 'email';
 }
 
 /** Overview numbers + time series. `days` = 7 | 30 | 90. */
@@ -226,27 +242,60 @@ export async function adminStats({ now = new Date(), days = 30 } = {}) {
   };
 }
 
-function adminUserRow(user) {
+// Same caps/tokens the frontend admin user/activity rows enforce,
+// applied at the source so no client receives a raw stored row: ids
+// land in detail/block/grant/bulk-delete routes, junk type/method/
+// reason must never pose as a real account state, and a junk stored
+// date must read null instead of throwing in toISOString and 500'ing
+// the whole admin list. createdDeviceHash is documented "never
+// shown" and no client reads it, so it stays server-side (the
+// same-device count still travels as accountsOnDevice).
+const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,80}$/;
+const DEVICE_HASH = /^[a-f0-9]{64}$/i;
+const EVENT_TYPE = /^[a-z_]{1,40}$/;
+const BLOCKED_REASONS = new Set(['device_abuse', 'admin']);
+const MAX_COUNT = 1_000_000_000;
+
+const rowOf = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+const safeId = (v) => {
+  const text = v && typeof v === 'object' && typeof v.toHexString === 'function'
+    ? v.toHexString()
+    : typeof v === 'string' ? v : '';
+  return SAFE_SEGMENT.test(text) ? text : '';
+};
+const cappedText = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+const dateOrNull = (v) => {
+  const when = v instanceof Date ? v : typeof v === 'string' && v.length <= 40 ? new Date(v) : null;
+  return when && !Number.isNaN(when.getTime()) ? when.toISOString() : null;
+};
+const countOrZero = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0
+  ? Math.min(Math.floor(v), MAX_COUNT)
+  : 0);
+const deviceHashOrNull = (v) => (typeof v === 'string' && DEVICE_HASH.test(v) ? v : null);
+
+export function adminUserRow(user) {
+  const row = rowOf(user);
   return {
-    id: String(user._id),
-    name: user.name,
-    email: user.isGuest ? null : user.email,
-    googleEmail: user.googleEmail ?? null,
-    avatarUrl: safePictureUrl(user.googlePictureUrl),
-    type: userType(user),
-    createdAt: user.createdAt?.toISOString?.() ?? null,
-    lastLoginAt: user.lastLoginAt?.toISOString?.() ?? null,
-    lastActiveAt: user.lastActiveAt?.toISOString?.() ?? null,
-    loginCount: user.loginCount ?? 0,
-    messageCount: user.messageCount ?? 0,
-    huntCount: user.huntCount ?? 0,
-    credits: user.credits ?? 0,
-    // Abuse round: is the account blocked, and how many accounts share its device.
-    blocked: Boolean(user.blockedAt),
-    blockedReason: user.blockedReason ?? null,
-    blockedAt: user.blockedAt?.toISOString?.() ?? null,
-    blockedBy: user.blockedBy ?? null,
-    createdDeviceHash: user.createdDeviceHash ?? null,
+    id: safeId(row._id),
+    name: cappedText(row.name, 60) ?? '',
+    email: row.isGuest === true ? null : cappedText(row.email, 254),
+    googleEmail: cappedText(row.googleEmail, 254),
+    avatarUrl: safePictureUrl(row.googlePictureUrl),
+    type: userType(row),
+    createdAt: dateOrNull(row.createdAt),
+    lastLoginAt: dateOrNull(row.lastLoginAt),
+    lastActiveAt: dateOrNull(row.lastActiveAt),
+    loginCount: countOrZero(row.loginCount),
+    messageCount: countOrZero(row.messageCount),
+    huntCount: countOrZero(row.huntCount),
+    credits: countOrZero(row.credits),
+    // Abuse round: is the account blocked. Enforcement blocks on any
+    // truthy blockedAt, so the row does too; a torn date/reason/actor
+    // reads null, never a fabricated admin block.
+    blocked: Boolean(row.blockedAt),
+    blockedReason: BLOCKED_REASONS.has(row.blockedReason) ? row.blockedReason : null,
+    blockedAt: dateOrNull(row.blockedAt),
+    blockedBy: cappedText(row.blockedBy, 254),
   };
 }
 
@@ -276,32 +325,39 @@ export async function adminUsers({ page = 1, limit = 25, q = '', type = '', devi
     User.find(filter, USER_FIELDS).sort({ createdAt: -1 }).skip((current - 1) * size).limit(size).lean(),
   ]);
   // How many accounts share each listed device (1 = only this account).
-  const hashes = [...new Set(rows.map((u) => u.createdDeviceHash).filter(Boolean))];
+  // Only a real device-hash shape reaches the query or earns a count.
+  const hashes = [...new Set(rows.map((u) => deviceHashOrNull(rowOf(u).createdDeviceHash)).filter(Boolean))];
   const counts = new Map();
   if (hashes.length) {
     const grouped = await User.aggregate([
       { $match: { createdDeviceHash: { $in: hashes } } },
       { $group: { _id: '$createdDeviceHash', n: { $sum: 1 } } },
     ]);
-    for (const g of grouped) counts.set(g._id, g.n);
+    for (const g of grouped) counts.set(g._id, countOrZero(g.n) || 1);
   }
   return {
-    items: rows.map((u) => ({ ...adminUserRow(u), accountsOnDevice: u.createdDeviceHash ? (counts.get(u.createdDeviceHash) ?? 1) : null })),
+    items: rows.map((u) => {
+      const hash = deviceHashOrNull(rowOf(u).createdDeviceHash);
+      return { ...adminUserRow(u), accountsOnDevice: hash ? (counts.get(hash) ?? 1) : null };
+    }),
     page: current, limit: size, total, pages: Math.max(1, Math.ceil(total / size)),
   };
 }
 
-function eventRow(e, users) {
-  const user = users?.get(String(e.userId));
+export function eventRow(e, users) {
+  const row = rowOf(e);
+  const userId = safeId(row.userId);
+  const user = userId ? users?.get(userId) : null;
   return {
-    id: String(e._id),
-    userId: String(e.userId),
-    userName: user?.name ?? null,
-    type: e.type,
-    method: e.method ?? null,
-    device: e.device ?? null,
-    meta: e.meta ?? null,
-    at: e.at.toISOString(),
+    id: safeId(row._id),
+    userId,
+    userName: cappedText(rowOf(user).name, 60),
+    // A newer backend event type still shows as itself (plain token only).
+    type: typeof row.type === 'string' && EVENT_TYPE.test(row.type) ? row.type : 'unknown',
+    method: LOGIN_METHODS.includes(row.method) ? row.method : null,
+    device: cappedText(row.device, 60),
+    meta: cleanMeta(row.meta) ?? null,
+    at: dateOrNull(row.at),
   };
 }
 
@@ -313,12 +369,19 @@ export async function adminUserDetail(id, { limit = 100 } = {}) {
   const events = await ActivityEvent.find({ userId: user._id }).sort({ at: -1 }).limit(Math.min(500, limit)).lean();
   // Other accounts created from the same device (for the bulk-remove decision).
   let deviceAccounts = [];
-  if (user.createdDeviceHash) {
+  const deviceHash = deviceHashOrNull(user.createdDeviceHash);
+  if (deviceHash) {
     const { accountsOnDevice } = await import('./abuse.js');
-    deviceAccounts = (await accountsOnDevice(user.createdDeviceHash)).map((u) => ({
-      id: String(u._id), name: u.name, email: u.email ?? u.googleEmail ?? null,
-      createdAt: u.createdAt?.toISOString?.() ?? null, blocked: Boolean(u.blockedAt),
-    }));
+    deviceAccounts = (await accountsOnDevice(deviceHash)).map((u) => {
+      const row = rowOf(u);
+      return {
+        id: safeId(row._id),
+        name: cappedText(row.name, 60) ?? '',
+        email: cappedText(row.email, 254) ?? cappedText(row.googleEmail, 254),
+        createdAt: dateOrNull(row.createdAt),
+        blocked: Boolean(row.blockedAt),
+      };
+    });
   }
   return { user: adminUserRow(user), activity: events.map((e) => eventRow(e)), deviceAccounts };
 }
@@ -342,8 +405,8 @@ export async function adminActivity({ page = 1, limit = 50, type = '', from = nu
     ActivityEvent.countDocuments(filter),
     ActivityEvent.find(filter).sort({ at: -1 }).skip((current - 1) * size).limit(size).lean(),
   ]);
-  const ids = [...new Set(events.map((e) => String(e.userId)))];
-  const users = new Map((await User.find({ _id: { $in: ids } }, 'name').lean()).map((u) => [String(u._id), u]));
+  const ids = [...new Set(events.map((e) => safeId(rowOf(e).userId)).filter(Boolean))];
+  const users = new Map((await User.find({ _id: { $in: ids } }, 'name').lean()).map((u) => [safeId(u._id), u]));
   return { items: events.map((e) => eventRow(e, users)), page: current, limit: size, total, pages: Math.max(1, Math.ceil(total / size)) };
 }
 

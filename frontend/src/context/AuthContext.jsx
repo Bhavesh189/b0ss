@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { env } from '../config/env';
 import { api, onUnauthorized } from '../services';
+import { authUser } from './authUser';
 
 const AuthContext = createContext(null);
 
@@ -19,8 +20,11 @@ export function AuthProvider({ children }) {
       .getCurrentUser()
       .then((current) => {
         if (!isActive) return;
-        setUser(current);
-        setStatus(current ? 'signed-in' : 'signed-out');
+        // Coerced at the edge: a junk answer is signed-out, never a
+        // half-user that crashes the shell (see authUser.js).
+        const user = authUser(current);
+        setUser(user);
+        setStatus(user ? 'signed-in' : 'signed-out');
       })
       .catch(() => isActive && setStatus('signed-out'));
 
@@ -32,7 +36,7 @@ export function AuthProvider({ children }) {
       lastCheck = Date.now();
       api.auth
         .getCurrentUser()
-        .then((current) => isActive && current && setUser(current))
+        .then((current) => { const user = authUser(current); if (isActive && user) setUser(user); })
         .catch(() => {});
     };
     document.addEventListener('visibilitychange', onVisible);
@@ -49,58 +53,58 @@ export function AuthProvider({ children }) {
   }, []);
 
   const login = useCallback(async (credentials) => {
-    const signedIn = await api.auth.login(credentials);
+    const signedIn = authUser(await api.auth.login(credentials));
     setUser(signedIn);
-    setStatus('signed-in');
+    setStatus(signedIn ? 'signed-in' : 'signed-out');
     return signedIn;
   }, []);
 
   const signup = useCallback(async (details) => {
-    const created = await api.auth.signup(details);
+    const created = authUser(await api.auth.signup(details));
     setUser(created);
-    setStatus('signed-in');
+    setStatus(created ? 'signed-in' : 'signed-out');
     return created;
   }, []);
 
   // Guest sign-in and Google sign-in both end in a signed-in session
   const continueAsGuest = useCallback(async () => {
-    const guest = await api.auth.continueAsGuest();
+    const guest = authUser(await api.auth.continueAsGuest());
     setUser(guest);
-    setStatus('signed-in');
+    setStatus(guest ? 'signed-in' : 'signed-out');
     return guest;
   }, []);
 
   const signInWithGoogle = useCallback(async (credential) => {
-    const signedIn = await api.auth.signInWithGoogle(credential);
+    const signedIn = authUser(await api.auth.signInWithGoogle(credential));
     setUser(signedIn);
-    setStatus('signed-in');
+    setStatus(signedIn ? 'signed-in' : 'signed-out');
     return signedIn;
   }, []);
 
   // Guest -> full account; the session and every hunt carry over
   const saveGuest = useCallback(async (details) => {
-    const saved = await api.auth.saveGuest(details);
-    setUser(saved);
+    const saved = authUser(await api.auth.saveGuest(details));
+    if (saved) setUser(saved);
     return saved;
   }, []);
 
   const saveGuestWithGoogle = useCallback(async (credential) => {
-    const saved = await api.auth.saveGuestWithGoogle(credential);
-    setUser(saved);
+    const saved = authUser(await api.auth.saveGuestWithGoogle(credential));
+    if (saved) setUser(saved);
     return saved;
   }, []);
 
   // Google message gate: guests upgrade, email/password accounts link. Same account either way.
   const continueWithGoogle = useCallback(async (credential, { isGuest }) => {
-    const saved = isGuest ? await api.auth.saveGuestWithGoogle(credential) : await api.auth.linkGoogle(credential);
-    setUser(saved);
+    const saved = authUser(isGuest ? await api.auth.saveGuestWithGoogle(credential) : await api.auth.linkGoogle(credential));
+    if (saved) setUser(saved);
     return saved;
   }, []);
 
   // Re-read the account (e.g. after a reply, to learn how many free messages are left)
   const refreshUser = useCallback(async () => {
     try {
-      const current = await api.auth.getCurrentUser();
+      const current = authUser(await api.auth.getCurrentUser());
       if (current) setUser(current);
     } catch {
       /* keep what we have */
@@ -112,7 +116,7 @@ export function AuthProvider({ children }) {
   const markNeedsRecharge = useCallback((details = null) => {
     setUser((current) =>
       current
-        ? { ...current, needsRecharge: true, access: 'blocked', freeMessagesLeft: 0, rechargeNotice: details, ...(details?.language && { language: details.language }) }
+        ? { ...current, needsRecharge: true, access: 'blocked', freeMessagesLeft: 0, rechargeNotice: details, ...(typeof details?.language === 'string' && details.language ? { language: details.language.slice(0, 16) } : {}) }
         : current,
     );
   }, []);
@@ -125,15 +129,15 @@ export function AuthProvider({ children }) {
 
   const updateProfile = useCallback(async (changes) => {
     // Keep form data (including currentPassword) out of the shared user.
-    const updated = await api.auth.updateProfile(changes);
-    setUser((current) => current && current.id === updated.id ? updated : current);
+    const updated = authUser(await api.auth.updateProfile(changes));
+    setUser((current) => current && updated && current.id === updated.id ? updated : current);
     return updated;
   }, []);
 
   const uploadProfilePhoto = useCallback(async (file) => {
     // POST /me/avatar already saved the file and returns the updated account.
-    const updated = await api.auth.uploadAvatar(file);
-    setUser((current) => current && current.id === updated.id ? { ...current, avatarUrl: updated.avatarUrl } : current);
+    const updated = authUser(await api.auth.uploadAvatar(file));
+    setUser((current) => current && updated && current.id === updated.id ? { ...current, avatarUrl: updated.avatarUrl } : current);
     return updated;
   }, []);
 
@@ -143,7 +147,7 @@ export function AuthProvider({ children }) {
       status,
       isAuthRequired: env.authEnabled,
       // A real guest account (the pre-launch standby placeholder is not one)
-      isGuestAccount: !env.isStandby && Boolean(user?.isGuest),
+      isGuestAccount: !env.isStandby && user?.isGuest === true,
       signup,
       login,
       continueAsGuest,
@@ -154,7 +158,7 @@ export function AuthProvider({ children }) {
       refreshUser,
       markNeedsRecharge,
       // True once a non-admin account used its free message and has no balance
-      needsRecharge: !env.isStandby && Boolean(user?.needsRecharge),
+      needsRecharge: !env.isStandby && user?.needsRecharge === true,
       // The predefined message in the user's language (from the last 402), if any
       rechargeNotice: user?.rechargeNotice ?? null,
       logout,

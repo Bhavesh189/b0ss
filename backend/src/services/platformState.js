@@ -100,25 +100,87 @@ let loading = null;
 
 const capOr = (v, fallback, max) => (Number.isInteger(v) && v >= 0 && v <= max ? v : fallback);
 
+// Junk-safe coercion for the stored row (torn/legacy/hand-edited): the
+// frontend coerces before render, but the cache also drives the message
+// gate and isAdminEmail, so limits/admins coerce here at source with the
+// same caps (admin/adminPlatformState.js). A torn admins field must
+// never throw and wedge the whole state on the last good copy; valid
+// rows keep exact shapes (dates read as the ISO strings JSON sent).
+export const MAX_ADMINS = 500;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
+const textOrNull = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+const isoOrNull = (v) => {
+  const d = v instanceof Date ? v : typeof v === 'string' && v ? new Date(v) : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null;
+};
+const cleanEmail = (v) => {
+  if (typeof v !== 'string') return null;
+  const email = v.trim().toLowerCase();
+  return email.length <= 254 && EMAIL_RE.test(email) ? email : null;
+};
+
+function cleanAdmins(value) {
+  const admins = [];
+  const seen = new Set();
+  for (const item of Array.isArray(value) ? value : []) {
+    const email = cleanEmail(obj(item)?.email);
+    if (!email || seen.has(email)) continue;
+    seen.add(email);
+    admins.push({ email, grantedBy: textOrNull(item.grantedBy, 254), grantedAt: isoOrNull(item.grantedAt) });
+  }
+  return admins;
+}
+
+/** Owner emails from the env, valid/deduped like granted admins. */
+function cleanOwners() {
+  const owners = [];
+  const seen = new Set();
+  for (const value of config.adminEmails ?? []) {
+    const email = cleanEmail(value);
+    if (!email || seen.has(email)) continue;
+    seen.add(email);
+    owners.push(email);
+  }
+  return owners;
+}
+
+function cleanGovernorAudit(value) {
+  const audit = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    if (!obj(item)) continue;
+    audit.push({
+      at: isoOrNull(item.at),
+      by: textOrNull(item.by, 254),
+      before: obj(item.before) ? clampGovernorConfig(item.before) : null,
+      after: obj(item.after) ? clampGovernorConfig(item.after) : null,
+    });
+  }
+  return audit.slice(-20);
+}
+
 function apply(doc) {
   cache = {
     mode: MODES.includes(doc?.mode) ? doc.mode : defaultMode(),
-    testMessageLimit: Number.isInteger(doc?.testMessageLimit) && doc.testMessageLimit >= 1 ? doc.testMessageLimit : DEFAULT_TEST_LIMIT,
-    freeMessageLimit: Number.isInteger(doc?.freeMessageLimit) && doc.freeMessageLimit >= 0 ? doc.freeMessageLimit : null,
+    testMessageLimit: Number.isInteger(doc?.testMessageLimit) && doc.testMessageLimit >= 1 && doc.testMessageLimit <= MAX_TEST_LIMIT
+      ? doc.testMessageLimit : DEFAULT_TEST_LIMIT,
+    freeMessageLimit: Number.isInteger(doc?.freeMessageLimit) && doc.freeMessageLimit >= 0 && doc.freeMessageLimit <= MAX_TEST_LIMIT
+      ? doc.freeMessageLimit : null,
     guestTokenCap: capOr(doc?.guestTokenCap, DEFAULT_GUEST_TOKEN_CAP, MAX_TOKEN_CAP),
     freeTokenCap: capOr(doc?.freeTokenCap, DEFAULT_FREE_TOKEN_CAP, MAX_TOKEN_CAP),
     perMessageTokenCap: capOr(doc?.perMessageTokenCap, DEFAULT_PER_MESSAGE_TOKEN_CAP, MAX_TOKEN_CAP),
     maxAccountsPerDevice: Number.isInteger(doc?.maxAccountsPerDevice) && doc.maxAccountsPerDevice >= 1 && doc.maxAccountsPerDevice <= MAX_ACCOUNTS_PER_DEVICE
       ? doc.maxAccountsPerDevice : DEFAULT_MAX_ACCOUNTS_PER_DEVICE,
-    admins: (doc?.admins ?? []).map((a) => ({ email: a.email, grantedBy: a.grantedBy ?? null, grantedAt: a.grantedAt ?? null })),
-    modeChangedAt: doc?.modeChangedAt ?? null,
-    modeChangedBy: doc?.modeChangedBy ?? null,
+    admins: cleanAdmins(doc?.admins),
+    modeChangedAt: isoOrNull(doc?.modeChangedAt),
+    modeChangedBy: textOrNull(doc?.modeChangedBy, 254),
     // Stored governor config re-clamps on every read: a hand-edited
-    // document can never widen the brake past the safe ranges.
-    governor: doc?.governor ? clampGovernorConfig(doc.governor) : null,
-    governorChangedAt: doc?.governorChangedAt ?? null,
-    governorChangedBy: doc?.governorChangedBy ?? null,
-    governorAudit: Array.isArray(doc?.governorAudit) ? doc.governorAudit.slice(-20) : [],
+    // document can never widen the brake past the safe ranges. Junk
+    // reads as unset (env/defaults), never fabricated defaults.
+    governor: obj(doc?.governor) ? clampGovernorConfig(doc.governor) : null,
+    governorChangedAt: isoOrNull(doc?.governorChangedAt),
+    governorChangedBy: textOrNull(doc?.governorChangedBy, 254),
+    governorAudit: cleanGovernorAudit(doc?.governorAudit),
   };
   loadedAt = Date.now();
   return cache;
@@ -155,7 +217,8 @@ export const isTestMode = () => cache.mode === 'test';
 /** Messages every non-admin account gets in total while in test mode. */
 export const testMessageLimit = () => cache.testMessageLimit;
 /** Free messages per account in production: the panel's value, else GUEST_MESSAGE_LIMIT. */
-export const freeMessageLimit = () => cache.freeMessageLimit ?? Math.max(0, Number(config.GUEST_MESSAGE_LIMIT ?? 5));
+export const freeMessageLimit = () => cache.freeMessageLimit
+  ?? (Number.isInteger(config.GUEST_MESSAGE_LIMIT) ? Math.max(0, config.GUEST_MESSAGE_LIMIT) : 5);
 /** Lifetime free-token cap for guests (20,000 by default). */
 export const guestTokenCap = () => cache.guestTokenCap;
 /** Lifetime free-token cap for free (never recharged) Google/email users (50,000 by default). */
@@ -164,14 +227,16 @@ export const freeTokenCap = () => cache.freeTokenCap;
 export const perMessageTokenCap = () => cache.perMessageTokenCap;
 /** Most non-guest accounts one device may create before new ones are auto-blocked (3 by default). */
 export const maxAccountsPerDevice = () => cache.maxAccountsPerDevice;
-export const ownerEmails = () => config.adminEmails;
+export const ownerEmails = () => cleanOwners();
 export const grantedAdminEmails = () => cache.admins.map((a) => a.email);
 
 /** True when this (already Google-verified, lower-cased) email is an owner or a granted admin. */
 export function isAdminEmail(email) {
-  const e = String(email ?? '').toLowerCase();
+  // String only: an array/object String()-coerces into an owner address.
+  if (typeof email !== 'string') return false;
+  const e = email.trim().toLowerCase();
   if (!e) return false;
-  return config.adminEmails.includes(e) || cache.admins.some((a) => a.email === e);
+  return cleanOwners().includes(e) || cache.admins.some((a) => a.email === e);
 }
 
 export function publicState() {
@@ -189,9 +254,11 @@ export function publicState() {
     governorRanges: GOVERNOR_CONFIG_RANGES,
     governorChangedAt: cache.governorChangedAt,
     governorChangedBy: cache.governorChangedBy,
-    governorAudit: cache.governorAudit,
-    owners: [...config.adminEmails],
-    admins: cache.admins.map((a) => ({ ...a })),
+    governorAudit: cache.governorAudit.map((entry) => ({ ...entry })),
+    owners: cleanOwners(),
+    // Render bound only (frontend MAX_ADMINS): the cache keeps every
+    // grant for isAdminEmail, the payload never carries an unbounded list.
+    admins: cache.admins.slice(0, MAX_ADMINS).map((a) => ({ ...a })),
   };
 }
 
@@ -272,8 +339,7 @@ export async function setLimits({ testMessageLimit: test, freeMessageLimit: free
   return publicState();
 }
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-export const validAdminEmail = (email) => EMAIL_RE.test(String(email ?? '').trim()) && String(email).length <= 254;
+export const validAdminEmail = (email) => cleanEmail(email) !== null;
 
 /** Adds a granted admin. Returns { added: boolean, state }. */
 export async function grantAdmin(email, byEmail) {

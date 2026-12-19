@@ -69,8 +69,13 @@ test('no raw API link reaches an href or QR in the two dialogs', () => {
   assert.match(connect, /const tokenUrl = safeUrl\(platform\?\.tokenUrl\)/);
   assert.doesNotMatch(connect, /href=\{platform\.tokenUrl\}/);
   const upi = read('features/settings/UpiPayDialog.jsx');
-  assert.match(upi, /const upiLink = safeUpiUrl\(order\?\.upiLink\)/);
-  assert.doesNotMatch(upi, /order\.upiLink\}/);
+  // The link now comes from upiOrderView, which runs safeUpiUrl and
+  // additionally requires the payee/amount to match the screen.
+  assert.match(upi, /const view = upiOrderView\(order\)/);
+  assert.match(upi, /const upiLink = view\?\.upiLink \?\? null/);
+  assert.doesNotMatch(upi, /order\.(upiLink|upiId|paymentId|orderRef|topupId|amount|tokens)\b/);
+  const state = read('features/settings/upiOrderState.js');
+  assert.match(state, /safeUpiUrl\(value\)/);
   assert.match(upi, /<UpiQr value=\{upiLink\} \/>/);
 });
 
@@ -139,8 +144,12 @@ test('export downloadUrl is gated by safeUrl before the auto-click', () => {
   assert.equal(safeUrl('blob:https://hackwithai.xyz/550e8400-e29b', BASE), 'blob:https://hackwithai.xyz/550e8400-e29b');
   assert.equal(safeUrl('blob:https://evil.example/550e8400', BASE), null);
   const data = read('features/settings/DataSection.jsx');
-  assert.match(data, /const downloadUrl = safeUrl\(job\.downloadUrl\)/);
-  assert.doesNotMatch(data, /href: job\.downloadUrl/);
+  // Stronger than safeUrl since the export-job cycle: the auto-clicked
+  // link must be our own signed export shape (exportJobState), so the
+  // raw job value never reaches the anchor at all.
+  assert.match(data, /coerceExportJob\(raw, \{ apiBaseUrl: env\.apiBaseUrl/);
+  assert.match(data, /href: job\.downloadUrl/);
+  assert.doesNotMatch(data, /safeUrl\(job\.downloadUrl\)/);
 });
 
 // Admin inbox reply (2026-12-19 frontend cycle): the reply link

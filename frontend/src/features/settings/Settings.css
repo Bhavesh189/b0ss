@@ -1099,6 +1099,35 @@ a.help-center:hover {
 .save-account {
   display: grid;
   gap: var(--space-4);
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
+}
+
+.save-account .field { min-width: 0; }
+.save-account .input { border-radius: 11px; min-height: 46px; }
+.save-account .button { min-height: 44px; }
+.save-account .auth__error { overflow-wrap: anywhere; color: var(--danger); font-size: var(--text-sm); }
+.save-account .field__hint { color: var(--text-muted); }
+.choice-set { container-type: inline-size; }
+.choice-set .segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.choice-set .segmented__item { min-height: 44px; height: auto; padding-inline: 5px; white-space: normal; }
+.choice-set .theme-swatch { min-height: 64px; }
+.choice-set .theme-swatches { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.choice-set .theme-swatch__label { max-width: 100%; overflow-wrap: anywhere; }
+
+@container (min-width: 540px) {
+  .choice-set .theme-swatch { display: flex; align-items: center; gap: 12px; padding-inline: 15px; }
+}
+
+@container (max-width: 440px) {
+  .save-account .settings-grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .save-account .button { width: 100%; }
+  .choice-set .mode-cards, .choice-set .theme-swatches { gap: 7px; }
+  .choice-set .mode-card { padding: 5px; gap: 6px; }
+  .choice-set .mode-card__label { justify-content: center; font-size: var(--text-xs); padding-inline: 0; }
+  .choice-set .mode-card__label svg { display: none; }
+  .choice-set .theme-swatch { padding-inline: 2px; }
+  .choice-set .theme-swatch__label { font-size: var(--text-xs); }
 }
 
 .save-account__google {

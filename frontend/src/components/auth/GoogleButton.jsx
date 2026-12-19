@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { env } from '../../config/env';
 import { useSettings } from '../../context/SettingsContext';
 import { t } from '../../i18n';
+import { dispatchGoogleCredential, registerGoogleCredentialHandler } from './googleCredential';
 import './GoogleButton.css';
 
 /*
@@ -15,6 +16,7 @@ import './GoogleButton.css';
 
 const GIS_SRC = 'https://accounts.google.com/gsi/client';
 let gisPromise = null;
+let gisInitialized = false;
 
 // One <script> for the whole app, loaded only when a Google button is shown
 function loadGis() {
@@ -37,6 +39,7 @@ function loadGis() {
 export default function GoogleButton({ onCredential, text = 'continue_with', disabled = false, fallback = null }) {
   const slot = useRef(null);
   const callback = useRef(onCredential);
+  const registration = useRef(null);
   const { mode } = useSettings();
   const [state, setState] = useState('loading'); // loading | ready | failed
   callback.current = onCredential;
@@ -64,6 +67,29 @@ export default function GoogleButton({ onCredential, text = 'continue_with', dis
     });
   }, [mode, text]);
 
+  // GIS has ONE page-global callback (see googleCredential.js): register
+  // this button's handler with the router and arm it when the user touches
+  // this button, so the credential lands here — not on whichever card
+  // mounted last, and never on a card that already unmounted.
+  useEffect(() => {
+    if (!env.googleClientId) return undefined;
+    const entry = registerGoogleCredentialHandler((credential) => callback.current?.(credential));
+    registration.current = entry;
+    // Clicking Google's cross-origin iframe focuses it: the window blurs
+    // and the iframe becomes activeElement. That is the touch signal that
+    // works for mouse, touch and keyboard alike, before the popup returns.
+    const onWindowBlur = () => {
+      const iframe = slot.current?.querySelector('iframe');
+      if (iframe && document.activeElement === iframe) entry.arm();
+    };
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('blur', onWindowBlur);
+      entry.unregister();
+      if (registration.current === entry) registration.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     if (!env.googleClientId) return undefined;
     let isActive = true;
@@ -71,13 +97,19 @@ export default function GoogleButton({ onCredential, text = 'continue_with', dis
     loadGis()
       .then((google) => {
         if (!isActive || !slot.current) return;
-        google.accounts.id.initialize({
-          client_id: env.googleClientId,
-          callback: (response) => callback.current?.(response.credential),
-          ux_mode: 'popup',
-          auto_select: false,
-          cancel_on_tap_outside: true,
-        });
+        // Initialize once for the whole page; the dispatcher routes each
+        // credential to the button that was touched. Re-initializing per
+        // mount let a later card hijack every other button's sign-in.
+        if (!gisInitialized) {
+          google.accounts.id.initialize({
+            client_id: env.googleClientId,
+            callback: (response) => dispatchGoogleCredential(response?.credential),
+            ux_mode: 'popup',
+            auto_select: false,
+            cancel_on_tap_outside: true,
+          });
+          gisInitialized = true;
+        }
         render(google);
         setState('ready');
         // Re-draw at the new width when the slot resizes (rotation, window
@@ -105,7 +137,12 @@ export default function GoogleButton({ onCredential, text = 'continue_with', dis
   if (state === 'failed') return fallback;
 
   return (
-    <div className={`google-button ${disabled ? 'google-button--disabled' : ''}`} aria-busy={state === 'loading'}>
+    <div
+      className={`google-button ${disabled ? 'google-button--disabled' : ''}`}
+      aria-busy={state === 'loading'}
+      onPointerEnter={() => registration.current?.arm()}
+      onFocus={() => registration.current?.arm()}
+    >
       {state === 'loading' && <span className="google-button__placeholder">{t('auth.googleLoading')}</span>}
       <div ref={slot} className="google-button__slot" />
     </div>

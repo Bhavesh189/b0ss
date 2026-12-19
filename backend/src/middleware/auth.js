@@ -26,24 +26,61 @@ export function signAccessToken(userId, sessionId) {
   });
 }
 
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+
+/**
+ * A stored session row is live only when it is unrevoked and carries a
+ * real, future expiry. Anything torn (null/string/object expiresAt,
+ * invalid Date) fails closed: comparing junk raw never reads as past,
+ * so a torn row used to authenticate forever. Shared with refresh().
+ */
+export function isLiveSession(session) {
+  if (!session || session.revokedAt) return false;
+  const expiresAt = session.expiresAt;
+  return expiresAt instanceof Date
+    && Number.isFinite(expiresAt.getTime())
+    && expiresAt.getTime() >= Date.now();
+}
+
+// A torn stored row can make Mongoose hydration throw Cast/Validation
+// errors; that is a dead session (401), not a server fault (500). Real
+// DB failures still propagate.
+async function findByIdOr401(model, id, lean = false) {
+  try {
+    const query = model.findById(id);
+    return await (lean ? query.lean() : query);
+  } catch (err) {
+    if (err?.name === 'CastError' || err?.name === 'ValidationError') throw errors.unauthorized();
+    throw err;
+  }
+}
+
 /** Verifies a token and loads its user + live session. Throws 401 on any problem. */
 export async function authenticateToken(token) {
-  if (!token) throw errors.unauthorized();
+  if (!token || typeof token !== 'string') throw errors.unauthorized();
   let claims;
   try {
     claims = jwt.verify(token, jwtSecret(), { algorithms: ['HS256'], issuer: 'b0ss' });
   } catch {
     throw errors.unauthorized();
   }
-  const session = await Session.findById(claims.sid);
-  if (!session || session.revokedAt || String(session.userId) !== claims.sub || session.expiresAt < new Date()) {
+  // Junk claims are a clean 401, never a CastError 500 from findById.
+  if (!OBJECT_ID_RE.test(claims?.sid || '') || !OBJECT_ID_RE.test(claims?.sub || '')) {
     throw errors.unauthorized();
   }
-  const user = await User.findById(claims.sub);
+  // Lean: a torn device/date field must not fail hydration for the row.
+  const session = await findByIdOr401(Session, claims.sid, true);
+  if (!isLiveSession(session) || String(session.userId) !== claims.sub.toLowerCase()) {
+    throw errors.unauthorized();
+  }
+  const user = await findByIdOr401(User, claims.sub);
   if (!user) throw errors.unauthorized();
 
-  // Touch the session at most once a minute to keep writes cheap.
-  if (Date.now() - session.lastActiveAt.getTime() > 60_000) {
+  // Touch the session at most once a minute to keep writes cheap. A
+  // torn lastActiveAt (null/string/object) just gets repaired by the
+  // touch instead of throwing on every request.
+  const lastActive = session.lastActiveAt instanceof Date ? session.lastActiveAt.getTime() : NaN;
+  if (!Number.isFinite(lastActive) || Date.now() - lastActive > 60_000) {
     Session.updateOne({ _id: session._id }, { lastActiveAt: new Date() }).catch(() => {});
   }
   return { user, session };

@@ -1,5 +1,5 @@
 import * as Popover from '@radix-ui/react-popover';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from '../components/Icon';
 import { ROUTES } from '../config/app';
@@ -7,6 +7,7 @@ import { t } from '../i18n';
 import { api } from '../services';
 import { formatRelativeDate } from '../utils/date';
 import { pollWhenVisible } from '../utils/polling';
+import { notificationPage, withNotificationsRead } from './notificationRows';
 import './NotificationsBell.css';
 
 // Light polling keeps the badge honest without a socket; the list itself reloads on open
@@ -19,24 +20,32 @@ const POLL_MS = 60_000;
 export default function NotificationsBell({ className = '' }) {
   const [page, setPage] = useState({ items: [], unreadCount: 0 });
   const [isOpen, setIsOpen] = useState(false);
+  // Only the latest load may land: a slow poll answering after a newer
+  // load (or after a mark-read) would resurrect stale unread rows.
+  const loadSeq = useRef(0);
 
   const load = useCallback(() => {
-    api.notifications
+    const seq = ++loadSeq.current;
+    return api.notifications
       .list({ limit: 20 })
-      .then((result) => setPage({ items: result.items ?? [], unreadCount: result.unreadCount ?? 0 }))
+      .then((result) => {
+        if (seq === loadSeq.current) setPage(notificationPage(result));
+      })
       .catch(() => {}); // a missing badge is better than an error toast every minute
   }, []);
 
   useEffect(() => {
     load();
-    return pollWhenVisible(load, POLL_MS);
+    const stop = pollWhenVisible(load, POLL_MS);
+    return () => {
+      loadSeq.current += 1; // an in-flight load must not land after unmount
+      stop();
+    };
   }, [load]);
 
   const markRead = (ids) => {
-    setPage((current) => ({
-      items: current.items.map((item) => (ids === 'all' || ids.includes(item.id) ? { ...item, read: true } : item)),
-      unreadCount: ids === 'all' ? 0 : Math.max(0, current.unreadCount - ids.length),
-    }));
+    loadSeq.current += 1; // invalidate loads started before this mark
+    setPage((current) => withNotificationsRead(current, ids));
     (ids === 'all' ? api.notifications.markAllRead() : api.notifications.markRead(ids)).catch(() => {});
   };
 
@@ -51,7 +60,7 @@ export default function NotificationsBell({ className = '' }) {
       }}
     >
       <Popover.Trigger asChild>
-        <button type="button" className={`icon-button bell ${className}`} aria-label={hasUnread ? t('notifications.labelUnread', { count: page.unreadCount }) : t('nav.notifications')}>
+        <button type="button" className={`icon-button bell ${typeof className === 'string' ? className : ''}`} aria-label={hasUnread ? t('notifications.labelUnread', { count: page.unreadCount }) : t('nav.notifications')}>
           <Icon name="bell" size={17} />
           {hasUnread && <span className="bell__badge" aria-hidden="true" />}
         </button>
@@ -74,16 +83,16 @@ export default function NotificationsBell({ className = '' }) {
           ) : (
             <ul className="bell__list">
               {page.items.map((item) => (
-                <li key={item.id}>
+                <li key={item.key}>
                   <Link
                     to={item.chatId ? ROUTES.chat(item.chatId) : ROUTES.home}
                     className={`bell__item ${item.read ? '' : 'bell__item--unread'}`}
                     onClick={() => {
-                      if (!item.read) markRead([item.id]);
+                      if (!item.read && item.id) markRead([item.id]);
                       setIsOpen(false);
                     }}
                   >
-                    <Icon name={item.type === 'hunt_failed' ? 'alert' : 'check'} size={15} className={`bell__icon bell__icon--${item.type}`} />
+                    <Icon name={item.failed ? 'alert' : 'check'} size={15} className={`bell__icon bell__icon--${item.type}`} />
                     <span className="bell__text">
                       <span className="bell__item-title">{item.title}</span>
                       <span className="bell__time">{formatRelativeDate(item.createdAt)}</span>

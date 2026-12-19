@@ -80,7 +80,7 @@ export async function googleRequiredError(user, { language = null } = {}) {
  */
 export function tokenCapFor(user) {
   if (!user || isAdminUser(user)) return null;
-  if ((user.credits ?? 0) > 0) return null;
+  if (typeof user.credits === 'number' && Number.isFinite(user.credits) && user.credits > 0) return null;
   return user.isGuest ? guestTokenCap() : freeTokenCap();
 }
 
@@ -91,7 +91,7 @@ export function tokenCapFor(user) {
  */
 export async function assertTokenCap(user) {
   if (!user || isAdminUser(user)) return;
-  if ((user.credits ?? 0) > 0) return;
+  if (typeof user.credits === 'number' && Number.isFinite(user.credits) && user.credits > 0) return;
   if (isTestMode()) return;
   const cap = tokenCapFor(user);
   if (cap === null) return;

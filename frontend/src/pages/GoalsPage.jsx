@@ -83,6 +83,8 @@ function GoalCard({ goal, onChange, onRemove }) {
   const creatorText = goal.creatorKind === 'user' ? t('goals.byYou') : goal.creatorKind === 'subagent' ? t('goals.bySubagent', { name: goal.creatorLabel }) : t('goals.byAgent');
 
   const run = async (kind, action) => {
+    // Single-flight: pause and delete must never race on one goal.
+    if (busy || !goal.canAct) return;
     setBusy(kind);
     try {
       await action();
@@ -146,12 +148,14 @@ function GoalCard({ goal, onChange, onRemove }) {
               {t('goals.openHunt')}
             </Link>
           )}
-          {goal.status !== 'done' && (
-            <Button size="sm" variant="ghost" onClick={togglePause} isLoading={busy === 'pause'}>
+          {goal.canAct && goal.status !== 'done' && (
+            <Button size="sm" variant="ghost" onClick={togglePause} isLoading={busy === 'pause'} disabled={busy !== null}>
               {goal.status === 'paused' ? t('goals.resume') : t('goals.pause')}
             </Button>
           )}
-          <IconButton icon="trash" size={15} label={t('goals.delete', { title: goal.title })} onClick={remove} disabled={busy === 'remove'} />
+          {goal.canAct && (
+            <IconButton icon="trash" size={15} label={t('goals.delete', { title: goal.title })} onClick={remove} disabled={busy !== null} />
+          )}
         </span>
       </div>
     </article>
@@ -172,6 +176,7 @@ function NewGoalModal({ isOpen, onClose, onCreated }) {
   };
 
   const save = async () => {
+    if (isSaving) return;
     setIsSaving(true);
     try {
       const goal = await api.goals.create({

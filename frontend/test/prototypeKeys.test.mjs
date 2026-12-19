@@ -56,7 +56,7 @@ test('JSX dictionaries keyed by API values are null-prototype maps', () => {
     ['src/features/admin/AdminAnalytics.jsx', 'TYPE_LABEL'],
     ['src/features/admin/AdminAnalytics.jsx', 'EVENT_LABEL'],
     ['src/features/admin/AdminAnalytics.jsx', 'METHOD_LABEL'],
-    ['src/features/admin/AdminPayments.jsx', 'STATUS_LABEL'],
+    ['src/features/admin/paymentRows.js', 'STATUS_LABEL'],
     ['src/hooks/useVoices.js', 'PREVIEW_TEXT'],
   ];
   for (const [file, name] of cases) {

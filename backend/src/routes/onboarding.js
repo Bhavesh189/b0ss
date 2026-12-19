@@ -21,6 +21,7 @@ import { validate } from '../middleware/validate.js';
 import { User } from '../db/models/account.js';
 import { userData } from '../storage/userData.js';
 import { availablePlatformIds, isPlatformConnected } from '../services/connectCards.js';
+import { isSafeChatId } from '../services/chats.js';
 
 export const ONBOARDING_STEP_IDS = Object.freeze(['account', 'platform', 'hunt', 'finding', 'wallet']);
 const STATE_ID = 'state';
@@ -37,12 +38,19 @@ async function computeState(userId) {
     userData(userId).graphNodes.all(),
     Promise.all(availablePlatformIds().map((platform) => isPlatformConnected(userId, platform))),
   ]);
+  // Done fails closed on torn/imported shapes: only what the writers
+  // really mint counts. A guest row with its isGuest flag torn away is
+  // not a full account (!undefined), a string/boolean credits value
+  // must not coerce past `> 0`, a junk-id chat row listChats drops is
+  // not a started hunt, and a finding node addNode would refuse to
+  // mint (no label) is not a finding.
   const doneById = {
-    account: user ? !user.isGuest : false,
+    account: user?.isGuest === false,
     platform: platformFlags.some(Boolean),
-    hunt: chats.length > 0,
-    finding: nodes.some((n) => n.type === 'finding'),
-    wallet: (user?.credits ?? 0) > 0,
+    hunt: chats.some((c) => isSafeChatId(c?.id)),
+    finding: nodes.some((n) => n?.type === 'finding'
+      && typeof n.label === 'string' && n.label.trim().length > 0),
+    wallet: Number.isFinite(user?.credits) && user.credits > 0,
   };
   const steps = ONBOARDING_STEP_IDS.map((id) => ({ id, done: doneById[id] }));
   const doneCount = steps.filter((s) => s.done).length;

@@ -13,6 +13,7 @@ import { formatMoney, formatTokens } from '../../utils/tokens';
 import { approxInCurrency, detectRegion, localCurrency } from '../../utils/region';
 import { announceUsageChanged } from '../usage/useTokenUsage';
 import { regionAllowed, transactionRows, walletView } from '../wallet/walletRows';
+import { createTopupOnce } from '../wallet/topupOrder';
 import { SettingsGroup, SettingsNote, SettingsSectionHeader } from './SettingsBlocks';
 import UpiPayDialog from './UpiPayDialog';
 
@@ -137,7 +138,9 @@ function PackGrid({ packs, disabled, abroad, region, currency, fx, onPurchased }
   const buy = async (pack) => {
     setBusyId(pack.id);
     try {
-      setOrder(await api.wallet.createTopup({ packId: pack.id, region }));
+      // Shared flight: a concurrent buy elsewhere mints no duplicate order.
+      const created = await createTopupOnce((args) => api.wallet.createTopup(args), { packId: pack.id, region });
+      if (created) setOrder(created);
     } catch (failure) {
       toast.error(errorMessage(failure));
     } finally {

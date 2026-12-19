@@ -13,7 +13,8 @@ import { getDeviceId } from './deviceId.js';
   - adds the Authorization header from getToken()
   - times out after timeoutMs (JSON answers: headers + body; streams and
     file downloads: until the first byte, so a long stream or a large
-    download on a slow connection is not cut off mid-body; uploads: when
+    download on a slow connection is not cut off mid-body — streams then
+    carry an idle clock instead, see sse.js; uploads: when
     no bytes move for uploadStallMs, so a slow-but-progressing upload
     still finishes but a hung one fails instead of spinning forever)
   - always throws ApiError, never a raw fetch/parse error

@@ -21,7 +21,7 @@ test('home: exactly four starters, hairline list not cards', () => {
 
 test('onboarding: one next step only, unboxed', () => {
   const jsx = read('features/onboarding/OnboardingChecklist.jsx');
-  assert.match(jsx, /filter\(\(step\) => !step\.done\)\.slice\(0, 1\)/);
+  assert.match(jsx, /\[data\.nextStep\]\.map/);
   const css = read('features/onboarding/OnboardingChecklist.css');
   assert.doesNotMatch(css, /\.onboarding \{[^}]*background:/s);
 });

@@ -17,7 +17,9 @@ import { publicAvatarUrl } from './files.js';
 export const INBOX_TYPES = ['feedback', 'issue', 'abuse'];
 const MODELS = Object.assign(Object.create(null), { feedback: Feedback, issue: Issue, abuse: AbuseRequest });
 // Legacy tickets without a status count as open, including on the overview.
-const openFilter = () => ({ $in: ['open', null] });
+// A torn/unknown status reads as open too, so the open filter is "not read
+// or resolved" — the list, counts and overview can never disagree.
+const openFilter = () => ({ $nin: ['read', 'resolved'] });
 const COMMON = 'userId status createdAt updatedAt';
 const FIELDS = {
   feedback: COMMON + ' message rating',
@@ -32,41 +34,72 @@ export async function createAbuseRequest(userId, { reason, deviceHash = null, ac
   return AbuseRequest.create({ userId, reason, deviceHash, accountsOnDevice });
 }
 
+// Stored rows can be torn/legacy; coerce at the source with the schema
+// caps so clients never receive objects, unbounded text, fabricated
+// labels, or diagnostics keys the create route never accepted.
+const text = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+const trimmed = (v, max) => text(typeof v === 'string' ? v.trim() : '', max);
+function realDate(v) {
+  const d = v instanceof Date ? v : typeof v === 'string' && v.length <= 40 ? new Date(v) : null;
+  return d && !Number.isNaN(d.getTime()) ? d : null;
+}
+const DIAGNOSTIC_CAPS = { userAgent: 500, url: 2000, appVersion: 50 };
+function diagnosticsView(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const [key, max] of Object.entries(DIAGNOSTIC_CAPS)) {
+    if (typeof v[key] === 'string') out[key] = v[key].slice(0, max);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 function toItem(type, doc, users) {
   const u = users.get(String(doc.userId));
+  const reason = doc.reason === 'device_abuse' || doc.reason === 'admin' ? doc.reason : null;
+  const accountsOnDevice =
+    Number.isInteger(doc.accountsOnDevice) && doc.accountsOnDevice >= 0
+      ? Math.min(doc.accountsOnDevice, 1_000_000)
+      : null;
   const item = {
     id: String(doc._id),
     type,
-    status: doc.status ?? 'open',
-    createdAt: doc.createdAt?.toISOString?.() ?? null,
-    updatedAt: doc.updatedAt?.toISOString?.() ?? null,
+    status: SUPPORT_STATUSES.includes(doc.status) ? doc.status : 'open',
+    createdAt: realDate(doc.createdAt)?.toISOString() ?? null,
+    updatedAt: realDate(doc.updatedAt)?.toISOString() ?? null,
     user: u
       ? {
           id: String(u._id),
-          name: u.name,
-          email: u.isGuest ? null : u.email ?? u.googleEmail ?? null,
-          avatarUrl: u.avatarKey ? publicAvatarUrl(u) : safePictureUrl(u.googlePictureUrl),
+          name: trimmed(u.name, 120),
+          email: u.isGuest === true ? null : trimmed(u.email, 254) || trimmed(u.googleEmail, 254) || null,
+          avatarUrl: publicAvatarUrl(u) ?? safePictureUrl(u.googlePictureUrl),
         }
       : null, // account deleted since
-    title: type === 'issue' ? doc.title : type === 'abuse' ? 'Restore access request' : null,
+    title: type === 'issue' ? text(doc.title, 200) : type === 'abuse' ? 'Restore access request' : null,
     message:
-      type === 'issue' ? doc.description
+      type === 'issue' ? text(doc.description, 10000)
       : type === 'abuse'
-        ? doc.reason === 'device_abuse'
-          ? `Account blocked automatically: ${doc.accountsOnDevice ?? '?'} accounts were created from the same device. The user asked for access to be restored.`
-          : 'Account blocked by an admin. The user asked for access to be restored.'
-        : doc.message,
-    rating: type === 'feedback' ? doc.rating ?? null : null,
-    diagnostics: type === 'issue' ? doc.diagnostics ?? null : null,
+        ? reason === 'device_abuse'
+          ? accountsOnDevice !== null
+            ? `Account blocked automatically: ${accountsOnDevice} accounts were created from the same device. The user asked for access to be restored.`
+            : 'Account blocked automatically: too many accounts were created from the same device. The user asked for access to be restored.'
+          : reason === 'admin'
+            ? 'Account blocked by an admin. The user asked for access to be restored.'
+            : 'Restore access was requested for a blocked account. The user asked for access to be restored.'
+        : text(doc.message, 5000),
+    rating:
+      type === 'feedback' && Number.isInteger(doc.rating) && doc.rating >= 1 && doc.rating <= 5
+        ? doc.rating
+        : null,
+    diagnostics: type === 'issue' ? diagnosticsView(doc.diagnostics) : null,
     // Restore requests only: how the block happened, for the admin's decision.
-    reason: type === 'abuse' ? doc.reason : undefined,
-    accountsOnDevice: type === 'abuse' ? doc.accountsOnDevice ?? null : undefined,
+    reason: type === 'abuse' ? reason : undefined,
+    accountsOnDevice: type === 'abuse' ? accountsOnDevice : undefined,
   };
   return item;
 }
 
 async function usersFor(docs) {
-  const ids = [...new Set(docs.map((d) => String(d.userId)))];
+  const ids = [...new Set(docs.map((d) => String(d.userId)).filter((id) => mongoose.isValidObjectId(id)))];
   if (!ids.length) return new Map();
   const rows = await User.find({ _id: { $in: ids } }, 'name email googleEmail googlePictureUrl avatarKey isGuest').lean();
   return new Map(rows.map((u) => [String(u._id), u]));
@@ -85,10 +118,10 @@ function beforeCursor(cursor) {
 export async function inboxCounts(types = INBOX_TYPES) {
   const counts = Object.fromEntries(SUPPORT_STATUSES.map((s) => [s, 0]));
   const groups = await Promise.all(types.map((type) => MODELS[type].aggregate([
-    { $group: { _id: { $ifNull: ['$status', 'open'] }, n: { $sum: 1 } } },
+    { $group: { _id: { $cond: [{ $in: ['$status', ['read', 'resolved']] }, '$status', 'open'] }, n: { $sum: 1 } } },
   ])));
   for (const row of groups.flat()) {
-    if (Object.hasOwn(counts, row._id)) counts[row._id] += row.n;
+    if (Object.hasOwn(counts, row._id) && Number.isFinite(row.n) && row.n > 0) counts[row._id] += Math.min(Math.trunc(row.n), 1_000_000_000);
   }
   return counts;
 }
@@ -128,13 +161,21 @@ export async function listInbox({ type = 'all', status = 'all', cursor, limit } 
     })),
     inboxCounts(types),
   ]);
-  const merged = lists.flat().sort((a, b) => b.doc.createdAt - a.doc.createdAt || (String(b.doc._id) > String(a.doc._id) ? 1 : -1));
+  const merged = lists.flat().sort((a, b) => {
+    const at = realDate(a.doc.createdAt)?.getTime() ?? -Infinity;
+    const bt = realDate(b.doc.createdAt)?.getTime() ?? -Infinity;
+    if (bt !== at) return bt - at;
+    return String(b.doc._id) > String(a.doc._id) ? 1 : String(b.doc._id) < String(a.doc._id) ? -1 : 0;
+  });
   const page = merged.slice(0, n);
   const users = await usersFor(page.map((p) => p.doc));
   const last = page[page.length - 1];
   return {
     items: page.map((p) => toItem(p.type, p.doc, users)),
-    nextCursor: merged.length > n && last ? encodeCursor({ at: last.doc.createdAt.toISOString(), id: String(last.doc._id) }) : null,
+    nextCursor:
+      merged.length > n && last && realDate(last.doc.createdAt)
+        ? encodeCursor({ at: realDate(last.doc.createdAt).toISOString(), id: String(last.doc._id) })
+        : null,
     counts,
   };
 }

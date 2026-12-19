@@ -15,18 +15,40 @@
   a throwing onEvent, a dropped body — the reader is cancelled so the
   connection actually closes instead of downloading in the background
   while the caller believes the stream already failed.
+
+  Silence is bounded too (idleTimeoutMs): both backend streams send a
+  comment ping every 15 s, so no bytes at all for three ping intervals
+  means the connection is wedged (NAT/proxy drop, frozen server) rather
+  than merely quiet. Without the clock such a stream never errors —
+  live sync never reconnects and a chat reply spins until a manual
+  refresh. Any chunk (ping included) restarts the clock, so a long but
+  live stream is never cut. idleTimeoutMs: 0 disables it.
 */
 export const MAX_EVENT_CHARS = 4_000_000;
+export const STREAM_IDLE_TIMEOUT_MS = 45_000;
 
-export async function readEventStream(response, onEvent, { maxEventChars = MAX_EVENT_CHARS } = {}) {
+export async function readEventStream(response, onEvent, { maxEventChars = MAX_EVENT_CHARS, idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS } = {}) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let finished = false;
 
+  const readChunk = () => {
+    if (!(idleTimeoutMs > 0)) return reader.read();
+    let timer;
+    const idle = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(Object.assign(new Error('Event stream went silent'), { code: 'timeout' }));
+      }, idleTimeoutMs);
+    });
+    // Promise.race keeps handlers on the losing read, so its eventual
+    // settle after cancel() is never an unhandled rejection.
+    return Promise.race([reader.read(), idle]).finally(() => clearTimeout(timer));
+  };
+
   try {
     for (;;) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readChunk();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 

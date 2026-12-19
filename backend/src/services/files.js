@@ -252,8 +252,26 @@ export async function openSignedDownload(fileId, userId, exp, sig) {
 
 // ---- avatars -------------------------------------------------------------
 
+// saveAvatar mints avatar-<ts>.<ext>; legacy keys are plain filenames.
+// Anything path-like, spaced or oversized is junk, not a file to sign —
+// the signer fails closed (null) so every caller (toUser, admin
+// payments, support inbox) falls back to the Google photo instead of
+// signing a "[object Object]" or always-404 URL over it.
+const AVATAR_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+export const isAvatarKey = (key) => typeof key === 'string' && AVATAR_KEY.test(key) && !key.includes('..');
+
+function avatarOwnerId(user) {
+  const raw = user?._id;
+  if (typeof raw === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(raw)) return raw;
+  // Mongoose ObjectId (document or lean row); junk objects never qualify.
+  if (raw && typeof raw.toHexString === 'function' && /^[a-f0-9]{24}$/i.test(String(raw))) return String(raw);
+  return null;
+}
+
 export function publicAvatarUrl(user) {
-  return signedUrl(`/media/avatars/${user._id}/${encodeURIComponent(user.avatarKey)}`, 7 * 86400);
+  const owner = avatarOwnerId(user);
+  if (!owner || !isAvatarKey(user?.avatarKey)) return null;
+  return signedUrl(`/media/avatars/${owner}/${encodeURIComponent(user.avatarKey)}`, 7 * 86400);
 }
 
 export async function saveAvatar(user, { buffer }) {
@@ -266,7 +284,9 @@ export async function saveAvatar(user, { buffer }) {
   const variant = processed.variants[0];
   const key = `avatar-${Date.now()}.${variant.format === 'jpeg' ? 'jpg' : variant.format}`;
   await getStore().writeBuffer(getStore().userPath(String(user._id), `profile/${key}`), variant.buffer);
-  if (user.avatarKey) await getStore().remove(getStore().userPath(String(user._id), `profile/${user.avatarKey}`));
+  // Only a real minted key names a file to remove; a junk stored key
+  // must never steer the delete at another path.
+  if (isAvatarKey(user.avatarKey)) await getStore().remove(getStore().userPath(String(user._id), `profile/${user.avatarKey}`));
   user.avatarKey = key;
   await user.save();
 }

@@ -1,13 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import BrandLockup from '../components/brand/BrandLockup';
 import Icon from '../components/Icon';
 import { LEGAL_PAGES, ROUTES } from '../config/app';
 import { CONTACT_EMAIL, LEGAL_CONTENT, LEGAL_UPDATED } from '../content/legal';
 import { t } from '../i18n';
+import { policyAnchor as sectionId } from '../features/settings/policySearch';
 import './LegalPage.css';
 
-const sectionId = (heading) => heading.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-$/, '');
 const number = (i) => String(i + 1).padStart(2, '0');
 const updated = new Date(LEGAL_UPDATED).toLocaleDateString('en-IN', {
   day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
@@ -24,7 +24,9 @@ function Policy({ page }) {
   const navigate = useNavigate();
   const { hash, key } = useLocation();
   const article = useRef(null);
+  const index = useRef(null);
   const [active, setActive] = useState(0);
+  const progress = useRef(null);
 
   // The scrolling element outside the app shell is #root, not window.
   useLayoutEffect(() => {
@@ -37,12 +39,33 @@ function Policy({ page }) {
     }
   }, [hash, key]);
 
-  useEffect(() => {
+  // Keep the current link visible in short windows without scrolling the article.
+  useLayoutEffect(() => {
+    const list = index.current;
+    const reveal = () => {
+      const link = list.querySelector('[aria-current="location"]');
+      if (!link?.offsetHeight || list.scrollHeight <= list.clientHeight) return;
+      const top = link.offsetTop;
+      const bottom = top + link.offsetHeight;
+      if (top < list.scrollTop) list.scrollTop = top;
+      else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+    };
+    reveal();
+    window.addEventListener('resize', reveal);
+    return () => window.removeEventListener('resize', reveal);
+  }, [active]);
+
+  useLayoutEffect(() => {
     const root = document.getElementById('root');
     const headings = [...article.current.querySelectorAll('h2')];
+    const bar = progress.current;
     const track = () => {
-      const atEnd = root.scrollTop + root.clientHeight >= root.scrollHeight - 2;
-      const next = headings.findIndex((h) => h.getBoundingClientRect().top > 148);
+      const max = root.scrollHeight - root.clientHeight;
+      const atEnd = max > 0 && root.scrollTop >= max - 2;
+      const read = max > 0 ? Math.max(0, Math.min(1, root.scrollTop / max)) : 1;
+      bar.style.transform = 'scaleX(' + read + ')';
+      const top = root.getBoundingClientRect().top;
+      const next = headings.findIndex((h) => h.getBoundingClientRect().top > top + 130);
       setActive(atEnd || next < 0 ? headings.length - 1 : Math.max(0, next - 1));
     };
     track();
@@ -56,6 +79,7 @@ function Policy({ page }) {
 
   return (
     <div className="legal">
+      <div className="legal__progress" aria-hidden="true"><div ref={progress} /></div>
       <header className="legal__bar">
         <div className="legal__bar-inner">
           <Link to={ROUTES.home} aria-label="B0SS"><BrandLockup size={28} /></Link>
@@ -71,14 +95,15 @@ function Policy({ page }) {
       </header>
       <main className="legal__layout">
         <header className="legal__title">
-          <p className="legal__label"><Icon name="legal" size={17} />{t('legal.policyCenter')}</p>
+          <p className="legal__label"><Icon name={({ privacy: 'lock', terms: 'file', supplemental: 'readme', 'acceptable-use': 'legal' })[page]} size={17} />{t('legal.policyCenter')}</p>
           <h1>{t(`legal.pages.${page}.title`)}</h1>
           <div className="legal__meta">
             <time dateTime={LEGAL_UPDATED}>{t('legal.updated', { date: updated })}</time>
             <span>{t('legal.sectionCount', { count: sections.length })}</span>
+            <button type="button" onClick={() => window.print()}><Icon name="download" size={15} />{t('legal.print')}</button>
           </div>
         </header>
-        <nav className="legal__index" aria-label={t('legal.onThisPage')}>
+        <nav ref={index} className="legal__index" aria-label={t('legal.onThisPage')}>
           <div className="legal__label">{t('legal.onThisPage')}</div>
           {sections.map(({ heading }, i) => (
             <Link key={heading} to={{ hash: '#' + sectionId(heading) }} replace

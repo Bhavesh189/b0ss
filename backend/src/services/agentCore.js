@@ -28,22 +28,66 @@ async function publishCard(userId, approval) {
   await publishUserEvent(userId, 'approval_updated', { chatId: approval.chatId, approval: toApproval(approval) }).catch(() => {});
 }
 
+// Same caps/tokens the card view enforces (cards/secureCardState),
+// applied at the source so no client receives a raw stored row: ids
+// land in /approvals/:id and /vault/requests/:id routes, title and
+// description are agent-written and replayed from the event stream,
+// and a junk status must never hide a pending card as answered.
+const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,80}$/;
+const SAFE_ACTION = /^[a-z][a-z0-9_.-]{0,80}$/;
+const SAFE_PLATFORM = /^[a-z][a-z0-9_-]{0,40}$/;
+const SAFE_HOST = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+const APPROVAL_STATUSES = new Set(['pending', 'approved', 'denied', 'superseded']);
+const RESERVED_FIELDS = new Set(['__proto__', 'constructor', 'prototype']);
+const safeSegment = (v) => (typeof v === 'string' && SAFE_SEGMENT.test(v) ? v : '');
+const cappedText = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+
+function vaultFields(value) {
+  const seen = new Set();
+  const fields = [];
+  for (const entry of Array.isArray(value) ? value : []) {
+    const field = typeof entry === 'string' ? entry.trim().slice(0, 50) : '';
+    if (!field || RESERVED_FIELDS.has(field) || seen.has(field)) continue;
+    seen.add(field);
+    fields.push(field);
+    if (fields.length === 10) break;
+  }
+  return fields.length ? fields : ['username', 'password'];
+}
+
+function vaultHosts(value) {
+  const seen = new Set();
+  const hosts = [];
+  for (const entry of Array.isArray(value) ? value : []) {
+    const host = typeof entry === 'string' ? entry.trim().toLowerCase().slice(0, 253) : '';
+    if (!SAFE_HOST.test(host) || seen.has(host)) continue;
+    seen.add(host);
+    hosts.push(host);
+    if (hosts.length === 20) break;
+  }
+  return hosts;
+}
+
 export function toApproval(a) {
+  const row = a && typeof a === 'object' ? a : {};
+  const action = typeof row.action === 'string' && SAFE_ACTION.test(row.action) ? row.action : null;
+  const vaultId = safeSegment(row.vaultId) || null;
   // kind tells the UI which card to draw: a Connect card, a Secure Vault card, or Approve/Deny.
-  const kind = a.action === 'armory.connect' ? 'connect' : a.vaultId || a.action === 'vault.provide' ? 'vault' : 'approval';
+  const kind = action === 'armory.connect' ? 'connect' : vaultId || action === 'vault.provide' ? 'vault' : 'approval';
+  const platform = typeof row.platform === 'string' && SAFE_PLATFORM.test(row.platform) ? row.platform : '';
   return {
-    id: a.id,
-    chatId: a.chatId,
-    title: a.title,
-    description: a.description ?? '',
-    action: a.action ?? null,
+    id: safeSegment(row.id),
+    chatId: safeSegment(row.chatId) || null,
+    title: cappedText(row.title, 300),
+    description: cappedText(row.description, 400),
+    action,
     kind,
-    status: a.status,
-    createdAt: isoOrNull(a.createdAt),
-    decidedAt: isoOrNull(a.decidedAt),
-    reason: a.reason ?? null,
-    ...(kind === 'connect' && { platform: a.platform, platformName: a.platformName ?? a.platform, needsGoogle: Boolean(a.needsGoogle) }),
-    ...(kind === 'vault' && { vaultId: a.vaultId ?? null, fields: a.fields ?? ['username', 'password'], allowedHosts: a.allowedHosts ?? [] }),
+    status: APPROVAL_STATUSES.has(row.status) ? row.status : 'pending',
+    createdAt: isoOrNull(row.createdAt),
+    decidedAt: isoOrNull(row.decidedAt),
+    reason: typeof row.reason === 'string' ? row.reason.slice(0, 500) : null,
+    ...(kind === 'connect' && { platform, platformName: cappedText(row.platformName, 60) || platform, needsGoogle: Boolean(row.needsGoogle) }),
+    ...(kind === 'vault' && { vaultId, fields: vaultFields(row.fields), allowedHosts: vaultHosts(row.allowedHosts) }),
   };
 }
 
@@ -62,7 +106,7 @@ export async function createApproval(userId, { chatId, jobId = null, title, desc
 export async function listApprovals(userId, { status, chatId, cursor, limit }) {
   // Opening a hunt also tidies it: duplicate connect cards are closed.
   if (chatId) await import('./connectCards.js').then((m) => m.dedupeChatCards(userId, chatId)).catch(() => {});
-  let items = await userData(userId).approvals.all();
+  let items = (await userData(userId).approvals.all()).filter((a) => a && typeof a === 'object');
   if (status && status !== 'all') items = items.filter((a) => a.status === status);
   if (chatId) items = items.filter((a) => a.chatId === chatId);
   const key = (a) => cursorDateKey(a.createdAt, a.id); // junk date pages last, never pins
@@ -211,15 +255,34 @@ export async function resolveVaultRef(userId, ref, host) {
 
 // ---- notifications ----------------------------------------------------------
 
+// Same caps/tokens the bell enforces (layouts/notificationRows), applied
+// at the source so no client ever receives a raw stored row: type lands
+// in a class name, chatId in the chat route, title is interpolated from
+// hunt/schedule titles, and `read` counts only as the exact boolean.
+const SAFE_TYPE = /^[a-z][a-z0-9_]{0,40}$/;
+const notificationTitle = (v) => (typeof v === 'string' ? v.slice(0, 300) : '');
+
 export function toNotification(n) {
-  return { id: n.id, type: n.type, title: n.title, chatId: n.chatId ?? null, read: n.read, createdAt: isoOrNull(n.createdAt) };
+  const row = n && typeof n === 'object' ? n : {};
+  return {
+    id: safeSegment(row.id),
+    type: typeof row.type === 'string' && SAFE_TYPE.test(row.type) ? row.type : 'info',
+    title: notificationTitle(row.title),
+    chatId: safeSegment(row.chatId) || null,
+    read: row.read === true,
+    createdAt: isoOrNull(row.createdAt),
+  };
 }
 
-export async function notify(userId, { type = 'info', title, chatId = null }) {
+export async function notify(userId, { type = 'info', title, chatId = null } = {}) {
   const now = new Date().toISOString();
   const item = { id: id('ntf'), type, title, chatId, read: false, createdAt: now };
-  await userData(userId).notifications.insert(item);
-  return toNotification(item);
+  const clean = toNotification(item);
+  // A notice with no real title is invisible in the bell; storing it
+  // would pin an undrainable unread count. Report it, store nothing.
+  if (!clean.title.trim()) return clean;
+  await userData(userId).notifications.insert(clean);
+  return clean;
 }
 
 export async function listNotifications(userId, { cursor, limit }) {
@@ -227,18 +290,20 @@ export async function listNotifications(userId, { cursor, limit }) {
   const key = (n) => cursorDateKey(n.createdAt, n.id); // junk date pages last, never pins
   items.sort((a, b) => newestFirst(key(a), key(b)));
   const page = pageArray(items, { cursor, limit: parseLimit(limit), keyOf: key, compare: newestFirst });
-  const unreadCount = items.filter((n) => !n.read).length;
+  // Badge must match the rows the bell can show: title-less junk rows
+  // are dropped there, and junk `read` ("false") still reads unread.
+  const unreadCount = items.filter((n) => notificationTitle(n.title).trim() && n.read !== true).length;
   return { items: page.items.map(toNotification), nextCursor: page.nextCursor, unreadCount };
 }
 
-export async function markNotificationsRead(userId, { ids, all }) {
+export async function markNotificationsRead(userId, { ids, all } = {}) {
   if (all) {
     await userData(userId).notifications.update((items) => {
       for (const n of items) n.read = true;
     });
     return;
   }
-  const wanted = new Set(ids ?? []);
+  const wanted = new Set((Array.isArray(ids) ? ids : []).filter((v) => typeof v === 'string'));
   await userData(userId).notifications.update((items) => {
     for (const n of items) if (wanted.has(n.id)) n.read = true;
   });

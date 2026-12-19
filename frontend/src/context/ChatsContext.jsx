@@ -4,6 +4,7 @@ import { usePagedList } from '../hooks/usePagedList';
 import { api } from '../services';
 import { onLiveEvent, useLiveSyncConnection } from '../services/liveSync';
 import { useAuth } from './AuthContext';
+import { chatRow, chatRows, upsertChat, mergeChatUpdate, withChatStatus, withoutChat, replaceChat } from '../features/chat/chatRows';
 
 const ChatsContext = createContext(null);
 
@@ -14,7 +15,16 @@ export function ChatsProvider({ children }) {
   // every failed fetch as a console error on the login page. Reloads when the
   // auth status changes, so sign-in loads the list and sign-out clears it.
   const list = usePagedList(
-    (page) => (authStatus === 'signed-in' ? api.chats.list({ ...page, limit: LIMITS.sidebarChats }) : Promise.resolve({ items: [], nextCursor: null })),
+    // Rows coerce at the edge (chatRows): a torn page row can never
+    // crash the sidebar or turn its id into navigation elsewhere.
+    async (page) => {
+      if (authStatus !== 'signed-in') return { items: [], nextCursor: null };
+      const result = await api.chats.list({ ...page, limit: LIMITS.sidebarChats });
+      // A page that is not a page at all stays an error (retry shows),
+      // never a silently empty hunt list.
+      if (!result || typeof result !== 'object' || !Array.isArray(result.items)) throw new TypeError('Invalid page response');
+      return { ...result, items: chatRows(result.items) };
+    },
     [authStatus],
   );
   const { setItems, reload } = list;
@@ -26,13 +36,13 @@ export function ChatsProvider({ children }) {
     () =>
       onLiveEvent((event) => {
         if (event.type === 'chat_created' && event.chat) {
-          setItems((items) => [event.chat, ...items.filter((item) => item.id !== event.chat.id)]);
+          setItems((items) => upsertChat(items, event.chat));
         } else if (event.type === 'chat_updated' && event.chat) {
-          setItems((items) => [{ ...items.find((item) => item.id === event.chat.id), ...event.chat }, ...items.filter((item) => item.id !== event.chat.id)]);
+          setItems((items) => mergeChatUpdate(items, event.chat));
         } else if (event.type === 'chat_status' && event.chatId) {
-          setItems((items) => items.map((item) => (item.id === event.chatId ? { ...item, running: event.running, status: event.running ? 'running' : 'idle' } : item)));
+          setItems((items) => withChatStatus(items, event.chatId, event.running));
         } else if (event.type === 'chat_deleted') {
-          setItems((items) => items.filter((item) => item.id !== event.chatId));
+          setItems((items) => withoutChat(items, event.chatId));
         } else if (event.type === 'resync') {
           reload();
         }
@@ -42,13 +52,16 @@ export function ChatsProvider({ children }) {
 
   // Insert or update a chat and move it to the top
   const upsert = useCallback(
-    (chat) => setItems((items) => [chat, ...items.filter((item) => item.id !== chat.id)]),
+    (chat) => setItems((items) => upsertChat(items, chat)),
     [setItems],
   );
 
   const create = useCallback(
     async (fields) => {
-      const chat = await api.chats.create(fields);
+      const chat = chatRow(await api.chats.create(fields));
+      // A junk answer has no hunt to open; fail like a failed create
+      // instead of navigating to a path-like id.
+      if (!chat) throw new Error('Hunt could not be created');
       upsert(chat);
       return chat;
     },
@@ -58,8 +71,8 @@ export function ChatsProvider({ children }) {
   const rename = useCallback(
     async (chatId, title) => {
       const chat = await api.chats.rename(chatId, title);
-      setItems((items) => items.map((item) => (item.id === chatId ? chat : item)));
-      return chat;
+      setItems((items) => replaceChat(items, chatId, chat));
+      return chatRow(chat);
     },
     [setItems],
   );
@@ -67,7 +80,7 @@ export function ChatsProvider({ children }) {
   const remove = useCallback(
     async (chatId) => {
       await api.chats.remove(chatId);
-      setItems((items) => items.filter((item) => item.id !== chatId));
+      setItems((items) => withoutChat(items, chatId));
     },
     [setItems],
   );

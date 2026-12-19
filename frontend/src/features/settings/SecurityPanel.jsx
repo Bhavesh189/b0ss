@@ -1,137 +1,166 @@
-import { useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import Button from '../../components/Button';
-import { TextField } from '../../components/Field';
+import PasswordField from '../../components/auth/PasswordField';
+import { changeErrors, MIN_PASSWORD } from '../../components/auth/accountFields';
 import Icon from '../../components/Icon';
 import Modal from '../../components/Modal';
+import Spinner from '../../components/Spinner';
 import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import { useAsync } from '../../hooks/useAsync';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { formatRelativeDate } from '../../utils/date';
 import { errorMessage } from '../../utils/errors';
+import { onlyCurrentSession, sessionRows, withoutSession } from './sessionRows';
 import { SettingsGroup, SettingsRow } from './SettingsBlocks';
 import { useSettingsAction } from './useSettingsAction';
+import './SecurityPanel.css';
 
-const MIN_PASSWORD = 10;
-
-// Change password + the list of signed-in devices (/me/password, /me/sessions)
 export default function SecurityPanel({ isGuest }) {
-  const run = useSettingsAction();
-  const sessions = useAsync(() => (isGuest ? Promise.resolve([]) : api.auth.listSessions()), [isGuest]);
-  const [isPasswordOpen, setIsPasswordOpen] = useState(false);
-  const others = (sessions.data ?? []).filter((session) => !session.current);
+  const { user } = useAuth();
+  if (isGuest || !user || user.isGuest) return null;
+  // No device list or partially edited password carries across accounts.
+  return <AccountSecurity key={user.id} />;
+}
 
-  const revoke = async (id) => {
-    if (await run(() => api.auth.revokeSession(id), t('settings.sessionRevoked'))) sessions.setData((list) => list.filter((s) => s.id !== id));
+function AccountSecurity() {
+  const run = useSettingsAction();
+  const sessions = useAsync(() => api.auth.listSessions(), []);
+  const [isPasswordOpen, setIsPasswordOpen] = useState(false);
+  const changeButton = useRef(null);
+  const dismissPassword = () => {
+    setIsPasswordOpen(false);
+    requestAnimationFrame(() => changeButton.current?.focus({ preventScroll: true }));
   };
-  const revokeOthers = async () => {
-    if (await run(() => api.auth.revokeOtherSessions(), t('settings.othersSignedOut'))) sessions.setData((list) => list.filter((s) => s.current));
+  const [pending, setPending] = useState(null);
+  const devices = sessionRows(sessions.data);
+  const others = devices.filter((session) => !session.current);
+  const busy = pending !== null;
+  const revoke = async (device) => {
+    if (busy || device?.current || (device && !device.canRevoke)) return;
+    setPending(device ? device.id : 'others');
+    try {
+      const done = device
+        ? await run(() => api.auth.revokeSession(device.id), t('settings.sessionRevoked'))
+        : await run(() => api.auth.revokeOtherSessions(), t('settings.othersSignedOut'));
+      if (done) sessions.setData((list) => device ? withoutSession(list, device.id) : onlyCurrentSession(list));
+    } finally {
+      setPending(null);
+    }
   };
 
   return (
-    <SettingsGroup title={t('settings.security')} description={t('settings.securityHint')}>
-      <SettingsRow label={t('settings.password')} hint={t('settings.passwordHint')}>
-        <Button size="sm" onClick={() => setIsPasswordOpen(true)} disabled={isGuest}>
-          {t('settings.changePassword')}
-        </Button>
-      </SettingsRow>
-
-      <div className="settings-row settings-row--stack">
-        <div className="settings-row__text">
-          <span className="settings-row__label">{t('settings.sessions')}</span>
-          <span className="settings-row__hint">{isGuest ? t('settings.sessionsGuest') : t('settings.sessionsHint')}</span>
-        </div>
-        {!isGuest && (
-          <ul className="session-list">
-            {(sessions.data ?? []).map((session) => (
-              <li key={session.id} className="session-list__item">
-                <Icon name={/iphone|android|mobile/i.test(session.device) ? 'phone' : 'monitor'} size={18} />
-                <span className="session-list__text">
-                  <span>{session.device}</span>
-                  <span className="session-list__meta">
-                    {[session.location, session.current ? t('settings.thisDevice') : formatRelativeDate(session.lastActiveAt)].filter(Boolean).join(' · ')}
-                  </span>
-                </span>
-                {!session.current && (
-                  <Button size="sm" variant="ghost" onClick={() => revoke(session.id)}>
-                    {t('settings.revoke')}
-                  </Button>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-        {others.length > 0 && (
-          <div className="settings-actions">
-            <Button size="sm" variant="danger" onClick={revokeOthers}>
-              {t('settings.signOutOthers')}
-            </Button>
+    <div className="account-security">
+      <SettingsGroup title={t('settings.security')} description={t('settings.securityHint')}>
+        <SettingsRow label={t('settings.password')} hint={t('settings.passwordHint')}>
+          <Button ref={changeButton} size="sm" onClick={() => setIsPasswordOpen(true)}>
+            {t('settings.changePassword')}
+          </Button>
+        </SettingsRow>
+        <div className="settings-row settings-row--stack">
+          <div className="settings-row__text">
+            <span className="settings-row__label">{t('settings.sessions')}</span>
+            <span className="settings-row__hint">{t('settings.sessionsHint')}</span>
           </div>
-        )}
-      </div>
-
-      <ChangePasswordModal isOpen={isPasswordOpen} onClose={() => setIsPasswordOpen(false)} />
-    </SettingsGroup>
+          {sessions.isLoading ? (
+            <p className="account-security__notice" role="status"><Spinner size={16} /> {t('common.loading')}</p>
+          ) : sessions.error ? (
+            <div className="account-security__notice" role="alert">
+              <span>{t('settings.sessionsFailed')}</span>
+              <Button size="sm" onClick={sessions.reload}>{t('common.retry')}</Button>
+            </div>
+          ) : devices.length ? (
+            <ul className="session-list" aria-label={t('settings.sessions')} aria-busy={busy}>
+              {devices.map((session, index) => (
+                <li key={session.id ?? `row-${index}`} className="session-list__item">
+                  <span className="account-security__device">
+                    <Icon name={/iphone|android|mobile/i.test(session.device) ? 'phone' : 'monitor'} size={19} />
+                  </span>
+                  <span className="session-list__text">
+                    <span>{session.device || t('settings.unknownDevice')}</span>
+                    <span className="session-list__meta">
+                      {[session.location, !session.current && session.lastActiveAt && formatRelativeDate(session.lastActiveAt)]
+                        .filter(Boolean).join(' · ')}
+                    </span>
+                  </span>
+                  {session.current
+                    ? <span className="account-security__current">{t('settings.thisDevice')}</span>
+                    : session.canRevoke ? <Button size="sm" variant="ghost" onClick={() => revoke(session)} disabled={busy}
+                        isLoading={pending === session.id} aria-label={t('settings.revokeDevice', { device: session.device || t('settings.unknownDevice') })}>
+                        {t('settings.revoke')}
+                      </Button> : null}
+                </li>
+              ))}
+            </ul>
+          ) : <p className="account-security__notice" role="status">{t('settings.noSessions')}</p>}
+          {!sessions.error && !sessions.isLoading && others.length > 0 && (
+            <div className="settings-actions">
+              <Button size="sm" variant="danger" disabled={busy} isLoading={pending === 'others'} onClick={() => revoke()}>
+                {t('settings.signOutOthers')}
+              </Button>
+            </div>
+          )}
+        </div>
+      </SettingsGroup>
+      {isPasswordOpen && <ChangePasswordModal onClose={dismissPassword} />}
+    </div>
   );
 }
 
-function ChangePasswordModal({ isOpen, onClose }) {
-  const run = useSettingsAction();
-  // Accounts made with Google have no password yet: they just set one
-  const needsCurrent = useAuth().user?.hasPassword !== false;
+function ChangePasswordModal({ onClose }) {
+  const formId = useId();
+  const toast = useToast();
+  const { user, refreshUser } = useAuth();
+  const needsCurrent = user?.hasPassword !== false;
   const [form, setForm] = useState({ currentPassword: '', newPassword: '', confirm: '' });
-  const [error, setError] = useState('');
+  const [error, setError] = useState({});
   const [isSaving, setIsSaving] = useState(false);
+  const close = () => { if (!isSaving) onClose(); };
 
-  const close = () => {
-    setForm({ currentPassword: '', newPassword: '', confirm: '' });
-    setError('');
-    onClose();
-  };
-
-  // Validate locally first; the server re-checks everything
-  const submit = async () => {
-    if (form.newPassword.length < MIN_PASSWORD) return setError(t('auth.passwordRule', { min: MIN_PASSWORD }));
-    if (form.newPassword !== form.confirm) return setError(t('settings.passwordMismatch'));
+  const submit = async (event) => {
+    event.preventDefault();
+    if (isSaving) return;
+    const invalid = changeErrors(form, needsCurrent);
+    const first = Object.keys(invalid)[0];
+    if (first) {
+      setError(Object.fromEntries(Object.entries(invalid).map(([field, key]) => [field, t(key, { min: MIN_PASSWORD })])));
+      event.currentTarget.elements.namedItem(first).focus({ preventScroll: true });
+      return;
+    }
     setIsSaving(true);
+    setError({});
     try {
       await api.auth.changePassword({ currentPassword: form.currentPassword, newPassword: form.newPassword });
-      await run(async () => {}, t('settings.passwordChanged'));
-      close();
+      toast.success(t('settings.passwordChanged'));
+      if (!needsCurrent) refreshUser();
+      onClose();
     } catch (failure) {
-      // Wrong current password is shown inline (403 wrong_password never signs you out)
-      setError(errorMessage(failure));
-    } finally {
+      setError({ request: errorMessage(failure) });
       setIsSaving(false);
     }
   };
 
-  const set = (key) => (value) => setForm((f) => ({ ...f, [key]: value }));
-
+  const set = (key) => (value) => {
+    setError({});
+    setForm((f) => ({ ...f, [key]: value }));
+  };
   return (
-    <Modal
-      isOpen={isOpen}
-      onClose={close}
-      title={t('settings.changePassword')}
-      size="sm"
-      footer={
-        <>
-          <Button variant="ghost" onClick={close}>
-            {t('common.cancel')}
-          </Button>
-          <Button variant="primary" onClick={submit} isLoading={isSaving} disabled={(needsCurrent && !form.currentPassword) || !form.newPassword}>
-            {t('settings.updatePassword')}
-          </Button>
-        </>
-      }
-    >
-      <div className="form-stack">
-        {needsCurrent && (
-          <TextField label={t('settings.currentPassword')} type="password" autoComplete="current-password" value={form.currentPassword} onChange={set('currentPassword')} />
-        )}
-        <TextField label={t('settings.newPassword')} type="password" autoComplete="new-password" value={form.newPassword} onChange={set('newPassword')} hint={t('auth.passwordRule', { min: MIN_PASSWORD })} />
-        <TextField label={t('settings.confirmPassword')} type="password" autoComplete="new-password" value={form.confirm} onChange={set('confirm')} error={error || undefined} />
-      </div>
+    <Modal isOpen onClose={close} title={t('settings.changePassword')} size="sm" footer={
+      <>
+        <Button variant="ghost" onClick={close} disabled={isSaving}>{t('common.cancel')}</Button>
+        <Button variant="primary" type="submit" form={formId} isLoading={isSaving}>{t('settings.updatePassword')}</Button>
+      </>
+    }>
+      <form id={formId} className="form-stack" noValidate aria-busy={isSaving} onSubmit={submit}>
+        {needsCurrent && <PasswordField name="currentPassword" label={t('settings.currentPassword')} autoComplete="current-password"
+          value={form.currentPassword} onChange={set('currentPassword')} disabled={isSaving} error={error.currentPassword} required />}
+        <PasswordField name="newPassword" label={t('settings.newPassword')} autoComplete="new-password" value={form.newPassword}
+          onChange={set('newPassword')} hint={t('auth.passwordRule', { min: MIN_PASSWORD })} disabled={isSaving} error={error.newPassword} required />
+        <PasswordField name="confirm" label={t('settings.confirmPassword')} autoComplete="new-password" value={form.confirm}
+          onChange={set('confirm')} disabled={isSaving} error={error.confirm} required />
+        {error.request && <p className="field__error" role="alert">{error.request}</p>}
+      </form>
     </Modal>
   );
 }

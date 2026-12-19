@@ -19,7 +19,10 @@ const recentErrors = [];
 
 /** Called by the logger for every error line (text is redacted there first). */
 export function rememberError(message) {
-  recentErrors.push({ at: new Date().toISOString(), message: String(message ?? '').slice(0, 300) });
+  // Only real text is kept: an object never reads "[object Object]" in
+  // Admin -> Health, and a throwing toString never breaks logging.
+  if (typeof message !== 'string' || !message.trim()) return;
+  recentErrors.push({ at: new Date().toISOString(), message: message.slice(0, 300) });
   if (recentErrors.length > MAX_ERRORS) recentErrors.shift();
 }
 
@@ -42,7 +45,11 @@ export async function recordBoot() {
 async function readBoots() {
   try {
     const list = JSON.parse(await fs.readFile(bootsFile(), 'utf8'));
-    return Array.isArray(list) ? list : [];
+    // Only real boot timestamps, ring-capped like recordBoot writes: a
+    // torn/hand-edited file never fabricates restarts or a last start.
+    return (Array.isArray(list) ? list : [])
+      .filter((t) => typeof t === 'string' && !Number.isNaN(Date.parse(t)))
+      .slice(-50);
   } catch {
     return [];
   }
@@ -107,11 +114,102 @@ async function aiReachable() {
   return value;
 }
 
+// Junk-safe coercion at the health boundary: the frontend coerces
+// before render (admin/adminPlatformState.js healthView), but queue
+// counts, the boots file, remembered errors and container/host byte
+// parsing (a huge cgroup/meminfo number reads Infinity) reached
+// clients raw. Same caps/closed sets here; junk reads as unknown
+// (null), never Running/Connected/down; valid payloads pass exact.
+const MAX_BYTES = 1e18;
+const MAX_COUNT = 1_000_000_000;
+const AI_STATES = new Set(['reachable', 'error', 'unreachable', 'not_configured', 'unknown']);
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
+const textOrNull = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+const dateOrNull = (v) => (typeof v === 'string' && v && !Number.isNaN(new Date(v).getTime()) ? v : null);
+const intIn = (v, min, max, fallback) => (Number.isInteger(v) && v >= min && v <= max ? v : fallback);
+const countOrNull = (v) => intIn(v, 0, MAX_COUNT, null);
+const bytesOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= MAX_BYTES ? v : null);
+const secondsOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= MAX_COUNT ? v : null);
+
+export function toPublicHealth(raw) {
+  const data = obj(raw) ?? {};
+  const api = obj(data.api);
+  const ai = obj(data.ai);
+  const host = obj(data.host);
+  const container = obj(data.container);
+  const diskInfo = obj(data.disk);
+  const queue = obj(data.queue);
+  const restarts = obj(data.restarts);
+
+  const errors = [];
+  for (const value of Array.isArray(data.recentErrors) ? data.recentErrors : []) {
+    if (errors.length >= MAX_ERRORS) break;
+    const item = obj(value);
+    const message = textOrNull(item?.message, 300);
+    if (!message) continue;
+    errors.push({ at: dateOrNull(item.at), message });
+  }
+
+  return {
+    checkedAt: dateOrNull(data.checkedAt),
+    api: api
+      ? {
+          ok: api.ok === true,
+          uptimeSec: secondsOrNull(api.uptimeSec),
+          node: textOrNull(api.node, 30),
+          rssBytes: bytesOrNull(api.rssBytes),
+          heapUsedBytes: bytesOrNull(api.heapUsedBytes),
+        }
+      : null,
+    db: data.db === 'up' || data.db === 'down' ? data.db : null,
+    ai: ai
+      ? {
+          state: AI_STATES.has(ai.state) ? ai.state : null,
+          // Not-configured payloads omit these; keep the keys absent
+          // rather than inventing nulls.
+          ...(ai.httpStatus !== undefined ? { httpStatus: intIn(ai.httpStatus, 100, 599, null) } : {}),
+          ...(ai.ms !== undefined
+            ? { ms: typeof ai.ms === 'number' && Number.isFinite(ai.ms) && ai.ms >= 0 ? Math.min(ai.ms, MAX_COUNT) : null }
+            : {}),
+        }
+      : null,
+    host: host
+      ? {
+          cpus: intIn(host.cpus, 1, 100_000, null),
+          load: (Array.isArray(host.load) ? host.load : [])
+            .filter((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1_000_000)
+            .slice(0, 3),
+          uptimeSec: secondsOrNull(host.uptimeSec),
+          totalBytes: bytesOrNull(host.totalBytes),
+          availableBytes: bytesOrNull(host.availableBytes),
+          swapTotalBytes: bytesOrNull(host.swapTotalBytes),
+          swapFreeBytes: bytesOrNull(host.swapFreeBytes),
+        }
+      : null,
+    container: container
+      ? { limitBytes: bytesOrNull(container.limitBytes), usedBytes: bytesOrNull(container.usedBytes) }
+      : null,
+    disk: diskInfo ? { totalBytes: bytesOrNull(diskInfo.totalBytes), freeBytes: bytesOrNull(diskInfo.freeBytes) } : null,
+    queue: queue
+      ? {
+          huntsRunning: countOrNull(queue.huntsRunning),
+          huntsQueued: countOrNull(queue.huntsQueued),
+          huntsFailed24h: countOrNull(queue.huntsFailed24h),
+          maxConcurrentHunts: countOrNull(queue.maxConcurrentHunts),
+        }
+      : null,
+    restarts: restarts
+      ? { last24h: countOrNull(restarts.last24h), lastStartAt: dateOrNull(restarts.lastStartAt) }
+      : null,
+    recentErrors: errors,
+  };
+}
+
 export async function serverHealth({ queue = null } = {}) {
   const mem = process.memoryUsage();
   const [container, host, diskInfo, ai, boots] = await Promise.all([containerMemory(), hostMemory(), disk(config.DATA_DIR), aiReachable(), readBoots()]);
   const dayAgo = Date.now() - 86_400_000;
-  return {
+  return toPublicHealth({
     checkedAt: new Date().toISOString(),
     api: { ok: true, uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000), node: process.version, rssBytes: mem.rss, heapUsedBytes: mem.heapUsed },
     db: mongoose.connection.readyState === 1 ? 'up' : 'down',
@@ -122,5 +220,5 @@ export async function serverHealth({ queue = null } = {}) {
     queue,
     restarts: { last24h: Math.max(0, boots.filter((t) => Date.parse(t) >= dayAgo).length - 1), lastStartAt: boots.at(-1) ?? null },
     recentErrors: [...recentErrors].reverse(),
-  };
+  });
 }

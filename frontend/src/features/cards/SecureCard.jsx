@@ -9,6 +9,7 @@ import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
+import { findPlatformDef, secureCardView, vaultFieldLabel, vaultFieldType, vaultValues } from './secureCardState';
 import './SecureCards.css';
 
 /*
@@ -25,9 +26,12 @@ import './SecureCards.css';
   "Connected", once ignored "Ignored" (it can still be connected later).
 */
 export default function SecureCard({ card, onResolved, compact = false, docked = false }) {
-  if (card.kind === 'connect') return <ConnectCard card={card} onResolved={onResolved} compact={compact} docked={docked} />;
-  if (card.kind === 'vault') return <VaultCard card={card} onResolved={onResolved} compact={compact} />;
-  return null;
+  // Coerce once at the edge: junk payloads render nothing or an inert card,
+  // never a crash in the thread / call screen (see secureCardState).
+  const view = secureCardView(card);
+  if (!view || view.status === 'superseded') return null;
+  if (view.kind === 'connect') return <ConnectCard card={view} onResolved={onResolved} compact={compact} docked={docked} />;
+  return <VaultCard card={view} onResolved={onResolved} compact={compact} />;
 }
 
 function ConnectCard({ card, onResolved, compact, docked }) {
@@ -36,8 +40,8 @@ function ConnectCard({ card, onResolved, compact, docked }) {
   const [platform, setPlatform] = useState(null); // platform definition while the dialog is open
   const [isOpening, setIsOpening] = useState(false);
   const [isIgnoring, setIsIgnoring] = useState(false);
-  const name = card.platformName ?? card.platform;
-  const status = card.status ?? 'pending';
+  const name = card.name;
+  const status = card.status;
 
   if (status === 'approved') {
     return (
@@ -56,10 +60,10 @@ function ConnectCard({ card, onResolved, compact, docked }) {
   }
 
   const open = async () => {
+    if (!card.platform) return;
     setIsOpening(true);
     try {
-      const platforms = await api.armory.listPlatforms();
-      const def = platforms.find((item) => item.id === card.platform);
+      const def = findPlatformDef(await api.armory.listPlatforms(), card.platform);
       if (!def) throw new Error(t('secureCards.unknownPlatform', { platform: name }));
       setPlatform(def);
     } catch (error) {
@@ -71,6 +75,7 @@ function ConnectCard({ card, onResolved, compact, docked }) {
 
   // Ignore = "not now": the hunt carries on without it (the card stays, muted).
   const ignore = async () => {
+    if (!card.approvalId) return;
     setIsIgnoring(true);
     try {
       await api.approvals.deny(card.approvalId, { reason: 'ignored' });
@@ -98,10 +103,10 @@ function ConnectCard({ card, onResolved, compact, docked }) {
           </p>
         </div>
         <div className="secure-card__actions">
-          <Button size="sm" variant="ghost" onClick={ignore} isLoading={isIgnoring} disabled={isOpening}>
+          <Button size="sm" variant="ghost" onClick={ignore} isLoading={isIgnoring} disabled={isOpening || !card.approvalId}>
             {t('secureCards.ignore')}
           </Button>
-          <Button size="sm" variant="primary" onClick={open} isLoading={isOpening} disabled={isIgnoring} aria-label={t('secureCards.connect', { platform: name })}>
+          <Button size="sm" variant="primary" onClick={open} isLoading={isOpening} disabled={isIgnoring || !card.platform} aria-label={t('secureCards.connect', { platform: name })}>
             {t('secureCards.connectShort')}
           </Button>
         </div>
@@ -111,7 +116,7 @@ function ConnectCard({ card, onResolved, compact, docked }) {
   }
 
   return (
-    <div className={`secure-card ${ignored ? 'secure-card--muted' : ''} ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title}>
+    <div className={`secure-card ${ignored ? 'secure-card--muted' : ''} ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title || t('secureCards.connectTitle', { platform: name })}>
       <Icon name="link" size={16} className="secure-card__icon" />
       <div className="secure-card__body">
         <p className="secure-card__title">{t('secureCards.connectTitle', { platform: name })}</p>
@@ -119,11 +124,11 @@ function ConnectCard({ card, onResolved, compact, docked }) {
       </div>
       <div className="secure-card__actions">
         {status === 'pending' && (
-          <Button size="sm" variant="ghost" onClick={ignore} isLoading={isIgnoring} disabled={isOpening}>
+          <Button size="sm" variant="ghost" onClick={ignore} isLoading={isIgnoring} disabled={isOpening || !card.approvalId}>
             {t('secureCards.ignore')}
           </Button>
         )}
-        <Button size="sm" variant={ignored ? 'secondary' : 'primary'} onClick={open} isLoading={isOpening} disabled={isIgnoring}>
+        <Button size="sm" variant={ignored ? 'secondary' : 'primary'} onClick={open} isLoading={isOpening} disabled={isIgnoring || !card.platform}>
           {t('secureCards.connect', { platform: name })}
         </Button>
       </div>
@@ -134,7 +139,7 @@ function ConnectCard({ card, onResolved, compact, docked }) {
 
 function VaultCard({ card, onResolved, compact }) {
   const toast = useToast();
-  if (card.status && card.status !== 'pending') {
+  if (card.status !== 'pending') {
     return (
       <div className={`secure-card secure-card--done ${compact ? 'secure-card--compact' : ''}`} role="status">
         <Icon name="lock" size={16} className="secure-card__icon" />
@@ -149,18 +154,18 @@ function VaultCard({ card, onResolved, compact }) {
 }
 
 function VaultForm({ card, onResolved, compact, toast }) {
-  const fields = card.fields?.length ? card.fields : ['value'];
+  const fields = card.fields;
   const [values, setValues] = useState({});
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
-  const label = card.title?.replace(/^Secret needed: /, '') ?? '';
   const complete = fields.every((field) => String(values[field] ?? '').trim());
 
   const save = async () => {
+    if (!card.vaultId) return;
     setIsSaving(true);
     setError('');
     try {
-      await api.vault.fulfil(card.vaultId, Object.fromEntries(fields.map((field) => [field, String(values[field])])));
+      await api.vault.fulfil(card.vaultId, vaultValues(fields, values));
       setValues({});
       toast.success(t('secureCards.vaultSaved'));
       onResolved?.({ status: 'approved' });
@@ -172,20 +177,20 @@ function VaultForm({ card, onResolved, compact, toast }) {
   };
 
   return (
-    <div className={`secure-card secure-card--vault ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title}>
+    <div className={`secure-card secure-card--vault ${compact ? 'secure-card--compact' : ''}`} role="group" aria-label={card.title || t('secureCards.vaultTitle')}>
       <Icon name="lock" size={16} className="secure-card__icon" />
       <div className="secure-card__body">
         <p className="secure-card__title">{t('secureCards.vaultTitle')}</p>
         <p className="secure-card__text">
-          {label}
-          {card.allowedHosts?.length ? ` · ${t('secureCards.onlyFor', { hosts: card.allowedHosts.join(', ') })}` : ''}
+          {card.label}
+          {card.allowedHosts.length ? ` · ${t('secureCards.onlyFor', { hosts: card.allowedHosts.join(', ') })}` : ''}
         </p>
         <div className="secure-card__fields">
           {fields.map((field) => (
             <label key={field} className="secure-card__field">
-              <span>{humanize(field)}</span>
+              <span>{vaultFieldLabel(field)}</span>
               <input
-                type={/user|email|name|login/i.test(field) ? 'text' : 'password'}
+                type={vaultFieldType(field)}
                 autoComplete="off"
                 spellCheck={false}
                 value={values[field] ?? ''}
@@ -198,12 +203,10 @@ function VaultForm({ card, onResolved, compact, toast }) {
         <p className="secure-card__hint">{t('secureCards.vaultHint')}</p>
       </div>
       <div className="secure-card__actions">
-        <Button size="sm" variant="primary" onClick={save} isLoading={isSaving} disabled={!complete}>
+        <Button size="sm" variant="primary" onClick={save} isLoading={isSaving} disabled={!complete || !card.vaultId}>
           {t('secureCards.save')}
         </Button>
       </div>
     </div>
   );
 }
-
-const humanize = (key) => key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ').replace(/^\w/, (c) => c.toUpperCase());

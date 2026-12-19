@@ -80,7 +80,9 @@ export function clampAfterSeq(afterSeq, latestSeq) {
 
 export async function readEvents(userId, chatId, afterSeq = 0) {
   const events = await getStore().readLines(files(userId, chatId).log);
-  return events.filter((e) => e.seq > afterSeq);
+  // A torn row that parsed to null/a primitive must not throw here and
+  // blank the whole replay/timeline; only real event objects pass.
+  return events.filter((e) => e && typeof e === 'object' && e.seq > afterSeq);
 }
 
 export async function lastSeq(userId, chatId) {

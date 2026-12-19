@@ -18,7 +18,7 @@ import { errors } from '../lib/errors.js';
 import { id } from '../lib/crypto.js';
 import { baseScore } from '../lib/cvss.js';
 import { userData } from '../storage/userData.js';
-import { isoOrNull } from '../lib/pagination.js';
+import { isoOrNull, cursorDateKey, newestFirst } from '../lib/pagination.js';
 import { readEvents } from '../storage/eventLog.js';
 
 export const NODE_TYPES = ['asset', 'endpoint', 'tech', 'finding'];
@@ -27,7 +27,34 @@ export const RELATIONS = ['hosts', 'exposes', 'uses', 'leads_to', 'chains_with',
 const SEV_RANK = Object.assign(Object.create(null), { info: 0, low: 1, medium: 2, high: 3, critical: 4 });
 const MAX_NODES = 2000;
 
-const clean = (v, max) => String(v ?? '').trim().slice(0, max);
+// Write-side text: only a real string counts — an object input must read
+// empty (validation/skip), never stored as "[object Object]".
+const clean = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+// Read-side coercion for legacy/imported/torn rows: caps match the write
+// limits, junk reads as the safe default, valid rows keep exact shapes.
+const strCap = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+const strOrNull = (v, max) => (typeof v === 'string' && v ? v.slice(0, max) : null);
+const FILE_ID = /^file_[A-Za-z0-9_-]+$/;
+const fileIdsOf = (v) => (Array.isArray(v)
+  ? [...new Set(v.filter((f) => typeof f === 'string' && FILE_ID.test(f)))].slice(0, 10)
+  : []);
+const stepsOf = (v) => (Array.isArray(v)
+  ? v.filter((s) => typeof s === 'string' && s).map((s) => s.slice(0, 80)).slice(0, 10)
+  : []);
+
+/** createdBy is null, a plain tag ('hunt-team'), or { kind, label, jobId? }. */
+function createdByOf(cb) {
+  if (typeof cb === 'string') return cb.slice(0, 80) || null;
+  if (cb && typeof cb === 'object' && !Array.isArray(cb)
+    && ['user', 'agent', 'subagent'].includes(cb.kind)) {
+    const fallback = cb.kind === 'agent' ? 'B0SS' : cb.kind === 'subagent' ? 'Sub-agent' : 'You';
+    const out = { kind: cb.kind, label: strCap(cb.label, 80) || fallback };
+    if (typeof cb.jobId === 'string') out.jobId = cb.jobId.slice(0, 80);
+    return out;
+  }
+  return null;
+}
 
 /** Root target for grouping: "api.dev.example.com" -> "example.com" (good enough for a map). */
 export function rootTarget(label) {
@@ -51,32 +78,69 @@ async function pickTarget(userId, nodes, { input, label, type, chatId }) {
   if (explicit) return rootTarget(explicit);
   if (input.parentId) {
     const parent = await nodes.get(input.parentId);
-    if (parent) return parent.target;
+    // A junk stored target never becomes the new node's recon map.
+    if (parent && typeof parent.target === 'string' && parent.target) return parent.target.slice(0, 200);
   }
   if (type === 'asset' || HOSTISH.test(label)) return rootTarget(label);
-  const recent = (await nodes.all()).filter((n) => !chatId || n.chatId === chatId).sort((a, b) => ((a.updatedAt ?? a.createdAt) < (b.updatedAt ?? b.createdAt) ? 1 : -1))[0];
-  return recent?.target ?? 'unsorted';
+  // Junk dates sort last (cursorDateKey), never win "latest target";
+  // a real createdAt still counts when updatedAt is junk.
+  const key = (n) => cursorDateKey(isoOrNull(n.updatedAt) ?? n.createdAt, n.id);
+  const recent = (await nodes.all()).filter((n) => !chatId || n.chatId === chatId).sort((a, b) => newestFirst(key(a), key(b)))[0];
+  return (typeof recent?.target === 'string' && recent.target ? recent.target.slice(0, 200) : 'unsorted');
 }
 
 /** Shared node shape for the War Room API (graph, findings list). */
 export function toNode(n) {
-  const isFinding = n.type === 'finding';
+  const type = NODE_TYPES.includes(n.type) ? n.type : 'asset';
+  const isFinding = type === 'finding';
   return {
     id: n.id,
-    type: n.type,
-    label: n.label,
-    target: n.target,
-    severity: isFinding ? n.severity ?? 'info' : null,
-    status: n.status ?? null,
-    evidence: n.evidence ?? '',
-    fileIds: n.fileIds ?? [],
-    chatId: n.chatId ?? null,
-    createdBy: n.createdBy ?? null,
-    cvssVector: isFinding ? n.cvssVector ?? null : null,
-    cvssScore: isFinding ? n.cvssScore ?? null : null,
-    cvssSeverity: isFinding ? n.cvssSeverity ?? null : null,
+    type,
+    label: strCap(n.label, 300),
+    target: strCap(n.target, 200) || 'unsorted',
+    severity: isFinding ? (SEVERITIES.includes(n.severity) ? n.severity : 'info') : null,
+    status: strOrNull(n.status, 20),
+    evidence: strCap(n.evidence, 4000),
+    fileIds: fileIdsOf(n.fileIds),
+    chatId: strOrNull(n.chatId, 80),
+    createdBy: createdByOf(n.createdBy),
+    cvssVector: isFinding ? strOrNull(n.cvssVector, 200) : null,
+    cvssScore: isFinding && Number.isFinite(n.cvssScore) && n.cvssScore >= 0 && n.cvssScore <= 10
+      ? n.cvssScore : null,
+    cvssSeverity: isFinding && (SEVERITIES.includes(n.cvssSeverity) || n.cvssSeverity === 'none')
+      ? n.cvssSeverity : null,
     createdAt: isoOrNull(n.createdAt),
     updatedAt: isoOrNull(n.updatedAt) ?? isoOrNull(n.createdAt),
+  };
+}
+
+/** Shared chain shape for the War Room API; junk steps read empty. */
+export function toChain(c) {
+  return {
+    id: c.id,
+    title: strCap(c.title, 200),
+    steps: stepsOf(c.steps),
+    impact: strCap(c.impact, 2000),
+    rationale: strCap(c.rationale, 2000),
+    severity: SEVERITIES.includes(c.severity) ? c.severity : 'info',
+    // Junk status reads null so no label lies and no confirm/reject
+    // action is offered for it (matches the frontend row mapper).
+    status: ['proposed', 'confirmed', 'rejected'].includes(c.status) ? c.status : null,
+    chatId: strOrNull(c.chatId, 80),
+    createdBy: createdByOf(c.createdBy),
+    createdAt: isoOrNull(c.createdAt),
+  };
+}
+
+/** Shared edge shape for the War Room API. */
+export function toEdge(e) {
+  return {
+    id: e.id,
+    from: strCap(e.from, 80),
+    to: strCap(e.to, 80),
+    relation: RELATIONS.includes(e.relation) ? e.relation : 'leads_to',
+    note: strCap(e.note, 500),
+    createdAt: isoOrNull(e.createdAt),
   };
 }
 
@@ -103,9 +167,11 @@ export async function addNode(userId, input, { chatId = null, createdBy = null }
   const nodes = userData(userId).graphNodes;
   const target = await pickTarget(userId, nodes, { input, label, type, chatId });
   const now = new Date().toISOString();
-  const existing = (await nodes.find((n) => n.type === type && n.label.toLowerCase() === label.toLowerCase() && n.target === target))[0];
+  const existing = (await nodes.find((n) => n.type === type
+    && typeof n.label === 'string' && n.label.toLowerCase() === label.toLowerCase()
+    && n.target === target))[0];
   const evidence = clean(input.evidence, 4000);
-  const fileIds = (Array.isArray(input.fileIds) ? input.fileIds : []).filter((f) => /^file_[A-Za-z0-9_-]+$/.test(f)).slice(0, 10);
+  const fileIds = fileIdsOf(input.fileIds);
   // CVSS only applies to findings; other node types ignore the vector.
   const cvss = type === 'finding' ? cvssFields(input) : null;
   if (existing) {
@@ -113,7 +179,9 @@ export async function addNode(userId, input, { chatId = null, createdBy = null }
     if (evidence) patch.evidence = evidence;
     if (severity) patch.severity = severity;
     if (input.status) patch.status = clean(input.status, 20);
-    if (fileIds.length) patch.fileIds = [...new Set([...(existing.fileIds ?? []), ...fileIds])];
+    // Junk existing fileIds reads empty; the merge stays bounded at the
+    // read cap, keeping the most recent ids.
+    if (fileIds.length) patch.fileIds = [...new Set([...fileIdsOf(existing.fileIds), ...fileIds])].slice(-10);
     if (cvss) Object.assign(patch, cvss);
     return { node: toNode(await nodes.patch(existing.id, patch)), created: false };
   }
@@ -132,15 +200,16 @@ export async function linkNodes(userId, { from, to, relation = 'leads_to', note 
   const rel = RELATIONS.includes(relation) ? relation : 'leads_to';
   const edges = userData(userId).graphEdges;
   const dup = (await edges.find((e) => e.from === from && e.to === to && e.relation === rel))[0];
-  if (dup) return dup;
+  if (dup) return toEdge(dup);
   const edge = { id: id('edge'), from, to, relation: rel, note: clean(note, 500), createdAt: new Date().toISOString() };
   await edges.insert(edge);
-  return edge;
+  return toEdge(edge);
 }
 
 /** Combined severity of a chain: at least its worst step, or what the agent argued for. */
 export function combinedSeverity(steps, claimed) {
-  const worst = steps.reduce((m, s) => Math.max(m, SEV_RANK[s.severity] ?? 0), 0);
+  const list = Array.isArray(steps) ? steps : [];
+  const worst = list.reduce((m, s) => Math.max(m, SEV_RANK[s?.severity] ?? 0), 0);
   const want = SEV_RANK[claimed] ?? worst;
   const rank = Math.max(worst, want);
   return Object.keys(SEV_RANK).find((k) => SEV_RANK[k] === rank);
@@ -168,57 +237,77 @@ export async function proposeChain(userId, { title, steps, impact, rationale = '
   await userData(userId).chains.insert(chain);
   // Draw the chain on the graph too.
   for (let i = 1; i < resolved.length; i += 1) await linkNodes(userId, { from: resolved[i - 1].id, to: resolved[i].id, relation: 'chains_with' }).catch(() => {});
-  return chain;
+  return toChain(chain);
 }
 
 export async function setChainStatus(userId, chainId, status) {
   if (!['proposed', 'confirmed', 'rejected'].includes(status)) throw errors.validation('Unknown chain status', { field: 'status' });
   const c = await userData(userId).chains.patch(chainId, { status });
   if (!c) throw errors.notFound('Chain');
-  return c;
+  return toChain(c);
 }
 
 export async function deleteNode(userId, nodeId) {
   if (!(await userData(userId).graphNodes.remove(nodeId))) throw errors.notFound('Node');
   await userData(userId).graphEdges.removeWhere((e) => e.from === nodeId || e.to === nodeId);
-  await userData(userId).chains.removeWhere((c) => c.steps.includes(nodeId));
+  await userData(userId).chains.removeWhere((c) => Array.isArray(c.steps) && c.steps.includes(nodeId));
 }
 
 /** Everything the War Room page draws. `target` narrows it to one recon map. */
 export async function getGraph(userId, { target } = {}) {
   const d = userData(userId);
-  const [allNodes, allEdges, allChains] = await Promise.all([d.graphNodes.all(), d.graphEdges.all(), d.chains.all()]);
-  const targets = {};
+  const [rawNodes, allEdges, allChains] = await Promise.all([d.graphNodes.all(), d.graphEdges.all(), d.chains.all()]);
+  // Coerce once, then aggregate/filter on the coerced rows: a junk
+  // severity never becomes a target's "worst", a junk target groups
+  // under 'unsorted', and a Map keeps a "__proto__" target from
+  // vanishing into (or polluting) Object.prototype.
+  const allNodes = rawNodes.map(toNode);
+  const targets = new Map();
   for (const n of allNodes) {
-    const t = (targets[n.target] ??= { target: n.target, assets: 0, findings: 0, worst: null, updatedAt: n.updatedAt ?? n.createdAt });
+    let t = targets.get(n.target);
+    if (!t) {
+      t = { target: n.target, assets: 0, findings: 0, worst: null, updatedAt: null };
+      targets.set(n.target, t);
+    }
     if (n.type === 'finding') {
       t.findings += 1;
       if (!t.worst || SEV_RANK[n.severity] > SEV_RANK[t.worst]) t.worst = n.severity;
     } else t.assets += 1;
-    if ((n.updatedAt ?? n.createdAt) > t.updatedAt) t.updatedAt = n.updatedAt ?? n.createdAt;
+    // Only a real date raises the target summary; junk never pins it on
+    // top, and a real createdAt counts when updatedAt is junk
+    // (toNode.updatedAt already carries that fallback).
+    if (n.updatedAt && (!t.updatedAt || n.updatedAt > t.updatedAt)) t.updatedAt = n.updatedAt;
   }
   const nodes = target ? allNodes.filter((n) => n.target === target) : allNodes;
   const ids = new Set(nodes.map((n) => n.id));
   return {
-    targets: Object.values(targets).sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)),
-    nodes: nodes.map(toNode),
-    edges: allEdges.filter((e) => ids.has(e.from) && ids.has(e.to)),
-    chains: allChains.filter((c) => c.steps.some((s) => ids.has(s))).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)),
+    targets: [...targets.values()].sort((a, b) => newestFirst(cursorDateKey(a.updatedAt, a.target), cursorDateKey(b.updatedAt, b.target))),
+    nodes,
+    edges: allEdges.map(toEdge).filter((e) => ids.has(e.from) && ids.has(e.to)),
+    chains: allChains.map(toChain).filter((c) => c.steps.some((s) => ids.has(s)))
+      .sort((a, b) => newestFirst(cursorDateKey(a.createdAt, a.id), cursorDateKey(b.createdAt, b.id))),
   };
 }
 
 /** Short hunt timeline from the hunt's event log: start, each distinct step, end. */
 export async function huntTimeline(userId, chatId, { max = 60 } = {}) {
   const events = await readEvents(userId, chatId, 0).catch(() => []);
+  // A junk max must not break the gap slice (slice(-0) returns all).
+  const cap = Number.isFinite(max) ? Math.min(500, Math.max(10, Math.floor(max))) : 60;
   const out = [];
   let last = '';
-  for (const e of events) {
-    if (e.type === 'user_message') out.push({ at: e.at, kind: 'start', label: e.data?.message?.meta?.source && e.data.message.meta.source !== 'user' ? `Started by ${e.data.message.meta.source}` : 'Hunt started' });
-    else if (e.type === 'status' && e.data?.label && e.data.label !== last && e.data.state !== 'idle') {
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e || typeof e !== 'object') continue; // torn event row
+    const at = isoOrNull(e.at);
+    if (e.type === 'user_message') {
+      const source = strCap(e.data?.message?.meta?.source, 80);
+      out.push({ at, kind: 'start', label: source && source !== 'user' ? `Started by ${source}` : 'Hunt started' });
+    } else if (e.type === 'status' && typeof e.data?.label === 'string' && e.data.label
+      && e.data.label !== last && e.data.state !== 'idle') {
       last = e.data.label;
-      out.push({ at: e.at, kind: e.data.state ?? 'step', label: e.data.label });
-    } else if (e.type === 'done') out.push({ at: e.at, kind: 'done', label: 'Finished' });
-    else if (e.type === 'error') out.push({ at: e.at, kind: 'error', label: e.data?.error?.code === 'cancelled' ? 'Stopped' : 'Failed' });
+      out.push({ at, kind: strCap(e.data.state, 40) || 'step', label: e.data.label.slice(0, 300) });
+    } else if (e.type === 'done') out.push({ at, kind: 'done', label: 'Finished' });
+    else if (e.type === 'error') out.push({ at, kind: 'error', label: e.data?.error?.code === 'cancelled' ? 'Stopped' : 'Failed' });
   }
-  return out.length > max ? [...out.slice(0, 5), { at: null, kind: 'gap', label: `${out.length - max} more steps` }, ...out.slice(-(max - 6))] : out;
+  return out.length > cap ? [...out.slice(0, 5), { at: null, kind: 'gap', label: `${out.length - cap} more steps` }, ...out.slice(-(cap - 6))] : out;
 }

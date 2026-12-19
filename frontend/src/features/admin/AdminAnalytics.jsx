@@ -4,6 +4,8 @@ import Button from '../../components/Button';
 import Icon from '../../components/Icon';
 import { api } from '../../services';
 import AdminUsage from './AdminUsage';
+import { adminOverview } from './adminOverviewRows';
+import { adminActivityPage, adminUserDetail, adminUsersPage, blockedNotice } from './adminUserRows';
 import { pollWhenVisible } from '../../utils/polling';
 import './AdminAnalytics.css';
 import { handleTabListKeyDown } from '../../utils/tabKeys';
@@ -40,17 +42,19 @@ export const EVENT_LABEL = Object.assign(Object.create(null), {
 
 const METHOD_LABEL = Object.assign(Object.create(null), { email: 'email', google: 'Google', guest: 'guest' });
 const number = new Intl.NumberFormat('en-IN');
-const fmt = (n) => number.format(n ?? 0);
+const fmt = (n) => number.format(typeof n === 'number' && Number.isFinite(n) ? n : 0);
 
 function formatDate(iso, { time = false } = {}) {
   if (!iso) return '—';
   const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
   return d.toLocaleString('en-IN', time ? { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 function relative(iso) {
   if (!iso) return 'never';
   const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (!Number.isFinite(mins)) return 'never';
   if (mins < 1) return 'just now';
   if (mins < 60) return `${mins} min ago`;
   const hours = Math.round(mins / 60);
@@ -62,7 +66,9 @@ function relative(iso) {
 /** Exact local date-time ("7 Dec 2026, 2:09 pm") for hovers and the detail view. */
 function exactDateTime(iso) {
   if (!iso) return 'never';
-  return new Date(iso).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'never';
+  return d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 function describeEvent(e) {
@@ -108,16 +114,19 @@ export function ErrorLine({ error }) {
 
 export function OverviewTab() {
   const [days, setDays] = useState(30);
-  const { data, error, loading } = useAdminFetch(() => api.adminAnalytics.stats({ days }), [days]);
+  const { data: raw, error, loading } = useAdminFetch(() => api.adminAnalytics.stats({ days }), [days]);
+  // Coerce at the edge: a partial/junk payload renders "—" / empty
+  // charts, never a crash or NaN (see adminOverviewRows).
+  const data = adminOverview(raw);
 
   return (
     <div className="aa">
       {error && <ErrorLine error={error} />}
       <div className="aa-stats">
-        <StatCard label="Total users" value={data?.totals.users} hint={data && `${fmt(data.totals.guests)} guests`} />
-        <StatCard label="New this month" value={data?.newUsers.month} hint={data && `${fmt(data.newUsers.today)} today · ${fmt(data.newUsers.week)} this week`} />
-        <StatCard label="Active today" value={data?.active.last24h} hint={data && `${fmt(data.active.last7d)} in 7 days · ${fmt(data.active.last30d)} in 30`} />
-        <StatCard label="Google users" value={data?.totals.google} hint={data && `${fmt(data.totals.emailOnly)} email-only`} />
+        <StatCard label="Total users" value={data?.totals.users ?? undefined} hint={data?.totals.guests != null && `${fmt(data.totals.guests)} guests`} />
+        <StatCard label="New this month" value={data?.newUsers.month ?? undefined} hint={data?.newUsers.today != null && data?.newUsers.week != null && `${fmt(data.newUsers.today)} today · ${fmt(data.newUsers.week)} this week`} />
+        <StatCard label="Active today" value={data?.active.last24h ?? undefined} hint={data?.active.last7d != null && data?.active.last30d != null && `${fmt(data.active.last7d)} in 7 days · ${fmt(data.active.last30d)} in 30`} />
+        <StatCard label="Google users" value={data?.totals.google ?? undefined} hint={data?.totals.emailOnly != null && `${fmt(data.totals.emailOnly)} email-only`} />
       </div>
       {data?.inboxOpen > 0 && <p className="aa-inbox-note">{fmt(data.inboxOpen)} open {data.inboxOpen === 1 ? 'message' : 'messages'} in the Inbox.</p>}
 
@@ -132,14 +141,14 @@ export function OverviewTab() {
             ))}
           </div>
         </div>
-        {data ? <LineChart rows={data.daily} /> : <p className="admin-card__sub">{loading ? 'Loading…' : '—'}</p>}
+        {data?.daily.length ? <LineChart rows={data.daily} /> : <p className="admin-card__sub">{data ? 'No data yet.' : loading ? 'Loading…' : '—'}</p>}
       </section>
 
       <section className="admin-card aa-chart-card" aria-labelledby="aa-monthly">
         <div className="aa-card-head">
           <h2 id="aa-monthly" className="aa-card-title">New users per month</h2>
         </div>
-        {data ? <BarChart rows={data.monthly} /> : <p className="admin-card__sub">{loading ? 'Loading…' : '—'}</p>}
+        {data?.monthly.length ? <BarChart rows={data.monthly} /> : <p className="admin-card__sub">{data ? 'No data yet.' : loading ? 'Loading…' : '—'}</p>}
       </section>
 
       <AdminUsage />
@@ -303,10 +312,13 @@ export function UsersTab() {
     return () => clearTimeout(id);
   }, [q]);
 
-  const { data, error, loading, reload } = useAdminFetch(
+  const { data: raw, error, loading, reload } = useAdminFetch(
     () => api.adminAnalytics.users({ page, q: query, type, blocked: blockedOnly ? 'true' : '', limit: 25 }),
     [page, query, type, blockedOnly],
   );
+  // Coerce at the edge: a partial/junk payload renders safe rows, never
+  // a crash, a React child object, or a path-like id (see adminUserRows).
+  const data = adminUsersPage(raw);
 
   // "Live": refresh every 30 s while the tab is visible, so Last login /
   // Last active stay in sync with what users are actually doing.
@@ -398,7 +410,7 @@ export function UsersTab() {
             <span role="columnheader" className="aa-num">Hunts</span>
           </div>
           {(data?.items ?? []).map((u) => (
-            <button key={u.id} type="button" className="aa-row aa-row--user" role="row" onClick={() => setOpenId(u.id)}>
+            <button key={u.key} type="button" className="aa-row aa-row--user" role="row" disabled={!u.canOpen} onClick={() => setOpenId(u.id)}>
               <span className="aa-user" role="cell">
                 <Avatar name={u.name} src={u.avatarUrl} size={30} />
                 <span className="aa-user__text">
@@ -413,7 +425,7 @@ export function UsersTab() {
                 </span>
               </span>
               <span role="cell" data-label="Type">
-                <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type]}</span>
+                <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type] ?? 'Unknown'}</span>
               </span>
               <span role="cell" data-label="Joined">{formatDate(u.createdAt)}</span>
               <span role="cell" data-label="Last login" title={exactDateTime(u.lastLoginAt)}>{relative(u.lastLoginAt)}</span>
@@ -453,7 +465,7 @@ export function UserDetail({ id, onBack, initialData = null }) {
   const fetched = useAdminFetch(() => api.adminAnalytics.user(id), [id]);
   // initialData is the SSR/test path (same pattern as HealthTab): the live
   // fetch still runs in the browser and reload() refreshes after an action.
-  const data = initialData ?? fetched.data;
+  const data = adminUserDetail(initialData ?? fetched.data);
   const error = initialData ? null : fetched.error;
   const { reload } = fetched;
   const [busy, setBusy] = useState(false);
@@ -477,7 +489,8 @@ export function UserDetail({ id, onBack, initialData = null }) {
     setGrantDone(null);
     try {
       const out = await api.adminAnalytics.grantTokens(id, amount);
-      setGrantDone(`${fmt(amount)} tokens granted — new balance ${fmt(out?.credits ?? u?.credits)} tokens.`);
+      const balance = typeof out?.credits === 'number' && Number.isFinite(out.credits) ? out.credits : u?.credits;
+      setGrantDone(`${fmt(amount)} tokens granted — new balance ${fmt(balance)} tokens.`);
       setGrantAmount('');
       reload();
     } catch (failure) {
@@ -509,8 +522,10 @@ export function UserDetail({ id, onBack, initialData = null }) {
       const out = await api.adminAnalytics.bulkDeleteUsers(ids);
       setSelected(new Set());
       setConfirmDelete(false);
-      if (out?.deleted) reload();
-      if (out?.skipped?.length) setActionError({ message: `${out.deleted} removed, ${out.skipped.length} skipped (admin or own account).` });
+      const deleted = typeof out?.deleted === 'number' && Number.isFinite(out.deleted) ? out.deleted : 0;
+      const skipped = Array.isArray(out?.skipped) ? out.skipped.length : 0;
+      if (deleted) reload();
+      if (skipped) setActionError({ message: `${deleted} removed, ${skipped} skipped (admin or own account).` });
     } catch (failure) {
       setActionError(failure);
     } finally {
@@ -533,14 +548,12 @@ export function UserDetail({ id, onBack, initialData = null }) {
               <h2 className="aa-detail__name">{u.name}</h2>
               <p className="aa-detail__email">{u.email ?? u.googleEmail ?? 'Guest (no email)'}</p>
             </div>
-            <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type]}</span>
+            <span className={`aa-pill aa-pill--${u.type}`}>{TYPE_LABEL[u.type] ?? 'Unknown'}</span>
             {u.blocked && <span className="aa-pill aa-pill--blocked">Blocked</span>}
           </div>
           {u.blocked && (
             <p className="aa-detail__blocked" role="status">
-              Blocked {u.blockedReason === 'device_abuse' ? 'automatically — too many accounts from one device' : 'by an admin'}
-              {u.blockedBy ? ` (${u.blockedBy})` : ''} · {u.blockedAt ? formatDate(u.blockedAt) : ''}. The user sees a notice in chat and a
-              restore request is in the Inbox.
+              {blockedNotice(u, u.blockedAt ? formatDate(u.blockedAt) : '')}
             </p>
           )}
           <div className="aa-detail__actions">
@@ -603,12 +616,12 @@ export function UserDetail({ id, onBack, initialData = null }) {
               <h3 className="aa-card-title">Same device ({deviceAccounts.length} accounts)</h3>
               <ul className="aa-device-list">
                 {deviceAccounts.map((d) => (
-                  <li key={d.id}>
+                  <li key={d.key}>
                     <label>
                       <input
                         type="checkbox"
                         checked={selected.has(d.id)}
-                        disabled={d.id === id}
+                        disabled={d.id === id || !d.canSelect}
                         onChange={(e) => {
                           setSelected((prev) => {
                             const next = new Set(prev);
@@ -660,7 +673,7 @@ function Timeline({ items, empty, showUser = false }) {
   return (
     <ol className="aa-timeline">
       {items.map((e) => (
-        <li key={e.id} className="aa-event">
+        <li key={e.key} className="aa-event">
           <span className={`aa-event__dot aa-event__dot--${e.type}`} aria-hidden="true" />
           <span className="aa-event__what">
             {showUser && <strong className="aa-event__user">{e.userName ?? 'Deleted user'}</strong>}
@@ -668,7 +681,7 @@ function Timeline({ items, empty, showUser = false }) {
           </span>
           <span className="aa-event__meta">
             {e.device && <span>{e.device}</span>}
-            <time dateTime={e.at} title={new Date(e.at).toLocaleString('en-IN')}>
+            <time dateTime={e.at ?? undefined} title={e.at ? new Date(e.at).toLocaleString('en-IN') : undefined}>
               {formatDate(e.at, { time: true })}
             </time>
           </span>
@@ -688,7 +701,8 @@ export function ActivityTab() {
   const [to, setTo] = useState('');
   const [page, setPage] = useState(1);
   const filters = useMemo(() => ({ type, from, to, page }), [type, from, to, page]);
-  const { data, error, reload } = useAdminFetch(() => api.adminAnalytics.activity({ ...filters, limit: 50 }), [filters]);
+  const { data: raw, error, reload } = useAdminFetch(() => api.adminAnalytics.activity({ ...filters, limit: 50 }), [filters]);
+  const data = adminActivityPage(raw);
 
   // "Live": refresh the first page every few seconds while the tab is visible.
   useEffect(() => {

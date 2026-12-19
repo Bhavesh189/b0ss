@@ -28,7 +28,7 @@ import { deleteUserRings } from './ringing.js';
 import { deleteUserActivity } from './activity.js';
 import { userData, getStore, wipeUserStorage } from '../storage/userData.js';
 import { enqueueJob } from './jobs.js';
-import { signedUrl } from '../lib/crypto.js';
+import { signedUrl, verifySignedPath } from '../lib/crypto.js';
 import { logger } from '../lib/logger.js';
 import { readBoundedJson } from '../lib/boundedBody.js';
 
@@ -282,12 +282,54 @@ export function requestExport(userId) {
   return chained;
 }
 
+// job.result is Mixed, so the stored downloadUrl is never trusted raw:
+// only the exact shape runExport mints for THIS user — PUBLIC_API_URL
+// (which carries the /v1 prefix) + /exports/<userId>/export-<ts>.json
+// with exactly exp+sig — and only while its signature still verifies
+// may leave the API. A foreign/object/expired/forged link, or one
+// minted for another user, is dropped, never handed to the client.
+function ownExportDownloadUrl(value, userId) {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  if (!/^[a-f0-9]{24}$/.test(userId)) return null;
+  let url;
+  let base;
+  try {
+    url = new URL(value);
+    base = new URL(config.PUBLIC_API_URL);
+  } catch { return null; }
+  if (url.origin !== base.origin || url.username || url.password || url.hash) return null;
+  const prefix = base.pathname.replace(/\/+$/, '');
+  const match = new RegExp(`^/exports/${userId}/(export-\\d+\\.json)$`).exec(
+    url.pathname.startsWith(`${prefix}/`) ? url.pathname.slice(prefix.length) : '',
+  );
+  if (!match) return null;
+  const keys = [...url.searchParams.keys()];
+  if (keys.length !== 2 || !url.searchParams.has('exp') || !url.searchParams.has('sig')) return null;
+  const signedPath = `/exports/${userId}/${match[1]}`;
+  if (!verifySignedPath(signedPath, url.searchParams.get('exp'), url.searchParams.get('sig'))) return null;
+  return value;
+}
+
 export async function getExport(userId, exportId) {
-  const job = await Job.findOne({ _id: exportId, userId, kind: 'export' });
+  // Junk id is a clean 404, never a CastError 500 (route validates too;
+  // the service must not depend on it).
+  if (typeof exportId !== 'string' || !/^[a-f0-9]{24}$/.test(exportId)) throw errors.notFound('Export');
+  const job = await Job.findOne({ _id: exportId, userId, kind: 'export' }).lean();
   if (!job) throw errors.notFound('Export');
-  const status = job.status === 'done' ? 'ready' : job.status === 'failed' ? 'failed' : 'pending';
-  const downloadUrl = job.result?.downloadUrl ?? null;
-  return { exportId: String(job._id), status, downloadUrl };
+  // Closed status map: only genuinely in-flight states are pending.
+  // failed/cancelled — and any torn/unknown status — are terminal, so
+  // the client stops instead of polling then claiming "still
+  // preparing"; a done job whose link is junk/expired is likewise
+  // terminal failed (re-export), never ready-with-nothing. A non-done
+  // job never carries a download link.
+  if (['queued', 'running', 'waiting', 'paused'].includes(job.status)) {
+    return { exportId: String(job._id), status: 'pending', downloadUrl: null };
+  }
+  const result = job.result && typeof job.result === 'object' && !Array.isArray(job.result) ? job.result : {};
+  const downloadUrl = job.status === 'done' ? ownExportDownloadUrl(result.downloadUrl, String(userId)) : null;
+  return downloadUrl
+    ? { exportId: String(job._id), status: 'ready', downloadUrl }
+    : { exportId: String(job._id), status: 'failed', downloadUrl: null };
 }
 
 /** Builds the export bundle (runs as a job so big accounts don't block the API). */

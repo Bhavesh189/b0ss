@@ -10,7 +10,7 @@
 
   Below the form: what is already scheduled, each with Cancel.
 */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMatch } from 'react-router-dom';
 import Button from '../../components/Button';
 import Icon from '../../components/Icon';
@@ -20,6 +20,7 @@ import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
 import { announceScheduledChanged, formatWhen, SCHEDULED_CHANGED } from './ScheduledList';
+import { scheduledMessageRows } from './scheduledMessageRows';
 import './ScheduleMessage.css';
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -52,12 +53,18 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [list, setList] = useState({ items: [], loading: true, failed: false });
+  const [cancelling, setCancelling] = useState(null);
+  // Reopen + change-event loads overlap; only the newest may paint.
+  const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       const res = await api.scheduledMessages.list();
-      setList({ items: res.items ?? [], loading: false, failed: false });
+      if (seq !== loadSeq.current) return;
+      setList({ items: scheduledMessageRows(res), loading: false, failed: false });
     } catch {
+      if (seq !== loadSeq.current) return;
       setList((prev) => ({ ...prev, loading: false, failed: true }));
     }
   }, []);
@@ -80,6 +87,7 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
 
   const submit = async () => {
     const text = content.trim();
+    if (saving) return undefined;
     if (!text) return setError(t('scheduleMessage.empty'));
     const at = new Date(when);
     if (Number.isNaN(at.getTime()) || at.getTime() < Date.now() + 60_000) return setError(t('scheduleMessage.pastTime'));
@@ -93,7 +101,7 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
         timezone: timeZone(),
       });
       setContent('');
-      toast.success(t('scheduleMessage.scheduled', { when: formatWhen(item.nextRunAt ?? at.toISOString()) }));
+      toast.success(t('scheduleMessage.scheduled', { when: formatWhen(item?.nextRunAt) || formatWhen(at.toISOString()) }));
       announceScheduledChanged(); // the desktop panel's list updates too
     } catch (err) {
       setError(err?.code === 'recharge_required' ? t('scheduleMessage.rechargeNeeded') : errorMessage(err));
@@ -103,13 +111,18 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
   };
 
   const cancel = async (id) => {
+    if (cancelling) return; // one cancel at a time, no double-fire
+    setCancelling(id);
     try {
       await api.scheduledMessages.cancel(id);
+      loadSeq.current += 1; // invalidate any load started before the cancel
       setList((prev) => ({ ...prev, items: prev.items.filter((item) => item.id !== id) }));
       toast.success(t('scheduleMessage.cancelled'));
       announceScheduledChanged();
     } catch (err) {
       toast.error(errorMessage(err));
+    } finally {
+      setCancelling(null);
     }
   };
 
@@ -172,23 +185,25 @@ export default function ScheduleMessageDialog({ isOpen, onClose }) {
 
         <section className="schedule-msg__list" aria-label={t('scheduleMessage.upcoming')}>
           <h3>{t('scheduleMessage.upcoming')}</h3>
-          {list.failed ? (
+          {list.failed && list.items.length === 0 ? (
             <p className="schedule-msg__muted">{t('scheduleMessage.loadFailed')}</p>
           ) : !list.loading && list.items.length === 0 ? (
             <p className="schedule-msg__muted">{t('scheduleMessage.none')}</p>
           ) : (
             <ul>
               {list.items.map((item) => (
-                <li key={item.id}>
+                <li key={item.key}>
                   <span className="schedule-msg__item-text">
                     <span className="schedule-msg__item-when">{item.nextRunAt ? formatWhen(item.nextRunAt) : ''}</span>
-                    <span className="schedule-msg__item-body" title={item.prompt}>
-                      {item.prompt || item.title}
+                    <span className="schedule-msg__item-body" title={item.text}>
+                      {item.text}
                     </span>
                   </span>
-                  <Button variant="ghost" size="sm" onClick={() => cancel(item.id)}>
-                    {t('scheduleMessage.cancel')}
-                  </Button>
+                  {item.canCancel && (
+                    <Button variant="ghost" size="sm" onClick={() => cancel(item.id)} disabled={cancelling === item.id}>
+                      {t('scheduleMessage.cancel')}
+                    </Button>
+                  )}
                 </li>
               ))}
             </ul>

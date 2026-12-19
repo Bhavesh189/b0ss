@@ -35,7 +35,7 @@ import { validate } from '../middleware/validate.js';
 import { limits } from '../middleware/rateLimit.js';
 import { isAdminUser } from '../lib/controlToken.js';
 import { recordActivity } from '../services/activity.js';
-import { publicState, setMode, setLimits, setGovernorConfig, grantAdmin, revokeAdmin, validAdminEmail, MODES, MAX_TEST_LIMIT, MAX_TOKEN_CAP, MAX_ACCOUNTS_PER_DEVICE } from '../services/platformState.js';
+import { publicState, setMode, setLimits, setGovernorConfig, grantAdmin, revokeAdmin, validAdminEmail, MODES, MAX_TEST_LIMIT, MAX_TOKEN_CAP, MAX_ACCOUNTS_PER_DEVICE, MAX_ADMINS } from '../services/platformState.js';
 import { applyGovernorConfig, governorStatusForHosts } from '../services/tools.js';
 import { blockUser, unblockUser, deleteAbuseAccounts } from '../services/abuse.js';
 import { adminUserDetail } from '../services/activity.js';
@@ -55,12 +55,31 @@ export function adminRoutes() {
   /** Owners + granted admins, each with whether an account already uses that Google address. */
   async function stateWithAccounts() {
     const state = publicState();
-    const emails = [...state.owners, ...state.admins.map((a) => a.email)];
+    // One row per email, owners first: a stored grant duplicating an
+    // owner never renders a second, removable row, and the list stays
+    // bounded (frontend MAX_ADMINS). Emails/grantedBy/grantedAt already
+    // coerce in platformState; the account name coerces here (account
+    // maxlength 60) so object/unbounded names never reach the client.
+    const rows = [];
+    const seen = new Set();
+    const addRow = (email, extra) => {
+      if (rows.length >= MAX_ADMINS || seen.has(email)) return;
+      seen.add(email);
+      rows.push({ email, ...extra });
+    };
+    for (const email of state.owners) addRow(email, { owner: true, grantedBy: null, grantedAt: null });
+    for (const a of state.admins) addRow(a.email, { owner: false, grantedBy: a.grantedBy, grantedAt: a.grantedAt });
+    const emails = rows.map((r) => r.email);
     const accounts = emails.length
       ? await User.find({ googleEmail: { $in: emails }, isGuest: { $ne: true } }, { googleEmail: 1, name: 1 }).lean()
       : [];
-    const byEmail = new Map(accounts.map((u) => [u.googleEmail, u]));
-    const row = (email, extra) => ({ email, name: byEmail.get(email)?.name ?? null, active: byEmail.has(email), ...extra });
+    const byEmail = new Map();
+    for (const u of accounts) {
+      if (typeof u.googleEmail === 'string' && seen.has(u.googleEmail) && !byEmail.has(u.googleEmail)) {
+        byEmail.set(u.googleEmail, u);
+      }
+    }
+    const nameOrNull = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 60) : null);
     return {
       mode: state.mode,
       testMessageLimit: state.testMessageLimit,
@@ -71,10 +90,14 @@ export function adminRoutes() {
       maxAccountsPerDevice: state.maxAccountsPerDevice,
       modeChangedAt: state.modeChangedAt,
       modeChangedBy: state.modeChangedBy,
-      admins: [
-        ...state.owners.map((email) => row(email, { owner: true, grantedBy: null, grantedAt: null })),
-        ...state.admins.map((a) => row(a.email, { owner: false, grantedBy: a.grantedBy, grantedAt: a.grantedAt })),
-      ],
+      admins: rows.map((r) => ({
+        email: r.email,
+        name: nameOrNull(byEmail.get(r.email)?.name),
+        active: byEmail.has(r.email),
+        owner: r.owner,
+        grantedBy: r.grantedBy,
+        grantedAt: r.grantedAt,
+      })),
     };
   }
 

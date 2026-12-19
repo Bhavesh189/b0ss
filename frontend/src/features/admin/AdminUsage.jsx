@@ -5,6 +5,7 @@ import { api } from '../../services';
 import { formatMoney, formatTokens } from '../../utils/tokens';
 import './AdminUsage.css';
 import { handleTabListKeyDown } from '../../utils/tabKeys';
+import { adminUsageView } from './adminUsageRows';
 
 /*
   Admin → Usage: what the AI costs B0SS against the monthly budget, today /
@@ -19,14 +20,18 @@ import { handleTabListKeyDown } from '../../utils/tabKeys';
   while the server is up and you are signed in.
 */
 // Money: 4 decimals under $1 (small calls matter), 2 above, none from $100.
+const finite = (n) => (typeof n === 'number' && Number.isFinite(n) ? n : 0);
 const usd = (n) => {
-  const v = Number(n ?? 0);
+  const v = Math.max(0, finite(n));
   return `$${v.toFixed(v >= 100 ? 0 : v >= 1 ? 2 : 4)}`;
 };
-const num = (n) => Number(n ?? 0).toLocaleString('en-IN');
+const num = (n) => Math.max(0, finite(n)).toLocaleString('en-IN');
 
 /** ₹1,234.50 (negative shows as −₹12.30). */
-const inr = (n) => `${n < 0 ? '−' : ''}₹${Math.abs(n ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2, minimumFractionDigits: Math.abs(n ?? 0) < 100 ? 2 : 0 })}`;
+const inr = (n) => {
+  const v = finite(n);
+  return `${v < 0 ? '−' : ''}₹${Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: 2, minimumFractionDigits: Math.abs(v) < 100 ? 2 : 0 })}`;
+};
 
 export default function AdminUsage() {
   const { status } = useAuth();
@@ -55,10 +60,13 @@ export default function AdminUsage() {
   useEffect(() => {
     if (status !== 'signed-in') return undefined;
     let alive = true;
-    setError(null);
     api.adminUsage
       .get({ days })
-      .then((value) => alive && setData(value))
+      .then((value) => {
+        if (!alive) return;
+        setData(adminUsageView(value));
+        setError(null);
+      })
       .catch((failure) => alive && setError(failure));
     return () => {
       alive = false;
@@ -85,12 +93,13 @@ export default function AdminUsage() {
         </button>
       </div>
 
-      {error ? (
+      {error && (
         <p className="admin-card__error">
           <Icon name="alert" size={15} /> {error.code === 'network' ? 'B0SS API is not reachable. Start the server to see usage.' : error.message}
         </p>
-      ) : !data ? (
-        <p className="admin-card__sub">Loading…</p>
+      )}
+      {!data ? (
+        !error && <p className="admin-card__sub">Loading…</p>
       ) : (
         <>
           {data.totals && (
@@ -104,12 +113,12 @@ export default function AdminUsage() {
             <Kpi
               label="Budget left"
               value={data.budget.usd ? usd(data.budget.remainingUsd) : 'No cap'}
-              sub={data.budget.usd ? `${data.budget.percentUsed}% of ${usd(data.budget.usd)}` : 'Set PLATFORM_MONTHLY_BUDGET_USD'}
-              tone={data.budget.percentUsed >= 90 ? 'bad' : data.budget.percentUsed >= 70 ? 'warn' : 'ok'}
+              sub={data.budget.usd ? `${data.budget.percentUsed ?? 0}% of ${usd(data.budget.usd)}` : 'Set PLATFORM_MONTHLY_BUDGET_USD'}
+              tone={(data.budget.percentUsed ?? 0) >= 90 ? 'bad' : (data.budget.percentUsed ?? 0) >= 70 ? 'warn' : 'ok'}
             />
             {data.revenue.thisMonth.length ? (
-              data.revenue.thisMonth.map((r) => (
-                <Kpi key={r.currency} label="Pack revenue (month)" value={formatMoney({ amount: r.amount, currency: r.currency })} sub={`${r.purchases} purchases · ${formatTokens(r.tokensSold)} tokens sold`} />
+              data.revenue.thisMonth.map((r, i) => (
+                <Kpi key={`${r.currency}#${i}`} label="Pack revenue (month)" value={formatMoney({ amount: r.amount, currency: r.currency })} sub={`${r.purchases} purchases · ${formatTokens(r.tokensSold)} tokens sold`} />
               ))
             ) : (
               <Kpi label="Pack revenue (month)" value="—" sub="No purchases yet" />
@@ -130,13 +139,13 @@ export default function AdminUsage() {
                   />
                 ))}
               </dl>
-              <p className="admin-usage__note">{data.profit.note} 1 USD ≈ ₹{Math.round(data.profit.inrPerUsd * 100) / 100}.</p>
+              <p className="admin-usage__note">{data.profit.note}{data.profit.inrPerUsd ? ` 1 USD ≈ ₹${Math.round(data.profit.inrPerUsd * 100) / 100}.` : ''}</p>
             </>
           )}
 
-          {data.budget.usd && (
+          {data.budget.usd && data.budget.percentUsed != null && (
             <div className="admin-usage__bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={data.budget.percentUsed} aria-label="Budget used">
-              <span style={{ width: `${Math.min(100, data.budget.percentUsed)}%` }} />
+              <span style={{ width: `${Math.min(100, Math.max(0, data.budget.percentUsed))}%` }} />
             </div>
           )}
 
@@ -160,9 +169,9 @@ export default function AdminUsage() {
                 </tr>
               </thead>
               <tbody>
-                {data.users?.length ? (
-                  data.users.map((u) => (
-                    <tr key={u.userId}>
+                {data.users.length ? (
+                  data.users.map((u, i) => (
+                    <tr key={`${u.userId}#${i}`}>
                       <td>
                         <span className="admin-usage__user">
                           {u.name}
@@ -208,8 +217,8 @@ export default function AdminUsage() {
                   </thead>
                   <tbody>
                     {data.models.length ? (
-                      data.models.map((m) => (
-                        <tr key={m.model}>
+                      data.models.map((m, i) => (
+                        <tr key={`${m.model}#${i}`}>
                           <td className="mono">{m.model}</td>
                           <td className="num">{num(m.calls)}</td>
                           <td className="num">
@@ -240,8 +249,8 @@ export default function AdminUsage() {
                 </thead>
                 <tbody>
                   {data.topUsers.length ? (
-                    data.topUsers.map((u) => (
-                      <tr key={u.userId}>
+                    data.topUsers.map((u, i) => (
+                      <tr key={`${u.userId}#${i}`}>
                         <td>
                           <span className="admin-usage__user">{u.name}</span>
                           <span className="admin-usage__email">{u.email ?? 'guest'}</span>
@@ -266,7 +275,7 @@ export default function AdminUsage() {
           )}
           <p className="admin-card__hint">
             Estimated from token counts: only the numbers the AI provider returned with each reply, priced per model at the time of the call (cached input at the cached rate).
-            {data.totals?.unreportedCalls > 0 && ` ${num(data.totals.unreportedCalls)} calls had no usage reported and are not counted in cost.`} The provider&apos;s billing page (dev.meta.ai) is the final word.
+            {data.totals && data.totals.unreportedCalls > 0 && ` ${num(data.totals.unreportedCalls)} calls had no usage reported and are not counted in cost.`} The provider&apos;s billing page (dev.meta.ai) is the final word.
           </p>
         </>
       )}
@@ -285,12 +294,12 @@ function Kpi({ label, value, sub, tone }) {
 }
 
 function DayChart({ daily }) {
-  const max = Math.max(0.0001, ...daily.map((d) => d.costUsd));
+  const max = daily.reduce((m, d) => Math.max(m, d.costUsd), 0.0001);
   return (
     <div className="admin-usage__chart">
-      {daily.map((d) => (
-        <span key={d.date} className="admin-usage__col" title={`${d.date}: ${usd(d.costUsd)} · ${formatTokens(d.tokens)} tokens${d.revenueMinor ? ` · revenue ${formatMoney({ amount: d.revenueMinor, currency: 'INR' })}` : ''}`}>
-          <span className="admin-usage__barcol" style={{ height: `${Math.round((d.costUsd / max) * 100)}%` }} />
+      {daily.map((d, i) => (
+        <span key={`${d.date}#${i}`} className="admin-usage__col" title={`${d.date}: ${usd(d.costUsd)} · ${formatTokens(d.tokens)} tokens${d.revenueMinor ? ` · revenue ${formatMoney({ amount: d.revenueMinor, currency: 'INR' })}` : ''}`}>
+          <span className="admin-usage__barcol" style={{ height: `${Math.min(100, Math.max(0, Math.round((d.costUsd / max) * 100)))}%` }} />
           {d.revenueMinor > 0 && <span className="admin-usage__rev" aria-hidden="true" />}
         </span>
       ))}

@@ -36,6 +36,9 @@ const DEFAULT_PRICES = {
 };
 // Unknown models are priced on the expensive side so the budget never under-counts.
 const UNKNOWN_MODEL_PRICE = [3.0, 15.0];
+// Real list prices are single/double digits per 1M; anything past this
+// in AI_PRICE_TABLE is a typo, not a price.
+const MAX_PRICE_PER_M = 10_000;
 
 function parseJson(raw, fallback) {
   if (!raw) return fallback;
@@ -65,7 +68,11 @@ function baseModel(model) {
 export function findPrice(model) {
   const table = priceTable();
   const id = baseModel(model);
-  const usable = (k) => Array.isArray(table[k]) && table[k].every((v) => Number.isFinite(v));
+  // Env rows must be sane money: a negative price would bill below
+  // zero and an absurd one (1e308) makes every cost Infinity, so
+  // either reads as unknown and prices on the expensive side.
+  const usable = (k) => Array.isArray(table[k]) && table[k].length >= 2
+    && table[k].every((v) => Number.isFinite(v) && v >= 0 && v <= MAX_PRICE_PER_M);
   const key = usable(id) ? id : Object.keys(table).filter((k) => usable(k) && id.startsWith(k)).sort((a, b) => b.length - a.length)[0] ?? null;
   const [input, output, cached] = key ? table[key] : UNKNOWN_MODEL_PRICE;
   return { key, input, output, cachedInput: Number.isFinite(cached) ? cached : input, known: Boolean(key) };
@@ -79,9 +86,10 @@ export function findPrice(model) {
  */
 export function costUsd(model, promptTokens, completionTokens, cachedTokens = 0) {
   const price = findPrice(model);
-  const prompt = Math.max(0, promptTokens || 0);
-  const cached = Math.min(prompt, Math.max(0, cachedTokens || 0));
-  return ((prompt - cached) * price.input + cached * price.cachedInput + Math.max(0, completionTokens || 0) * price.output) / 1_000_000;
+  const count = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+  const prompt = count(promptTokens);
+  const cached = Math.min(prompt, count(cachedTokens));
+  return ((prompt - cached) * price.input + cached * price.cachedInput + count(completionTokens) * price.output) / 1_000_000;
 }
 
 /**
@@ -124,17 +132,45 @@ const DEFAULT_PACKS = [
   { id: 'elite', name: 'Elite', tokens: 9_000_000, price: 399900, badge: 'Best value' },
 ];
 
-/** Packs as the API returns them. TOKEN_PACKS = [{id,name,tokens,price,badge?}] with price in minor units. */
+/**
+ * Packs as the API returns them. TOKEN_PACKS = [{id,name,tokens,price,badge?}] with price in minor units.
+ * Env JSON is operator-typed, so a typo must fail closed, never sell:
+ * tokens/price cap at the same bounds payments.js enforces on stored
+ * money rows (a pack past them would grant an unbounded balance or
+ * wedge review), duplicate ids keep the first (the one buy lookup
+ * finds, so the shown pack is the sold pack), the list is bounded,
+ * name/badge are real text or fall back, and the currency is
+ * validated like payments walletCurrency() — a junk currency here
+ * would create orders topupValue refuses after the user has paid.
+ */
+const MAX_PACK_TOKENS = 1_000_000_000;
+const MAX_PACK_PRICE_MINOR = 1_000_000_000;
+const MAX_PACKS = 20;
+
 export function tokenPacks() {
   const raw = parseJson(config.TOKEN_PACKS, null);
   const list = Array.isArray(raw) && raw.length ? raw : DEFAULT_PACKS;
-  return list
-    .filter((p) => p && /^[a-z0-9_-]{1,40}$/.test(String(p.id)) && Number.isInteger(p.tokens) && p.tokens > 0 && Number.isInteger(p.price) && p.price > 0)
-    .map((p) => ({
-      id: String(p.id),
-      name: String(p.name ?? p.id).slice(0, 40),
+  const currencyRaw = typeof config.WALLET_CURRENCY === 'string'
+    ? config.WALLET_CURRENCY.trim().toUpperCase() : '';
+  const currency = /^[A-Z]{3}$/.test(currencyRaw) ? currencyRaw : 'INR';
+  const text = (v, cap) => (typeof v === 'string' ? v.trim().slice(0, cap) : '');
+  const seen = new Set();
+  const packs = [];
+  for (const p of list) {
+    if (packs.length >= MAX_PACKS) break;
+    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !/^[a-z0-9_-]{1,40}$/.test(p.id)) continue;
+    if (seen.has(p.id)) continue;
+    if (!Number.isSafeInteger(p.tokens) || p.tokens < 1 || p.tokens > MAX_PACK_TOKENS) continue;
+    if (!Number.isSafeInteger(p.price) || p.price < 1 || p.price > MAX_PACK_PRICE_MINOR) continue;
+    seen.add(p.id);
+    const badge = text(p.badge, 30);
+    packs.push({
+      id: p.id,
+      name: text(p.name, 40) || p.id,
       tokens: p.tokens,
-      price: { amount: p.price, currency: config.WALLET_CURRENCY },
-      ...(p.badge ? { badge: String(p.badge).slice(0, 30) } : {}),
-    }));
+      price: { amount: p.price, currency },
+      ...(badge ? { badge } : {}),
+    });
+  }
+  return packs;
 }

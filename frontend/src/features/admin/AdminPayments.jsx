@@ -8,7 +8,7 @@
     Reject  -> nothing is added; the user is asked to contact Support
   Every decision is saved with who made it and when (Approved / Rejected tabs).
 */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Avatar from '../../components/Avatar';
 import Button from '../../components/Button';
 import { api } from '../../services';
@@ -19,6 +19,7 @@ const formatIst = (iso) =>
   new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 import { formatMoney, formatTokens } from '../../utils/tokens';
 import { ErrorLine } from './AdminAnalytics';
+import { appendPaymentPage, paymentPage } from './paymentRows';
 import './AdminInbox.css';
 import './AdminPayments.css';
 import { handleTabListKeyDown } from '../../utils/tabKeys';
@@ -29,12 +30,13 @@ const STATUSES = [
   { id: 'rejected', label: 'Rejected' },
   { id: 'all', label: 'All' },
 ];
-const STATUS_LABEL = Object.assign(Object.create(null), { pending_review: 'Pending', succeeded: 'Approved', rejected: 'Rejected' });
 
 export function PaymentsTab() {
   const [status, setStatus] = useState('pending');
   const [state, setState] = useState({ items: [], nextCursor: null, counts: null, loading: true, error: null });
   const [busy, setBusy] = useState(null);
+  const busyRef = useRef(null);
+  const loadSeq = useRef(0);
   const [query, setQuery] = useState('');
   const [q, setQ] = useState(''); // debounced search term sent to the server
 
@@ -45,11 +47,19 @@ export function PaymentsTab() {
 
   const load = useCallback(
     async (cursor) => {
+      // A slow load landing after a tab/search change must not paint
+      // the previous filter's payments (with live Approve buttons).
+      const seq = ++loadSeq.current;
       setState((s) => ({ ...s, loading: true, error: null }));
       try {
-        const page = await api.adminPayments.list({ status, q, cursor, limit: 30 });
-        setState((s) => ({ items: cursor ? [...s.items, ...page.items] : page.items, nextCursor: page.nextCursor ?? null, counts: page.counts ?? s.counts, loading: false, error: null }));
+        const data = await api.adminPayments.list({ status, q, cursor, limit: 30 });
+        if (seq !== loadSeq.current) return;
+        setState((s) => {
+          const page = cursor ? appendPaymentPage(s.items, data) : paymentPage(data);
+          return { items: page.items, nextCursor: page.nextCursor, counts: page.counts ?? s.counts, loading: false, error: null };
+        });
       } catch (error) {
+        if (seq !== loadSeq.current) return;
         setState((s) => ({ ...s, loading: false, error }));
       }
     },
@@ -61,7 +71,11 @@ export function PaymentsTab() {
   }, [load]);
 
   const decide = async (item, decision) => {
-    if (decision === 'reject' && !window.confirm(`Reject ${item.paymentId || item.orderRef} (${formatMoney(item.amount)} from ${item.user?.name || 'this user'})? No tokens will be added.`)) return;
+    // Approve credits tokens: one decision at a time, and only on a
+    // coerced pending row with a usable id.
+    if (!item.canDecide || busyRef.current) return;
+    if (decision === 'reject' && !window.confirm(`Reject ${item.paymentId || 'this payment'} (${formatMoney(item.amount)} from ${item.user?.name || 'this user'})? No tokens will be added.`)) return;
+    busyRef.current = item.id;
     setBusy(item.id);
     try {
       if (decision === 'approve') await api.adminPayments.approve(item.id);
@@ -71,6 +85,7 @@ export function PaymentsTab() {
       setState((s) => ({ ...s, error }));
       load(null);
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   };
@@ -83,7 +98,7 @@ export function PaymentsTab() {
           {STATUSES.map((s) => (
             <button key={s.id} type="button" role="tab" aria-selected={status === s.id} className={status === s.id ? 'is-active' : ''} onClick={() => setStatus(s.id)}>
               {s.label}
-              {state.counts && s.id !== 'all' && <span className="inbox__count">{state.counts[s.id] ?? 0}</span>}
+              {state.counts?.[s.id] != null && <span className="inbox__count">{state.counts[s.id]}</span>}
             </button>
           ))}
         </div>
@@ -101,25 +116,25 @@ export function PaymentsTab() {
 
       <ul className="inbox__list">
         {state.items.map((item) => (
-          <li key={item.id} className="payment-row">
+          <li key={item.key} className="payment-row">
             <Avatar name={item.user?.name || '?'} src={item.user?.avatarUrl} size={32} />
             <div className="payment-row__main">
               <div className="payment-row__top">
-                <span className="payment-row__who">{item.user?.name || 'Deleted account'}</span>
+                <span className="payment-row__who">{item.user?.name || (item.user ? 'Unknown account' : 'Deleted account')}</span>
                 {item.user?.email && <span className="payment-row__email">{item.user.email}</span>}
-                <span className={`payment-tag payment-tag--${item.status}`}>{STATUS_LABEL[item.status] ?? item.status}</span>
+                <span className={`payment-tag payment-tag--${item.status}`}>{item.label}</span>
               </div>
               <dl className="payment-row__facts">
-                <div><dt>Payment ID</dt><dd><code className="payment-row__pid">{item.paymentId || item.orderRef}</code></dd></div>
+                <div><dt>Payment ID</dt><dd><code className="payment-row__pid">{item.paymentId || '—'}</code></dd></div>
                 <div><dt>UTR</dt><dd><code>{item.utr || '—'}</code></dd></div>
                 <div><dt>Amount</dt><dd className="payment-row__amount">{formatMoney(item.amount)}</dd></div>
-                <div><dt>Pack</dt><dd>{item.packName} · {formatTokens(item.tokens)} tokens</dd></div>
+                <div><dt>Pack</dt><dd>{item.packName || '—'} · {formatTokens(item.tokens)} tokens</dd></div>
                 <div><dt>Submitted (IST)</dt><dd>{item.submittedAt ? formatIst(item.submittedAt) : '—'}</dd></div>
                 <div><dt>Account ID</dt><dd><code>{item.user?.id || '—'}</code></dd></div>
                 {item.reviewedBy && <div><dt>Reviewed</dt><dd>{item.reviewedBy}{item.reviewedAt ? `, ${formatRelativeDate(item.reviewedAt)}` : ''}</dd></div>}
               </dl>
             </div>
-            {item.status === 'pending_review' && (
+            {item.canDecide && (
               <div className="payment-row__actions">
                 <Button size="sm" variant="primary" onClick={() => decide(item, 'approve')} isLoading={busy === item.id} disabled={Boolean(busy)}>
                   Approve

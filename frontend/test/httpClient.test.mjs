@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHttpClient } from '../src/services/http/client.js';
-import { ApiError, errorFromResponse } from '../src/services/http/errors.js';
+import { ApiError, errorFromResponse, toApiError } from '../src/services/http/errors.js';
 
 globalThis.window = { location: { origin: 'https://hackwithai.xyz' } };
 globalThis.localStorage = {
@@ -180,4 +180,13 @@ test('keepalive is passed to fetch only when asked (pagehide settings save)', as
   await http.patch('/settings', { theme: 'light' });
   assert.equal(seen[0].keepalive, true, 'pagehide save outlives the page');
   assert.equal('keepalive' in seen[1], false, 'ordinary calls do not spend the keepalive quota');
+});
+
+test('toApiError keeps a coded transport error code (stream timeout/oversize)', () => {
+  const idle = Object.assign(new Error('Event stream went silent'), { code: 'timeout' });
+  assert.equal(toApiError(idle).code, 'timeout');
+  const oversize = Object.assign(new Error('too big'), { code: 'stream_event_too_large' });
+  assert.equal(toApiError(oversize).code, 'stream_event_too_large');
+  assert.equal(toApiError(new Error('plain')).code, 'unknown');
+  assert.equal(toApiError(Object.assign(new Error('x'), { code: 42 })).code, 'unknown');
 });

@@ -123,3 +123,68 @@ test('multi-byte character split across chunks survives, including at stream end
   await readEventStream(response, (event) => events.push(event));
   assert.deepEqual(events, [{ type: 'delta', text: 'नमस्ते' }]);
 });
+
+// Idle bound (2026-12-19 frontend cycle): both backend streams ping every
+// 15 s, but the reader had no idle clock — a silently wedged connection
+// (NAT/proxy drop, frozen server) never errored, so live sync never
+// reconnected and a chat stream showed "thinking" until a manual refresh.
+function hangingResponse(firstChunk) {
+  const state = { cancelled: false };
+  let sent = false;
+  const body = {
+    getReader: () => ({
+      read: () => {
+        if (firstChunk && !sent) {
+          sent = true;
+          return Promise.resolve({ value: encoder.encode(firstChunk), done: false });
+        }
+        return new Promise(() => {}); // wedged: no bytes, no close, ever
+      },
+      cancel: async () => { state.cancelled = true; },
+      releaseLock: () => {},
+    }),
+  };
+  return { response: { body }, state };
+}
+
+test('wedged stream: idle clock fires, reader cancelled, error coded timeout', async () => {
+  const { response, state } = hangingResponse('event: delta\ndata: {"text":"hi"}\n\n');
+  const events = [];
+  await assert.rejects(
+    readEventStream(response, (event) => events.push(event), { idleTimeoutMs: 30 }),
+    (error) => error.code === 'timeout',
+  );
+  assert.deepEqual(events, [{ type: 'delta', text: 'hi' }]);
+  assert.equal(state.cancelled, true);
+});
+
+test('ping comments reset the idle clock; a live stream is never cut', async () => {
+  const chunks = [': connected\n\n', ': ping\n\n', ': ping\n\n', 'event: done\ndata: {"seq":1}\n\n'];
+  let index = 0;
+  const body = {
+    getReader: () => ({
+      read: () => new Promise((resolve) => {
+        setTimeout(() => {
+          if (index >= chunks.length) return resolve({ value: undefined, done: true });
+          const chunk = chunks[index];
+          index += 1;
+          resolve({ value: encoder.encode(chunk), done: false });
+        }, 15);
+      }),
+      cancel: async () => {},
+      releaseLock: () => {},
+    }),
+  };
+  const events = [];
+  // Each gap (15 ms) is under the idle bound (40 ms) though the whole
+  // stream outlives it: only silence, not duration, may trip the clock.
+  await readEventStream({ body }, (event) => events.push(event), { idleTimeoutMs: 40 });
+  assert.deepEqual(events, [{ type: 'done', seq: 1 }]);
+});
+
+test('idleTimeoutMs 0 disables the clock (caller owns liveness)', async () => {
+  const { response } = fakeResponse(['event: done\ndata: {"seq":1}\n\n']);
+  const events = [];
+  await readEventStream(response, (event) => events.push(event), { idleTimeoutMs: 0 });
+  assert.deepEqual(events, [{ type: 'done', seq: 1 }]);
+});

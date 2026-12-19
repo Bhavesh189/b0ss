@@ -24,6 +24,11 @@ import { isAdminEmail } from '../services/platformState.js';
  * and saving a guest with Google record the verified address in googleEmail.
  */
 export function isAdminUser(user) {
-  if (!user || user.isGuest || !user.googleSub || !user.googleEmail) return false;
+  // Exact shapes only: a torn truthy-string isGuest must not strip a
+  // real owner, and a junk googleSub/googleEmail (an array String()-
+  // matches an owner address) must never fabricate admin.
+  if (!user || user.isGuest === true) return false;
+  if (typeof user.googleSub !== 'string' || !user.googleSub) return false;
+  if (typeof user.googleEmail !== 'string' || !user.googleEmail) return false;
   return isAdminEmail(user.googleEmail);
 }

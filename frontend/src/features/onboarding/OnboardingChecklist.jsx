@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import { useAuth } from '../../context/AuthContext';
@@ -6,6 +7,7 @@ import { useAsync } from '../../hooks/useAsync';
 import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
+import { onboardingState } from './onboardingState';
 import { ONBOARDING_STEP_ICONS, stepDestination } from './steps';
 import './OnboardingChecklist.css';
 
@@ -19,16 +21,23 @@ export default function OnboardingChecklist() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const state = useAsync(() => api.onboarding.get().catch(() => null), []);
-  const data = state.data;
+  const busy = useRef(false);
+  const data = onboardingState(state.data);
 
-  if (!data || data.total === 0 || data.doneCount >= data.total) return null;
+  if (!data || data.complete) return null;
 
   const setDismissed = async (dismissed) => {
+    if (busy.current) return;
+    busy.current = true;
     try {
       const next = await api.onboarding.dismiss(dismissed);
-      state.setData(next);
+      // A junk answer must not blank or falsely complete the checklist;
+      // keep showing the last good state instead.
+      if (onboardingState(next)) state.setData(next);
     } catch (error) {
       toast.error(errorMessage(error));
+    } finally {
+      busy.current = false;
     }
   };
 
@@ -61,7 +70,7 @@ export default function OnboardingChecklist() {
         </button>
       </div>
       <ul className="onboarding__steps">
-        {data.steps.filter((step) => !step.done).slice(0, 1).map((step) => {
+        {[data.nextStep].map((step) => {
           const keys = `onboarding.${step.id}`;
           const destination = step.done ? null : stepDestination(step.id, { isGuest: Boolean(user?.isGuest) });
           return (

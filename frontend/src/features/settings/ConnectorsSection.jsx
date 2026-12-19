@@ -9,6 +9,7 @@ import { t } from '../../i18n';
 import { api } from '../../services';
 import PlatformLogo from '../armory/PlatformLogo';
 import { SettingsSectionHeader } from './SettingsBlocks';
+import { connectorRows, usableConnectorId, withConnector, withDisconnected } from './connectorRows';
 import { useSettingsAction } from './useSettingsAction';
 import { goToSafeUrl } from '../../utils/url';
 
@@ -22,6 +23,7 @@ export default function ConnectorsSection() {
   const run = useSettingsAction();
   const connectors = useAsync(() => api.connectors.list(), []);
   const [busyId, setBusyId] = useState(null);
+  const busy = useRef(false);
   const [params, setParams] = useSearchParams();
   const confirming = useRef(false);
 
@@ -29,8 +31,8 @@ export default function ConnectorsSection() {
   // this authenticated session can confirm it into this account.
   useEffect(() => {
     const pending = params.get('pending');
-    const connectorId = params.get('connector');
-    if (!pending || !connectorId || confirming.current) return;
+    const connectorId = usableConnectorId(params.get('connector'));
+    if (!pending || pending.length > 512 || !connectorId || confirming.current) return;
     confirming.current = true;
     (async () => {
       try {
@@ -47,21 +49,33 @@ export default function ConnectorsSection() {
   }, [params]);
 
   const connect = async (connector) => {
+    if (!connector.canAct || busy.current) return;
     if (connector.kind === 'armory') return navigate(ROUTES.armory);
+    busy.current = true;
     setBusyId(connector.id);
-    await run(async () => {
-      const result = await api.connectors.connect(connector.id, { redirectUri: `${window.location.origin}${ROUTES.settingsSection('connectors')}` });
-      if (result?.authUrl) goToSafeUrl(result.authUrl);
-      else if (result) connectors.setData((list) => list.map((item) => (item.id === result.id ? result : item)));
-    });
-    setBusyId(null);
+    try {
+      await run(async () => {
+        const result = await api.connectors.connect(connector.id, { redirectUri: `${window.location.origin}${ROUTES.settingsSection('connectors')}` });
+        if (result?.authUrl) goToSafeUrl(result.authUrl);
+        else if (result) connectors.setData((list) => withConnector(list, result));
+      });
+    } finally {
+      busy.current = false;
+      setBusyId(null);
+    }
   };
 
   const disconnect = async (connector) => {
+    if (!connector.canAct || busy.current) return;
+    busy.current = true;
     setBusyId(connector.id);
-    const ok = await run(() => api.connectors.disconnect(connector.id), t('connectors.disconnected', { name: connector.name }));
-    if (ok) connectors.setData((list) => list.map((item) => (item.id === connector.id ? { ...item, status: 'disconnected', account: null } : item)));
-    setBusyId(null);
+    try {
+      const ok = await run(() => api.connectors.disconnect(connector.id), t('connectors.disconnected', { name: connector.name }));
+      if (ok) connectors.setData((list) => withDisconnected(list, connector.id));
+    } finally {
+      busy.current = false;
+      setBusyId(null);
+    }
   };
 
   return (
@@ -73,8 +87,8 @@ export default function ConnectorsSection() {
         <ErrorState error={connectors.error} onRetry={connectors.reload} />
       ) : (
         <div className="grid connector-grid" style={{ '--grid-min': '240px' }}>
-          {connectors.data.map((connector) => (
-            <ConnectorCard key={connector.id} connector={connector} isBusy={busyId === connector.id} onConnect={connect} onDisconnect={disconnect} />
+          {connectorRows(connectors.data).map((connector) => (
+            <ConnectorCard key={connector.key} connector={connector} isBusy={busyId === connector.id} onConnect={connect} onDisconnect={disconnect} />
           ))}
         </div>
       )}
@@ -97,7 +111,7 @@ function ConnectorCard({ connector, isBusy, onConnect, onDisconnect }) {
         {isSoon ? <span className="tag">{t('armory.comingSoon')}</span> : isConnected && <span className="tag tag--accent">{t('connectors.connected')}</span>}
       </div>
       <p className="connector-card__body">{connector.description}</p>
-      {!isSoon && (
+      {connector.canAct && (
         <div className="connector-card__actions">
           {isConnected && connector.account && <span className="connector-card__account">{connector.account}</span>}
           {isConnected ? (

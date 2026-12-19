@@ -84,7 +84,8 @@
   color: var(--success);
 }
 
-.bell__icon--hunt_failed {
+.bell__icon--hunt_failed,
+.bell__icon--report_failed {
   color: var(--danger);
 }
 

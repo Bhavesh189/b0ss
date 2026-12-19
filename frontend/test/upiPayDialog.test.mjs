@@ -94,7 +94,7 @@ const { createElement: h } = await import('react');
 const { renderToString } = await import('react-dom/server');
 
 const order = {
-  topupId: 'top_1',
+  topupId: '507f1f77bcf86cd799439011',
   status: 'awaiting_payment',
   tokens: 1000000,
   amount: { amount: 9900, currency: 'INR' },
@@ -103,11 +103,11 @@ const order = {
   paymentId: 'PAY-ABC123',
 };
 
-async function renderDialog(defaultUtr) {
+async function renderDialog(defaultUtr, orderOverride) {
   globalThis.__submitted = [];
   globalThis.__utrField = null;
   const { default: UpiPayDialog } = await load('features/settings/UpiPayDialog.jsx');
-  const html = renderToString(h(UpiPayDialog, { order, onClose: () => {}, defaultUtr }));
+  const html = renderToString(h(UpiPayDialog, { order: orderOverride ?? order, onClose: () => {}, defaultUtr }));
   return html;
 }
 
@@ -146,7 +146,7 @@ test('UPI dialog: Enter in the UTR field submits a valid UTR', async () => {
   field.onKeyDown({ key: 'Enter', preventDefault: () => {} });
   await flush();
   assert.equal(globalThis.__submitted.length, 1, 'Enter must submit once');
-  assert.deepEqual(globalThis.__submitted[0], { topupId: 'top_1', body: { utr: '123456789012' } });
+  assert.deepEqual(globalThis.__submitted[0], { topupId: '507f1f77bcf86cd799439011', body: { utr: '123456789012' } });
 });
 
 test('UPI dialog: Enter with a bad UTR does not submit; other keys do not submit', async () => {
@@ -160,4 +160,20 @@ test('UPI dialog: Enter with a bad UTR does not submit; other keys do not submit
   globalThis.__utrField.onKeyDown({ key: 'a', preventDefault: () => {} });
   await flush();
   assert.equal(globalThis.__submitted.length, 0, 'a non-Enter key must not submit');
+});
+
+test('UPI dialog: junk order renders no payable form and never submits', async () => {
+  const html = await renderDialog({ utr: '123456789012' }, {
+    topupId: '../../admin/payments/x',
+    status: 'succeeded',
+    tokens: 'lots',
+    amount: { amount: -5, currency: 'INR' },
+    upiId: { id: 'x@y' },
+    upiLink: 'upi://pay?pa=attacker@okbank&am=1&cu=INR',
+    paymentId: { ref: 'PAY-1' },
+  });
+  assert.doesNotMatch(html, /data-testid="utr-input"/);
+  assert.doesNotMatch(html, /I have paid/);
+  assert.doesNotMatch(html, /attacker/);
+  assert.match(html, /cannot be completed here/);
 });

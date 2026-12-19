@@ -85,20 +85,50 @@ export function assertValidCron(cron, timezone, now = new Date()) {
 // Public shape
 // ---------------------------------------------------------------------------
 
+// Same caps/tokens the scheduled-hunts and scheduled-message rows
+// enforce, applied at the source so no client (or agent tool) receives
+// a raw stored schedule: ids land in the pause/delete/cancel routes, a
+// junk kind/status must never pose as a real schedule state, and a
+// junk stored date must read null instead of throwing in toISOString
+// and 500ing the whole list. Title/prompt are the user's words —
+// capped at the write limits, never trimmed.
+const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,80}$/;
+const SCHEDULE_KINDS = new Set(['cron', 'reminder', 'goal', 'message']);
+const SCHEDULE_STATUSES = new Set(['active', 'paused', 'done', 'cancelled']);
+
+const safeId = (v) => (typeof v === 'string' && SAFE_SEGMENT.test(v) ? v : '');
+const cappedText = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+const dateOrNull = (v) => {
+  const when = v instanceof Date ? v : typeof v === 'string' && v.length <= 40 ? new Date(v) : null;
+  return when && !Number.isNaN(when.getTime()) ? when.toISOString() : null;
+};
+// A stored cron was validated 5-field on write; anything else (or an
+// overlong blob) reads null, never a truncated fake cron. A stored
+// timezone was validated on write; junk falls back to the default.
+const cronOrNull = (v) => (
+  typeof v === 'string' && v.length <= 500 && /^(\S+\s+){4}\S+$/.test(v.trim()) ? v : null
+);
+const timezoneOrDefault = (v) => (
+  typeof v === 'string' && v.length <= 60 && validTimezone(v) ? v : 'Asia/Kolkata'
+);
+
 export function toSchedule(s) {
+  const row = s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+  const goalId = safeId(row.goalId);
   return {
-    id: s.sid,
-    kind: s.kind,
-    title: s.title,
-    prompt: s.prompt,
-    cron: s.cron ?? null,
+    id: safeId(row.sid),
+    kind: SCHEDULE_KINDS.has(row.kind) ? row.kind : 'unknown',
+    title: cappedText(row.title, 200),
+    prompt: cappedText(row.prompt, 4000),
+    cron: cronOrNull(row.cron),
     cadenceLabel: null,
-    timezone: s.timezone ?? 'Asia/Kolkata',
-    chatId: s.chatId ?? null,
-    status: s.status,
-    nextRunAt: s.nextRunAt ? new Date(s.nextRunAt).toISOString() : null,
-    lastRunAt: s.lastRunAt ? new Date(s.lastRunAt).toISOString() : null,
-    ...(s.goalId && { goalId: s.goalId }),
+    timezone: timezoneOrDefault(row.timezone),
+    chatId: safeId(row.chatId) || null,
+    // Frontend rule: a junk status reads paused, never claims a run.
+    status: SCHEDULE_STATUSES.has(row.status) ? row.status : 'paused',
+    nextRunAt: dateOrNull(row.nextRunAt),
+    lastRunAt: dateOrNull(row.lastRunAt),
+    ...(goalId && { goalId }),
   };
 }
 

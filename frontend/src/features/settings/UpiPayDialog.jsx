@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import qrcode from 'qrcode-generator';
 import Button from '../../components/Button';
 import Modal from '../../components/Modal';
@@ -8,7 +8,7 @@ import { t } from '../../i18n';
 import { api } from '../../services';
 import { errorMessage } from '../../utils/errors';
 import { formatMoney, formatTokens } from '../../utils/tokens';
-import { safeUpiUrl } from '../../utils/url';
+import { cleanUtr, upiOrderView } from './upiOrderState';
 
 /*
   Pay by UPI (India). No payment gateway:
@@ -44,36 +44,43 @@ const isPhone = () => typeof navigator !== 'undefined' && /Android|iPhone|iPad|i
 
 export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr = '' }) {
   const toast = useToast();
-  const [utr, setUtr] = useState(defaultUtr);
+  // The order is server data: only render-safe fields reach React,
+  // the QR link must match the shown payee/amount, and only a real
+  // awaiting_payment order can be paid or submitted (upiOrderState).
+  const view = upiOrderView(order);
+  const [utr, setUtr] = useState(() => cleanUtr(defaultUtr));
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState(order?.status === 'pending_review');
-  const clean = utr.replace(/\s+/g, '');
-  // Only a well-formed upi://pay intent reaches the QR / app link; a
-  // tampered order falls back to the plain UPI ID shown below.
-  const upiLink = safeUpiUrl(order?.upiLink);
+  const [done, setDone] = useState(Boolean(view?.submitted));
+  const submitting = useRef(false);
+  const clean = cleanUtr(utr);
+  const upiLink = view?.upiLink ?? null;
 
   const submit = async () => {
+    if (submitting.current || !view?.canSubmit) return;
     if (!/^\d{12}$/.test(clean)) {
       setError(t('wallet.upi.utrInvalid'));
       return;
     }
+    submitting.current = true;
     setBusy(true);
     setError(null);
     try {
-      await api.wallet.submitPayment(order.topupId, { utr: clean });
+      await api.wallet.submitPayment(view.topupId, { utr: clean });
       setDone(true);
       onSubmitted?.();
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
 
   const copyId = async () => {
+    if (!view?.upiId) return;
     try {
-      await navigator.clipboard.writeText(order.upiId);
+      await navigator.clipboard.writeText(view.upiId);
       toast.show(t('wallet.upi.copied'));
     } catch {
       /* clipboard blocked: the ID is visible anyway */
@@ -90,14 +97,14 @@ export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr =
     }
   };
 
-  if (!order) return null;
+  if (!view) return null;
   return (
     <Modal
       isOpen
       onClose={onClose}
       title={done ? t('wallet.upi.doneTitle') : t('wallet.upi.title')}
       footer={
-        done ? (
+        done || !view.payable ? (
           <Button variant="primary" onClick={onClose}>
             {t('wallet.upi.close')}
           </Button>
@@ -106,7 +113,7 @@ export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr =
             <Button variant="secondary" onClick={onClose}>
               {t('wallet.upi.later')}
             </Button>
-            <Button variant="primary" onClick={submit} isLoading={busy}>
+            <Button variant="primary" onClick={submit} isLoading={busy} disabled={!view.canSubmit}>
               {t('wallet.upi.submit')}
             </Button>
           </>
@@ -116,13 +123,18 @@ export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr =
       {done ? (
         <div className="upi-pay upi-pay--done">
           <p className="upi-pay__thanks">{t('wallet.upi.thanks')}</p>
-          <p className="upi-pay__muted">{t('wallet.upi.ref', { ref: order.paymentId || order.orderRef })}</p>
+          {view.ref && <p className="upi-pay__muted">{t('wallet.upi.ref', { ref: view.ref })}</p>}
+        </div>
+      ) : !view.payable ? (
+        <div className="upi-pay">
+          <p className="upi-pay__muted">{t('wallet.upi.notPayable')}</p>
+          {view.ref && <p className="upi-pay__muted">{t('wallet.upi.ref', { ref: view.ref })}</p>}
         </div>
       ) : (
         <div className="upi-pay">
           <div className="upi-pay__summary">
-            <span className="upi-pay__amount">{formatMoney(order.amount)}</span>
-            <span className="upi-pay__muted">{t('wallet.upi.forTokens', { tokens: formatTokens(order.tokens) })}</span>
+            <span className="upi-pay__amount">{formatMoney(view.amount)}</span>
+            <span className="upi-pay__muted">{t('wallet.upi.forTokens', { tokens: formatTokens(view.tokens) })}</span>
           </div>
           <ol className="upi-pay__steps">
             <li>{t('wallet.upi.step1')}</li>
@@ -139,22 +151,26 @@ export default function UpiPayDialog({ order, onClose, onSubmitted, defaultUtr =
             </a>
           )}
           <dl className="upi-pay__facts">
-            <div>
-              <dt>{t('wallet.upi.upiId')}</dt>
-              <dd>
-                <code>{order.upiId}</code>
-                <button type="button" className="upi-pay__copy" onClick={copyId}>
-                  {t('wallet.upi.copy')}
-                </button>
-              </dd>
-            </div>
-            <div>
-              <dt>{t('wallet.upi.reference')}</dt>
-              <dd>
-                <code>{order.paymentId || order.orderRef}</code>
-              </dd>
-              <dd className="upi-pay__muted">{t('wallet.upi.referenceHint')}</dd>
-            </div>
+            {view.upiId && (
+              <div>
+                <dt>{t('wallet.upi.upiId')}</dt>
+                <dd>
+                  <code>{view.upiId}</code>
+                  <button type="button" className="upi-pay__copy" onClick={copyId}>
+                    {t('wallet.upi.copy')}
+                  </button>
+                </dd>
+              </div>
+            )}
+            {view.ref && (
+              <div>
+                <dt>{t('wallet.upi.reference')}</dt>
+                <dd>
+                  <code>{view.ref}</code>
+                </dd>
+                <dd className="upi-pay__muted">{t('wallet.upi.referenceHint')}</dd>
+              </div>
+            )}
           </dl>
           <TextField
             label={t('wallet.upi.utrLabel')}

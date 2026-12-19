@@ -14,6 +14,7 @@ import { detectRegion } from '../../utils/region';
 import UpiPayDialog from '../settings/UpiPayDialog';
 import { announceUsageChanged } from '../usage/useTokenUsage';
 import { regionAllowed, walletView } from '../wallet/walletRows';
+import { createTopupOnce } from '../wallet/topupOrder';
 import { noticeView } from './rechargeNotice';
 import './RechargeCard.css';
 
@@ -175,7 +176,9 @@ function InlinePacks() {
   const buy = async (pack) => {
     setBusyId(pack.id);
     try {
-      setOrder(await api.wallet.createTopup({ packId: pack.id, region }));
+      // Shared flight: a second card's tap mints no duplicate order.
+      const created = await createTopupOnce((args) => api.wallet.createTopup(args), { packId: pack.id, region });
+      if (created) setOrder(created);
     } catch (failure) {
       toast.error(errorMessage(failure));
     } finally {

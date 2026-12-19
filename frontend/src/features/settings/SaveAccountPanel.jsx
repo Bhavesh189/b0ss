@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import Button from '../../components/Button';
 import { TextField } from '../../components/Field';
+import PasswordField from '../../components/auth/PasswordField';
+import { accountErrors, MIN_PASSWORD } from '../../components/auth/accountFields';
 import GoogleButton, { isGoogleSignInAvailable } from '../../components/auth/GoogleButton';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
 import { SettingsGroup } from './SettingsBlocks';
-
-const MIN_PASSWORD = 10;
 
 /*
   Shown instead of the normal Account panel while signed in as a guest.
@@ -23,6 +23,7 @@ export default function SaveAccountPanel() {
   const [isSaving, setIsSaving] = useState(false);
 
   const finish = async (action) => {
+    if (isSaving) return;
     setIsSaving(true);
     setError(null);
     try {
@@ -35,23 +36,36 @@ export default function SaveAccountPanel() {
     }
   };
 
-  const submit = () => {
-    if (form.password.length < MIN_PASSWORD) return setError(t('auth.passwordRule', { min: MIN_PASSWORD }));
+  const submit = (event) => {
+    event.preventDefault();
+    const fields = event.currentTarget.elements;
+    const invalid = accountErrors(form, {
+      signup: true, requireName: false, emailMismatch: fields.namedItem('email').validity.typeMismatch,
+    });
+    const first = Object.keys(invalid)[0];
+    if (first) {
+      fields.namedItem(first).focus({ preventScroll: true });
+      return setError(t(invalid[first], { min: MIN_PASSWORD }));
+    }
     return finish(() => saveGuest({ name: form.name.trim() || undefined, email: form.email.trim(), password: form.password }));
   };
 
-  const setField = (key) => (value) => setForm((current) => ({ ...current, [key]: value }));
+  const setField = (key) => (value) => {
+    setError(null);
+    setForm((current) => ({ ...current, [key]: value }));
+  };
 
   return (
     <SettingsGroup title={t('guest.title')} description={t('guest.body')}>
-      <div className="save-account">
+      <form className="save-account" onSubmit={submit} noValidate aria-busy={isSaving}>
         <div className="settings-grid-2">
-          <TextField label={t('auth.name')} autoComplete="name" value={form.name} onChange={setField('name')} />
-          <TextField label={t('auth.email')} type="email" autoComplete="email" value={form.email} onChange={setField('email')} required />
+          <TextField label={t('auth.name')} disabled={isSaving} autoComplete="name" value={form.name} onChange={setField('name')} />
+          <TextField name="email" disabled={isSaving} label={t('auth.email')} type="email" autoComplete="email" value={form.email} onChange={setField('email')} required />
         </div>
-        <TextField
+        <PasswordField
           label={t('auth.password')}
-          type="password"
+          name="password"
+          disabled={isSaving}
           autoComplete="new-password"
           value={form.password}
           onChange={setField('password')}
@@ -64,12 +78,12 @@ export default function SaveAccountPanel() {
           </p>
         )}
         <div className="settings-actions">
-          <Button variant="primary" onClick={submit} isLoading={isSaving} disabled={!form.email || !form.password}>
+          <Button variant="primary" type="submit" isLoading={isSaving}>
             {t('guest.save')}
           </Button>
         </div>
         <GoogleSave onCredential={(credential) => finish(() => saveGuestWithGoogle(credential))} disabled={isSaving} />
-      </div>
+      </form>
     </SettingsGroup>
   );
 }
