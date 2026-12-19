@@ -1,39 +1,55 @@
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import { LEGAL_PAGES, ROUTES } from '../../config/app';
-import { CONTACT_EMAIL } from '../../content/legal';
+import { CONTACT_EMAIL, LEGAL_CONTENT } from '../../content/legal';
 import { t } from '../../i18n';
-import { SettingsGroup, SettingsSectionHeader } from './SettingsBlocks';
+import { policyAnchor, policyResults } from './policySearch';
+import { SettingsSectionHeader } from './SettingsBlocks';
+import './LegalSection.css';
+
+const icons = { privacy: 'lock', terms: 'file', supplemental: 'readme', 'acceptable-use': 'legal' };
 
 export default function LegalSection() {
+  const [term, setTerm] = useState('');
+  const pages = LEGAL_PAGES.map((page) => ({ page, title: t('legal.short.' + page), sections: LEGAL_CONTENT[page] }));
+  const results = term.trim() ? policyResults(pages, term) : null;
+
   return (
-    <>
+    <section className="policy-hub">
       <SettingsSectionHeader title={t('settings.sections.legal')} description={t('settings.descriptions.legal')} />
-      <div className="ai-notice">
-        <Icon name="alert" size={18} />
-        <p>{t('legal.aiNotice')}</p>
-      </div>
-      <div className="ai-notice">
-        <Icon name="lock" size={18} />
-        <p>{t('legal.scopeNotice')}</p>
-      </div>
-      <SettingsGroup>
-        <ul className="link-list">
-          {LEGAL_PAGES.map((page) => (
-            <li key={page}>
-              <Link to={ROUTES.legal(page)} className="link-list__item">
-                <Icon name="legal" size={16} />
-                <span>{t(`legal.pages.${page}.title`)}</span>
-                <Icon name="chevronRight" size={16} />
-              </Link>
-            </li>
+      <label className="policy-hub__search">
+        <Icon name="search" size={18} />
+        <input type="search" aria-label={t('legal.search')} placeholder={t('legal.search')} value={term}
+          autoComplete="off" maxLength={100} onChange={(event) => setTerm(event.target.value)} />
+      </label>
+      {results ? (
+        <div>
+          <p className="policy-hub__count" role="status">{t('help.matches', { count: results.length })}</p>
+          {results.map(({ page, title, heading }) => (
+            <Link className="policy-hub__result" key={page + heading} to={ROUTES.legal(page) + '#' + policyAnchor(heading)}>
+              <span><small>{title}</small>{heading}</span>
+              <Icon name="chevronRight" size={17} />
+            </Link>
           ))}
-        </ul>
-      </SettingsGroup>
-      <p className="settings-text">
-        {t('legal.contact')}{' '}
-        <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
-      </p>
-    </>
+          {!results.length && <button type="button" className="policy-hub__clear" onClick={() => setTerm('')}>{t('help.clear')}</button>}
+        </div>
+      ) : (
+        <div className="policy-hub__pages">
+          {pages.map(({ page, sections }) => (
+            <Link className="policy-hub__link" key={page} to={ROUTES.legal(page)}>
+              <span className="policy-hub__icon"><Icon name={icons[page]} size={22} /></span>
+              <span>{t(`legal.pages.${page}.title`)}<small>{t('legal.sectionCount', { count: sections.length })}</small></span>
+              <Icon name="chevronRight" size={17} />
+            </Link>
+          ))}
+        </div>
+      )}
+      <aside className="policy-hub__notices">
+        <p><Icon name="alert" size={17}/>{t('legal.aiNotice')}</p>
+        <p><Icon name="lock" size={17}/>{t('legal.scopeNotice')}</p>
+      </aside>
+      <p className="settings-text">{t('legal.contact')} <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a></p>
+    </section>
   );
 }

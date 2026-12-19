@@ -30,3 +30,10 @@ export function applyStatus(state, saved) {
   }
   return { ...state, items, counts };
 }
+
+export function matchesMessage(item, query) {
+  const text = query.trim().toLowerCase();
+  if (!text) return true;
+  return [item.user?.name, item.user?.email, item.title, item.message, item.id]
+    .some((value) => value?.toLowerCase().includes(text));
+}

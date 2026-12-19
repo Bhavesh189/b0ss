@@ -5,7 +5,6 @@ import { TextField } from '../../components/Field';
 import Icon from '../../components/Icon';
 import { useAuth } from '../../context/AuthContext';
 import { t } from '../../i18n';
-import { SettingsGroup } from './SettingsBlocks';
 import { PHOTO_LIMIT, profileChanges, profileFields } from './profileForm';
 import { useSettingsAction } from './useSettingsAction';
 import './AccountPanel.css';
@@ -53,11 +52,19 @@ export default function AccountPanel({ isGuest }) {
   };
 
   return (
-    <SettingsGroup title={t('settings.account')} description={isGuest ? t('settings.accountGuest') : t('settings.accountHint')}>
+    <section className="profile-card">
+      <header className="profile-card__head">
+        <h3>{t('settings.account')}</h3>
+        <p>{isGuest ? t('settings.accountGuest') : t('settings.accountHint')}</p>
+      </header>
       <form className="profile-form" onSubmit={save}>
         <div className="profile-form__identity">
-          <Avatar name={form.name || t('account.guest')} src={user?.avatarUrl} size={60} />
-          <div>
+          <Avatar name={user?.name || t('account.guest')} src={user?.avatarUrl} size={64} />
+          <div className="profile-form__who">
+            <strong>{user?.name || t('account.guest')}</strong>
+            {user?.email && <span>{user.email}</span>}
+          </div>
+          <div className="profile-form__upload">
             <Button size="sm" icon={<Icon name="upload" size={15} />} onClick={() => fileInput.current?.click()}
               isLoading={busy === 'photo'} disabled={locked}>
               {t('settings.changePhoto')}
@@ -81,6 +88,7 @@ export default function AccountPanel({ isGuest }) {
         )}
         {!isGuest && (
           <div className="settings-actions">
+            <small role="status">{edited ? t('settings.unsavedChanges') : null}</small>
             {edited && <Button variant="ghost" disabled={locked} onClick={() => setForm(profileFields(user))}>{t('settings.discardChanges')}</Button>}
             <Button type="submit" variant="primary" isLoading={busy === 'save'} disabled={!canSave}>
               {t('common.save')}
@@ -88,6 +96,6 @@ export default function AccountPanel({ isGuest }) {
           </div>
         )}
       </form>
-    </SettingsGroup>
+    </section>
   );
 }

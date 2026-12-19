@@ -15,7 +15,7 @@ import { ErrorLine } from './AdminAnalytics';
 import './AdminInbox.css';
 import Icon from '../../components/Icon';
 import Spinner from '../../components/Spinner';
-import { applyStatus, inboxKey, appendPage } from './inboxState';
+import { applyStatus, inboxKey, appendPage, matchesMessage } from './inboxState';
 
 const TYPES = [
   { id: 'all', label: 'All' },
@@ -38,7 +38,13 @@ export function InboxTab() {
   const [state, setState] = useState(emptyInbox);
   const [openId, setOpenId] = useState(null);
   const [saving, setSaving] = useState(null);
+  const [search, setSearch] = useState('');
   const requestId = useRef(0);
+  const searchInput = useRef(null);
+  const clearSearch = () => {
+    setSearch('');
+    searchInput.current.focus();
+  };
   const busy = state.loading || Boolean(saving);
 
   const load = useCallback(async (cursor) => {
@@ -85,10 +91,23 @@ export function InboxTab() {
 
   // Keep an auto-read row visible under Open while its details are expanded.
   const visible = state.items.filter((item) =>
-    status === 'all' || item.status === status || inboxKey(item) === openId);
+    (status === 'all' || item.status === status || inboxKey(item) === openId)
+      && matchesMessage(item, search));
+  const filtering = Boolean(search.trim());
 
   return (
     <section className="admin-card inbox" aria-label="Inbox">
+      <header className="inbox__heading">
+        <h2>Support inbox</h2>
+        <div className="inbox__search" role="search">
+          <Icon name="search" size={17} />
+          <input ref={searchInput} type="search" autoComplete="off" maxLength={120} value={search}
+            aria-label="Search loaded messages" placeholder="Search loaded messages"
+            onKeyDown={(event) => { if (event.key === 'Escape') clearSearch(); }}
+            onChange={(event) => setSearch(event.target.value)} />
+          {search && <button type="button" onClick={clearSearch} aria-label="Clear search"><Icon name="close" size={16} /></button>}
+        </div>
+      </header>
       <div className="inbox__filters">
         <div className="inbox__statuses" role="group" aria-label="Status">
           {STATUSES.map((s) => (
@@ -109,11 +128,14 @@ export function InboxTab() {
         </div>
       </div>
 
-      {state.error && <div role="alert"><ErrorLine error={state.error} /></div>}
+      {state.error && <div role="alert"><ErrorLine error={state.error} />
+        {!state.items.length && <Button variant="secondary" onClick={() => load(null)}>Try again</Button>}
+      </div>}
       {!state.loading && visible.length === 0 && !state.error && (
         <div role="status" className="inbox__empty">
           <Icon name="inbox" size={24} />
-          {state.nextCursor ? 'No more matches on this page.' : 'No messages match these filters.'}
+          <strong>{filtering ? 'No matches in loaded messages' : status === 'open' ? 'No open messages' : 'No messages in this view'}</strong>
+          {filtering && <Button size="sm" variant="secondary" onClick={clearSearch}>Clear search</Button>}
         </div>
       )}
 
@@ -121,14 +143,16 @@ export function InboxTab() {
         {visible.map((item) => (
           <li key={inboxKey(item)} className={`inbox-item inbox-item--${item.status}`}>
             <button type="button" className="inbox-item__head" aria-disabled={busy} onClick={() => toggle(item)} aria-expanded={openId === inboxKey(item)}>
-              <Avatar name={item.user?.name || '?'} src={item.user?.avatarUrl} size={32} />
+              <Avatar name={item.user?.name || '?'} src={item.user?.avatarUrl} size={38} />
               <span className="inbox-item__main">
                 <span className="inbox-item__top">
-                  <span className={`inbox-tag inbox-tag--${item.type}`}>{item.type === 'issue' ? 'Issue' : item.type === 'abuse' ? 'Restore request' : 'Feedback'}</span>
                   <span className="inbox-item__who">{item.user?.name || 'Deleted account'}</span>
+                  <span className={`inbox-tag inbox-tag--${item.type}`}>{item.type === 'issue' ? 'Issue' : item.type === 'abuse' ? 'Restore request' : 'Feedback'}</span>
                   <span className="inbox-item__when">{formatRelativeDate(item.createdAt)}</span>
                 </span>
-                <span className="inbox-item__title">{item.title || item.message}</span>
+                {(item.title || openId !== inboxKey(item)) && (
+                  <span className="inbox-item__title">{item.title || item.message}</span>
+                )}
               </span>
               {saving === inboxKey(item) ? <Spinner size={15} label="Saving" /> : (
                 <span className={`inbox-state inbox-state--${item.status}`}>{item.status}</span>
@@ -146,16 +170,22 @@ export function InboxTab() {
                     Unblock or remove the account from Admin → Users. Resolving this request does not unblock it.
                   </p>
                 )}
-                {item.rating != null && <p className="inbox-item__meta">Rating: {item.rating} / 5</p>}
+                {item.rating != null && (
+                  <div className="inbox-stars" role="img" aria-label={`Rating ${item.rating} out of 5`}>
+                    {[1, 2, 3, 4, 5].map((n) => <Icon key={n} name="star" size={15} className={item.rating >= n ? 'is-rated' : ''} />)}
+                  </div>
+                )}
                 {item.diagnostics && (
-                  <dl className="inbox-item__diag">
+                  <details className="inbox-details"><summary>Diagnostics</summary>
+                    <dl className="inbox-item__diag">
                     {Object.entries(item.diagnostics).map(([key, value]) => (
                       <div key={key}>
                         <dt>{key}</dt>
                         <dd>{String(value)}</dd>
                       </div>
                     ))}
-                  </dl>
+                    </dl>
+                  </details>
                 )}
                 <div className="inbox-item__actions">
                   {item.status !== 'resolved' ? (
