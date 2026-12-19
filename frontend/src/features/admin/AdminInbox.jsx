@@ -47,6 +47,8 @@ function SupportInbox() {
   const [saving, setSaving] = useState(null);
   const [search, setSearch] = useState('');
   const requestId = useRef(0);
+  const title = useRef(null);
+  const list = useRef(null);
   const searchInput = useRef(null);
   const clearSearch = () => {
     setSearch('');
@@ -80,6 +82,17 @@ function SupportInbox() {
     return () => { requestId.current += 1; };
   }, [load]);
 
+  const closeFilteredRow = () => {
+    const current = list.current?.querySelector('[aria-expanded="true"]')?.closest('li');
+    // A disabled save button can return focus to body. Leave it alone if the
+    // reader has moved elsewhere while waiting for the server.
+    if (current && (document.activeElement === document.body || current.contains(document.activeElement))) {
+      const neighbour = current.nextElementSibling ?? current.previousElementSibling;
+      (neighbour?.querySelector('.inbox-item__head') ?? title.current)?.focus();
+    }
+    setOpenId(null);
+  };
+
   const setItemStatus = async (item, next, keepOpen = false) => {
     if (busy) return;
     setSaving(inboxKey(item));
@@ -87,7 +100,7 @@ function SupportInbox() {
     try {
       const saved = await api.adminInbox.update(item.type, item.id, { status: next });
       setState((s) => applyStatus(s, saved));
-      if (!keepOpen && status !== 'all' && saved.status !== status) setOpenId(null);
+      if (!keepOpen && status !== 'all' && saved.status !== status) closeFilteredRow();
     } catch (error) {
       if (accessDenied(error)) {
         setOpenId(null);
@@ -104,6 +117,10 @@ function SupportInbox() {
     if (busy) return;
     const key = inboxKey(item);
     const opening = openId !== key;
+    if (!opening && status !== 'all' && item.status !== status) {
+      closeFilteredRow();
+      return;
+    }
     setOpenId(opening ? key : null);
     if (opening && item.status === 'open') setItemStatus(item, 'read', true);
   };
@@ -117,7 +134,7 @@ function SupportInbox() {
   return (
     <section className="admin-card inbox" aria-label="Inbox">
       <header className="inbox__heading">
-        <h2>Support inbox</h2>
+        <h2 ref={title} tabIndex={-1}>Support inbox</h2>
         <div className="inbox__search" role="search">
           <Icon name="search" size={17} />
           <input ref={searchInput} type="search" autoComplete="off" maxLength={120} value={search}
@@ -164,7 +181,7 @@ function SupportInbox() {
         </div>
       )}
 
-      <ul className="inbox__list" aria-busy={busy}>
+      <ul ref={list} className="inbox__list" aria-busy={busy}>
         {visible.map((item) => (
           <li key={inboxKey(item)} className={`inbox-item inbox-item--${item.status}`}>
             <button type="button" className="inbox-item__head" aria-disabled={busy} onClick={() => toggle(item)} aria-expanded={openId === inboxKey(item)}>

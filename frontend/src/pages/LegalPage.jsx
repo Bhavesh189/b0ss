@@ -24,6 +24,7 @@ function Policy({ page }) {
   const navigate = useNavigate();
   const { hash, key } = useLocation();
   const article = useRef(null);
+  const index = useRef(null);
   const [active, setActive] = useState(0);
   const progress = useRef(null);
 
@@ -37,6 +38,22 @@ function Policy({ page }) {
       document.getElementById('root').scrollTop = 0;
     }
   }, [hash, key]);
+
+  // Keep the current link visible in short windows without scrolling the article.
+  useLayoutEffect(() => {
+    const list = index.current;
+    const reveal = () => {
+      const link = list.querySelector('[aria-current="location"]');
+      if (!link?.offsetHeight || list.scrollHeight <= list.clientHeight) return;
+      const top = link.offsetTop;
+      const bottom = top + link.offsetHeight;
+      if (top < list.scrollTop) list.scrollTop = top;
+      else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+    };
+    reveal();
+    window.addEventListener('resize', reveal);
+    return () => window.removeEventListener('resize', reveal);
+  }, [active]);
 
   useLayoutEffect(() => {
     const root = document.getElementById('root');
@@ -86,7 +103,7 @@ function Policy({ page }) {
             <button type="button" onClick={() => window.print()}><Icon name="download" size={15} />{t('legal.print')}</button>
           </div>
         </header>
-        <nav className="legal__index" aria-label={t('legal.onThisPage')}>
+        <nav ref={index} className="legal__index" aria-label={t('legal.onThisPage')}>
           <div className="legal__label">{t('legal.onThisPage')}</div>
           {sections.map(({ heading }, i) => (
             <Link key={heading} to={{ hash: '#' + sectionId(heading) }} replace

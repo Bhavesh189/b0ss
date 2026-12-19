@@ -18,6 +18,21 @@ test('help search handles natural phrasing, aliases, empty terms and no matches'
   assert.deepEqual(filterArticles(topics, 'unknown'), []);
 });
 
+test('help search keeps Hindi words intact and understands common mixed-language questions', () => {
+  const payment = { topic: 'payment', question: 'Payment', answer: 'UPI' };
+  const report = { topic: 'report', question: 'Report', answer: 'Support' };
+  const entries = [...topics, payment, report];
+  for (const query of ['प्रोफ़ाइल फ़ोटो कैसे बदलें?', 'photo kaise badlu', 'मेरी फोटो']) {
+    assert.deepEqual(filterArticles(entries, query), [topics[0]]);
+  }
+  for (const query of ['पेमेंट नहीं आया', 'payment nahi aaya', 'my payment is stuck']) {
+    assert.deepEqual(filterArticles(entries, query), [payment]);
+  }
+  assert.deepEqual(filterArticles(entries, 'report problem'), [report]);
+  assert.deepEqual(filterArticles(entries, 'ईमेल कैसे बदलें'), [topics[1]]);
+  assert.deepEqual(filterArticles(entries, 'कैसे'), []);
+});
+
 test('each policy heading has a non-empty, unique deep link within its page', () => {
   for (const sections of Object.values(LEGAL_CONTENT)) {
     const anchors = sections.map(({ heading }) => policyAnchor(heading));

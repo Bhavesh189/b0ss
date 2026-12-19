@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import Button from '../../components/Button';
 import { TextField } from '../../components/Field';
 import Icon from '../../components/Icon';
@@ -125,7 +125,17 @@ function HelpHome({ select, hidden, returning }) {
             </h4>
             <div className="care-answer" id={'help-answer-' + topic} hidden={open !== topic}>
               <p>{answer}</p>
-              {topic === 'privacy' && <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>}
+              {(topic === 'picture' || topic === 'email') && (
+                <Link to={ROUTES.settingsSection('general')}>
+                  {t('help.openAccount')} <Icon name="arrowRight" size={16} />
+                </Link>
+              )}
+              {topic === 'report' && (
+                <button type="button" onClick={openForm('issue')}>
+                  {t('help.issueTitle')} <Icon name="arrowRight" size={16} />
+                </button>
+              )}
+              {(topic === 'privacy' || topic === 'payment') && <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>}
             </div>
           </div>
         ))}
@@ -146,16 +156,23 @@ export default function HelpSection() {
 
 function HelpContent() {
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const active = FORMS.includes(params.get('form')) ? params.get('form') : null;
   const prefix = useId();
   const returning = useRef(null);
   const back = useRef(null);
   const previous = useRef(active);
   const select = (id) => {
+    // A form opened here has a Help entry behind it. A direct link might not.
+    if (!id && returning.current) {
+      navigate(-1);
+      return;
+    }
     const next = new URLSearchParams(params);
     if (id) next.set('form', id);
     else next.delete('form');
-    setParams(next, { replace: true });
+    // Back should exit the form, even after switching between its tabs.
+    setParams(next, { replace: Boolean(active) });
   };
 
   useEffect(() => {

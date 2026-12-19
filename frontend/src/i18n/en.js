@@ -991,6 +991,7 @@ const en = {
     tryAnother: 'Try “photo”, “payment” or “email”. You can also report an issue.',
     back: 'Back to help',
     feedbackCard: 'Share feedback',
+    openAccount: 'Open account settings',
     feedbackDetail: 'Tell us what could be better.',
     issueDetail: 'Get help with a problem.',
     privacyCard: 'Privacy & data',
