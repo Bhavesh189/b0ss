@@ -297,38 +297,6 @@
 
 /* ===================== General ===================== */
 
-.account-panel {
-  display: flex;
-  gap: var(--space-6);
-}
-
-.account-panel__photo {
-  display: grid;
-  justify-items: center;
-  align-content: start;
-  gap: var(--space-3);
-}
-
-.account-panel__fields {
-  flex: 1;
-  display: grid;
-  gap: var(--space-4);
-  min-width: 0;
-}
-
-@media (max-width: 560px) {
-  .account-panel {
-    flex-direction: column;
-    gap: var(--space-4);
-  }
-
-  .account-panel__photo {
-    grid-auto-flow: column;
-    justify-content: start;
-    align-items: center;
-  }
-}
-
 .session-list {
   display: grid;
   gap: 2px;
