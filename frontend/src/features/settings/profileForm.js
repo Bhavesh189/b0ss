@@ -1,5 +1,12 @@
 export const PHOTO_LIMIT = 5 * 1024 * 1024;
 
+export function photoErrorKey(file) {
+  if (file.size > PHOTO_LIMIT) return 'settings.photoTooLarge';
+  // Some mobile pickers do not provide a MIME type. Let the API check those files.
+  if (!file.size || (file.type && !file.type.startsWith('image/'))) return 'settings.invalidPhoto';
+  return '';
+}
+
 export function profileFields(user) {
   return { name: user?.name ?? '', email: user?.email ?? '', currentPassword: '' };
 }

@@ -31,10 +31,20 @@ test('policy search matches list entries and body text without modifying the sou
   const pages = [{ page: 'privacy', title: 'Privacy', sections: [
     { heading: 'Retention', body: 'Stored on request', list: ['Profile pictures'] },
   ] }];
-  const match = [{ page: 'privacy', title: 'Privacy', heading: 'Retention' }];
+  const match = [{ page: 'privacy', title: 'Privacy', heading: 'Retention', context: 'Stored on request Profile pictures' }];
   assert.deepEqual(policyResults(pages, 'pictures PRIVACY'), match);
   assert.deepEqual(policyResults(pages, 'stored'), match);
+  assert.equal(policyResults(pages, 'Retention')[0].context, '');
   assert.deepEqual(policyResults(pages, 'other'), []);
+});
+
+test('policy results explain long matches using the original surrounding text', () => {
+  const body = 'Before. '.repeat(50) + 'Exact Phrase' + ' After.'.repeat(60);
+  const pages = [{ page: 'terms', title: 'Terms', sections: [{ heading: 'Details', body }] }];
+  const [hit] = policyResults(pages, 'Terms phrase');
+  assert.match(hit.context, /^….*Exact Phrase.*…$/);
+  assert.ok(hit.context.length <= 182);
+  assert.equal(pages[0].sections[0].body, body);
 });
 
 test('support inbox matches names, references and messages without indexing diagnostics', () => {
@@ -42,4 +52,5 @@ test('support inbox matches names, references and messages without indexing diag
   for (const term of ['REF-7', 'profile', ' riya ', '']) assert.ok(matchesMessage(row, term));
   assert.equal(matchesMessage(row, 'ignored'), false);
   assert.equal(matchesMessage({ ...row, user: null }, 'Riya'), false);
+  assert.equal(matchesMessage({ id: 127 }, '127'), true);
 });

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Icon from '../../components/Icon';
 import { LEGAL_PAGES, ROUTES } from '../../config/app';
@@ -12,27 +12,36 @@ const icons = { privacy: 'lock', terms: 'file', supplemental: 'readme', 'accepta
 
 export default function LegalSection() {
   const [term, setTerm] = useState('');
+  const input = useRef(null);
+  const clear = () => {
+    setTerm('');
+    input.current?.focus();
+  };
   const pages = LEGAL_PAGES.map((page) => ({ page, title: t('legal.short.' + page), sections: LEGAL_CONTENT[page] }));
   const results = term.trim() ? policyResults(pages, term) : null;
 
   return (
     <section className="policy-hub">
       <SettingsSectionHeader title={t('settings.sections.legal')} description={t('settings.descriptions.legal')} />
-      <label className="policy-hub__search">
+      <div role="search" className="policy-hub__search">
         <Icon name="search" size={18} />
-        <input type="search" aria-label={t('legal.search')} placeholder={t('legal.search')} value={term}
+        <input ref={input} type="search" aria-label={t('legal.search')} placeholder={t('legal.search')} value={term}
           autoComplete="off" maxLength={100} onChange={(event) => setTerm(event.target.value)} />
-      </label>
+        {term && <button type="button" onClick={clear} aria-label={t('help.clear')}><Icon name="close" size={17} /></button>}
+      </div>
       {results ? (
         <div>
           <p className="policy-hub__count" role="status">{t('help.matches', { count: results.length })}</p>
-          {results.map(({ page, title, heading }) => (
+          {results.map(({ page, title, heading, context }) => (
             <Link className="policy-hub__result" key={page + heading} to={ROUTES.legal(page) + '#' + policyAnchor(heading)}>
-              <span><small>{title}</small>{heading}</span>
+              <span>
+                <small>{title}</small>{heading}
+                {context && <span className="policy-hub__context">{context}</span>}
+              </span>
               <Icon name="chevronRight" size={17} />
             </Link>
           ))}
-          {!results.length && <button type="button" className="policy-hub__clear" onClick={() => setTerm('')}>{t('help.clear')}</button>}
+          {!results.length && <p className="settings-text">{t('legal.noMatch')}</p>}
         </div>
       ) : (
         <div className="policy-hub__pages">

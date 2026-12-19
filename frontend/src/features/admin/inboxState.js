@@ -1,6 +1,10 @@
 // IDs belong to separate collections. Never update another type's row.
 export const inboxKey = (item) => `${item.type}:${item.id}`;
 
+export function accessDenied(error) {
+  return [401, 403].includes(error?.status) || ['unauthorized', 'forbidden'].includes(error?.code);
+}
+
 export function appendPage(state, page) {
   const rows = new Map(state.items.map((item) => [inboxKey(item), item]));
   for (const item of page.items) rows.set(inboxKey(item), item);
@@ -35,5 +39,5 @@ export function matchesMessage(item, query) {
   const text = query.trim().toLowerCase();
   if (!text) return true;
   return [item.user?.name, item.user?.email, item.title, item.message, item.id]
-    .some((value) => value?.toLowerCase().includes(text));
+    .some((value) => value != null && String(value).toLowerCase().includes(text));
 }

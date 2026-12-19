@@ -308,8 +308,23 @@
 .inbox__search button { display: grid; place-items: center; width: 36px; height: 42px; }
 .inbox__empty { flex-direction: column; padding-block: 38px; }
 .inbox__empty strong { font-weight: 500; }
+.inbox__error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  font-size: var(--text-sm);
+  background: var(--danger-soft);
+  overflow-wrap: anywhere;
+}
+.inbox__error > div { display: grid; min-width: 0; gap: 4px; }
+.inbox__error .button { min-height: 44px; }
+.inbox-item__body .support-reference { margin-block: 6px; }
 .inbox-details { font-size: var(--text-sm); color: var(--text-muted); }
-.inbox-details summary { cursor: pointer; padding-block: 8px; }
+.inbox-details summary { cursor: pointer; padding-block: 10px; min-height: 44px; }
 .inbox-stars { display: flex; gap: 3px; color: var(--text-faint); }
 .inbox-stars .is-rated { color: var(--accent); fill: currentColor; }
 

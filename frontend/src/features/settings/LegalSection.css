@@ -18,6 +18,15 @@
   box-shadow: var(--shadow-sm);
 }
 .policy-hub__search:focus-within { box-shadow: var(--ring); border-color: var(--focus); }
+.policy-hub__search input::-webkit-search-cancel-button { display: none; }
+.policy-hub__search button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-right: -10px;
+  flex: none;
+}
 .policy-hub__search input {
   font-size: 16px;
   min-width: 0;
@@ -63,8 +72,17 @@
   margin-block: 3px;
 }
 .policy-hub__result { padding: 12px 0; border-bottom: 1px solid var(--border); }
-.policy-hub__result:hover, .policy-hub__clear { color: var(--accent); }
-.policy-hub__clear { min-height: 44px; text-decoration: underline; }
+.policy-hub__result:hover { color: var(--accent); }
+.policy-hub__context {
+  display: block;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  margin-top: 6px;
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+}
 .policy-hub__notices {
   display: grid;
   gap: 14px;

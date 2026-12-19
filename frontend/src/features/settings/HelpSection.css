@@ -304,8 +304,22 @@
 .support-form__footer > .button { margin-left: auto; min-height: 44px; border-radius: 12px; }
 .support-form__hint span:first-child { display: inline-flex; align-items: center; gap: 6px; }
 .support-form__hint svg { flex: none; }
-.support-form__failure { color: var(--danger); font-size: var(--text-sm); }
-.support-form .input, .profile-form .input { min-height: 46px; border-radius: 11px; }
+.support-form__failure, .support-form__offline {
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.support-form__failure { color: var(--danger); background: var(--danger-soft); }
+.support-form__offline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+.support-form__offline svg { flex: none; }
+.support-form .input { min-height: 46px; border-radius: 11px; }
 .support-form textarea.input { min-height: 148px; }
 .support-receipt {
   display: grid;
@@ -317,7 +331,6 @@
 }
 .support-receipt h3 { font-size: var(--text-xl); letter-spacing: -.025em; }
 .support-receipt p { color: var(--text-muted); }
-.support-receipt code { color: var(--text-muted); font-size: var(--text-xs); }
 .support-receipt__seal {
   display: grid;
   place-items: center;

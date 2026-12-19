@@ -4,6 +4,8 @@ import Button from '../../components/Button';
 import { TextField } from '../../components/Field';
 import Icon from '../../components/Icon';
 import Toggle from '../../components/Toggle';
+import SupportReference from '../../components/SupportReference';
+import { useAuth } from '../../context/AuthContext';
 import { APP, ROUTES } from '../../config/app';
 import { env } from '../../config/env';
 import { t } from '../../i18n';
@@ -137,6 +139,12 @@ function HelpHome({ select, hidden, returning }) {
 }
 
 export default function HelpSection() {
+  const { user } = useAuth();
+  // Keep drafts across form tabs, but never across account changes.
+  return <HelpContent key={user?.id} />;
+}
+
+function HelpContent() {
   const [params, setParams] = useSearchParams();
   const active = FORMS.includes(params.get('form')) ? params.get('form') : null;
   const prefix = useId();
@@ -176,7 +184,7 @@ export default function HelpSection() {
           </div>
           {FORMS.map((id) => (
             <div key={id} id={prefix + id + '-panel'} role="tabpanel" aria-labelledby={prefix + id} hidden={active !== id}>
-              <SupportForm issue={id === 'issue'} />
+              <SupportForm issue={id === 'issue'} active={active === id} />
             </div>
           ))}
         </section>
@@ -204,7 +212,7 @@ function Rating({ rating, onChange, disabled }) {
   );
 }
 
-function SupportForm({ issue }) {
+function SupportForm({ issue, active }) {
   const [title, setTitle] = useState('');
   const [message, setMessage] = useState('');
   const [rating, setRating] = useState(0);
@@ -212,7 +220,10 @@ function SupportForm({ issue }) {
   const [sending, setSending] = useState(false);
   const [receipt, setReceipt] = useState(null);
   const [failure, setFailure] = useState('');
+  const [offline, setOffline] = useState(false);
   const response = useRef(null);
+  const form = useRef(null);
+  const restart = useRef(false);
   const limit = issue ? 8000 : 4000;
   const ready = message.trim() && (!issue || title.trim());
   const diagnostics = issue && share ? {
@@ -220,6 +231,18 @@ function SupportForm({ issue }) {
     url: window.location.pathname.slice(0, 2000),
     appVersion: APP.version.slice(0, 50),
   } : undefined;
+
+  useEffect(() => {
+    if (!active || receipt !== null) return;
+    const refresh = () => setOffline(navigator.onLine === false);
+    refresh();
+    window.addEventListener('online', refresh);
+    window.addEventListener('offline', refresh);
+    return () => {
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('offline', refresh);
+    };
+  }, [active, receipt]);
 
   const send = async (event) => {
     event.preventDefault();
@@ -231,7 +254,8 @@ function SupportForm({ issue }) {
       const result = issue
         ? await api.support.reportIssue({ title: title.trim(), description: message.trim(), includeDiagnostics: share, diagnostics })
         : await api.support.sendFeedback({ message: message.trim(), rating: rating || undefined });
-      setReceipt(result?.id ?? '');
+      const id = result?.id;
+      setReceipt(typeof id === 'string' || typeof id === 'number' ? String(id) : '');
       setMessage('');
       setTitle('');
       setRating(0);
@@ -245,21 +269,25 @@ function SupportForm({ issue }) {
 
   useEffect(() => {
     if (receipt !== null && response.current?.getClientRects().length) response.current.focus();
+    if (receipt === null && restart.current) {
+      restart.current = false;
+      form.current?.querySelector('.input')?.focus();
+    }
   }, [receipt]);
 
   if (receipt !== null) {
     return (
-      <div className="support-receipt" role="status">
+      <div className="support-receipt">
         <span className="support-receipt__seal"><Icon name="check" size={28} strokeWidth={2.2}/></span>
         <h3 tabIndex={-1} ref={response}>{t('help.received')}</h3>
-        {receipt && <><p>{t('help.captured')}</p><code>{t('help.reference')} · {receipt}</code></>}
-        <Button onClick={() => setReceipt(null)}>{t('help.another')}</Button>
+        {receipt && <><p>{t('help.captured')}</p><SupportReference id={receipt} /></>}
+        <Button onClick={() => { restart.current = true; setReceipt(null); }}>{t('help.another')}</Button>
       </div>
     );
   }
 
   return (
-    <form className="support-form" onSubmit={send} aria-busy={sending}>
+    <form ref={form} className="support-form" onSubmit={send} aria-busy={sending}>
       <p className="settings-text">{t(issue ? 'help.issueHint' : 'help.feedbackHint')}</p>
       {issue
         ? <TextField label={t('help.issueSummary')} placeholder={t('help.titlePlaceholder')} value={title} onChange={setTitle} maxLength={140} disabled={sending} required />
@@ -283,10 +311,11 @@ function SupportForm({ issue }) {
           ))}</dl>
         </details>
       )}
+      {offline && <p className="support-form__offline" role="status"><Icon name="wifiOff" size={18} />{t('help.offline')}</p>}
       {failure && <p className="support-form__failure" role="alert">{failure} {t('help.failed')}</p>}
       <div className="support-form__footer">
         <Button type="submit" variant="primary" icon={<Icon name="sendPlane" size={15} />} isLoading={sending} disabled={!ready}>
-          {t(issue ? 'help.submitIssue' : 'help.send')}
+          {t(sending ? 'help.sending' : issue ? 'help.submitIssue' : 'help.send')}
         </Button>
       </div>
     </form>
